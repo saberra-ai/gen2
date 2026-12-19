@@ -191,6 +191,13 @@ fn native_request_domains_override_invalid_pressure_and_remain_request_owned() {
         assert!(response.stats().request_context().is_some());
         assert_eq!(session.shed(), 0);
     }
+    let ownership = || model.grammar_ownership().unwrap().unwrap();
+    assert_eq!(ownership().vocabulary_builds, 1);
+    assert_eq!(ownership().active_matchers, 0);
+    runtime.evict(&model).unwrap();
+    assert_eq!(ownership().live_vocabularies, 0);
+    assert_eq!(ownership().vocabulary_releases, 1);
+
     #[derive(Deserialize, gen2::schemars::JsonSchema)]
     struct Optional {
         selected: Option<Selection>,
@@ -219,6 +226,7 @@ fn native_request_domains_override_invalid_pressure_and_remain_request_owned() {
             .selected
             .is_none()
     );
+    assert_eq!(ownership().vocabulary_builds, 2);
     let impossible = RequestSchema::<Selection>::new()
         .unwrap()
         .string_enum_at("/properties/id", std::iter::empty::<String>())
@@ -234,6 +242,9 @@ fn native_request_domains_override_invalid_pressure_and_remain_request_owned() {
         .run()
         .unwrap_err();
     assert!(error.to_string().contains("grammar"), "{error}");
+    assert_eq!(ownership().active_matchers, 0);
+    runtime.evict(&model).unwrap();
+    assert_eq!(ownership().vocabulary_releases, 2);
 }
 
 #[cfg(all(feature = "backend-llamacpp", feature = "validation"))]

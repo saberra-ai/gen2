@@ -99,20 +99,22 @@ impl Drop for MatcherLifetime {
     }
 }
 struct PreparedVocabulary {
-    // Fields drop in order: release is observed only after the TokEnv drops.
-    tok_env: TokEnv,
+    // The factory owns the token environment and its vocabulary slices.
+    factory: ParserFactory,
     _lifetime: VocabularyLifetime,
 }
 impl PreparedVocabulary {
     fn build(vocab: &GrammarVocab, tracker: Arc<GrammarOwnershipTracker>) -> Result<Arc<Self>> {
-        let tok_env = build_tok_env(vocab)?;
+        let mut factory = ParserFactory::new_simple(&build_tok_env(vocab)?)
+            .context("build llguidance ParserFactory")?;
+        factory.quiet();
         {
             let mut counts = tracker.0.lock();
             counts.vocabulary_builds += 1;
             counts.live_vocabularies += 1;
         }
         Ok(Arc::new(Self {
-            tok_env,
+            factory,
             _lifetime: VocabularyLifetime(tracker),
         }))
     }
@@ -189,11 +191,8 @@ impl GrammarMatcher {
     }
 
     fn from_prepared(vocabulary: Arc<PreparedVocabulary>, spec: GrammarSpec) -> Result<Self> {
-        let tok_env = &vocabulary.tok_env;
-        let vocab_size = tok_env.tok_trie().vocab_size();
-        let mut factory =
-            ParserFactory::new_simple(tok_env).context("build llguidance ParserFactory")?;
-        factory.quiet();
+        let factory = &vocabulary.factory;
+        let vocab_size = factory.tok_env().tok_trie().vocab_size();
         let top = spec.into_top_level()?;
         let parser = factory
             .create_parser(top)
@@ -387,6 +386,34 @@ mod tests {
 
     fn token(c: char) -> usize {
         c as usize
+    }
+
+    #[test]
+    fn shared_vocabulary_keeps_each_requests_parser_state_private() {
+        let tracker = Arc::new(GrammarOwnershipTracker::default());
+        let owner = GrammarOwner::new(tracker.clone());
+        let matcher = |pattern: &str| owner.matcher(byte_vocab, GrammarSpec::Regex(pattern.into()));
+        let mut first = matcher("ab").unwrap();
+        first.observe(token('a') as u32).unwrap();
+        assert!(matcher("[unclosed").is_err());
+        let mut second = matcher("ac").unwrap();
+        assert_eq!(tracker.snapshot().vocabulary_builds, 1);
+        assert_eq!(tracker.snapshot().active_matchers, 2);
+        drop(owner);
+        for (m, allowed, blocked) in [(&mut first, 'b', 'a'), (&mut second, 'a', 'b')] {
+            let mut logits = vec![0.0; byte_vocab().words.len()];
+            m.apply_mask(&mut logits).unwrap();
+            assert!(logits[token(allowed)].is_finite());
+            assert_eq!(logits[token(blocked)], f32::NEG_INFINITY);
+        }
+        drop(first);
+        assert_eq!(tracker.snapshot().live_vocabularies, 1);
+        second.observe(token('a') as u32).unwrap();
+        second.observe(token('c') as u32).unwrap();
+        assert!(second.is_accepting());
+        drop(second);
+        assert_eq!(tracker.snapshot().active_matchers, 0);
+        assert_eq!(tracker.snapshot().vocabulary_releases, 1);
     }
 
     #[test]
