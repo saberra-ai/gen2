@@ -51,18 +51,85 @@ controller timings. The version 1 JSON embeds the original report under
 `report`. A short read pins the serialized bytes until a successful copy,
 a new turn or close. A fresh query after a complete read may include later
 slot-release timings. Use a matching library and header. Older v1
-libraries may lack `gen2_v1_load_report` or `gen2_v1_explain_analyze`.
+libraries may lack `gen2_v1_open_catalog`, `gen2_v1_load_report` or
+`gen2_v1_explain_analyze`.
 
 The caller owns all output buffers. If allocation fails after a size
 query, retry the read later or close. Fallible registry reservation and
 worker creation report `GEN2_RESOURCE`. Rust allocator exhaustion and
 native aborts remain process fatal.
 
+## Approve a local catalog
+
+Use `gen2_v1_open(path, budget_mb, context)` for a single installed file
+with no degradation. To choose from several approved local GGUFs, pass
+a trusted JSON string to `gen2_v1_open_catalog(json, budget_mb, context)`.
+Both calls return one conversation handle. The runtime budget applies
+to that handle. The first EXPLAIN or load freezes the primary plan.
+Read `selected` for its catalog ID or JSON null on refusal.
+
+For example, a host calling `gen2_v1_open_catalog(json, 4096, 8192)`
+can pass the following catalog. The scores are examples.
+
+```json
+{
+  "models": [
+    {"id": "compact", "path": "/models/compact.gguf", "quality": 80},
+    {"id": "full", "path": "/models/full.gguf", "quality": 92}
+  ],
+  "min_quality": 80,
+  "fallback": [
+    "smaller_model",
+    {"reduce_context": {"prompt_tokens": 1536, "output_tokens": 512}},
+    "cpu"
+  ]
+}
+```
+
+The host authorizes file access. Keep catalog JSON out of untrusted model
+output. Supply 1 to 256 entries, at most 1 MiB of UTF-8 in total. Unknown
+fields and unsupported actions are invalid. Each entry needs a distinct
+log-safe ID of 1 to 96 ASCII letters, digits, dots, underscores or hyphens
+and a local path. To verify a file at open, add a `sha256` string of 64 hex
+digits to that entry. Failure to verify rejects the entire open. Without
+a digest a missing file becomes an ineligible candidate. Use immutable
+storage. Gen2 rechecks the file metadata before loading.
+
+Quality is the host's assistant-task score from 0 to 100. Setting
+`min_quality` rejects entries with lower or missing scores. Rust validates
+IDs and scores at the first preview or load. Omit `gpu_layers` for automatic
+placement or set it to zero at the top level to require CPU execution.
+
+The initial selection already considers all eligible models. The optional
+`fallback` array authorizes at most one retry per load call, before generation.
+The first viable action wins. No retry changes the quality floor.
+
+- `smaller_model` permits a different approved file with a lower estimated
+  charge when the primary load loses admission or encounters a capacity error.
+- `reduce_context` also works after an initial memory refusal. Supply
+  positive upper bounds for the entire formatted prompt and generated
+  output across all variants. Their sum must be smaller than the requested
+  context. Only one such reservation is allowed. In the example, the
+  smaller window is 2,048 tokens. The host must keep the full input within
+  its bound on every turn. Starts above 512 output tokens are invalid
+  even if the primary window fits.
+- `cpu` permits retrying the same model on CPU after a live admission or
+  capacity failure if placement was automatic.
+
+Read `gen2_v1_load_report` for the actual attempts. Each attempt includes
+the action, status and explanation with its own `selected` field. An
+authorized recovery can differ from the primary preview. The binding
+never retries a generation or downloads a missing model.
+
+## Compatibility
+
 | ABI | Host | Backend | Coverage |
 | --- | --- | --- | --- |
 | 1 | macOS 26.3 arm64, C11 and C++17 | llama.cpp, Qwen3 0.6B Q4_K_M | Local text, planner JSON, load reports, severe pressure admission, cancellation, execution reports, analysis JSON, shutdown races |
+| 1 | macOS 26.3 arm64, [Python 3.14](../gen2-python/README.md) | llama.cpp, Qwen3 0.6B and Llama 3.2 3B Q4_K_M | Catalog selection, quality rejection, context recovery, polling, async cancellation and reuse |
+| 1 | [Swift and JNI examples](../../examples/embedded-mobile/README.md) | llama.cpp, Qwen3 0.6B Q4_K_M | macOS probes, Swift simulator run, arm64 iOS and Android builds |
 
-The consumers use POSIX threads. Other platforms remain unverified.
-Version 1 accepts one installed model per handle. It omits catalog
-fallback across multiple models, persistent sessions, callbacks,
-multimodal inputs, and tools. It disables reasoning for text turns.
+The C and C++ tests use POSIX threads. Physical mobile operation is
+unverified. Each handle loads one model. Version 1 omits persistent
+sessions, callbacks, multimodal inputs, tools and speculative decoding.
+It disables reasoning for text turns.

@@ -4,6 +4,17 @@ import java.nio.charset.StandardCharsets;
 
 final class NativeSmoke {
     public static void main(String[] args) throws Exception {
+        String catalog = "{\"models\":[{\"id\":\"missing\",\"path\":\"/missing/absent.gguf\"},"
+            + "{\"id\":\"other\",\"path\":\"/missing/other.gguf\",\"quality\":50}],\"min_quality\":80}";
+        long denied = Native.openCatalog(catalog.getBytes(StandardCharsets.UTF_8));
+        try {
+            String plan = Native.read(denied, Native.PLAN);
+            if (!plan.contains("\"selected\":null") || !plan.contains("BelowQualityFloor")
+                    || !plan.contains("MissingEvidence") || plan.contains(".gguf"))
+                throw new AssertionError("Invalid catalog preview");
+        } finally {
+            Native.close(denied);
+        }
         long blocked = Native.open(args[0].getBytes(StandardCharsets.UTF_8));
         try {
             Native.signals(blocked, 3, 1, false, true);

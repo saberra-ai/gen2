@@ -64,9 +64,40 @@ static void shutdown_race(uint64_t h) {
     assert(gen2_v1_close(h).code == GEN2_STALE);
 }
 
+static void catalog_contract(void) {
+    const char *bad[] = {
+        NULL, "", "{}", "{\"models\":[]}", "{\"models\":[],\"models\":[]}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"private\",\"extra\":1}]}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\\u0000y\"}]}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\",\"sha256\":\"123\"}]}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\"}],\"fallback\":[\"unapproved\"]}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\"}],\"min_qualty\":90}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\"}],\"fallback\":[{\"reduce_context\":"
+        "{\"prompt_tokens\":4294967295,\"output_tokens\":2}}]}"
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        assert(gen2_v1_open_catalog(bad[i], 2048, 2048).code == GEN2_INVALID);
+    const char *json = "{\"models\":[{\"id\":\"small\",\"path\":\"/missing/first.gguf\",\"quality\":70},"
+        "{\"id\":\"large\",\"path\":\"/missing/second.gguf\",\"quality\":95}],"
+        "\"min_quality\":80,\"fallback\":[\"smaller_model\",\"cpu\"]}";
+    assert(gen2_v1_open_catalog(json, 0, 2048).code == GEN2_INVALID);
+    assert(gen2_v1_open_catalog(json, 2048, 0).code == GEN2_INVALID);
+    gen2_result opened = gen2_v1_open_catalog(json, 2048, 2048);
+    assert(opened.code == GEN2_OK);
+    char buf[16384];
+    assert(gen2_v1_explain(opened.value, buf, sizeof buf).code == GEN2_OK);
+    assert(strstr(buf, "\"selected\":null") && strstr(buf, "BelowQualityFloor"));
+    assert(strstr(buf, "\"small\"") && strstr(buf, "\"large\"") && !strstr(buf, "/missing/"));
+    assert(gen2_v1_load(opened.value).code == GEN2_ERROR);
+    assert(gen2_v1_load_report(opened.value, buf, sizeof buf).code == GEN2_OK);
+    assert(strstr(buf, "\"attempt\":1") && !strstr(buf, "\"attempt\":2"));
+    assert(gen2_v1_close(opened.value).code == GEN2_OK);
+}
+
 int main(int argc, char **argv) {
     alarm(180);
     assert(gen2_abi_version() == 1);
+    catalog_contract();
     assert(gen2_v1_open(NULL, 1, 1).code == GEN2_INVALID);
     assert(gen2_v1_open("\xff", 1, 1).code == GEN2_INVALID);
     uint64_t h = open_model("/nonexistent/absent.gguf");

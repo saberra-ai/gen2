@@ -1,9 +1,13 @@
 //! See include/gen2.h for the ABI and host lifetime contract.
+mod catalog;
+use catalog::{Catalog, Plan};
 use gen2::{
     Event, Model, Runtime, Session,
     event::Canceller,
     model::ThinkingMode,
-    planning::{Candidate, HostSignals, Pressure, Request, RequestId, Task, Thermal},
+    planning::{
+        Candidate, DegradationPolicy, HostSignals, Pressure, Request, RequestId, Task, Thermal,
+    },
 };
 use std::{
     cell::RefCell,
@@ -112,11 +116,10 @@ impl Buffer {
 }
 
 struct Conversation {
-    runtime: Runtime,
+    plan: Plan,
     latest: Option<RequestId>,
     pending_analysis: Option<String>,
     load_report: Option<String>,
-    request: Request,
     model: Option<Model>,
     session: Arc<Mutex<Session>>,
     active: Option<Worker>,
@@ -239,44 +242,41 @@ pub extern "C" fn gen2_abi_version() -> u32 {
 /// path must be null or a readable NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gen2_v1_open(path: *const c_char, budget_mb: u64, context: u32) -> Reply {
-    boundary(|| {
-        if budget_mb == 0 || context == 0 {
-            return Err((INVALID, "expected positive budget and context".into()));
-        }
-        let path = unsafe { text(path) }?;
-        let runtime = Runtime::builder()
-            .catalog([Candidate::local("installed", path)])
-            .execution_history(1)
-            .resident_memory_budget_mb(budget_mb)
-            .build()
-            .map_err(failure)?;
-        let request = runtime
-            .auto()
-            .task(Task::Assistant)
-            .offline()
-            .context(context);
-        let slot = Arc::new(Mutex::new(Some(Conversation {
-            request,
-            runtime,
-            latest: None,
-            pending_analysis: None,
-            load_report: None,
-            model: None,
-            session: Arc::new(Mutex::new(Session::new())),
-            active: None,
-        })));
-        let id = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| (RESOURCE, "handles exhausted".into()))?;
-        let mut handles = HANDLES.lock().unwrap();
-        handles
-            .try_reserve(1)
-            .map_err(|e| (RESOURCE, e.to_string()))?;
-        handles.insert(id, slot);
-        Ok(Reply {
-            code: OK,
-            value: id,
-        })
+    boundary(|| open(Catalog::single(unsafe { text(path) }?), budget_mb, context))
+}
+
+/// # Safety
+/// json must be null or a readable NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_open_catalog(
+    json: *const c_char,
+    budget_mb: u64,
+    context: u32,
+) -> Reply {
+    boundary(|| open(Catalog::parse(&unsafe { text(json) }?)?, budget_mb, context))
+}
+
+fn open(catalog: Catalog, budget_mb: u64, context: u32) -> Result<Reply> {
+    let slot = Arc::new(Mutex::new(Some(Conversation {
+        plan: catalog.plan(budget_mb, context)?,
+        latest: None,
+        pending_analysis: None,
+        load_report: None,
+        model: None,
+        session: Arc::new(Mutex::new(Session::new())),
+        active: None,
+    })));
+    let id = NEXT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| (RESOURCE, "handles exhausted".into()))?;
+    let mut handles = HANDLES.lock().unwrap();
+    handles
+        .try_reserve(1)
+        .map_err(|e| (RESOURCE, e.to_string()))?;
+    handles.insert(id, slot);
+    Ok(Reply {
+        code: OK,
+        value: id,
     })
 }
 
@@ -287,7 +287,7 @@ pub unsafe extern "C" fn gen2_v1_explain(id: u64, out: *mut c_char, cap: usize) 
     boundary(|| {
         access(id, |c| {
             let buf = unsafe { Buffer::new(out, cap) }?;
-            let plan = c.request.explain().map_err(failure)?;
+            let plan = c.plan.request.explain().map_err(failure)?;
             Ok(buf.write(OK, &serde_json::to_string(&plan).map_err(failure)?))
         })
     })
@@ -298,7 +298,7 @@ pub extern "C" fn gen2_v1_load(id: u64) -> Reply {
     boundary(|| {
         access(id, |c| {
             if c.model.is_none() {
-                let report = c.request.load_with_policy(&Default::default());
+                let report = c.plan.request.load_with_policy(&c.plan.policy);
                 c.load_report = Some(serde_json::to_string(&report).map_err(failure)?);
                 c.model = Some(report.result.map_err(failure)?);
             }
@@ -360,7 +360,7 @@ pub extern "C" fn gen2_v1_signals(id: u64, sample: HostSample) -> Reply {
             signals.power_saving = Some(sample.power_saving != 0);
             signals.foreground = Some(sample.foreground != 0);
             signals.paused = sample.paused != 0;
-            Ok(status(if c.runtime.update_host_signals(signals) {
+            Ok(status(if c.plan.runtime.update_host_signals(signals) {
                 OK
             } else {
                 BUSY
@@ -379,7 +379,10 @@ pub unsafe extern "C" fn gen2_v1_report(id: u64, out: *mut c_char, cap: usize) -
             if c.active.is_some() {
                 return Ok(status(PENDING));
             }
-            let Some(report) = c.latest.and_then(|key| c.runtime.execution_report(key)) else {
+            let Some(report) = c
+                .latest
+                .and_then(|key| c.plan.runtime.execution_report(key))
+            else {
                 return Ok(status(IDLE));
             };
             Ok(buf.write(OK, &serde_json::to_string(&*report).map_err(failure)?))
@@ -400,7 +403,8 @@ pub unsafe extern "C" fn gen2_v1_explain_analyze(id: u64, out: *mut c_char, cap:
             let json = match c.pending_analysis.take() {
                 Some(json) => json,
                 None => {
-                    let Some(analysis) = c.latest.and_then(|key| c.runtime.explain_analyze(key))
+                    let Some(analysis) =
+                        c.latest.and_then(|key| c.plan.runtime.explain_analyze(key))
                     else {
                         return Ok(status(IDLE));
                     };
@@ -428,8 +432,11 @@ pub unsafe extern "C" fn gen2_v1_start(id: u64, prompt: *const c_char, tokens: u
             let Some(model) = &c.model else {
                 return Ok(status(IDLE));
             };
-            if tokens == 0 {
-                return Err((INVALID, "expected positive token limit".into()));
+            if tokens == 0 || c.plan.output_limit.is_some_and(|limit| tokens > limit) {
+                return Err((
+                    INVALID,
+                    "token limit outside the declared output range".into(),
+                ));
             }
             let worker = Worker::start(
                 model.clone(),

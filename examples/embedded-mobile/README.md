@@ -5,6 +5,14 @@ Each owns one local conversation. The examples request a 2,048 MiB resident
 budget, 2,048 tokens of context and at most 128 new tokens. Install one
 approved text GGUF as `model.gguf`. The examples never download a model.
 
+To offer multiple approved files instead, pass the
+[local catalog JSON](../../bindings/gen2-ffi/README.md#approve-a-local-catalog)
+to `Engine(catalogJSON: json)` in Swift or
+`Native.openCatalog(json.getBytes(StandardCharsets.UTF_8))` in Java.
+Both use the same 2,048 MiB budget and 2,048-token context. A context
+fallback needs a smaller reservation that covers the 128-token output
+limit and the complete formatted history. The sample UIs use one file.
+
 The app displays the plan while loading and the execution report on completion.
 If loading fails, the app shows the planner's load report before releasing
 the conversation. After a successful load, read that report with

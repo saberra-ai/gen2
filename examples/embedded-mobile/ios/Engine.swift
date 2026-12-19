@@ -7,8 +7,14 @@ struct HostError: LocalizedError {
 }
 
 actor Engine {
-    private let model: URL
-    init(model: URL) { self.model = model }
+    private enum Source {
+        case file(URL)
+        case catalog(String)
+    }
+
+    private let source: Source
+    init(model: URL) { source = .file(model) }
+    init(catalogJSON: String) { source = .catalog(catalogJSON) }
 
     deinit {
         if handle != 0 { _ = gen2_v1_close(handle) }
@@ -88,10 +94,17 @@ actor Engine {
         do {
             if handle == 0 {
                 guard gen2_abi_version() == 1 else { throw HostError("Unsupported Gen2 ABI") }
-                guard FileManager.default.fileExists(atPath: model.path) else {
-                    throw HostError("Copy an approved model.gguf into Gen2 Text in Files.")
+                let opened: gen2_result
+                switch source {
+                case .file(let model):
+                    guard FileManager.default.fileExists(atPath: model.path) else {
+                        throw HostError("Copy an approved model.gguf into Gen2 Text in Files.")
+                    }
+                    opened = gen2_v1_open(model.path, 2048, 2048)
+                case .catalog(let json):
+                    guard !json.utf8.contains(0) else { throw HostError("Embedded NUL") }
+                    opened = gen2_v1_open_catalog(json, 2048, 2048)
                 }
-                let opened = gen2_v1_open(model.path, 2048, 2048)
                 try check(opened)
                 handle = opened.value
                 try observe()

@@ -33,6 +33,14 @@ extern "C" JNIEXPORT jlong JNICALL HOST(open)(JNIEnv *env, jclass, jbyteArray by
     return static_cast<jlong>(result.value);
 }
 
+extern "C" JNIEXPORT jlong JNICALL HOST(openCatalog)(JNIEnv *env, jclass, jbyteArray bytes) {
+    auto json = text(env, bytes);
+    if (!json) return 0;
+    auto result = gen2_v1_open_catalog(json.get(), 2048, 2048);
+    if (result.code != GEN2_OK) fail(env, "Could not open local catalog");
+    return static_cast<jlong>(result.value);
+}
+
 extern "C" JNIEXPORT void JNICALL HOST(load)(JNIEnv *env, jclass, jlong id) {
     if (gen2_v1_load(id).code != GEN2_OK) fail(env, "Could not load model. Check the plan and device budget.");
 }

@@ -29,6 +29,9 @@ uint32_t gen2_abi_version(void);
 /* Open returns the handle in value. Open, explain, load and close can
  * block. Explain returns planner JSON. Load uses that frozen selection. */
 gen2_result gen2_v1_open(const char *gguf, uint64_t budget_mb, uint32_t context);
+/* Trusted local catalog JSON, borrowed for this call. See README.md for
+ * the schema and opt-in retry rules. Opening can hash approved files. */
+gen2_result gen2_v1_open_catalog(const char *json, uint64_t budget_mb, uint32_t context);
 gen2_result gen2_v1_explain(uint64_t handle, char *out, size_t cap);
 gen2_result gen2_v1_load(uint64_t handle);
 /* Latest load attempt as JSON, including failures. IDLE before load.

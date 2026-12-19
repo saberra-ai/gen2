@@ -7,6 +7,7 @@ final class Native {
     static final int PLAN = 0, POLL = 1, REPORT = 2, ANALYSIS = 3, LOAD_REPORT = 4;
 
     static native long open(byte[] path);
+    static native long openCatalog(byte[] json);
     static native void load(long id);
     static native void start(long id, byte[] prompt);
     static native void cancel(long id);

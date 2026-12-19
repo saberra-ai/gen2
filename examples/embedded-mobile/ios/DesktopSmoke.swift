@@ -2,7 +2,16 @@ import Foundation
 
 #if os(macOS) || targetEnvironment(simulator)
 @MainActor
-func smoke(_ engine: Engine) async throws {
+func smoke(_ model: URL) async throws {
+    let catalog: [String: Any] = [
+        "models": [
+            ["id": "approved", "path": model.path, "quality": 88],
+            ["id": "unavailable", "path": model.path + ".absent", "quality": 95]
+        ],
+        "min_quality": 80
+    ]
+    let json = try JSONSerialization.data(withJSONObject: catalog)
+    let engine = Engine(catalogJSON: String(decoding: json, as: UTF8.self))
     do {
         _ = try await engine.reply("prefix\0suffix") { _, _ in }
         throw HostError("truncated a prompt")
@@ -23,7 +32,7 @@ func smoke(_ engine: Engine) async throws {
     var explained = false
     let report = try await engine.reply("Say hello") { text, plan in
         reply += text
-        if let plan { explained = plan.contains("candidates") }
+        if let plan { explained = plan.contains("\"selected\":\"approved\"") && !plan.contains(model.path) }
     }
     guard explained && !reply.isEmpty && report.contains("outcome") else {
         throw HostError("Missing plan, reply or report")
@@ -64,7 +73,7 @@ func smoke(_ engine: Engine) async throws {
 @main
 struct DesktopSmoke {
     static func main() async throws {
-        try await smoke(Engine(model: URL(fileURLWithPath: CommandLine.arguments[1])))
+        try await smoke(URL(fileURLWithPath: CommandLine.arguments[1]))
         print("Swift host passed")
     }
 }

@@ -64,7 +64,7 @@ struct Gen2Text: App {
                 if CommandLine.arguments.contains("--gen2-smoke") {
                     let result = URL.documentsDirectory.appendingPathComponent("result")
                     do {
-                        try await smoke(Engine(model: URL.documentsDirectory.appendingPathComponent("model.gguf")))
+                        try await smoke(URL.documentsDirectory.appendingPathComponent("model.gguf"))
                         details = "passed"
                     } catch { details = "failed: \(error.localizedDescription)" }
                     try? details.write(to: result, atomically: true, encoding: .utf8)
