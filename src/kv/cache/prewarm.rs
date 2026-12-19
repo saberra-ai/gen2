@@ -249,6 +249,11 @@ impl State {
 }
 
 impl Cache {
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) fn prewarm_generation(&self) -> u64 {
+        self.interrupts.load(Ordering::Acquire)
+    }
+
     pub(crate) fn interrupt_prewarm(&self) {
         self.interrupts.fetch_add(1, Ordering::AcqRel);
     }

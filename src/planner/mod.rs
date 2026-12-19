@@ -57,6 +57,8 @@ mod native;
 pub use native::{NativePhase, NativeTiming, NativeTimings};
 pub(crate) use native::{NativeRecorder, NativeScope};
 mod timing;
+#[cfg(feature = "backend-llamacpp")]
+pub(crate) use timing::ContextLease;
 pub use timing::{ControllerClock, ControllerTiming, GpuPermitStats, YieldStats};
 pub(crate) use timing::{Slot, YieldReason};
 mod selection;

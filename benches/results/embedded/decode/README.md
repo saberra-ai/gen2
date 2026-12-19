@@ -220,3 +220,38 @@ Use the [same model settings](#repeat-the-one-shot-comparison) and the executabl
 python3 -B benches/one_shot.py contexts.jsonl --contexts "$CANDIDATE"
 python3 -B benches/one_shot.py contexts.jsonl --contexts
 ```
+
+## Reuse a cleared context
+
+For repeated independent greedy calls to a resident model, `Runtime::builder().reuse_one_shot_contexts(true)` saved about 30 ms per call on this Mac. It keeps at most one cleared llama.cpp context on each model controller. The first request still builds a context. The option defaults to off because the allocation can stay resident after a request ends.
+
+Times are milliseconds, with the default first and reuse enabled second. Caller time includes the entire blocking generation. The barrier ends when a subsequent `runtime.stats()` returns, after controller cleanup. Each cell summarizes 30 calls per arm. The final column counts caller returns below 100 ms.
+
+| Model | Tokens | First text p95 | Caller median | Caller p95 | Barrier p95 | Under 100 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Qwen3 0.6B](qwen-reuse.jsonl) | 1 | 50.5 → 17.9 | 47.6 → 16.3 | 50.5 → 18.0 | 52.1 → 20.5 | 30 → 30 |
+| Qwen | 4 | 50.6 → 18.1 | 58.8 → 27.5 | 60.8 → 29.0 | 62.3 → 31.3 | 30 → 30 |
+| Qwen | 16 | 51.0 → 18.7 | 100.8 → 70.5 | 103.3 → 72.9 | 105.1 → 75.4 | 5 → 30 |
+| [Llama 3.2 3B](llama-reuse.jsonl) | 1 | 102.4 → 74.3 | 99.7 → 68.3 | 102.4 → 74.3 | 103.9 → 76.4 | 19 → 30 |
+| Llama | 4 | 102.8 → 74.6 | 131.5 → 100.7 | 134.8 → 107.7 | 136.2 → 109.8 | 0 → 13 |
+| Llama | 16 | 102.9 → 74.4 | 256.0 → 225.7 | 262.2 → 241.8 | 263.7 → 243.9 | 0 → 0 |
+
+The decision required a 10% reduction in both caller and barrier p95 at one and four tokens on at least one model, with faster median paired times in all six process pairs. Both models passed. At these caps, median caller savings per pair ranged from 29.5 to 32.7 ms on Qwen and 27.2 to 32.6 ms on Llama. Both launch orders favored reuse. Across all six rows, median construction took 30.9–31.8 ms and median reset took 2.1–2.2 ms. Reset includes synchronization and clearing KV buffers. The caller can receive the result before reset ends.
+
+The saving is roughly fixed per request. At 16 tokens the controller still performs 16 sampling calls and 15 decode submissions. Llama took another 156 ms between median first text and median return with reuse enabled. No 16-token Llama result finished under 100 ms. This workload measures short, predictable responses with reasoning disabled. Cold model loads, open-ended answers, other devices and competing GPU work need separate measurements.
+
+### Repeat the cleared context comparison
+
+Use a [pinned GGUF](../../../fixtures/embedded/models.json) in `PIO_TEST_MODEL` and set `GEN2_FIRST_TEXT_MODEL` to `qwen3-0.6b` or `llama-3.2-3b-instruct`. Build once. Set `BINARY` to the printed test executable. Choose an unused filename to record a new run.
+
+```sh
+cargo test --release --locked --offline --test context_reuse --no-run
+python3 -B benches/context_reuse.py pairs.jsonl --run "$BINARY"
+python3 -B benches/context_reuse.py benches/results/embedded/decode/qwen-reuse.jsonl
+python3 -B benches/context_reuse.py benches/results/embedded/decode/llama-reuse.jsonl
+cargo test --release --locked --offline --features resource-audit --test context_ownership -- --ignored --test-threads=1
+```
+
+The [runner](../../../context_reuse.py) alternates which arm starts each process pair. The [workload](../../../../tests/context_reuse.rs) uses a 4,096-token context, a 4,096 MiB budget, two session slots and `PrefillPolicy::FirstText`. It changes the word between requests and reverses cap order on alternate trials. Each process runs two warmups and five scored trials per cap. All 504 temporary calls including warmups returned the exact expected sequence with a cold KV status, one full prompt batch and the expected native call counts. A retained conversation resumed with a warm prefix in all 24 processes. The [ownership test](../../../../tests/context_ownership.rs) passed on both models with default placement and with GPU layers set to zero. With history disabled and a single slot, it checked changing natural prompts, strict and sampled requests, cancellation, disconnect, eviction, sustained and transient thermal vetoes, and teardown. A constrained host memory signal freed the spare, kept the model resident and prevented the next reply from leaving a spare. With a severe signal, an explicit idle trim freed the model. These tests inject signals through the host API. They do not force OS-level memory exhaustion.
+
+Both arms used release executable SHA-256 `65f1317154f3ce2b29cc48433c43a9c36238bcc9f8d9ab09364c2529b0bd429c` and native revision `8642541b255bfb5dc39cd351a178be09013a55d6` on the same shared M4 Pro on AC power with Metal offload. Each archive records model and binary digests. The data establish a local result for these workloads. They do not establish a process memory ceiling or a general latency guarantee.

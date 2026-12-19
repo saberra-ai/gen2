@@ -1738,6 +1738,15 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Keep one cleared llama.cpp context per model for fresh greedy text
+    /// generations. Off by default. The allocation occupies an existing session
+    /// slot until another session needs it or the host revokes prewarming.
+    /// Every prompt is tokenized and prefilled again.
+    pub fn reuse_one_shot_contexts(mut self, enabled: bool) -> Self {
+        self.scheduler.reuse_one_shot_contexts = enabled;
+        self
+    }
+
     /// Opt into one GPU compute grant shared between this runtime's controllers.
     pub fn shared_gpu_permit(mut self, enabled: bool) -> Self {
         self.scheduler = self.scheduler.with_shared_gpu_permit(enabled);

@@ -58,6 +58,7 @@ pub type SessionId = u64;
 pub enum DepCtx<'a> {
     Plain {
         ctx: LlamaContext<'a>,
+        shape: ContextShape,
         #[cfg(feature = "resource-audit")]
         _owner: crate::advanced::ownership::Owner,
     },
@@ -130,11 +131,13 @@ impl<'a> DepCtx<'a> {
                 .map(Self::DFlash2)
                 .map_err(|e| ExecError::Other(e.into()));
             }
+            let shape = ContextShape::from(&params);
             owner
                 .model
                 .new_context(backend, params.with_output_limits(1, 1))
                 .map(|ctx| Self::Plain {
                     ctx,
+                    shape,
                     #[cfg(feature = "resource-audit")]
                     _owner: crate::advanced::ownership::Owner::new("llama_contexts"),
                 })
@@ -205,6 +208,68 @@ self_cell! {
         owner: Arc<ModelBundle>,
         #[covariant]
         dependent: DepCtx,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ContextShape {
+    context: Option<NonZeroU32>,
+    batch: u32,
+    micro_batch: u32,
+    threads: i32,
+    batch_threads: i32,
+    flash: llama_cpp_sys_2::llama_flash_attn_type,
+    key: llama_cpp_2::context::params::KvCacheType,
+    value: llama_cpp_2::context::params::KvCacheType,
+}
+
+impl From<&LlamaContextParams> for ContextShape {
+    fn from(params: &LlamaContextParams) -> Self {
+        Self {
+            context: params.n_ctx(),
+            batch: params.n_batch(),
+            micro_batch: params.n_ubatch(),
+            threads: params.n_threads(),
+            batch_threads: params.n_threads_batch(),
+            flash: params.flash_attention_policy(),
+            key: params.type_k(),
+            value: params.type_v(),
+        }
+    }
+}
+
+#[doc(hidden)]
+#[allow(unnameable_types)]
+pub struct SpareContext(SessionCtxCell);
+
+impl SpareContext {
+    pub(super) fn reset(mut cell: SessionCtxCell) -> Option<Self> {
+        let empty = cell.with_dependent_mut(|_, ctx| match ctx {
+            DepCtx::Plain { ctx, .. } => super::timed(NativePhase::ContextReset, || {
+                ctx.synchronize();
+                // The binding clears both sequence metadata and KV buffers.
+                ctx.clear_kv_cache();
+                ctx.kv_cache_seq_pos_max(0) == -1
+            }),
+            #[cfg(feature = "llama-dflash2")]
+            DepCtx::DFlash2(_) => false,
+        });
+        empty.then_some(Self(cell))
+    }
+
+    fn acquire(
+        self,
+        bundle: &Arc<ModelBundle>,
+        params: &LlamaContextParams,
+    ) -> Option<SessionCtxCell> {
+        if !Arc::ptr_eq(self.0.borrow_owner(), bundle)
+            || !matches!(self.0.borrow_dependent(), DepCtx::Plain { shape, .. } if *shape == ContextShape::from(params))
+        {
+            return None;
+        }
+        super::timed(NativePhase::ContextReuse, || {
+            (self.0.borrow_dependent().kv_cache_seq_pos_max(0) == -1).then_some(self.0)
+        })
     }
 }
 
@@ -1572,6 +1637,7 @@ impl Session {
         thinking: crate::generation::ThinkingMode,
         strict_request: Option<GenSpec>,
         snapshot: Option<(&[u8], [u8; 32])>,
+        spare: Option<SpareContext>,
         cancel: &AtomicBool,
     ) -> Result<Self, ExecError> {
         let has_media = media_parts(&messages).next().is_some();
@@ -1826,14 +1892,17 @@ impl Session {
         }
         ExecError::check_cancelled(cancel)?;
         let batch_size = settings.system.batch_size.unwrap_or(DEFAULT_BATCH_SIZE);
-        let ctx_cell = SessionCtxCell::try_new(bundle.clone(), |owner| {
-            DepCtx::create(
-                owner,
-                &backend,
-                context_params(&settings, ctx_size, batch_size),
-            )
-        })
-        .map_err(|e| ExecError::Other(e.into()))?;
+        let params = context_params(&settings, ctx_size, batch_size);
+        // A template rendering zero tokens would skip prefill and leave the
+        // previous native logits row untouched. Never hand it a spare.
+        let spare = spare.filter(|_| !tokens_list.is_empty());
+        let ctx_cell = match spare.and_then(|cell| cell.acquire(&bundle, &params)) {
+            Some(cell) => cell,
+            None => SessionCtxCell::try_new(bundle.clone(), |owner| {
+                DepCtx::create(owner, &backend, params)
+            })
+            .map_err(|e| ExecError::Other(e.into()))?,
+        };
 
         // Query the actual single-sequence allocation before ANY prefill. The
         // same frozen rendered token vector below is checked and then consumed.
@@ -2408,6 +2477,34 @@ mod tests {
             assert_eq!(params.n_ctx().unwrap().get(), 4096);
             assert_eq!((params.n_batch(), params.n_ubatch()), (1024, 1024));
             assert_eq!((params.n_threads(), params.n_threads_batch()), (2, 4));
+        }
+    }
+
+    #[test]
+    fn spare_requires_identical_native_context_parameters() {
+        use llama_cpp_2::context::params::KvCacheType;
+        let mut settings = Settings::default();
+        settings.system.threads = Some(2);
+        settings.system.threads_batch = Some(4);
+        let params = context_params(&settings, 4096, 512);
+        let shape = ContextShape::from(&params);
+        assert_eq!(
+            shape,
+            ContextShape::from(&context_params(&settings, 4096, 512))
+        );
+        for other in [
+            params.clone().with_n_ctx(NonZeroU32::new(2048)),
+            params.clone().with_n_batch(256),
+            params.clone().with_n_ubatch(256),
+            params.clone().with_n_threads(3),
+            params.clone().with_n_threads_batch(5),
+            params
+                .clone()
+                .with_flash_attention_policy(llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_DISABLED),
+            params.clone().with_type_k(KvCacheType::Q8_0),
+            params.with_type_v(KvCacheType::Q8_0),
+        ] {
+            assert_ne!(shape, ContextShape::from(&other));
         }
     }
 

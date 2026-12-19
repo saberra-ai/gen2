@@ -63,6 +63,14 @@ impl Drop for UnloadClaim<'_> {
 pub struct ControllerState {
     pub(super) cache: crate::kv::Cache,
     pub(super) cache_model: Option<[u8; 32]>,
+    #[cfg(feature = "backend-llamacpp")]
+    pub(super) spare_context: Option<crate::backend::llama::SpareContext>,
+    #[cfg(feature = "backend-llamacpp")]
+    pub(super) reuse_signals: Option<Arc<crate::api::runtime::host::Signals>>,
+    #[cfg(feature = "backend-llamacpp")]
+    pub(super) spare_generation: u64,
+    #[cfg(feature = "backend-llamacpp")]
+    pub(super) pressure_allows_spare: bool,
     pub(super) engine: Engine,
     pub(super) chats: HashMap<String, ChatRuntime>,
     pub(super) model: Arc<ControllerResidency>,
@@ -138,6 +146,14 @@ impl ControllerState {
         Self {
             cache: Default::default(),
             cache_model: None,
+            #[cfg(feature = "backend-llamacpp")]
+            spare_context: None,
+            #[cfg(feature = "backend-llamacpp")]
+            reuse_signals: None,
+            #[cfg(feature = "backend-llamacpp")]
+            spare_generation: 0,
+            #[cfg(feature = "backend-llamacpp")]
+            pressure_allows_spare: false,
             engine,
             chats: HashMap::new(),
             model: Arc::default(),
@@ -167,6 +183,13 @@ impl ControllerState {
             return None;
         }
         Some(md.len())
+    }
+
+    pub(super) fn release_spare(&mut self) {
+        #[cfg(feature = "backend-llamacpp")]
+        {
+            self.spare_context = None;
+        }
     }
 
     pub(super) fn max_active_chats(&self) -> usize {

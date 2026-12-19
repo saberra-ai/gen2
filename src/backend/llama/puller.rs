@@ -981,6 +981,13 @@ impl TokenPuller {
 // ─── Trait impls (Phase 2) ─────────────────────────────────────────────────
 
 impl crate::backend::traits::TokenPullerDyn for TokenPuller {
+    fn take_spare_context(&mut self) -> Option<super::SpareContext> {
+        if self.cancel.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        super::SpareContext::reset(self.ctx_cell.take()?)
+    }
+
     fn discard_after_turn(&mut self) {
         if self.final_advance == FinalAdvance::Optional {
             self.final_advance = FinalAdvance::Discard;

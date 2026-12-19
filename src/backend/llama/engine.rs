@@ -190,6 +190,17 @@ impl Engine {
         cooperative: bool,
         snapshot: Option<(&[u8], [u8; 32])>,
     ) -> Result<Arc<Session>, ExecError> {
+        self.start_with_context(spec, cancel, cooperative, snapshot, None)
+    }
+
+    pub(crate) fn start_with_context(
+        &self,
+        spec: SessionSpec,
+        cancel: &AtomicBool,
+        cooperative: bool,
+        snapshot: Option<(&[u8], [u8; 32])>,
+        spare: Option<super::SpareContext>,
+    ) -> Result<Arc<Session>, ExecError> {
         let bundle = self.bundle.load_full().ok_or(ExecError::ModelNotLoaded)?;
         let backend = get_backend()?;
         let base_settings = self.settings();
@@ -226,6 +237,7 @@ impl Engine {
             spec.thinking,
             spec.strict_request,
             snapshot,
+            spare,
             cancel,
         )?);
         if !cooperative {

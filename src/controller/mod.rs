@@ -1339,6 +1339,10 @@ fn run_loop_with_engine(
 
     state.model = model;
     state.cache = cache;
+    #[cfg(feature = "backend-llamacpp")]
+    if policy.reuse_one_shot_contexts {
+        state.reuse_signals = Some(policy.signals.clone());
+    }
     loop {
         let now = Instant::now();
         let next = pending
@@ -1398,6 +1402,13 @@ fn run_loop_with_engine(
                 std::sync::mpsc::TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
             })
         } else if state.chats.is_empty() {
+            #[cfg(feature = "backend-llamacpp")]
+            if state.spare_context.is_some() {
+                rx.recv_timeout(commands::MAINTENANCE_INTERVAL)
+            } else {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            }
+            #[cfg(not(feature = "backend-llamacpp"))]
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
             rx.recv_timeout(idle_wait())
@@ -1471,6 +1482,12 @@ fn run_loop_with_engine(
         });
         refresh_active_turns(&mut state, !pending.is_empty());
         let mut plan = policy.signals.schedule();
+        #[cfg(feature = "backend-llamacpp")]
+        if state.spare_context.is_some()
+            && (!plan.prewarm_allowed || state.spare_generation != state.cache.prewarm_generation())
+        {
+            state.release_spare();
+        }
         let background = plan.background_allowed;
         let mut permit = None;
         if let Some(client) = &mut client {

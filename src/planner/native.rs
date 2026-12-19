@@ -18,6 +18,10 @@ pub enum NativePhase {
     GrammarSetup,
     /// Creating a session context, including any paired draft context.
     ContextCreate,
+    /// Synchronizing and clearing a completed one-shot context.
+    ContextReset,
+    /// Acquiring a compatible, empty allocation before fresh prefill.
+    ContextReuse,
     Restore,
     Prefill,
     PrefillWait,
@@ -38,6 +42,8 @@ impl NativePhase {
             Self::Tokenization => "tokenization",
             Self::GrammarSetup => "grammar_setup",
             Self::ContextCreate => "context_create",
+            Self::ContextReset => "context_reset",
+            Self::ContextReuse => "context_reuse",
             Self::Restore => "restore",
             Self::Prefill => "prefill",
             Self::PrefillWait => "prefill_wait",

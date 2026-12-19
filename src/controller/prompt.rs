@@ -83,6 +83,7 @@ pub(super) fn start(state: &mut ControllerState, cmd: ControllerCmd, request: Ar
         thinking,
         ..Default::default()
     };
+    state.release_spare();
     let session = match state
         .engine
         .begin_prompt_preparation(spec, &cancel, cache, request.clone())

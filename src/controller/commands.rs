@@ -296,9 +296,18 @@ fn run_residency_maintenance(state: &mut ControllerState) {
     } else {
         Some(RuntimeKind::Llm)
     };
+    let governor = state.config.memory_governor();
+    #[cfg(feature = "backend-llamacpp")]
+    {
+        state.pressure_allows_spare =
+            governor.pressure() == crate::memory::MemoryPressureLevel::Normal;
+        if !state.pressure_allows_spare {
+            state.release_spare();
+        }
+    }
     let evicted_for_pressure = state
         .residency
-        .unload_for_pressure(&state.config.memory_governor(), active_foreground);
+        .unload_for_pressure(&governor, active_foreground);
     for runtime in evicted_for_pressure {
         unload_evicted_helper(state, runtime.kind);
     }
@@ -343,6 +352,7 @@ fn idle_unload_llm(state: &mut ControllerState, now: i64) {
     let Ok(_claim) = model.claim_unload() else {
         return;
     };
+    state.release_spare();
     model.ready.store(false, Ordering::Release);
     tracing::info!(
         target: "gen2::kv::keepwarm",
@@ -394,6 +404,7 @@ fn maybe_wake_llm(state: &mut ControllerState) {
 /// Re-admit an unloaded model before allocating its weights. Keep the saved
 /// identity on refusal so the caller can retry after memory becomes available.
 fn reload_with_admission(state: &mut ControllerState) -> Result<(), LoadAttemptError> {
+    state.release_spare();
     let governor = state.config.memory_governor();
     let pending = state.idle_unloaded_llm.clone();
     if let Some((_, mb)) = &pending
@@ -572,6 +583,7 @@ fn finish_model_load(state: &mut ControllerState, loaded_file_bytes: Option<u64>
 }
 
 fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> ControlFlow {
+    state.release_spare();
     match cmd {
         ControllerCmd::LoadPlannedModel {
             model_path,
@@ -830,6 +842,7 @@ fn handle_status_command(state: &mut ControllerState, cmd: ControllerCmd) -> Con
             ControlFlow::Continue
         }
         ControllerCmd::UnloadModel { resp } => {
+            state.release_spare();
             // Every live runtime holds the weights (llama.cpp's bundle is
             // released when its last session is), so unloading with chats
             // resident frees nothing. Retire them; a caller's next turn
@@ -1155,6 +1168,34 @@ fn handle_chat_command(
             let model_key = state.cache_model.filter(|_| cooperative && tools.is_none());
             #[cfg(feature = "backend-llamacpp")]
             let prompts = model_key.and_then(|key| state.cache.prompts(key));
+            #[cfg(feature = "backend-llamacpp")]
+            let mut slot = slot;
+            #[cfg(feature = "backend-llamacpp")]
+            let spare = {
+                let spare = state.spare_context.take();
+                if let Some(signals) = &state.reuse_signals
+                    && let Some(slot) = slot.as_mut()
+                    && slot.one_shot()
+                    && matches!(state.engine, crate::backend::Engine::LlamaCpp(_))
+                    && cooperative
+                    && pull_spec.temperature == Some(0.0)
+                    && pull_spec.grammar.is_none()
+                    && tools.is_none()
+                    && cache.is_none()
+                    && prompts.is_none()
+                    && slot.resume().is_none()
+                    && signals.schedule().prewarm_allowed
+                {
+                    let prewarm_generation = state.cache.prewarm_generation();
+                    slot.reusable_context = Some(crate::planning::ContextLease {
+                        settings_version: state.engine.settings_version(),
+                        prewarm_generation,
+                    });
+                    spare.filter(|_| state.spare_generation == prewarm_generation)
+                } else {
+                    None
+                }
+            };
             let resume = slot.as_ref().and_then(crate::planning::Slot::resume);
             let start = |_snapshot: Option<(&[u8], [u8; 32])>| {
                 #[cfg(feature = "backend-llamacpp")]
@@ -1175,6 +1216,8 @@ fn handle_chat_command(
                     cooperative,
                     #[cfg(feature = "backend-llamacpp")]
                     restore,
+                    #[cfg(feature = "backend-llamacpp")]
+                    spare,
                 );
                 let stale = result.as_ref().is_ok_and(|session| {
                     matches!(
@@ -1291,6 +1334,7 @@ fn handle_chat_command(
                 );
                 return ControlFlow::Continue;
             }
+            state.release_spare();
             let microphone = has_microphone(&new_messages);
             if let Some(chat) = state.chats.get_mut(&chat_id) {
                 if !chat.state.allows_user_pull_start() || (microphone && chat.state.is_paused()) {
@@ -1517,6 +1561,7 @@ fn handle_chat_command(
 }
 
 fn handle_system_command(state: &mut ControllerState, cmd: ControllerCmd) -> ControlFlow {
+    state.release_spare();
     match cmd {
         ControllerCmd::SystemInfer {
             task,
@@ -1598,6 +1643,7 @@ fn handle_utility_command(state: &mut ControllerState, cmd: ControllerCmd) -> Co
             ControlFlow::Continue
         }
         ControllerCmd::WarmModel { model_dir } => {
+            state.release_spare();
             state.engine.warm_model(model_dir);
             ControlFlow::Continue
         }
@@ -1792,7 +1838,7 @@ pub(super) fn expire_generation(
 /// token frequency, and a `getrusage`, two eviction scans and a clock read on
 /// every token cost roughly a sixth of decode throughput. Frequent enough that
 /// pressure is still noticed promptly, rare enough to be free.
-const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
+pub(super) const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 
 fn pull_event(
     puller: &mut crate::generation::TokenPuller,
@@ -2062,10 +2108,23 @@ pub(super) fn tick_active_chats(
                     }
                 }
                 Ok(Some(Ok(TokenEvent::Eos))) => {
-                    if matches!(emit(ControllerEvent::Eos), EmitResult::Sent)
-                        && matches!(chat.workload, WorkloadKind::PrimaryChat)
-                    {
-                        foreground_completion = Some(Instant::now());
+                    if matches!(emit(ControllerEvent::Eos), EmitResult::Sent) {
+                        if matches!(chat.workload, WorkloadKind::PrimaryChat) {
+                            foreground_completion = Some(Instant::now());
+                        }
+                        #[cfg(feature = "backend-llamacpp")]
+                        if state.spare_context.is_none()
+                            && let Some(lease) = chat.slot.as_ref().and_then(|s| s.reusable_context)
+                            && lease.settings_version == state.engine.settings_version()
+                            && lease.prewarm_generation == state.cache.prewarm_generation()
+                            && chat.session.0.kv_reuse() == crate::kv::KvReuse::Cold
+                            && queue.policy.signals.schedule().prewarm_allowed
+                            && state.pressure_allows_spare
+                            && let ChatRunState::Generating { puller, .. } = &mut chat.state
+                        {
+                            state.spare_context = puller.0.take_spare_context();
+                            state.spare_generation = lease.prewarm_generation;
+                        }
                     }
                     chat.state = ChatRunState::Completed(CompletionReason::Eos);
                 }

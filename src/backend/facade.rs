@@ -652,7 +652,23 @@ impl Engine {
         cancel: &AtomicBool,
         cooperative: bool,
         #[cfg(feature = "backend-llamacpp")] restore: Option<crate::kv::Restore<'_>>,
+        #[cfg(feature = "backend-llamacpp")] spare: Option<super::llama::SpareContext>,
     ) -> Result<Arc<Session>, ExecError> {
+        #[cfg(feature = "backend-llamacpp")]
+        if let Some(spare) = spare
+            && let Self::LlamaCpp(engine) = self
+            && cooperative
+            && restore.is_none()
+            && spec.cache.is_none()
+            && spec.strict_request.is_none()
+            && spec.overrides.is_none()
+            && spec.tools.is_none()
+            && spec.attachments.is_empty()
+        {
+            ExecError::check_cancelled(cancel)?;
+            let session = engine.start_with_context(spec, cancel, true, None, Some(spare))?;
+            return Ok(Arc::new(Session(session)));
+        }
         #[cfg(feature = "backend-llamacpp")]
         if let Self::LlamaCpp(engine) = self
             && let Some(restore) = restore

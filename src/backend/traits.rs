@@ -289,6 +289,13 @@ pub trait TokenPullerDyn {
     /// omit work needed only for a subsequent turn.
     fn discard_after_turn(&mut self) {}
 
+    /// Called only after successful terminal delivery on a disposable turn.
+    #[cfg(feature = "backend-llamacpp")]
+    #[doc(hidden)]
+    fn take_spare_context(&mut self) -> Option<super::llama::SpareContext> {
+        None
+    }
+
     fn next_event(&mut self) -> Option<Result<TokenEvent, ExecError>>;
 
     /// Advance once, accumulating completed draft blocks for an observed turn.

@@ -1,0 +1,148 @@
+#![cfg(feature = "backend-llamacpp")]
+
+use gen2::{
+    Model, Runtime, Session,
+    advanced::runtime::KvReuse,
+    model::ThinkingMode,
+    planning::{Candidate, NativePhase, NativeTimings, Outcome, PrefillPolicy, Task},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{env, fs::File, io::Write, time::Instant};
+
+fn prompt(word: &str) -> String {
+    format!(
+        "Repeat this sequence. Respond with only the sequence.\n{}",
+        [word; 16].join(" ")
+    )
+}
+
+fn phase_us(native: &NativeTimings, phase: NativePhase, expected: bool) -> Option<u64> {
+    let timing = native.get(&phase);
+    assert_eq!(timing.map(|t| t.calls), expected.then_some(1), "{phase:?}");
+    timing.map(|t| t.total_us)
+}
+
+fn retained(model: &Model, session: &mut Session, initial: bool) -> Value {
+    let response = model
+        .turn(session)
+        .user(prompt("apple"))
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(1)
+        .run()
+        .unwrap();
+    let report = response.execution_report().unwrap();
+    let count = model.runtime().stats().active_sessions;
+    let analysis = model.runtime().explain_analyze(report.request_id).unwrap();
+    assert_eq!(report.outcome, Outcome::Length);
+    assert_eq!(analysis.native[&NativePhase::Decode].calls, 1);
+    assert_eq!(count, 1);
+    assert_eq!(response.text(), "apple");
+    if initial {
+        assert_eq!(report.kv_reuse, Some(KvReuse::Cold));
+    } else {
+        assert!(matches!(report.kv_reuse, Some(KvReuse::WarmAppend(n)) if n > 0));
+    }
+    phase_us(&analysis.native, NativePhase::ContextCreate, initial);
+    phase_us(&analysis.native, NativePhase::ContextReset, false);
+    phase_us(&analysis.native, NativePhase::ContextReuse, false);
+    json!({"reuse":report.kv_reuse, "sessions":count})
+}
+
+#[test]
+#[ignore = "pinned Metal model and fresh GEN2_CONTEXT_OUTPUT file"]
+fn paired_context_reuse() {
+    let mut output = File::create_new(env::var_os("GEN2_CONTEXT_OUTPUT").unwrap()).unwrap();
+    let reuse = match env::var("GEN2_CONTEXT_REUSE").unwrap().as_str() {
+        "0" => false,
+        "1" => true,
+        _ => panic!("GEN2_CONTEXT_REUSE must be 0 or 1"),
+    };
+    let name = env::var("GEN2_FIRST_TEXT_MODEL").unwrap();
+    let pins: Value =
+        serde_json::from_str(include_str!("../benches/fixtures/embedded/models.json")).unwrap();
+    let hash = pins[&name]["sha256"].as_str().unwrap();
+    let candidate = Candidate::verified_local(
+        &name,
+        env::var_os("PIO_TEST_MODEL").unwrap(),
+        hex::decode(hash).unwrap().try_into().unwrap(),
+    )
+    .unwrap();
+    let runtime = Runtime::builder()
+        .include_meta(false)
+        .reuse_one_shot_contexts(reuse)
+        .prefill_policy(PrefillPolicy::FirstText)
+        .execution_history(4)
+        .max_active_sessions(2)
+        .resident_memory_budget_mb(4096)
+        .catalog([candidate])
+        .build()
+        .unwrap();
+    let model = runtime
+        .auto()
+        .task(Task::Assistant)
+        .context(4096)
+        .load()
+        .unwrap();
+    let device = model.info().offload.unwrap();
+    assert!(device.layers > 0 && device.backend.as_deref() == Some("MTL"));
+    let mut session = Session::new();
+    let initial = retained(&model, &mut session, true);
+    writeln!(output,"{}",json!({"model":name,"sha256":hash,"native":env!("GEN2_LLAMA_REVISION"),
+        "debug":cfg!(debug_assertions),"offload":format!("{device:?}"),"reuse":reuse,"initial":initial})).unwrap();
+    for trial in 0..7 {
+        let order = if trial % 2 == 0 { [0, 1, 2] } else { [2, 1, 0] };
+        for index in order {
+            let cap = [1, 4, 16][index];
+            let case = (trial + index) % 3;
+            let word = ["apple", "blue", "green"][case];
+            let input = prompt(word);
+            let start = Instant::now();
+            let response = model
+                .generate(input)
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(cap)
+                .run()
+                .unwrap();
+            let caller_us = start.elapsed().as_micros() as u64;
+            let count = runtime.stats().active_sessions;
+            let barrier_us = start.elapsed().as_micros() as u64;
+            let r = response.execution_report().unwrap();
+            let a = runtime.explain_analyze(r.request_id).unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(r.outcome, Outcome::Length);
+            assert_eq!(r.kv_reuse, Some(KvReuse::Cold));
+            assert_eq!(r.completion_tokens, Some(cap as u32));
+            assert!(r.first_reasoning_us.is_none());
+            assert_eq!(response.text(), vec![word; cap].join(" "));
+            let schedule = a.schedule.unwrap();
+            assert!(schedule.one_shot);
+            assert_eq!(schedule.prefill_policy, PrefillPolicy::FirstText);
+            let stats = a.prefill.unwrap();
+            assert_eq!(stats.steps, 1);
+            assert_eq!(stats.batch_tokens(), &[r.prompt_tokens.unwrap() as usize]);
+            let samples = a.native[&NativePhase::Sampling].calls;
+            let advances = a.native.get(&NativePhase::Decode).map_or(0, |d| d.calls);
+            assert_eq!(samples, cap as u64);
+            assert_eq!(advances, samples - 1);
+
+            let hit = reuse && (trial != 0 || index != 0);
+            let row = json!({
+                "trial":trial, "cap":cap, "case":case, "prompt":r.prompt_tokens,
+                "batch":stats.batch_tokens(), "tokens":r.completion_tokens,
+                "output_sha256":hex::encode(Sha256::digest(response.text().as_bytes())),
+                "samples":samples, "advances":advances, "sessions":count, "kv_reuse":r.kv_reuse,
+                "first_us":r.first_visible_us.unwrap(), "caller_us":caller_us,
+                "released_us":a.controller.slot_released_us.unwrap(), "barrier_us":barrier_us,
+                "create_us":phase_us(&a.native, NativePhase::ContextCreate, !hit),
+                "reset_us":phase_us(&a.native, NativePhase::ContextReset, reuse),
+                "reuse_us":phase_us(&a.native, NativePhase::ContextReuse, hit)
+            });
+            writeln!(output, "{row}").unwrap();
+        }
+    }
+    let resumed = retained(&model, &mut session, false);
+    writeln!(output, "{}", json!({"resumed":resumed})).unwrap();
+}

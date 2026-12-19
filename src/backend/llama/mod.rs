@@ -26,8 +26,8 @@ mod tokenizer_adapter;
 pub use bundle::ModelBundle;
 pub use engine::Engine;
 pub use puller::TokenPuller;
-pub use session::Session;
 pub(crate) use session::{DecodeState, SessionCtxCell};
+pub use session::{Session, SpareContext};
 
 fn timed<T>(phase: crate::planning::NativePhase, work: impl FnOnce() -> T) -> T {
     use crate::planning::NativeRecorder;

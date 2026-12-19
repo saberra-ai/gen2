@@ -84,6 +84,8 @@ impl ControllerClock {
         }
         self.started.get_or_init(Instant::now);
         Some(Slot {
+            #[cfg(feature = "backend-llamacpp")]
+            reusable_context: None,
             clock: self,
             prefill: Default::default(),
             decode: None,
@@ -133,8 +135,17 @@ pub(crate) enum YieldReason {
     OtherTurn,
 }
 
+#[cfg(feature = "backend-llamacpp")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ContextLease {
+    pub(crate) settings_version: u64,
+    pub(crate) prewarm_generation: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct Slot {
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) reusable_context: Option<ContextLease>,
     clock: Arc<ControllerClock>,
     prefill: super::PrefillStats,
     decode: Option<Box<super::DecodeStats>>,

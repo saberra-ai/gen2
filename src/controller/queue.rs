@@ -5,6 +5,7 @@ use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Scheduling {
+    pub(crate) reuse_one_shot_contexts: bool,
     max_jobs: usize,
     max_bytes: usize,
     pub(crate) prefill_policy: crate::planning::PrefillPolicy,
@@ -15,6 +16,7 @@ pub(crate) struct Scheduling {
 impl Default for Scheduling {
     fn default() -> Self {
         Self {
+            reuse_one_shot_contexts: false,
             max_jobs: 512,
             max_bytes: 64 * 1024 * 1024,
             prefill_policy: Default::default(),

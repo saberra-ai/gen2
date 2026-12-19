@@ -393,6 +393,8 @@ Extend `src/kv/store.rs`, `codec.rs`, and `types.rs`. Version the format. Valida
 
 Distinguish [independent generations](../../benches/results/embedded/decode/README.md#one-shot-session-lifetime) from reusable conversations in the schedule. Release temporary sessions on completion, cancellation and timeout. Check that repeated independent calls with a free slot preserve a live conversation. Before forcing eviction, [check native owner counts](../../benches/soak/README.md#check-temporary-requests-before-eviction) after a capped response, explicit cancellation and reader disconnect. Verify warm reuse on the next turn. Check native call counts and exact capped output on both paths. Measure through slot release as well as caller return.
 
+Allow a host to opt into [reusing a cleared native context](../../benches/results/embedded/decode/README.md#reuse-a-cleared-context) within the existing session limit. Keep the default off. Require the same model allocation, compatible native parameters, a clean terminal delivery and an empty KV cache. Refill every prompt. Verify exact output as inputs change, release on pressure and eviction, and unchanged active conversation state. Measure setup, first text, caller return and cleanup separately. Require device and workload evidence before enabling this automatically.
+
 ### 4.2 Make forks and reconstructed sessions cheaper
 
 Use two distinct reuse rules.
