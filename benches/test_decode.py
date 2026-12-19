@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import call, patch
 
 import decode
 
@@ -46,6 +48,52 @@ class DecodeTests(unittest.TestCase):
                         decode.summarize(rows)
                 finally:
                     obj[key] = old
+
+    def test_binary_comparison_runs_both_unobserved_and_pins_each_executable(self):
+        source = Path(__file__).parent / "results/embedded/decode/qwen-history.jsonl"
+        archive = [json.loads(line) for line in source.read_text().splitlines()]
+        with TemporaryDirectory() as directory:
+            output, control, candidate = [Path(directory) / name for name in ("rows", "a", "b")]
+            control.write_bytes(b"control")
+            candidate.write_bytes(b"candidate")
+            with self.assertRaisesRegex(ValueError, "identical binaries"):
+                decode.run(output, candidate, source, None, candidate)
+            with self.assertRaisesRegex(ValueError, "cannot combine"):
+                decode.run(output, candidate, source, source, control)
+            replies = [row["control"] for row in archive for _ in row["order"]]
+            with patch.object(decode, "launch", side_effect=replies) as launch, patch("builtins.print"):
+                decode.run(output, candidate, source, None, control)
+            executables = {"control": control, "candidate": candidate}
+            self.assertEqual(launch.call_args_list, [
+                call(executables[side], source, None, row["length"], False)
+                for row in archive for side in row["order"]
+            ])
+            rows = [json.loads(line) for line in output.read_text().splitlines()]
+            for row in rows:
+                self.assertEqual(row["binary"], decode.digest(candidate))
+                self.assertEqual(row["control_binary"], decode.digest(control))
+                self.assertEqual(row["target"], decode.digest(source))
+        self.assertNotIn("pulls", decode.summarize(rows)[64]["candidate"])
+        for index, changes in (
+            (0, {"control_binary": None}),
+            (0, {"control_binary": "x" * 64}),
+            (0, {"control_binary": rows[0]["binary"]}),
+            (0, {"draft": "a" * 64}),
+            (1, {"control_binary": "b" * 64}),
+            (1, {"binary": "c" * 64}),
+            (1, {"candidate": archive[1]["candidate"]}),
+        ):
+            with self.subTest(index=index, keys=list(changes)), self.assertRaises(ValueError):
+                edited = rows.copy()
+                edited[index] = rows[index] | changes
+                decode.summarize(edited)
+        del rows[1]["control_binary"]
+        with self.assertRaisesRegex(ValueError, "metadata"):
+            decode.summarize(rows)
+        for row in rows:
+            row.pop("control_binary", None)
+        with self.assertRaisesRegex(ValueError, "incompatible launch"):
+            decode.summarize(rows)
 
     def test_draft_checks_capped_work_and_nested_time(self):
         source = Path(__file__).parent / "results/embedded/decode/qwen-history.jsonl"

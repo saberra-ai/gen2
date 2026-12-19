@@ -1,4 +1,4 @@
-"""Run or replay paired Gen2 history and draft comparisons on a fixed text workload."""
+"""Run or replay paired Gen2 history, draft or binary comparisons on a fixed text workload."""
 import argparse
 import hashlib
 import json
@@ -56,15 +56,24 @@ def schedule():
             yield pair, tokens, ["control", "candidate"][::step]
 
 
-def run(output, binary, model, draft):
+def history_enabled(info, side):
+    return "control_binary" not in info and (info["draft"] is not None or side == "candidate")
+
+
+def run(output, binary, model, draft, control_binary=None):
+    require(draft is None or control_binary is None, "cannot combine draft and control binary")
     info = dict(binary=digest(binary), target=digest(model), draft=digest(draft) if draft else None)
+    if control_binary is not None:
+        info["control_binary"] = digest(control_binary)
+        require(info["control_binary"] != info["binary"], "identical binaries")
     with output.open("x") as file:
         for pair, length, order in schedule():
             print(pair, length, order, flush=True)
             arms = {}
             for side in order:
-                arms[side] = launch(binary, model, draft if side == "candidate" else None,
-                                    length, bool(draft) or side == "candidate")
+                executable = control_binary if control_binary and side == "control" else binary
+                arms[side] = launch(executable, model, draft if side == "candidate" else None,
+                                    length, history_enabled(info, side))
             row = dict(**info, pair=pair, length=length, order=order, **arms)
             file.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
             file.flush()
@@ -84,7 +93,8 @@ def check_step(row, length, observed, paired):
     if not paired:
         require(counts == {"draft_n": 0, "draft_n_accepted": 0}, "unexpected speculation")
     if not observed:
-        require("decode" not in row, "unexpected history")
+        require(row.keys().isdisjoint({"decode", "yields", "kv_reuse", "outcome", "longest_text_gap_us"}),
+                "unexpected history")
         return
     require(row["kv_reuse"] == "Cold" and row["outcome"] == "Length"
             and row["longest_text_gap_us"] is not None, "unexpected completion")
@@ -113,20 +123,28 @@ def summarize(rows):
     expected = list(schedule())
     require(len(rows) == len(expected), "incomplete matrix")
     start = rows[0]
+    provenance = {"binary", "target", "draft"}
+    if "control_binary" in start:
+        provenance.add("control_binary")
+    keys = provenance | {"pair", "length", "order", "control", "candidate"}
+    require(all(row.keys() == keys for row in rows), "unexpected row metadata")
     reference = start["control"]
     require(re.fullmatch("[a-f0-9]{40}", reference["revision"])
-            and all(re.fullmatch("[a-f0-9]{64}", start[key]) for key in ("target", "binary"))
-            and (start["draft"] is None or re.fullmatch("[a-f0-9]{64}", start["draft"])),
+            and all(isinstance(start[k], str) and re.fullmatch("[a-f0-9]{64}", start[k])
+                    for k in provenance if k != "draft" or start[k] is not None),
             "missing provenance")
+    if "control_binary" in start:
+        require(start["draft"] is None and start["control_binary"] != start["binary"],
+                "invalid control binary")
     groups = {n: {"control": [], "candidate": []} for n in LENGTHS}
     for row, (pair, length, order) in zip(rows, expected):
         require((row["pair"], row["length"], row["order"]) == (pair, length, order),
                 "wrong launch order")
-        require(all(row[k] == start[k] for k in ("binary", "target", "draft")), "mixed binaries or weights")
+        require(all(row[k] == start[k] for k in provenance), "mixed binaries or weights")
         for side in order:
             arm = row[side]
             paired = bool(start["draft"]) and side == "candidate"
-            observed = bool(start["draft"]) or side == "candidate"
+            observed = history_enabled(start, side)
             require(arm["debug"] is False and arm["revision"] == reference["revision"]
                     and arm["offload"] == reference["offload"] and arm["observed"] is observed
                     and arm["paired"] is paired and arm["load_s"] > 0, "incompatible launch")
@@ -172,12 +190,14 @@ def main():
     parser.add_argument("file", type=Path, help="existing JSONL for replay or new JSONL with --run")
     parser.add_argument("--run", type=Path, help="path to the release dflash2_bench executable")
     parser.add_argument("--model", type=Path)
-    parser.add_argument("--draft", type=Path, help="compare both paths with history enabled")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--draft", type=Path, help="compare both paths with history enabled")
+    mode.add_argument("--control-binary", type=Path, help="compare against --run with history off")
     args = parser.parse_args()
-    if bool(args.run) != bool(args.model) or (args.draft and not args.run):
-        parser.error("use --run and --model together, optionally with --draft")
+    if bool(args.run) != bool(args.model) or ((args.draft or args.control_binary) and not args.run):
+        parser.error("use --run and --model together, optionally with --draft or --control-binary")
     if args.run:
-        run(args.file, args.run, args.model, args.draft)
+        run(args.file, args.run, args.model, args.draft, args.control_binary)
     print(json.dumps(summarize([json.loads(line) for line in args.file.read_text().splitlines()])))
 
 
