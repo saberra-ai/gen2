@@ -911,6 +911,16 @@ impl Runtime {
         self.inner.history.as_ref()?.get(id)
     }
 
+    /// Explain one recorded execution and its parent load without replaying it.
+    /// Requires execution history. Returns None after eviction or before the
+    /// turn ends. Controller measurements can settle after the receiver ends.
+    pub fn explain_analyze(
+        &self,
+        id: crate::planning::RequestId,
+    ) -> Option<crate::planning::ExecutionAnalysis> {
+        self.inner.history.as_ref()?.analysis(id)
+    }
+
     /// Read work and slot-release clocks without waiting for the controller.
     /// A queued cancellation that never reached the controller has no slot.
     pub fn controller_timing(
@@ -2043,6 +2053,18 @@ mod tests {
             Some(SpeculativeMode::Off)
         );
         assert_eq!(rt.draft_plan(id).unwrap().reason, DraftReason::HostPressure);
+        let analysis = rt.explain_analyze(id).unwrap();
+        assert_eq!(
+            analysis.draft_at_dispatch.unwrap().choice,
+            Speculation::DFlash2
+        );
+        assert_eq!(analysis.draft, rt.draft_plan(id));
+        assert!(
+            analysis
+                .to_string()
+                .contains("Rechecked draft Off   HostPressure")
+        );
+        assert_eq!(script.specs_seen().len(), 1);
     }
 
     #[test]
@@ -2093,6 +2115,10 @@ mod tests {
         assert_eq!(report.outcome, crate::planning::Outcome::Refused);
         assert!(report.queue_delay_us.is_some());
         assert_eq!(rt.controller_timing(id).unwrap().started_us, None);
+        assert_eq!(
+            rt.explain_analyze(id).unwrap().failure_code,
+            Some("deadline_exceeded")
+        );
         assert_eq!(peer.count("start_session"), 0);
         assert_eq!(running.finish().unwrap().text(), "first");
         assert_eq!(

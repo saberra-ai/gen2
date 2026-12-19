@@ -40,7 +40,7 @@ pub struct DraftPlan {
 
 #[derive(Debug)]
 pub(crate) struct DraftRequest {
-    initial: DraftPlan,
+    pub(super) initial: DraftPlan,
     veto: std::sync::OnceLock<DraftReason>,
 }
 

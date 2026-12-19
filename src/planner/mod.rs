@@ -33,7 +33,9 @@ pub use crate::api::runtime::planning::{
 };
 #[cfg(feature = "tokio")]
 pub(crate) use report::Delivery;
-pub use report::{ExecutionReport, Outcome, RequestId, TurnPlan};
+pub use report::{
+    ExecutionAnalysis, ExecutionReport, LoadCommit, LoadId, LoadTrace, Outcome, RequestId, TurnPlan,
+};
 pub(crate) use report::{History, Recording};
 pub use selection::{
     Alternative, Backend, ContextReservation, Costs, Explanation, KvType, Power, Preference,

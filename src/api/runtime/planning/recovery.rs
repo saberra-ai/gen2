@@ -83,7 +83,7 @@ impl LoadStatus {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LoadAttempt {
     pub attempt: u8,
     pub action: Option<Degradation>,
@@ -101,7 +101,11 @@ impl Request {
     /// gets a fresh observation. No turn, tool, or conversation is replayed.
     pub fn load_with_policy(&self, policy: &DegradationPolicy) -> LoadReport {
         let mut attempts = Vec::new();
-        let result = self.recover_load(policy, &mut attempts);
+        let mut commits = Vec::new();
+        let mut result = self.recover_load(policy, &mut attempts, &mut commits);
+        if let (Ok(model), Some(history)) = (&mut result, &self.runtime.inner.history) {
+            model.handle_load_trace = Some(history.trace(attempts.clone(), commits));
+        }
         LoadReport { result, attempts }
     }
 
@@ -109,6 +113,7 @@ impl Request {
         &self,
         policy: &DegradationPolicy,
         attempts: &mut Vec<LoadAttempt>,
+        commits: &mut Vec<crate::planning::LoadCommit>,
     ) -> Result<Model> {
         policy.check()?;
         let explanation = self.explain()?;
@@ -122,12 +127,12 @@ impl Request {
                     status: LoadStatus::Denied,
                 });
                 if let Some(plan) = self.recovery_plan(policy)? {
-                    return self.retry(plan, Degradation::ReduceContext, policy, attempts);
+                    return self.retry(plan, Degradation::ReduceContext, policy, attempts, commits);
                 }
                 return Err(error);
             }
         };
-        let result = self.runtime.commit_plan(&primary, policy);
+        let result = self.runtime.commit_plan(&primary, policy, 1, commits);
         let status = LoadStatus::classify(&result);
         attempts.push(LoadAttempt {
             attempt: 1,
@@ -143,7 +148,7 @@ impl Request {
             let Some(plan) = self.alternative(action, &primary)? else {
                 continue;
             };
-            return self.retry(plan, action, policy, attempts);
+            return self.retry(plan, action, policy, attempts, commits);
         }
         result
     }
@@ -154,8 +159,9 @@ impl Request {
         action: Degradation,
         policy: &DegradationPolicy,
         attempts: &mut Vec<LoadAttempt>,
+        commits: &mut Vec<crate::planning::LoadCommit>,
     ) -> Result<Model> {
-        let next = self.runtime.commit_plan(&plan, policy);
+        let next = self.runtime.commit_plan(&plan, policy, 2, commits);
         attempts.push(LoadAttempt {
             attempt: 2,
             action: Some(action),

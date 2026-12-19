@@ -549,6 +549,7 @@ fn recovery_rechecks_a_cheaper_approved_model_once_before_output() {
     use gen2::planning::{Degradation, DegradationPolicy, LoadStatus};
     use std::sync::{Arc, atomic::AtomicBool};
     let runtime = Runtime::builder()
+        .execution_history(2)
         .resident_memory_budget_mb(8192)
         .max_active_sessions(1)
         .build()
@@ -594,6 +595,29 @@ fn recovery_rechecks_a_cheaper_approved_model_once_before_output() {
     assert_eq!(model.memory_plan().unwrap().context_tokens, 2048);
     assert_eq!(runtime.models().len(), 1);
     assert_eq!(request.explain().unwrap(), preview);
+    let response = model.generate("private input").max_tokens(1).run().unwrap();
+    let id = response.execution_report().unwrap().request_id;
+    let analysis = runtime.explain_analyze(id).unwrap();
+    let load = analysis.load.as_ref().unwrap();
+    assert_eq!(load.attempts, report.attempts);
+    assert_eq!(load.attempts[0].explanation, preview);
+    let [primary, retry] = load.commits.as_slice() else {
+        panic!("expected two admission checks")
+    };
+    assert_eq!((primary.attempt, retry.attempt), (1, 2));
+    assert_eq!(
+        primary.admission.snapshot.committed_mb,
+        Some(8192 - large + 1)
+    );
+    assert_eq!(
+        primary.admission.decision,
+        gen2::planning::Decision::Refused {
+            reasons: vec![Reason::MemoryLimit]
+        }
+    );
+    assert_eq!(retry.admission.decision, gen2::planning::Decision::Eligible);
+    assert!(analysis.to_string().contains("MemoryLimit"));
+    assert!(analysis.to_string().contains("SmallerModel"));
 }
 
 #[test]
@@ -772,6 +796,7 @@ fn context_recovery_requires_a_complete_bounded_reservation() {
 fn context_recovery_loads_only_the_authorized_window_on_a_real_model() {
     use gen2::planning::{Degradation, DegradationPolicy, LoadStatus};
     let runtime = Runtime::builder()
+        .execution_history(1)
         .resident_memory_budget_mb(8192)
         .max_active_sessions(1)
         .build()
@@ -797,14 +822,23 @@ fn context_recovery_loads_only_the_authorized_window_on_a_real_model() {
     assert_eq!(report.attempts[1].status, LoadStatus::Loaded);
     assert_eq!(model.memory_plan().unwrap().context_tokens, 2048);
     assert_eq!(runtime.models().len(), 1);
-    assert!(
-        !model
-            .generate("Name a river in Egypt.")
-            .max_tokens(32)
-            .text()
-            .unwrap()
-            .is_empty()
-    );
+    let response = model
+        .generate("Name a river in Egypt.")
+        .max_tokens(32)
+        .run()
+        .unwrap();
+    assert!(!response.text().is_empty());
+    let analysis = runtime
+        .explain_analyze(response.execution_report().unwrap().request_id)
+        .unwrap();
+    let load = analysis.load.unwrap();
+    assert_eq!(load.attempts, report.attempts);
+    assert!(load.attempts[1].explanation.pinned);
+    let [commit] = load.commits.as_slice() else {
+        panic!("only the reduced window gets a commit")
+    };
+    assert_eq!(commit.attempt, 2);
+    assert_eq!(commit.admission.snapshot.memory.context_tokens, 2048);
 }
 
 #[test]
@@ -1173,4 +1207,45 @@ mod measured_memory {
         assert_eq!(runtime.models().len(), 1);
         assert_eq!(runtime.working_memory_reserved_mb(), 0);
     }
+}
+
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn analysis_follows_the_load_handle_across_resident_hits_and_eviction() {
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let runtime = Runtime::builder().execution_history(2).build().unwrap();
+    let plan = |id| {
+        runtime
+            .auto()
+            .candidates([Candidate::local(id, &path)])
+            .context(2048)
+            .plan()
+            .unwrap()
+    };
+    let a = plan("first").load().unwrap();
+    let b = runtime.load_plan(&plan("second")).unwrap();
+    assert_eq!(a.id(), b.id());
+    let analyze = |model: &gen2::Model| {
+        let response = model.generate("private input").max_tokens(1).run().unwrap();
+        let report = response.execution_report().unwrap();
+        let analysis = runtime.explain_analyze(report.request_id).unwrap();
+        assert_eq!(&analysis.report, report);
+        assert_eq!(analysis.version, 1);
+        let json = serde_json::to_string(&analysis).unwrap();
+        assert!(!json.contains("private input") && !json.contains(path.to_str().unwrap()));
+        analysis
+    };
+    let first = analyze(&a);
+    let second = analyze(&b);
+    let again = analyze(&a.clone());
+    let load = first.load.as_ref().unwrap();
+    assert_eq!(load.attempts[0].explanation.selected(), Some("first"));
+    let other = second.load.unwrap();
+    assert_eq!(other.attempts[0].explanation.selected(), Some("second"));
+    assert_ne!(load.id, other.id);
+    assert!(!load.commits[0].admission.snapshot.already_resident);
+    assert!(other.commits[0].admission.snapshot.already_resident);
+    assert_eq!(first.load, again.load);
+    assert!(runtime.explain_analyze(first.report.request_id).is_none());
+    assert!(first.to_string().contains("Selected  first"));
 }

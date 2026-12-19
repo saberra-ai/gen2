@@ -84,6 +84,10 @@ fn live_observation_does_not_change_output_or_run_twice() {
                 runtime.execution_report(report.request_id).as_deref(),
                 Some(report)
             );
+            let analysis = runtime.explain_analyze(report.request_id).unwrap();
+            assert_eq!(&analysis.report, report);
+            assert!(analysis.load.is_none());
+            assert_eq!(analysis.failure_code, None);
             assert_eq!(runtime.execution_reports().len(), 1);
             assert!(!serde_json::to_string(report).unwrap().contains("Say hello"));
             let turn = model.turn(&mut session).user("Never stage this");
@@ -147,6 +151,11 @@ fn cancellation_reports_slot_release_independently_of_event_delivery() {
     let completed = runtime.controller_timing(id).unwrap();
     stop.cancel();
     assert_eq!(runtime.controller_timing(id).unwrap(), completed);
+    let analysis = runtime.explain_analyze(id).unwrap();
+    assert_eq!(analysis.controller, completed);
+    assert_eq!(analysis.yields, runtime.yield_stats(id));
+    assert_eq!(analysis.prefill, runtime.prefill_stats(id));
+    assert_eq!(analysis.failure_code, None);
     assert_eq!(
         runtime.execution_report(id).unwrap().outcome,
         Outcome::Cancelled

@@ -135,6 +135,31 @@ impl Error {
     /// Callers route on this rather than matching error text.
     pub fn code(&self) -> Option<&str> {
         match self {
+            Self::Generation { code, .. } => Some(code),
+            _ => self.static_code(),
+        }
+    }
+
+    pub(crate) fn diagnostic_code(&self) -> &'static str {
+        match self {
+            Self::Generation { code, .. } => RETRYABLE_DIAGNOSTICS
+                .iter()
+                .chain(NOT_WORTH_RETRYING)
+                .copied()
+                .find(|&known| known == code)
+                .unwrap_or("generation_error"),
+            Self::LoadCancelled => "load_cancelled",
+            Self::BackendCapacity => "backend_capacity",
+            Self::ControllerGone => "controller_gone",
+            Self::ModelNotLoaded => "model_not_loaded",
+            Self::Load(_) => "load_failed",
+            Self::Exec(_) => "execution_failed",
+            _ => self.static_code().unwrap_or("unknown"),
+        }
+    }
+
+    fn static_code(&self) -> Option<&'static str> {
+        match self {
             Self::ResourceLimit { .. } => Some("resource_limit"),
             Self::Speech(e) => Some(e.code()),
             Self::Diarization(e) => Some(e.code()),
@@ -142,7 +167,6 @@ impl Error {
             Self::Decision(e) => Some(e.code()),
             Self::Busy => Some("busy"),
             Self::DeadlineExceeded => Some("deadline_exceeded"),
-            Self::Generation { code, .. } => Some(code),
             Self::WontFit(_) => Some("wont_fit"),
             #[cfg(feature = "agent")]
             Self::Tools(_) => Some("tool_config"),
@@ -187,6 +211,8 @@ impl Error {
         }
     }
 }
+
+const RETRYABLE_DIAGNOSTICS: &[&str] = &["timeout", "unsupported"];
 
 /// Generation failure codes for which an unchanged retry is not appropriate.
 ///

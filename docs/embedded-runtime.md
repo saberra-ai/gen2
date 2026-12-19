@@ -62,6 +62,27 @@ Only the built-in llama.cpp text route is eligible for automatic selection. Host
 
 For GGUF, `model.capabilities().tools` means the template mentions tools. A turn with `ToolChoice::Auto` checks `RequestCapabilities::TOOL_DECLARATIONS` when tools are offered. The model can reply with text. Request `RequestCapabilities::NATIVE_TOOLS` when the application needs a tool round trip. The planner and loaded-model check also look for `tool_calls` in the template. This excludes declaration-only templates such as the tested LFM2.5 1.2B file. It can exclude custom templates with different field names. A template match alone cannot guarantee the model will emit a parseable call. Verify your task with the chosen model and validate each proposal.
 
+## Explain a completed turn
+
+Enable `execution_history(n)` with a positive capacity. Run the streaming example with `GEN2_EXPLAIN_ANALYZE=1` to print the analysis alongside the original report. Use `GEN2_EXPLAIN_ANALYZE=json` for a second JSON record. Save the turn ID before dispatch to investigate a refusal or a dropped stream.
+
+```rust
+let turn = model.turn(&mut session).user("Name a river in Egypt.");
+let id = turn.request_id();
+let result = turn.run();
+if let Some(analysis) = id.and_then(|id| runtime.explain_analyze(id)) {
+    eprintln!("{analysis}");
+    let json = serde_json::to_string(&analysis)?;
+}
+let reply = result?;
+```
+
+The version 1 analysis joins a turn report with controller timing, scheduling waits, prompt batches, cache decisions and any draft decision. Compare `draft_at_dispatch` with `draft` to see a later veto. A failure code identifies the category without copying a backend message. A read runs no inference and returns an owned snapshot. After a stream ends, a later read can include the controller's release time. An unfinished or evicted request has no entry.
+
+For `auto()` and `load_with(path)`, `load.id` identifies a successful load within the runtime. Clones keep that ID. New loads can share the same resident model while retaining different previews. Join `load.attempts` to `load.commits` by `attempt` to compare the frozen alternatives with the budget and residency seen under the admission lock. A preview-only denial has no commit. Commit times include lock waits and native loading, separately from turn latency. For a failed load with no turn, inspect `load_with_policy` directly. Legacy `runtime.load(path)` handles have no parent trace.
+
+Use non-sensitive catalog IDs. Analyses include these IDs, estimates and any verified artifact digests. While history is enabled, each planned handle and its retained turns share the corresponding load trace. The capacity bounds the number of terminal reports. A handle can outlive its reports.
+
 ## Handle resource changes
 
 - Use `Turn::priority(Priority::Background)` for disposable work. A full queue returns a retryable busy error. A start deadline limits waiting to begin work. Native calls can delay cancellation.

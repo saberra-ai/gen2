@@ -676,10 +676,8 @@ impl<'a> Turn<'a> {
 
     fn dispatch(self, microphone: bool) -> Result<Dispatch<'a>> {
         let schedule = self.explain_schedule();
-        let mut spec = self.generation_spec();
-        let draft = self.plan_draft(&spec, schedule.host, microphone);
         let priority = self.current_priority();
-        let recording =
+        let mut recording =
             self.observation
                 .as_ref()
                 .zip(self.model.history())
@@ -689,9 +687,26 @@ impl<'a> Turn<'a> {
                         Arc::clone(history),
                         *id,
                         self.explain_at(priority),
+                        self.model.handle_load_trace.clone(),
                         clock.clone(),
                     )
                 });
+        let result = self.begin_dispatch(microphone, schedule, priority, &mut recording);
+        if let (Err(error), Some(recording)) = (&result, recording.as_mut()) {
+            recording.fail(error);
+        }
+        result
+    }
+
+    fn begin_dispatch(
+        self,
+        microphone: bool,
+        schedule: crate::planning::SchedulePlan,
+        priority: crate::Priority,
+        recording: &mut Option<Box<crate::planning::Recording>>,
+    ) -> Result<Dispatch<'a>> {
+        let mut spec = self.generation_spec();
+        let draft = self.plan_draft(&spec, schedule.host, microphone);
         let mut clock = recording.as_ref().map(|r| r.clock.clone());
         if let Some(plan) = draft
             && (clock.is_some() || plan.choice == crate::planning::Speculation::DFlash2)
@@ -831,7 +846,7 @@ impl<'a> Turn<'a> {
         if self.cancel.load(Ordering::SeqCst) {
             // Cancelled before it began: nothing runs, nothing is staged.
             return Ok(Dispatch::Cancelled {
-                recording,
+                recording: recording.take(),
                 session,
                 model,
                 cancel: self.cancel,
@@ -920,7 +935,7 @@ impl<'a> Turn<'a> {
             settled: Settled {
                 pending_input,
                 pin: Some(pin),
-                recording: recording.map(|mut recording| {
+                recording: recording.take().map(|mut recording| {
                     recording.started();
                     recording
                 }),

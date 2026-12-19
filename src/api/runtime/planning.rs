@@ -350,10 +350,52 @@ impl Runtime {
     }
 
     pub fn load_plan(&self, plan: &LoadPlan) -> Result<Model> {
-        self.commit_plan(plan, &DegradationPolicy::default())
+        let mut commits = Vec::new();
+        let mut model = self.commit_plan(plan, &DegradationPolicy::default(), 1, &mut commits)?;
+        if let Some(history) = &self.inner.history {
+            model.handle_load_trace = Some(history.trace(
+                vec![LoadAttempt {
+                    attempt: 1,
+                    action: None,
+                    explanation: plan.explanation.clone(),
+                    status: LoadStatus::Loaded,
+                }],
+                commits,
+            ));
+        }
+        Ok(model)
     }
 
-    fn commit_plan(&self, plan: &LoadPlan, policy: &DegradationPolicy) -> Result<Model> {
+    fn commit_plan(
+        &self,
+        plan: &LoadPlan,
+        policy: &DegradationPolicy,
+        attempt: u8,
+        commits: &mut Vec<crate::planning::LoadCommit>,
+    ) -> Result<Model> {
+        let start = self
+            .inner
+            .history
+            .as_ref()
+            .map(|_| std::time::Instant::now());
+        let mut admission = None;
+        let result = self.admit_plan(plan, policy, &mut admission);
+        if let (Some(start), Some(admission)) = (start, admission) {
+            commits.push(crate::planning::LoadCommit {
+                attempt,
+                elapsed_us: start.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+                admission,
+            });
+        }
+        result
+    }
+
+    fn admit_plan(
+        &self,
+        plan: &LoadPlan,
+        policy: &DegradationPolicy,
+        admission: &mut Option<crate::planning::LoadPreview>,
+    ) -> Result<Model> {
         if !Weak::ptr_eq(&Arc::downgrade(&self.inner), &plan.origin) {
             return Err(Error::InvalidRequest(
                 "plan belongs to another runtime".into(),
@@ -391,7 +433,8 @@ impl Runtime {
         let mut snapshot = LoadSnapshot::capture(memory, &ledger, &governor);
         snapshot.quota_mb = snapshot.quota_mb.min(cap);
         snapshot.already_resident = existing.as_ref().is_some_and(|(_, m)| m.is_resident());
-        if snapshot.evaluate() != Decision::Eligible {
+        let checked = admission.insert(snapshot.into());
+        if checked.decision != Decision::Eligible {
             return Err(Error::ResourceLimit {
                 requested_mb: key.charge,
             });

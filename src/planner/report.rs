@@ -89,7 +89,137 @@ impl fmt::Display for ExecutionReport {
     }
 }
 
+/// One successful planned load in this runtime, including resident hits.
+/// Each attempt is identified by this ID and its one-based attempt number.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct LoadId(u64);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct LoadTrace {
+    pub id: LoadId,
+    pub attempts: Vec<super::LoadAttempt>,
+    /// Preview-only denials have no commit. Join by attempt number.
+    pub commits: Vec<LoadCommit>,
+}
+
+/// Final admission under the runtime lock, including concurrent reservations.
+/// Elapsed time includes the lock wait and any native load or restoration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct LoadCommit {
+    pub attempt: u8,
+    pub elapsed_us: u64,
+    pub admission: LoadPreview,
+}
+
+/// Detached observation of a terminal turn. Read again after controller
+/// teardown to pick up late release and cancellation measurements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ExecutionAnalysis {
+    pub version: u8,
+    pub report: ExecutionReport,
+    /// A recognized error category, without backend messages or arbitrary codes.
+    pub failure_code: Option<&'static str>,
+    /// Only handles obtained through the load planner have a parent trace.
+    pub load: Option<LoadTrace>,
+    pub controller: super::ControllerTiming,
+    pub schedule: Option<super::SchedulePlan>,
+    pub prefill: Option<super::PrefillStats>,
+    pub yields: Option<super::YieldStats>,
+    pub resume: Option<super::ResumePlan>,
+    pub draft_at_dispatch: Option<super::DraftPlan>,
+    /// Latest decision, including a possible veto after waiting for a permit.
+    pub draft: Option<super::DraftPlan>,
+}
+
+impl fmt::Display for ExecutionAnalysis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{}", self.report)?;
+        if let Some(code) = self.failure_code {
+            writeln!(f, "Failure {code}")?;
+        }
+        if let Some(load) = &self.load {
+            for attempt in &load.attempts {
+                write!(
+                    f,
+                    "Load {}   Attempt {}   {:?}",
+                    load.id.0, attempt.attempt, attempt.status
+                )?;
+                if let Some(action) = attempt.action {
+                    write!(f, "   {action:?}")?;
+                }
+                writeln!(f)?;
+                writeln!(f, "Frozen preview")?;
+                write!(f, "{}", attempt.explanation)?;
+                if let Some(commit) = load.commits.iter().find(|c| c.attempt == attempt.attempt) {
+                    let snapshot = &commit.admission.snapshot;
+                    writeln!(
+                        f,
+                        "Commit {} µs   {:?}   Resident {}   Quota {} MiB",
+                        commit.elapsed_us,
+                        commit.admission.decision,
+                        snapshot.already_resident,
+                        snapshot.quota_mb
+                    )?;
+                    if let Some(mb) = snapshot.committed_mb {
+                        writeln!(f, "Already committed {mb} MiB")?;
+                    }
+                }
+            }
+        }
+        if let Some(plan) = self.schedule {
+            writeln!(
+                f,
+                "{:?}   Target step {} µs   Background allowed {}",
+                self.report.plan.priority, plan.target_step_us, plan.background_allowed
+            )?;
+        }
+        if let Some(plan) = self.resume {
+            writeln!(
+                f,
+                "Resume {:?}   Skip reason {:?}",
+                plan.choice, plan.skip_reason
+            )?;
+        }
+        if let Some(plan) = self.draft_at_dispatch {
+            writeln!(f, "Draft {:?}   {:?}", plan.choice, plan.reason)?;
+        }
+        if let Some(plan) = self.draft.filter(|p| Some(*p) != self.draft_at_dispatch) {
+            writeln!(f, "Rechecked draft {:?}   {:?}", plan.choice, plan.reason)?;
+        }
+        if let Some(us) = self.report.queue_delay_us {
+            writeln!(f, "Queue {us} µs")?;
+        }
+        if let Some(stats) = self.prefill {
+            writeln!(
+                f,
+                "Prefill {} steps   Longest {} µs   Over target {}",
+                stats.steps, stats.max_step_us, stats.over_target_steps
+            )?;
+        }
+        if let Some(y) = self.yields {
+            writeln!(
+                f,
+                "Waits   Host {} µs   GPU permit {} µs   Other turns {} µs",
+                y.host_us, y.gpu_permit_us, y.other_turn_us
+            )?;
+        }
+        if let Some(us) = self.controller.slot_released_us {
+            writeln!(f, "Slot released at {us} µs")?;
+        }
+        if let Some(us) = self.controller.cancel_to_release_us {
+            writeln!(f, "Cancel to release {us} µs")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
 struct Entry {
+    failure_code: Option<&'static str>,
+    load: Option<Arc<LoadTrace>>,
     report: Arc<ExecutionReport>,
     clock: Arc<super::ControllerClock>,
 }
@@ -97,6 +227,7 @@ struct Entry {
 pub(crate) struct History {
     capacity: usize,
     next: AtomicU64,
+    next_load: AtomicU64,
     entries: Mutex<VecDeque<Entry>>,
 }
 
@@ -106,6 +237,7 @@ impl History {
             Arc::new(Self {
                 capacity,
                 next: AtomicU64::new(1),
+                next_load: AtomicU64::new(1),
                 entries: Mutex::default(),
             })
         })
@@ -124,32 +256,65 @@ impl History {
             .collect()
     }
 
-    pub(crate) fn get(&self, id: RequestId) -> Option<Arc<ExecutionReport>> {
+    pub(crate) fn trace(
+        &self,
+        attempts: Vec<super::LoadAttempt>,
+        commits: Vec<LoadCommit>,
+    ) -> Arc<LoadTrace> {
+        Arc::new(LoadTrace {
+            id: LoadId(self.next_load.fetch_add(1, Ordering::Relaxed)),
+            attempts,
+            commits,
+        })
+    }
+
+    fn lookup<T>(&self, id: RequestId, read: impl FnOnce(&Entry) -> T) -> Option<T> {
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .rev()
             .find(|e| e.report.request_id == id)
-            .map(|e| e.report.clone())
+            .map(read)
+    }
+
+    pub(crate) fn get(&self, id: RequestId) -> Option<Arc<ExecutionReport>> {
+        self.lookup(id, |e| e.report.clone())
     }
 
     pub(crate) fn clock(&self, id: RequestId) -> Option<Arc<super::ControllerClock>> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .rev()
-            .find(|e| e.report.request_id == id)
-            .map(|e| e.clock.clone())
+        self.lookup(id, |e| e.clock.clone())
     }
 
-    fn record(&self, report: Arc<ExecutionReport>, clock: Arc<super::ControllerClock>) {
+    pub(crate) fn analysis(&self, id: RequestId) -> Option<ExecutionAnalysis> {
+        let Entry {
+            failure_code,
+            report,
+            load,
+            clock,
+        } = self.lookup(id, Entry::clone)?;
+        let draft = clock.draft.get();
+        Some(ExecutionAnalysis {
+            version: 1,
+            report: (*report).clone(),
+            failure_code,
+            load: load.as_deref().cloned(),
+            controller: clock.snapshot(),
+            schedule: clock.schedule.get().copied(),
+            prefill: clock.prefill.get().map(|stats| **stats),
+            yields: clock.yields.get().copied(),
+            resume: clock.resume.get().and_then(|r| r.plan.get()).copied(),
+            draft_at_dispatch: draft.map(|r| r.initial),
+            draft: draft.map(|r| r.decision()),
+        })
+    }
+
+    fn record(&self, entry: Entry) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if entries.len() == self.capacity {
             entries.pop_front();
         }
-        entries.push_back(Entry { report, clock });
+        entries.push_back(entry);
     }
 }
 
@@ -202,6 +367,7 @@ fn elapsed(start: Instant) -> u64 {
 }
 
 pub(crate) struct Recording {
+    load: Option<Arc<LoadTrace>>,
     history: Arc<History>,
     report: Option<ExecutionReport>,
     pub(crate) delivery: Delivery,
@@ -214,11 +380,13 @@ impl Recording {
         history: Arc<History>,
         request_id: RequestId,
         plan: TurnPlan,
+        load: Option<Arc<LoadTrace>>,
         clock: Arc<super::ControllerClock>,
     ) -> Box<Self> {
         let start = *clock.dispatch.get_or_init(Instant::now);
         Box::new(Self {
             history,
+            load,
             clock,
             reuse: None,
             delivery: Delivery {
@@ -251,7 +419,24 @@ impl Recording {
         }
     }
 
-    pub(crate) fn end(&mut self, outcome: Outcome) -> Arc<ExecutionReport> {
+    pub(crate) fn fail(&mut self, error: &crate::Error) {
+        let outcome = if self
+            .report
+            .as_ref()
+            .is_some_and(|r| r.outcome == Outcome::Refused)
+        {
+            Outcome::Refused
+        } else {
+            Outcome::Failed
+        };
+        self.end(outcome, Some(error.diagnostic_code()));
+    }
+
+    fn end(
+        &mut self,
+        outcome: Outcome,
+        failure_code: Option<&'static str>,
+    ) -> Arc<ExecutionReport> {
         let mut report = self
             .report
             .take()
@@ -272,7 +457,12 @@ impl Recording {
         report.longest_text_gap_us =
             (report.text_events > 1).then(|| clocks.max_gap.load(Ordering::Relaxed));
         let report = Arc::new(report);
-        self.history.record(Arc::clone(&report), self.clock.clone());
+        self.history.record(Entry {
+            failure_code,
+            report: Arc::clone(&report),
+            clock: self.clock.clone(),
+            load: self.load.take(),
+        });
         report
     }
 
@@ -283,7 +473,7 @@ impl Recording {
             report.completion_tokens = Some(response.usage.completion_tokens);
             report.backend_first_token_us = Some(response.stats.execution().first_token_us);
         }
-        self.end(match response.finish_reason {
+        let outcome = match response.finish_reason {
             FinishReason::Stop => Outcome::Stop,
             FinishReason::Length => Outcome::Length,
             FinishReason::ToolCall => Outcome::ToolCall,
@@ -291,14 +481,18 @@ impl Recording {
             FinishReason::Error => Outcome::Failed,
             FinishReason::ContentFilter => Outcome::ContentFilter,
             FinishReason::Other(_) => Outcome::Other,
-        })
+        };
+        self.end(
+            outcome,
+            (outcome == Outcome::Failed).then_some("generation_error"),
+        )
     }
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
         if let Some(report) = &self.report {
-            self.end(report.outcome);
+            self.end(report.outcome, None);
         }
     }
 }
@@ -335,6 +529,32 @@ mod tests {
     }
 
     #[test]
+    fn failure_analysis_discards_arbitrary_backend_text() {
+        use crate::test_support::Step;
+        let runtime = Runtime::builder().execution_history(1).build().unwrap();
+        let model = runtime.scripted_in(Script::new().program([Step::Fail("private failure")]), 0);
+        let mut session = Session::new();
+        let turn = model.turn(&mut session).user("secret prompt");
+        let id = turn.request_id().unwrap();
+        assert!(turn.run().is_err());
+        let analysis = runtime.explain_analyze(id).unwrap();
+        assert_eq!(analysis.report.outcome, Outcome::Failed);
+        assert_eq!(analysis.failure_code, Some("generation_error"));
+        assert!(
+            !serde_json::to_string(&analysis)
+                .unwrap()
+                .contains("private failure")
+        );
+        assert!(!analysis.to_string().contains("private failure"));
+        let error = crate::Error::Generation {
+            code: "private code".into(),
+            message: "private message".into(),
+        };
+        assert_eq!(error.code(), Some("private code"));
+        assert_eq!(error.diagnostic_code(), "generation_error");
+    }
+
+    #[test]
     fn record_refusal_drop_and_success_without_session_contents() {
         let runtime = Runtime::builder().execution_history(3).build().unwrap();
         let model = runtime.scripted_in(Script::new().say(["private reply"]), 0);
@@ -367,6 +587,11 @@ mod tests {
             Some(crate::kv::KvReuse::Miss(crate::kv::KvMiss::Unsupported))
         );
         assert_eq!(runtime.execution_report(refused).unwrap().kv_reuse, None);
+        assert_eq!(
+            runtime.explain_analyze(refused).unwrap().failure_code,
+            Some("invalid_request")
+        );
+        assert_eq!(runtime.explain_analyze(dropped).unwrap().failure_code, None);
         assert!(
             report
                 .first_visible_us
@@ -375,7 +600,11 @@ mod tests {
         let reports = runtime.execution_reports();
         assert_eq!(reports.len(), 3);
         for item in reports {
-            let json = serde_json::to_string(item.as_ref()).unwrap();
+            let analysis = runtime.explain_analyze(item.request_id).unwrap();
+            assert_eq!(analysis.report, *item);
+            assert!(analysis.load.is_none());
+            assert_eq!(analysis.schedule, runtime.schedule_plan(item.request_id));
+            let json = serde_json::to_string(&analysis).unwrap();
             assert!(!json.contains("private reply") && !json.contains("secret prompt"));
         }
     }

@@ -88,7 +88,7 @@ impl ControllerClock {
             started_us: offset(&self.started),
             cooperative_steps: self.steps.load(Ordering::Relaxed),
             cooperative_prefill_us: self.prefill_us.load(Ordering::Relaxed),
-            slot_released_us: offset(&self.released),
+            slot_released_us: released.and_then(|end| micros(*self.dispatch.get()?, *end)),
             cancel_to_release_us: self
                 .cancel
                 .get()

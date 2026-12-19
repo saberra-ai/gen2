@@ -26,6 +26,7 @@ pub struct Model {
     runtime: Arc<RuntimeInner>,
     id: ModelId,
     loaded: Arc<Loaded>,
+    pub(super) handle_load_trace: Option<Arc<crate::planning::LoadTrace>>,
 }
 
 mod request;
@@ -48,6 +49,7 @@ impl Model {
             runtime,
             id,
             loaded,
+            handle_load_trace: None,
         }
     }
 

@@ -52,6 +52,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!();
     if let Some(report) = response.execution_report() {
         eprintln!("{}", serde_json::to_string(report)?);
+        if let Ok(format) = std::env::var("GEN2_EXPLAIN_ANALYZE")
+            && let Some(analysis) = runtime.explain_analyze(report.request_id)
+        {
+            if format == "json" {
+                eprintln!("{}", serde_json::to_string(&analysis)?);
+            } else {
+                eprintln!("{analysis}");
+            }
+        }
     }
     if !cancel_early {
         conversation.save()?;
