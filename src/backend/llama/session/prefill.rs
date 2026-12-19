@@ -1,4 +1,4 @@
-use crate::planning::{PROBE_TOKENS, PrefillPolicy, SchedulePlan};
+use crate::planning::{FIRST_TEXT_BATCH, PROBE_TOKENS, PrefillPolicy, SchedulePlan};
 use std::num::NonZeroUsize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +27,7 @@ impl Batch {
     pub(super) fn limit(self, capacity: usize, responsive: usize) -> usize {
         match self {
             Self::Fixed => responsive,
-            Self::FirstText => capacity.min(64),
+            Self::FirstText => capacity.min(FIRST_TEXT_BATCH),
             Self::Responsive(limit) => limit.map_or(responsive, |n| responsive.min(n.get())),
         }
     }

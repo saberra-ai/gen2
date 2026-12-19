@@ -57,7 +57,23 @@ The [Qwen repeat](qwen-native-repeat.jsonl) and [Llama run](llama-native.jsonl) 
 
 Each generated token triggered one sampling call and one native context submission. Metal can finish a submission later. The sampling clock includes waiting for those results and updating the sampler. The first sample can wait on prompt evaluation. The [runtime guide](../../../../docs/embedded-runtime.md#explain-a-completed-turn) explains the overlapping clocks. All 36 measured Qwen turns reached first text in under 100 ms. None of the 72 measured turns across these two models completed in that time.
 
-**One earlier comparison failed.** Replay of the [first Qwen run](qwen-native-mismatch.jsonl) rejects pair 4, length 64, trial 2. The prompt and completion counts matched, but the answer digests differed. The other 59 pairs matched. The cause is unresolved. We excluded the full run from the table and repeated the matrix without changing the executable. These results support investigating generation latency. They do not establish deterministic output or qualify history overhead.
+**One earlier comparison failed.** Replay of the [first Qwen run](qwen-native-mismatch.jsonl) rejects pair 4, length 64, trial 2. The prompt and completion counts matched, but the answer digests differed. The other 59 pairs matched. A [batch replay](#replaying-prompt-batches) reproduced the two replies. The original split remains unknown. We excluded the full run from the table and repeated the matrix without changing the executable. These results support investigating generation latency. They do not establish deterministic output or qualify history overhead.
+
+## Replaying prompt batches
+
+Changing only the batch boundaries reproduced both Qwen digests from the failed pair. The [native test](../../../../src/backend/llama/session/partition.rs) bypassed execution history and the controller. All 244 sessions had the same rendered prompt token digest and produced 64 tokens. Splits of `[8, 16, 24]` and `[8, 16, 18, 6]` reproduced the original control and candidate digests respectively. A second split, `[8, 10, 17, 13]`, also reproduced the candidate digest. Processing all 48 tokens together gave a different reply from either of those two. Check output quality before changing batch policy.
+
+The [archive](qwen-partitions.jsonl) contains 122 splits followed by the same splits in reverse order. Each split gave the same reply on both passes. Together they produced five distinct reply digests. The sweep includes one full batch, one three-batch reference and 120 ways to process 48 tokens in four batches. The latter start at eight tokens, allow at most twofold growth, and use at least eight tokens except at the end. These are forced partitions, so their frequencies do not estimate the probability of different replies in an application.
+
+The original comparison recorded four prefill calls on the candidate and omitted the sizes. The replay demonstrates one mechanism for the difference. It cannot recover the original partition or identify the exact numerical operation responsible. New observed runs record up to eight batch sizes in `prefill.batch_tokens`. The replay still rejects differing answers.
+
+Run with the pinned Qwen3 0.6B Q4_K_M in `PIO_TEST_MODEL`. The recorded release test executable digest starts with `62818bb9e531`. The native revision was `8642541b255bfb5dc39cd351a178be09013a55d6` on the M4 Pro.
+
+```sh
+cargo test --release --offline --locked --features llama-dflash2 --lib \
+  replay_prompt_partitions -- --ignored --nocapture --test-threads=1
+python3 -B -m unittest discover -s benches -p test_decode.py
+```
 
 ## Greedy token selection
 

@@ -103,7 +103,7 @@ def check_step(row, length, observed, paired):
     if not paired:
         require(counts == {"draft_n": 0, "draft_n_accepted": 0}, "unexpected speculation")
     if not observed:
-        require(row.keys().isdisjoint({"native", "decode", "yields", "kv_reuse", "outcome", "longest_text_gap_us"}),
+        require(row.keys().isdisjoint({"prefill", "native", "decode", "yields", "kv_reuse", "outcome", "longest_text_gap_us"}),
                 "unexpected history")
         return
     require(row["kv_reuse"] == "Cold" and row["outcome"] == "Length"
@@ -115,6 +115,18 @@ def check_step(row, length, observed, paired):
     work = row["decode"]
     require(work["pulls"] >= row["events"] and 0 <= work["first_us"] <= work["max_us"]
             and 0 < work["max_us"] <= work["total_us"], "invalid pull clock")
+    if "prefill" in row:
+        prefill = row["prefill"]
+        require(isinstance(prefill, dict) and "native" in row, "missing prompt batch counters")
+        sizes = prefill.get("batch_tokens")
+        steps = prefill.get("steps")
+        require(type(steps) is int and 0 < steps == prefill.get("adaptive_steps")
+                and steps == row["native"].get("prefill", {}).get("calls")
+                and isinstance(sizes, list) and len(sizes) == min(steps, 8)
+                and all(type(n) is int and 0 < n <= prefill["max_adaptive_tokens"] for n in sizes)
+                and (steps > 8 or max(sizes) == prefill["max_adaptive_tokens"])
+                and (sum(sizes) == row["prompt_tokens"] if steps <= 8 else sum(sizes) < row["prompt_tokens"]),
+                "invalid prompt batch sizes")
     if "native" in row:
         phases = row["native"]
         require(isinstance(phases, dict) and {"tokenization", "prefill", "sampling", "decode"} <= phases.keys(),
@@ -162,7 +174,7 @@ def summarize(rows, *, tail=False):
         require(start["draft"] is None and start["control_binary"] != start["binary"],
                 "invalid control binary")
     groups = {n: {"control": [], "candidate": []} for n in schedule.lengths}
-    native = None
+    coverage = None
     for row, (pair, length, order) in zip(rows, expected):
         require((row["pair"], row["length"], row["order"]) == (pair, length, order),
                 "wrong launch order")
@@ -180,14 +192,16 @@ def summarize(rows, *, tail=False):
                 require(sample["trial"] == index - 2 and sample["phase"] == phase, "wrong trial")
                 check_step(sample, length, observed, paired)
                 if observed:
-                    if native is None:
-                        native = "native" in sample
-                    require(("native" in sample) == native, "inconsistent native timing coverage")
+                    fields = sample.keys() & {"native", "prefill"}
+                    if coverage is None:
+                        coverage = fields
+                    require(fields == coverage, "inconsistent native timing coverage")
                 if index >= 2:
                     groups[length][side].append(sample)
         for a, b in zip(row["control"]["trials"], row["candidate"]["trials"]):
             require(a["sha256"] == b["sha256"] and a["prompt_tokens"] == b["prompt_tokens"],
-                    f"different greedy replies or prompts for pair {pair}, {length} tokens, trial {a['trial']}")
+                    f"different greedy replies or prompts for pair {pair}, {length} tokens, trial {a['trial']}, "
+                    f"candidate batches {b.get('prefill', {}).get('batch_tokens', 'unrecorded')}")
     return {n: {k: metrics(v) for k, v in groups[n].items()} for n in schedule.lengths}
 
 

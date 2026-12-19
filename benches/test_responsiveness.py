@@ -52,6 +52,29 @@ class ResponsivenessTests(unittest.TestCase):
                 finally:
                     obj[key] = old
 
+    def test_short_prefill_records_the_exact_batches_and_replays_both_budget_outcomes(self):
+        for model in ("qwen", "llama"):
+            for run in (1, 2):
+                name = f"{model}-short-prefill-{run}.jsonl"
+                rows = records(name)
+                summary = responsiveness.summarize(Path(__file__).parent / "results/embedded/latency" / name)
+                self.assertEqual(summary["planned_cancellations"], 0)
+                report = summary["metrics"]
+                self.assertEqual(report["interactive"], report["holdout"]["policy"])
+                self.assertEqual(report["holdout"]["planned"]["one_word"], 34)
+                self.assertEqual(report["first_text"]["steps_median"], 1)
+                self.assertGreater(report["responsive"]["steps_median"], 1)
+        with self.assertRaisesRegex(ValueError, "60 measured"):
+            responsiveness.measured_prefill(rows[:62])
+        sample = rows[3]["first_text"]["stats"]
+        for sizes in ([], [0], [63], [32, 32], [True]):
+            with self.assertRaisesRegex(ValueError, "batch token accounting"):
+                sample["batch_tokens"] = sizes
+                responsiveness.measured_prefill(rows)
+        del sample["batch_tokens"]
+        with self.assertRaisesRegex(ValueError, "missing batch sizes"):
+            responsiveness.measured_prefill(rows)
+
     def test_prefill_needs_two_measured_windows_and_exact_live_batch_counts(self):
         rows = records("qwen-prefill.jsonl")
         self.assertEqual(responsiveness.measured_prefill(rows)["recommendation"], "Candidate")

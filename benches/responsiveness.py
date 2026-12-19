@@ -249,10 +249,16 @@ def history_series(paths):
 
 
 def adaptive_steps(stats, limited):
-    require(all(type(v) is int and v >= 0 for v in stats.values()), "invalid counter")
+    require(all(type(v) is int and v >= 0 for k, v in stats.items() if k != "batch_tokens"),
+            "invalid counter")
     steps = stats["steps"]
     require(steps == stats["adaptive_steps"] > 0 and stats["max_adaptive_tokens"] > 0,
             "missing adaptive batches")
+    if "batch_tokens" in stats:
+        sizes = stats["batch_tokens"]
+        require(isinstance(sizes, list) and len(sizes) == min(steps, 8)
+                and all(positive(n) and n <= stats["max_adaptive_tokens"] for n in sizes)
+                and (steps > 8 or max(sizes) == stats["max_adaptive_tokens"]), "invalid batch sizes")
     require(stats["limited_requests"] == stats["limited_steps"] == limited,
             "unverified batch count")
     maximum = stats["max_limited_tokens"]
@@ -742,16 +748,18 @@ def prefill_holdout(rows, fast, reason, verify):
                           live_veto=sum("fallback" in s["stats"] for s in group))
     delta = [r["planned"]["reading"]["elapsed_us"] - r["default"]["reading"]["elapsed_us"]
              for r in pairs[1:]]
-    return dict(policy=policy, paired_median_us=median(delta),
-                cancel_p95_us=p95([r["release_us"] for r in cancellations[1:]]),
-                terminal_p95_us=p95([r["terminal_us"] for r in cancellations[1:]]), **times)
+    if cancellations:
+        times["cancel_p95_us"] = p95([r["release_us"] for r in cancellations[1:]])
+        times["terminal_p95_us"] = p95([r["terminal_us"] for r in cancellations[1:]])
+    return dict(policy=policy, paired_median_us=median(delta), **times)
 
 
 def measured_prefill(rows):
     """Replay one warmup, two qualification windows and the live decisions."""
-    require(len(rows) in (62, 128), "expected 60 measured pairs and final checks")
+    short = bool(rows) and rows[0].get("responsive", {}).get("prompt", 0) in range(33, 65)
+    require(len(rows) in ((97,) if short else (62, 128)), "expected 60 measured pairs and final checks")
     rows, holdout = rows[:62], rows[62:]
-    cap = 32 if holdout else 4
+    cap = 32 if holdout and not short else 4
     first, checks = rows[0], rows[-1]
     pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
     require(first["sha256"] == pins[first["model"]]["sha256"] and metal(first["offload"])
@@ -760,7 +768,7 @@ def measured_prefill(rows):
     prompt = first["responsive"]["prompt"]
 
     def verify(s, policy, total, skipped=0, measured=True, held=False):
-        if not held:
+        if not held or short:
             require(s["tokens"] == 1 and s.get("one_word", not holdout) is True, "wrong calibration reply")
         require(s["policy"] == policy and s["prompt"] == total
                 and s["outcome"] == "Stop" and s["reuse"] == ({"WarmAppend": skipped} if skipped else "Cold"),
@@ -771,6 +779,16 @@ def measured_prefill(rows):
                 and positive(meter["energy_nj"]), "invalid time, memory or energy")
         stats = s["stats"]
         remaining = total - skipped
+        if short:
+            require("batch_tokens" in stats, "missing batch sizes")
+        if "batch_tokens" in stats:
+            sizes = stats["batch_tokens"]
+            require(isinstance(sizes, list) and len(sizes) == min(stats["steps"], 8)
+                    and stats["adaptive_steps"] == stats["steps"] > 0
+                    and all(positive(n) and n <= stats["max_adaptive_tokens"] for n in sizes)
+                    and (stats["steps"] > 8 or max(sizes) == stats["max_adaptive_tokens"])
+                    and (sum(sizes) == remaining if stats["steps"] <= 8 else sum(sizes) < remaining),
+                    "batch token accounting")
         if held:
             require(s["dispatch_fallback"] is None or not measured, "unexpected dispatch veto")
         if measured and (held or s is checks.get("interactive")) and stats.get("fallback") == "StepBudget":
@@ -785,7 +803,7 @@ def measured_prefill(rows):
             require(s["dispatch_fallback"] is None and stats["steps"] == stats["measured_steps"]
                     and stats["measured_tokens"] == remaining, "incomplete synchronized prefill")
             if policy == "FirstText":
-                require(stats["max_adaptive_tokens"] == 64
+                require(stats["max_adaptive_tokens"] == min(remaining, 64)
                         and stats["first_text_requests"] == stats["steps"] == ceil(remaining / 64),
                         "missing larger batches")
             else:
@@ -802,6 +820,7 @@ def measured_prefill(rows):
         require(a["id"] == 2*i + 1 + i%2 and b["id"] == 2*i + 2 - i%2, "trial ordering")
         verify(a, "Responsive", prompt)
         verify(b, "FirstText", prompt)
+        require(a["stats"]["steps"] > 1, "no larger batch to compare")
         if i:
             maximum = max(maximum, b["stats"]["max_step_us"])
         review = row["review"]
@@ -855,7 +874,10 @@ def measured_prefill(rows):
     skipped = warm["reuse"]["WarmAppend"]
     require(0 < skipped < warm["prompt"], "expected warm prefix")
     for key, policy in zip(arms, ("Responsive", "FirstText")):
-        verify(checks["warm_" + key], policy, warm["prompt"], skipped)
+        sample = checks["warm_" + key]
+        verify(sample, policy, warm["prompt"], skipped)
+        if short:
+            require(sample["stats"]["steps"] == 1, "expected one warm batch")
     if holdout:
         require("interactive" in checks, "missing interactive gate")
         metrics["holdout"] = prefill_holdout(
@@ -974,7 +996,8 @@ def summarize(path):
     if "responsive" in rows[0] and "first_text" in rows[0]:
         summary = dict(file=path.name, trials=60, metrics=measured_prefill(rows))
         if "holdout" in summary["metrics"]:
-            summary.update(held_out_pairs=34, planned_cancellations=30)
+            cancellations = sum("cancel" in row and row["cancel"] > 0 for row in rows)
+            summary.update(held_out_pairs=34, planned_cancellations=cancellations)
         return summary
     if path.name == "host-pressure.jsonl":
         return dict(file=path.name, metrics=pressure(rows))

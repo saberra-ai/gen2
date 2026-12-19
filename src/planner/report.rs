@@ -294,6 +294,15 @@ impl fmt::Display for ExecutionAnalysis {
                 "Prefill {} steps   FirstText requests {}   Longest {} µs   Over target {}",
                 stats.steps, stats.first_text_requests, stats.max_step_us, stats.over_target_steps
             )?;
+            if !stats.batch_tokens().is_empty() {
+                writeln!(
+                    f,
+                    "Adaptive batch sizes {:?}   Shown {} of {}",
+                    stats.batch_tokens(),
+                    stats.batch_tokens().len(),
+                    stats.adaptive_steps
+                )?;
+            }
             if stats.measured_steps > 0 {
                 writeln!(
                     f,

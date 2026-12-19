@@ -41,6 +41,7 @@ impl PriorityHandle {
 
 pub(crate) const PREFILL_TARGET_US: u64 = 16_000;
 pub(crate) const PROBE_TOKENS: usize = 8;
+pub(crate) const FIRST_TEXT_BATCH: usize = 64;
 
 /// Tradeoff for cooperative text prompt processing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -215,6 +216,35 @@ impl SchedulePlan {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct BatchSizes {
+    counts: [usize; 8],
+    len: usize,
+}
+
+impl BatchSizes {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, count: usize) {
+        if let Some(slot) = self.counts.get_mut(self.len) {
+            *slot = count;
+            self.len += 1;
+        }
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        &self.counts[..self.len]
+    }
+}
+
+impl Serialize for BatchSizes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_slice().serialize(serializer)
+    }
+}
+
 /// Aggregate only completed controller calls for one request, including
 /// calls returning errors. No prompt text or per-token trace is retained.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -228,6 +258,8 @@ pub struct PrefillStats {
     pub first_text_requests: u64,
     /// Successful adaptive batches for which token counts were supplied.
     pub adaptive_steps: u64,
+    #[serde(skip_serializing_if = "BatchSizes::is_empty")]
+    pub(super) batch_tokens: BatchSizes,
     pub max_adaptive_tokens: usize,
     /// Adaptive batches with token counts while a limit was requested.
     pub limited_steps: u64,
@@ -241,6 +273,12 @@ pub struct PrefillStats {
 }
 
 impl PrefillStats {
+    /// Sizes of the first eight reported adaptive batches in execution order.
+    /// Compare the length with `adaptive_steps` to detect truncation.
+    pub fn batch_tokens(&self) -> &[usize] {
+        self.batch_tokens.as_slice()
+    }
+
     fn matches_prompt(&self, review: PrefillReview, position: usize, remaining: usize) -> bool {
         self.measured_steps == self.steps
             && (review.retained_tokens as usize).checked_add(self.measured_tokens) == Some(position)
@@ -306,6 +344,7 @@ impl PrefillStats {
         self.limited_requests += u64::from(limited);
         if let Some(tokens) = tokens {
             self.adaptive_steps += 1;
+            self.batch_tokens.push(tokens);
             self.max_adaptive_tokens = self.max_adaptive_tokens.max(tokens);
             if limited {
                 self.limited_steps += 1;
@@ -338,6 +377,27 @@ fn first_text_keeps_the_step_target_and_yields_to_pressure() {
 }
 
 #[test]
+fn prefill_batch_history_is_bounded_and_keeps_the_first_split() {
+    let mut stats = PrefillStats::default();
+    let plan = HostState::default().schedule();
+    assert!(
+        serde_json::to_value(stats)
+            .unwrap()
+            .get("batch_tokens")
+            .is_none()
+    );
+    for count in [8, 16, 18, 6, 7, 6, 5, 4, 3, 2, 1] {
+        stats.observe(plan, 500, Some(count));
+    }
+    assert_eq!(stats.adaptive_steps, 11);
+    assert_eq!(stats.batch_tokens(), &[8, 16, 18, 6, 7, 6, 5, 4]);
+    assert_eq!(
+        serde_json::to_value(stats).unwrap()["batch_tokens"],
+        serde_json::json!(stats.batch_tokens())
+    );
+}
+
+#[test]
 fn a_prefill_limit_request_is_distinct_from_measured_batches() {
     let mut stats = PrefillStats::default();
     let normal = HostState::default().schedule();
@@ -354,6 +414,7 @@ fn a_prefill_limit_request_is_distinct_from_measured_batches() {
     assert_eq!(stats.over_target_steps, 1);
     assert_eq!(stats.limited_requests, 2);
     assert_eq!(stats.adaptive_steps, 2);
+    assert_eq!(stats.batch_tokens(), &[32, 7]);
     assert_eq!(stats.limited_steps, 1);
     assert_eq!(stats.max_adaptive_tokens, 32);
     assert_eq!(stats.max_limited_tokens, 7);

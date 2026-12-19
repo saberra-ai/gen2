@@ -9,6 +9,8 @@ use std::time::Instant;
 #[cfg(test)]
 mod control;
 mod microphone;
+#[cfg(test)]
+mod partition;
 mod prefill;
 mod prefix;
 
@@ -2311,7 +2313,7 @@ impl BackendSession for Session {
         };
         if p.aligned_batches
             || p.capture.is_some()
-            || p.capacity < 64
+            || p.capacity < p.tokens.len().min(crate::planning::FIRST_TEXT_BATCH)
             || state.ctx_cell.borrow_owner().offload.backend.as_deref() != Some("MTL")
             || retained.checked_add(p.cursor)? != position
         {

@@ -44,7 +44,7 @@ mod report;
 pub use prefill_calibration::{PrefillCalibration, PrefillRecommendation, PrefillReview};
 mod schedule;
 pub use schedule::PrefillFallback;
-pub(crate) use schedule::PrefillRequest;
+pub(crate) use schedule::{FIRST_TEXT_BATCH, PrefillRequest};
 #[cfg(feature = "backend-llamacpp")]
 pub(crate) use schedule::{PREFILL_TARGET_US, PROBE_TOKENS};
 pub use schedule::{PrefillPolicy, PrefillStats, PriorityHandle, SchedulePlan};

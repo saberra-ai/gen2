@@ -600,6 +600,29 @@ GEN2_FIRST_TEXT_MODEL=qwen3-0.6b GEN2_PREFILL_OUTPUT=trial.jsonl \
 python3 -B benches/responsiveness.py trial.jsonl
 ```
 
+### Short prompts in one batch
+
+For a fresh 41-token prompt, the planner selected one batch on Qwen. The median paired saving through slot release was 9.08 ms over 68 comparisons. Every pair favored the measured plan, with savings from 6.19 to 23.71 ms. For Llama, the 64-token batch exceeded the 20 ms budget in both launches. Both arms kept responsive sizing. A 20 ms budget controls admission based on previous measurements. A live step can exceed it. The longest planned Responsive step on Llama took 23.4 ms.
+
+The [probe](../../../../tests/prefill_calibration.rs) used a resident model, a fresh session for each scored reply, a 4,096-token context, a four-token cap and greedy sampling with reasoning and the built-in meta prompt disabled. Each launch alternated 60 scored training pairs after one warmup pair. It froze the profile and alternated 34 additional pairs after one warmup. Each model ran twice on the shared AC-powered M4 Pro in reverse model order on the second pass. The release executable digest starts with `ffdbdde70ae1`. Builds were active during part of the run.
+
+| Model and launch | Median training steps, responsive → FirstText | Longest FirstText step | Selected policy | Median through release, default → planned | Planned p95 through release |
+| --- | ---: | ---: | --- | ---: | ---: |
+| [Qwen 1](qwen-short-prefill-1.jsonl) | 3 → 1 | 17.4 ms | FirstText | 62.2 → 52.7 ms | 59.0 ms |
+| [Qwen 2](qwen-short-prefill-2.jsonl) | 3 → 1 | 17.3 ms | FirstText | 61.6 → 52.7 ms | 55.4 ms |
+| [Llama 1](llama-short-prefill-1.jsonl) | 8 → 1 | 68.4 ms | Responsive | 184.5 → 185.0 ms | 193.5 ms |
+| [Llama 2](llama-short-prefill-2.jsonl) | 8 → 1 | 70.6 ms | Responsive | 183.6 → 184.6 ms | 187.9 ms |
+
+Each scored reply had to return the exact lowercase word and stop naturally after one token. All 240 training pairs and 136 subsequent pairs passed. Training used 16 repetitions of “apple” and the later task used “blue”. Both words had been tried while selecting the instruction. An earlier instruction produced formatted or truncated answers. The selected instruction also failed on a longer 153-token Qwen pilot. These measurements apply only to the tested short inputs. A separate warm append fit in one batch on both arms, and the planner rejected it as calibration evidence. The short series omits the longer workload's cancellation check between batches.
+
+Set `GEN2_FIRST_TEXT_MODEL` and `PIO_TEST_MODEL` as above and use a fresh output path per launch.
+
+```sh
+GEN2_PREFILL_SHORT=1 GEN2_PREFILL_PAIRS=60 GEN2_PREFILL_OUTPUT=short.jsonl \
+  cargo test --offline --locked --release --test prefill_calibration -- --ignored --test-threads=1
+python3 -B benches/responsiveness.py short.jsonl
+```
+
 ### Responsive cancellation on the same build
 
 On a separate run with the default policy and no profile, we repeated the [randomized cancellation protocol](#cancellation) at `cf9257a5`. The release test binary had SHA-256 `6809553abe50c9733c0fd73759bd9729af23328997df741e60e77d6e4d59b7a2`. Each cell gives p95 milliseconds across 30 measured cancellations after warmup. The last column reports the longest native interval in prefill trials.

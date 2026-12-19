@@ -68,6 +68,39 @@ class DecodeTests(unittest.TestCase):
                                      observed["sampling_percent_of_pulls"]["median"])
                 self.assertNotIn("native_ms", arms["control"])
 
+    def test_identical_prompt_can_reproduce_both_greedy_digests(self):
+        root = Path(__file__).parent / "results/embedded/decode"
+        rows = [json.loads(line) for line in (root / "qwen-partitions.jsonl").read_text().splitlines()]
+        expected = {(8, 16, 24), (48,)}
+        for a in range(8, 17):
+            for b in range(8, 2*a + 1):
+                if 0 < 40-a-b <= 2*b:
+                    expected.add((8, a, b, 40-a-b))
+        self.assertEqual(len(rows), 2 * len(expected))
+        self.assertEqual(rows[:len(expected)], rows[len(expected):][::-1])
+        self.assertEqual({tuple(row["batches"]) for row in rows}, expected)
+        self.assertEqual(len({row["prompt"] for row in rows}), 1)
+        self.assertTrue(all(row["tokens"] == 64 for row in rows))
+        digests = {tuple(row["batches"]): row["sha256"] for row in rows}
+        failed = (root / "qwen-native-mismatch.jsonl").read_text().splitlines()
+        run = next(r for r in map(json.loads, failed) if r["pair"] == 4 and r["length"] == 64)
+        self.assertEqual(digests[8, 16, 24], run["control"]["trials"][-1]["sha256"])
+        self.assertEqual(digests[8, 16, 18, 6], run["candidate"]["trials"][-1]["sha256"])
+        self.assertNotEqual(digests[8, 16, 24], digests[8, 16, 18, 6])
+
+    def test_decode_checks_the_actual_prompt_split(self):
+        path = Path(__file__).parent / "results/embedded/decode/qwen-native-repeat.jsonl"
+        sample = json.loads(path.read_text().splitlines()[0])["candidate"]["trials"][-1]
+        self.assertEqual(sample["prompt_tokens"], 48)
+        native = sample["native"] | {"prefill": dict(calls=3, total_us=24, max_us=8)}
+        def check(sizes):
+            stats = dict(steps=3, adaptive_steps=3, max_adaptive_tokens=24, batch_tokens=sizes)
+            decode.check_step(sample | dict(prefill=stats, native=native), 16, True, False)
+        check([8, 16, 24])
+        for sizes in ([8, 16], [8, 16, 25], [0, 24, 24], [8, 16, 23]):
+            with self.assertRaisesRegex(ValueError, "prompt batch sizes"):
+                check(sizes)
+
     def test_native_replay_rejects_the_mismatched_qwen_reply(self):
         root = Path(__file__).parent / "results/embedded/decode"
         rows = [json.loads(line) for line in (root / "qwen-native-mismatch.jsonl").read_text().splitlines()]

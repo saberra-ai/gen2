@@ -1,6 +1,6 @@
 use super::{
-    Calibration, CalibrationKey, ExecutionAnalysis, History, Measurement, Outcome, PrefillPolicy,
-    PrefillStats, Recommendation, RequestId, calibration::HISTORY,
+    Calibration, CalibrationKey, ExecutionAnalysis, FIRST_TEXT_BATCH, History, Measurement,
+    Outcome, PrefillPolicy, PrefillStats, Recommendation, RequestId, calibration::HISTORY,
 };
 use crate::{Error, Model, Priority, Result, kv::KvReuse};
 use serde::Serialize;
@@ -157,7 +157,7 @@ impl PrefillCalibration {
             cap,
         };
         let remaining = prompt.checked_sub(retained).ok_or_else(invalid)?;
-        if remaining <= 64
+        if remaining == 0
             || cap == 0
             || self.workload.is_some_and(|w| w != workload)
             || b.report.prompt_tokens != Some(prompt)
@@ -309,11 +309,11 @@ fn fully_measured(stats: PrefillStats, policy: PrefillPolicy, remaining: u32) ->
         && stats.measured_steps == stats.steps
         && stats.measured_tokens == remaining as usize
         && match policy {
-            PrefillPolicy::Responsive => stats.first_text_requests == 0,
+            PrefillPolicy::Responsive => stats.first_text_requests == 0 && stats.steps > 1,
             PrefillPolicy::FirstText => {
                 stats.first_text_requests == stats.steps
-                    && stats.max_adaptive_tokens == 64
-                    && stats.steps == u64::from(remaining.div_ceil(64))
+                    && stats.max_adaptive_tokens == (remaining as usize).min(FIRST_TEXT_BATCH)
+                    && stats.steps == u64::from(remaining.div_ceil(FIRST_TEXT_BATCH as u32))
             }
         }
 }
@@ -441,6 +441,53 @@ mod tests {
         );
         assert_eq!(calibration.review().pairs, 0);
         assert!(calibration.record_trials(&a, &b, None).is_err());
+    }
+
+    #[test]
+    fn short_prompt_needs_a_real_difference_in_measured_batches() {
+        let history = History::new(2).unwrap();
+        let mut profile = profile(&history);
+        let pair = |retained: u32, remaining: u32, responsive_steps| {
+            let make = |policy, steps| {
+                let mut t = trial(&history, policy);
+                t.report.prompt_tokens = Some(retained + remaining);
+                t.report.kv_reuse = Some(if retained == 0 {
+                    KvReuse::Cold
+                } else {
+                    KvReuse::WarmAppend(retained as usize)
+                });
+                let s = t.prefill.as_mut().unwrap();
+                s.steps = steps;
+                s.measured_steps = steps;
+                s.adaptive_steps = steps;
+                s.first_text_requests = if policy == PrefillPolicy::FirstText {
+                    steps
+                } else {
+                    0
+                };
+                s.measured_tokens = remaining as usize;
+                s.max_adaptive_tokens = if steps == 1 { remaining as usize } else { 24 };
+                t
+            };
+            (
+                make(PrefillPolicy::Responsive, responsive_steps),
+                make(PrefillPolicy::FirstText, 1),
+            )
+        };
+        for (retained, remaining) in [(0, 32), (1024, 48), (1024, 64)] {
+            let (a, b) = pair(retained, remaining, 1);
+            assert!(profile.record_trials(&a, &b, Some([100, 105])).is_err());
+        }
+        let (a, mut b) = pair(0, 48, 3);
+        b.prefill.as_mut().unwrap().max_adaptive_tokens = 47;
+        assert!(profile.record_trials(&a, &b, Some([100, 105])).is_err());
+        for _ in 0..HISTORY {
+            let (a, b) = pair(0, 48, 3);
+            profile.record_trials(&a, &b, Some([100, 105])).unwrap();
+        }
+        let review = profile.review();
+        assert_eq!(review.recommendation, PrefillRecommendation::Candidate);
+        assert_eq!((review.retained_tokens, review.prompt_tokens), (0, 48));
     }
 
     #[test]

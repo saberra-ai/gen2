@@ -44,8 +44,23 @@ impl Sample {
     }
 }
 
+fn short_prompt() -> bool {
+    env::var_os("GEN2_PREFILL_SHORT").is_some()
+}
+
+fn repeated(word: &str, count: usize) -> String {
+    let instruction = if short_prompt() {
+        "Return only the repeated word, lowercase, without punctuation or formatting.\n"
+    } else if word == "apple" {
+        "Identify the repeated fruit in one word."
+    } else {
+        "Identify the repeated color in one word."
+    };
+    instruction.to_owned() + &format!(" {word}").repeat(count)
+}
+
 fn cap() -> usize {
-    if env::var_os("GEN2_PREFILL_HOLDOUT").is_some() {
+    if !short_prompt() && env::var_os("GEN2_PREFILL_HOLDOUT").is_some() {
         32
     } else {
         4
@@ -65,7 +80,7 @@ fn sample(
     words: usize,
     arm: Arm<'_>,
 ) -> Sample {
-    let input = "Identify the repeated fruit in one word.".to_owned() + &" apple".repeat(words);
+    let input = repeated("apple", words);
     checked(model, meter, session, input, "apple", arm)
 }
 
@@ -109,12 +124,21 @@ fn checked(
     let reading = window.finish();
     let analysis = runtime.explain_analyze(id).unwrap();
     let text = response.text();
-    assert_eq!(analysis.report.outcome, Outcome::Stop, "{text:?}");
+    assert_eq!(
+        analysis.report.outcome,
+        Outcome::Stop,
+        "{text:?} id={id:?} prompt={:?} reuse={:?}",
+        analysis.report.prompt_tokens,
+        analysis.report.kv_reuse
+    );
     let one_word = text
         .trim()
         .trim_end_matches('.')
         .eq_ignore_ascii_case(answer);
-    if answer == "apple" {
+    if short_prompt() {
+        assert_eq!(text, answer);
+        assert_eq!(response.usage.completion_tokens, 1);
+    } else if answer == "apple" {
         assert!(one_word, "{text:?}");
     }
     let managed_mb = runtime.admission_ledger().unwrap().total_mb.unwrap();
@@ -147,7 +171,13 @@ fn measured_metal_batches() {
     )
     .unwrap();
     let meter = Meter::open();
-    let model = Runtime::builder()
+    let short = short_prompt();
+    let words = if short { 16 } else { 128 };
+    let mut builder = Runtime::builder();
+    if short {
+        builder = builder.include_meta(false);
+    }
+    let model = builder
         .execution_history(8)
         .resident_memory_budget_mb(4096)
         .catalog([candidate])
@@ -162,7 +192,7 @@ fn measured_metal_batches() {
     assert!(device.layers > 0 && device.backend.as_deref() == Some("MTL"));
     let mut profile = PrefillCalibration::new(&model).unwrap();
     let mut shadow = PrefillCalibration::new(&model).unwrap();
-    let trial = |p| sample(&model, &meter, &mut Session::new(), 128, Arm::Trial(p));
+    let trial = |p| sample(&model, &meter, &mut Session::new(), words, Arm::Trial(p));
     for i in 0..=pairs {
         let (a, b) = if i % 2 == 0 {
             (trial(Responsive), trial(FirstText))
@@ -171,6 +201,12 @@ fn measured_metal_batches() {
             (trial(Responsive), b)
         };
         assert_eq!(a.text, b.text);
+        if short {
+            let n = a.analysis.report.prompt_tokens.unwrap();
+            assert!((33..=64).contains(&n), "rendered {n} tokens");
+            assert!(a.analysis.prefill.unwrap().steps > 1);
+            assert_eq!(b.analysis.prefill.unwrap().steps, 1);
+        }
         let ids = (a.analysis.report.request_id, b.analysis.report.request_id);
         if i > 0 {
             let energy = [
@@ -206,9 +242,9 @@ fn measured_metal_batches() {
         )
     };
     let budget = Duration::from_millis(250);
-    let check = measured(128, budget);
-    let changed = measured(129, budget);
-    let denied = measured(128, Duration::ZERO);
+    let check = measured(words, budget);
+    let changed = measured(words + 1, budget);
+    let denied = measured(words, Duration::ZERO);
     assert_eq!(check.text, changed.text);
     assert_eq!(check.text, denied.text);
     assert_eq!(denied.analysis.schedule.unwrap().prefill_policy, Responsive);
@@ -227,7 +263,7 @@ fn measured_metal_batches() {
     } else {
         assert_eq!(check.analysis.schedule.unwrap().prefill_policy, Responsive);
     }
-    let interactive = measured(128, Duration::from_millis(20));
+    let interactive = measured(words, Duration::from_millis(20));
     assert_eq!(interactive.text, check.text);
     let interactive_plan = interactive.analysis.schedule.unwrap();
     if review.recommendation == PrefillRecommendation::Candidate && review.max_step_us <= 20_000 {
@@ -239,22 +275,37 @@ fn measured_metal_batches() {
     }
     let warm = |p| {
         let mut session = Session::new();
-        sample(&model, &meter, &mut session, 128, Arm::Trial(Responsive));
-        sample(&model, &meter, &mut session, 96, Arm::Trial(p))
+        sample(&model, &meter, &mut session, words, Arm::Trial(Responsive));
+        sample(
+            &model,
+            &meter,
+            &mut session,
+            if short { words } else { 96 },
+            Arm::Trial(p),
+        )
     };
     let a = warm(Responsive);
     let b = warm(FirstText);
     assert_eq!(a.text, b.text);
     let mut append = PrefillCalibration::new(&model).unwrap();
-    append
-        .record_pair(
-            a.analysis.report.request_id,
-            b.analysis.report.request_id,
-            true,
-            None,
-        )
-        .unwrap();
-    assert!(append.review().retained_tokens > 0);
+    let recorded = append.record_pair(
+        a.analysis.report.request_id,
+        b.analysis.report.request_id,
+        true,
+        None,
+    );
+    if short {
+        assert!(
+            matches!(a.analysis.report.kv_reuse, Some(gen2::advanced::runtime::KvReuse::WarmAppend(n)) if n > 0)
+        );
+        assert_eq!(a.analysis.prefill.unwrap().steps, 1);
+        assert_eq!(b.analysis.prefill.unwrap().steps, 1);
+        assert!(recorded.is_err());
+        assert_eq!(append.review().pairs, 0);
+    } else {
+        recorded.unwrap();
+        assert!(append.review().retained_tokens > 0);
+    }
     writeln!(
         output,
         "{}",
@@ -262,14 +313,20 @@ fn measured_metal_batches() {
             "interactive":interactive.summary(),"warm_responsive":a.summary(),"warm_first_text":b.summary()})
     )
     .unwrap();
-    if env::var_os("GEN2_PREFILL_HOLDOUT").is_some() {
-        held_out(&model, &meter, &profile, &mut output);
+    if short || env::var_os("GEN2_PREFILL_HOLDOUT").is_some() {
+        held_out(&model, &meter, &profile, &mut output, words);
     }
 }
 
 const STEP_BUDGET: Duration = Duration::from_millis(20);
 
-fn held_out(model: &Model, meter: &Meter, profile: &PrefillCalibration, output: &mut File) {
+fn held_out(
+    model: &Model,
+    meter: &Meter,
+    profile: &PrefillCalibration,
+    output: &mut File,
+    words: usize,
+) {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     let review = profile.review();
     let expected = if review.recommendation == PrefillRecommendation::Candidate
@@ -279,7 +336,7 @@ fn held_out(model: &Model, meter: &Meter, profile: &PrefillCalibration, output: 
     } else {
         PrefillPolicy::Responsive
     };
-    let input = || "Identify the repeated color in one word.".to_owned() + &" blue".repeat(128);
+    let input = || repeated("blue", words);
     let run = |arm| checked(model, meter, &mut Session::new(), input(), "blue", arm);
     for trial in 0..=34 {
         let measured = Arm::Measured(profile, STEP_BUDGET);
@@ -311,6 +368,9 @@ fn held_out(model: &Model, meter: &Meter, profile: &PrefillCalibration, output: 
         writeln!(output,"{}",json!({"held_out":trial,"equal":a.text==b.text,"default":a.summary(),"planned":b.summary()})).unwrap();
     }
 
+    if short_prompt() {
+        return;
+    }
     let mut rng = StdRng::seed_from_u64(7462);
     for trial in 0..=30 {
         let mut session = Session::new();

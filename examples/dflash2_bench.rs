@@ -143,6 +143,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             row["decode"] = json!(decode);
             row["native"] = json!(analysis.native);
+            row["prefill"] = json!(analysis.prefill);
             row["yields"] = json!(analysis.yields);
             row["kv_reuse"] = json!(report.kv_reuse);
             row["outcome"] = json!(report.outcome);
