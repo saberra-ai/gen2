@@ -475,3 +475,73 @@ fn prepared_json_stream_preserves_exact_receipts_and_records_terminal_validation
         ValidationOutcome::Rejected(ValidationFailure::Incomplete)
     );
 }
+
+#[cfg(all(feature = "backend-llamacpp", feature = "validation"))]
+#[test]
+#[ignore = "requires PIO_TEST_MODEL with strict JSON support"]
+fn interrupted_checked_stream_never_promotes_a_partial_answer() {
+    use gen2::{
+        Event, Runtime, Session, ValidationFailure,
+        output::FinishReason,
+        planning::{Measurement, ValidationOutcome},
+    };
+    let rt = Runtime::builder().execution_history(4).build().unwrap();
+    let model = rt
+        .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
+        .gpu_layers(0)
+        .context(2048)
+        .load()
+        .unwrap();
+    let value = "river ".repeat(160);
+    let schema = RequestSchema::<String>::new()
+        .unwrap()
+        .string_enum_at("", [&value])
+        .unwrap();
+    let mut chat = Session::new();
+    for (limit, reason, measurement) in [
+        (2, FinishReason::Length, Measurement::Failed),
+        (256, FinishReason::Cancelled, Measurement::Cancelled),
+    ] {
+        let turn = model
+            .turn(&mut chat)
+            .user("Copy the allowed value.")
+            .max_tokens(limit)
+            .greedy();
+        let id = turn.request_id().unwrap();
+        let mut stream = turn.prepare_request(&schema).unwrap().stream().unwrap();
+        let Some(Ok(Event::TextDelta(prefix))) = stream.next() else {
+            panic!("missing first text")
+        };
+        assert!(!prefix.is_empty());
+        if reason == FinishReason::Cancelled {
+            stream.canceller().cancel();
+        }
+        let error = stream.finish().unwrap_err();
+        assert_eq!(error.reason(), Some(ValidationFailure::Incomplete));
+        let response = error.response().unwrap();
+        assert_eq!(*response.finish_reason(), reason);
+        assert!(response.text().starts_with(&prefix));
+        let analysis = rt.explain_analyze(id).unwrap();
+        assert_eq!(
+            analysis.validation.unwrap().outcome,
+            ValidationOutcome::Rejected(ValidationFailure::Incomplete)
+        );
+        assert_eq!(
+            Measurement::validated_json(&analysis, true, 0, 0, None),
+            Some(measurement)
+        );
+        chat.remove_message(response.message_id().unwrap()).unwrap();
+    }
+    let fresh = RequestSchema::<String>::new()
+        .unwrap()
+        .string_enum_at("", ["fresh"])
+        .unwrap();
+    let result = model
+        .turn(&mut chat)
+        .user("Now use the new value.")
+        .max_tokens(32)
+        .greedy()
+        .validated_request(&fresh)
+        .unwrap();
+    assert_eq!(result.value(), "fresh");
+}
