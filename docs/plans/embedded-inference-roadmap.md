@@ -357,6 +357,14 @@ Teach `run_loop_with_engine`, `handle_chat_command`, and `tick_active_chats` abo
 
 Start with one native batch per step. Tune the batch token limit from measured duration, within backend bounds. Yield at decode token or verified draft-block boundaries. Keep strict jobs atomic at the public API. Qualify strict, media, and speculative paths separately before enabling incremental preparation for them.
 
+#### Reduce the wait for the first useful answer
+
+Keep `Responsive` as the default. The [paired Metal runs](../../benches/results/embedded/latency/README.md#time-to-first-text) show where the opt-in `FirstText` policy helps. Longer prompts need fewer synchronization points. A short warm append already fits in one batch. The cost of a larger batch is the time a new request or cancellation can spend waiting for it to finish.
+
+1. Before dispatch, prepare only an authorized, stable prefix when the host signals likely use and the memory and power budgets allow it. At dispatch, compare actual rendered tokens and reuse the longest valid prefix within the same scope. Measure wasted preparation on withdrawn hints and edits. Never commit an unsubmitted turn.
+2. At each scheduling boundary, compare measured batch durations by device, model, context depth and remaining prompt size. Favor larger batches only when the application allows the measured delay. Unknown timings, live contention and pressure favor responsive sizing. Qualify on the full warm-history fixture, randomized cancellation and concurrent arrivals before enabling automatic selection.
+3. After first text, optimize time to a usable reply separately. Replay ordinary and compatible draft paths at several output lengths with the same quality checks. Include draft residency, setup, acceptance, inter-event gaps and completion time. Honor a first-visible target even when drafting would win on completion. Keep the crossover device-specific.
+
 ### 3.3 Bound contention and prevent starvation
 
 Extend the existing `WorkloadKind` policy with a per-request priority hint. Default existing primary and system calls to their current classes. Let a host mark a peer job as background. Give equal-priority jobs deterministic round-robin service. Age background work, cap queue length and bytes, and return a typed busy result on overflow. Reserve room for cancellation and shutdown commands.

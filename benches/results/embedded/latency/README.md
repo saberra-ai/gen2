@@ -196,3 +196,58 @@ We repeated the [randomized probe](#repeat-a-launch) on each model with `--featu
 | Llama | Decode | 7 | 14.013 | 13.986 | 28.269 prefill wait |
 
 The native peak includes prompt processing during decode trials. Both prefill runs missed the 20 ms release target. All 60 measured prefill stops recorded `prefill_cleanup`. Its maximum duration was 18.587 ms on Qwen and 25.641 ms on Llama. Teardown can wait for native work when cancellation interrupts submission. These durations are already included in the release clock.
+
+## Time to first text
+
+The [paired test](../../../../tests/first_text.rs) compares the default Responsive policy with [FirstText](../../../../docs/embedded-runtime.md#favor-earlier-text-on-a-quiet-device). We ran the two release runtimes in one process with both models resident, one copy per policy, 4,096 tokens of context, greedy sampling and thinking disabled. Each model used Metal for 29 of 29 layers. The starting policy alternated after one warmup pair. Each row summarizes 20 measured pairs. The system load average over one minute was 23.31 before Qwen, 17.49 between models and 27.08 after Llama.
+
+The caller clock starts before constructing the turn. First text means the first nonempty text delta. Total time ends after the stream finishes. The first three cases form a conversation with a repeated word. Each reply used one completion token. The short and longer additions reused a verified prefix in memory. The essay starts a separate session and emits 64 completion tokens. A fresh session here excludes model loading.
+
+| Model and case | Rendered tokens | Median batches | Median first text (ms) | p95 first text (ms) | Median total (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Qwen](qwen-first-text.jsonl) fresh, 512 repetitions | 574 | 17 → 9 | 292.1 → 197.3 | 329.0 → 216.2 | 295.9 → 201.2 |
+| Qwen warm, 32 more | 617 | 1 → 1 | 20.6 → 20.6 | 22.8 → 23.2 | 23.7 → 24.1 |
+| Qwen warm, 96 more | 724 | 5 → 2 | 60.6 → 40.3 | 65.6 → 42.3 | 63.8 → 43.7 |
+| Qwen essay | 63 | 4 → 1 | 73.5 → 61.9 | 83.9 → 71.2 | 306.8 → 304.8 |
+| [Llama](llama-first-text.jsonl) fresh, 512 repetitions | 588 | 73 → 10 | 1,389.0 → 750.3 | 1,457.7 → 803.8 | 1,399.6 → 761.6 |
+| Llama warm, 32 more | 631 | 1 → 1 | 81.1 → 79.3 | 91.3 → 87.6 | 91.6 → 91.6 |
+| Llama warm, 96 more | 738 | 14 → 2 | 252.1 → 158.6 | 273.1 → 176.6 | 264.4 → 170.1 |
+| Llama essay | 77 | 10 → 2 | 229.5 → 147.2 | 241.2 → 170.9 | 969.7 → 891.6 |
+
+All 160 measured pairs matched on final text, prompt and output counts, reuse and finish reason. On the essays, each arm delivered 64 text events and 64 completion tokens. Dividing 63 intervals by the time between the first and last text deltas gives median delivery rates of 266.1 → 258.8 tokens/s on Qwen and 85.3 → 84.7 on Llama. This includes streaming and scheduling. Neither model showed a sustained delivery gain. No conclusion about raw backend throughput follows from this sample.
+
+The larger batches shortened the wait on longer prompts. Both short follow-ups already fit in a single batch. This short history cannot establish the 2,048-token history target. An earlier Llama essay stopped at “Eco” in “Ecosystem” and had no usage. We rejected that run and repeated both models after the [stop and usage regression](../../../../tests/stop_usage.rs) passed.
+
+The paired binary SHA-256 was `1ca9a8070c6a42dd3d8fef7c8ded8312c74e9841b9786278d824a2f3234611bb` on the development branch after `2a2ab27c`. After measurement the test gained a bounded wait for counter publication outside the timed interval. The llama.cpp filter constructor was factored into a helper. These changes appear with the stop fix at `bc3a5eb6` and the policy at `8d008704`. We reran two measured pairs per case on each model after the changes. All 16 matched. These functional checks are excluded from the timing table.
+
+Run from the repository root with the pinned Qwen path in `PIO_TEST_MODEL` and a fresh output file. For Llama set the corresponding model path and use `llama-3.2-3b-instruct`.
+
+```sh
+PIO_SCHEDULER_TRIALS=20 GEN2_FIRST_TEXT_MODEL=qwen3-0.6b \
+GEN2_FIRST_TEXT_OUTPUT=qwen-pair.jsonl cargo test --release --locked --offline \
+  --features validation --test first_text -- --ignored --test-threads=1
+python3 -B benches/responsiveness.py qwen-pair.jsonl
+```
+
+### Cancellation cost of FirstText
+
+We ran the [randomized cancellation probe](../../../../tests/responsiveness.rs) with the same release features. We measured Responsive on Qwen then Llama, followed by FirstText on Llama then Qwen. Each launch had 30 measured trials per phase after warmup. See [the offset protocol](#cancellation) for how we chose the cancellation instant. Reaching the same step number may take longer or consume more prompt tokens under FirstText. The probe measures early arrivals after a step, with no concurrent requests.
+
+| Model | Policy | Prefill release p95 (ms) | Decode release p95 (ms) | Prefill cancel call p95 (µs) |
+| --- | --- | ---: | ---: | ---: |
+| Qwen | [Responsive](qwen-cancel-responsive.jsonl) | 17.469 | 4.435 | 4 |
+| Qwen | [FirstText](qwen-cancel-first-text.jsonl) | 17.269 | 4.146 | 6 |
+| Llama | [Responsive](llama-cancel-responsive.jsonl) | 22.861 | 12.108 | 6 |
+| Llama | [FirstText](llama-cancel-first-text.jsonl) | 72.773 | 12.249 | 4 |
+
+Each FirstText prefill trial recorded a 64-token adaptive batch on Metal. During Llama prefill, the longest synchronization was 78.660 ms and the longest cleanup was 65.345 ms. A quick return from the cancel call leaves the controller waiting on work already submitted. Both Llama policies missed the 20 ms prefill release target. The [host pressure test](../../../../tests/host_pressure.rs) on both models recorded a 64-token batch followed by batches of at most eight tokens in the same turn after a severe pressure update.
+
+The cancellation binary SHA-256 was `407bff8e31cc4597eaa373a0c04c5c0b38171c1dc30fd0da8db2a626b02a778c`. Repeat the commands for each pinned GGUF in `PIO_TEST_MODEL`, using distinct output paths.
+
+```sh
+env -u GEN2_CANCEL_FIRST_TEXT PIO_SCHEDULER_TRIALS=30 GEN2_LATENCY_OUTPUT=responsive.jsonl \
+  cargo test --release --locked --offline --features validation --test responsiveness -- --ignored --test-threads=1
+GEN2_CANCEL_FIRST_TEXT=1 PIO_SCHEDULER_TRIALS=30 GEN2_LATENCY_OUTPUT=first-text.jsonl \
+  cargo test --release --locked --offline --features validation --test responsiveness -- --ignored --test-threads=1
+python3 -B benches/responsiveness.py responsive.jsonl first-text.jsonl
+```

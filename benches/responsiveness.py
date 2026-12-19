@@ -29,10 +29,17 @@ def cancel_calls(samples):
     return calls
 
 
+def metal(offload):
+    return re.match(r'GpuOffload \{ layers: [1-9]\d*,.*backend: Some\("MTL"\)', offload)
+
+
 def cancellation(rows, trials):
     result = {}
     remaining = iter(rows)
     require(len(rows) == 2 * (trials + 1), "expected both phases including warmups")
+    policy = rows[0].get("policy")
+    require(policy in (None, "Responsive", "FirstText") and all(r.get("policy") == policy for r in rows),
+            "mixed cancellation policies")
     calls = iter(cancel_calls(rows))
     for phase in ("prefill", "decode"):
         peaks, releases, terminals, submissions = {}, [], [], []
@@ -42,6 +49,17 @@ def cancellation(rows, trials):
             require(1 <= row["after"] <= 6 and 0 <= row["offset_us"] < 16000, "offset")
             require(row["waited_us"] >= row["offset_us"], "cancelled before requested offset")
             require(positive(row["steps"]), "no prefill step")
+            if policy is not None:
+                stats = row.get("prefill", {})
+                require(stats.get("steps") == row["steps"] and stats.get("limited_requests") == 0
+                        and stats.get("first_text_requests") == (row["steps"] if policy == "FirstText" else 0),
+                        "missing live cancellation policy")
+                if policy == "FirstText":
+                    require(row["offload"] == rows[0]["offload"] and metal(row["offload"].removeprefix("Some("))
+                            and 0 < stats["adaptive_steps"] <= row["steps"]
+                            and 0 < stats["max_adaptive_tokens"] <= 64
+                            and (phase == "decode" or stats["max_adaptive_tokens"] == 64),
+                            "missing Metal first text batch")
             if phase == "prefill":
                 require(row["steps"] >= row["after"], "prefill cancelled too soon")
             require(phase in row["peak_us"], "missing native call")
@@ -109,8 +127,7 @@ def history(rows, trials):
             for name, times in visible.items()}
 
 
-def pressure_steps(row, limited):
-    stats = row["stats"]
+def adaptive_steps(stats, limited):
     require(all(type(v) is int and v >= 0 for v in stats.values()), "invalid counter")
     steps = stats["steps"]
     require(steps == stats["adaptive_steps"] > 0 and stats["max_adaptive_tokens"] > 0,
@@ -141,13 +158,13 @@ def pressure(rows):
             require(row.get("limited") is limit and row.get("warm") is warm, "prompt order")
             require(positive(row["first_visible_us"]) and positive(row["elapsed_us"])
                     and row["first_visible_us"] <= row["elapsed_us"], "visible clock")
-            pressure_steps(row, row["stats"]["steps"] if limit else 0)
+            adaptive_steps(row["stats"], row["stats"]["steps"] if limit else 0)
         promotion = group[-1]
         paused = promotion["paused_at"]
         steps = promotion["stats"]["steps"]
         require(positive(paused) and paused < steps and "MTL" in promotion["offload"],
                 "missing paused Metal prompt")
-        pressure_steps(promotion, steps - paused)
+        adaptive_steps(promotion["stats"], steps - paused)
         metrics = {"promotion": promotion}
         result.setdefault(build, {})[model] = metrics
         for limit, label in [(False, "normal"), (True, "limited")]:
@@ -271,11 +288,72 @@ def fairness(rows):
     return result
 
 
+def first_text(rows):
+    cases = ("cold", "short", "append", "essay")
+    arms = {"control": "Responsive", "optimized": "FirstText"}
+    pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
+    require(len(rows) >= 21 * len(cases) and len(rows) % len(cases) == 0, "incomplete first text launch")
+    first = rows[0]
+    require(first["model"] in pins and first["sha256"] == pins[first["model"]]["sha256"]
+            and metal(first["offload"])
+            and first["debug"] is False and first["native"], "first text provenance")
+    samples = {case: {arm: [] for arm in arms} for case in cases}
+    for index, row in enumerate(rows):
+        trial, offset = divmod(index, len(cases))
+        case = cases[offset]
+        require(all(row[k] == first[k] for k in ("model", "sha256", "native", "offload", "debug"))
+                and row["trial"] == trial and row["fast_first"] is bool(trial % 2), "mixed runs or order")
+        a, b = row["control"], row["optimized"]
+        require(row["match"] is True and all(a[k] == b[k] for k in ("prompt", "tokens", "outcome", "reuse")),
+                "different replies or prompt work")
+        for arm, policy in arms.items():
+            sample = row[arm]
+            require(sample["case"] == case and sample["id"] == index + 1
+                    and sample["policy"] == policy, "wrong case, request or policy")
+            require(positive(sample["prompt"]) and positive(sample["tokens"]) and positive(sample["events"])
+                    and sample["outcome"] in ("Stop", "Length"), "missing usage or completion")
+            reuse = sample["reuse"]
+            if case in ("short", "append"):
+                require(isinstance(reuse, dict) and positive(reuse.get("WarmAppend"))
+                        and reuse["WarmAppend"] < sample["prompt"], "missing warm prefix")
+            else:
+                require(reuse == "Cold", "expected cold session")
+            require(0 < sample["first_us"] <= sample["last_us"] <= sample["total_us"], "first text clock")
+            adaptive_steps(sample["prefill"], 0)
+            stats = sample["prefill"]
+            require(stats["first_text_requests"] == (stats["steps"] if arm == "optimized" else 0),
+                    "missing or unexpected live advice")
+            if arm == "optimized":
+                count = sample["prompt"] - (0 if reuse == "Cold" else reuse["WarmAppend"])
+                require(stats["max_adaptive_tokens"] == min(count, 64)
+                        and stats["steps"] == ceil(count / 64), "first text batch size")
+            if trial:
+                samples[case][arm].append(sample)
+    result = {}
+    for case, groups in samples.items():
+        metrics = result[case] = {}
+        for arm, group in groups.items():
+            first_us = [s["first_us"] for s in group]
+            stats = dict(first_median_us=median(first_us), first_p95_us=p95(first_us),
+                         total_median_us=median([s["total_us"] for s in group]),
+                         steps_median=median(s["prefill"]["steps"] for s in group),
+                         longest_step_us=max(s["prefill"]["max_step_us"] for s in group))
+            if case == "essay" and all(s["tokens"] == s["events"] == 64 for s in group):
+                require(all(s["last_us"] > s["first_us"] for s in group), "empty decode interval")
+                stats["visible_tps_median"] = median(63e6 / (s["last_us"] - s["first_us"]) for s in group)
+            metrics[arm] = stats
+        metrics["first_reduction_pct"] = 100 * (1 - metrics["optimized"]["first_median_us"]
+                                               / metrics["control"]["first_median_us"])
+    return result
+
+
 def summarize(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     require(rows, "empty file")
     if path.name == "host-pressure.jsonl":
         return dict(file=path.name, metrics=pressure(rows))
+    if "fast_first" in rows[0]:
+        return dict(file=path.name, trials=len(rows) // 4 - 1, metrics=first_text(rows))
     if "loaded_first" in rows[0]:
         require(len(rows) >= 21, "need at least 20 measured pairs")
         return dict(file=path.name, trials=len(rows) - 1, metrics=fairness(rows))
@@ -283,7 +361,10 @@ def summarize(path):
     trials = len(rows) // (2 if cancel else 4) - 1
     require(trials >= 20, "need at least 20 measured trials")
     metrics = (cancellation if cancel else history)(rows, trials)
-    return dict(file=path.name, trials=trials, metrics=metrics)
+    summary = dict(file=path.name, trials=trials, metrics=metrics)
+    if cancel and "policy" in rows[0]:
+        summary["policy"] = rows[0]["policy"]
+    return summary
 
 
 if __name__ == "__main__":

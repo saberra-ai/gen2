@@ -211,6 +211,27 @@ After slot release, `runtime.prefill_stats(id)` summarizes cooperative calls for
 
 Use `gen2::model::RequestCapabilities::ADAPTIVE_PREFILL` with `require` during model selection or `model.check_request(...)` after loading. This checks backend support for eligible text turns. The capability conflicts with exact context, media and speculative decoding. The built-in local backend rejects requirements for `HARD_GPU_UTILIZATION_LIMIT` and `HARD_COMPLETION_DEADLINE`. A start deadline only limits how long work can wait to begin.
 
+### Favor earlier text on a quiet device
+
+Keep the default `Responsive` policy when cancellation or other work needs frequent scheduling opportunities. For an app that can tolerate a longer wait for an in-flight prompt batch, opt in when building the runtime.
+
+```rust
+use gen2::{Runtime, planning::PrefillPolicy};
+
+fn interactive_runtime() -> gen2::Result<Runtime> {
+    Runtime::builder()
+        .prefill_policy(PrefillPolicy::FirstText)
+        .execution_history(16)
+        .build()
+}
+```
+
+On llama.cpp Metal, a lone foreground text turn can process up to 64 prompt tokens per adaptive batch. The controller checks for queued work, other active turns, shared GPU waiters, host pressure and priority changes at each boundary. It can return to responsive sizing on the next batch. Other runtimes using the device are outside this check. The 16 ms step target still counts overruns. A running Metal batch can delay cancellation well beyond 20 ms.
+
+CPU, fixed and aligned batches keep their existing sizing. The planner excludes grammar, active tools, media, microphone, full-context requirements and explicit draft or resume planning. Bigger batches may affect numerical results. This policy does not change the decode algorithm.
+
+Check `turn.explain_schedule().prefill_policy` for the preview. The recorded schedule captures dispatch advice. After slot release, compare `runtime.prefill_stats(id)` counters `first_text_requests`, `steps` and `max_adaptive_tokens` to distinguish requests from actual batch sizes. See the [paired measurements](../benches/results/embedded/latency/README.md#time-to-first-text) for the cancellation cost.
+
 ### Change the priority of one turn
 
 Take a handle before starting work. A host can clone it for another thread and update it without waiting on the model.

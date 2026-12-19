@@ -1,6 +1,10 @@
 #![cfg(feature = "backend-llamacpp")]
 
-use gen2::{Event, Runtime, Session, model::ThinkingMode, planning::Outcome};
+use gen2::{
+    Event, Runtime, Session,
+    model::ThinkingMode,
+    planning::{Outcome, PrefillPolicy},
+};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use serde_json::json;
 use std::{
@@ -77,7 +81,13 @@ fn randomized_cancel() {
     let calls = NativeCalls::default();
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(calls.clone()))
         .unwrap();
+    let policy = if env::var_os("GEN2_CANCEL_FIRST_TEXT").is_some() {
+        PrefillPolicy::FirstText
+    } else {
+        PrefillPolicy::Responsive
+    };
     let runtime = Runtime::builder()
+        .prefill_policy(policy)
         .execution_history(2)
         .max_active_sessions(1)
         .build()
@@ -87,6 +97,11 @@ fn randomized_cancel() {
         .context(2048)
         .load()
         .unwrap();
+    let offload = model.info().offload;
+    if policy == PrefillPolicy::FirstText {
+        let device = offload.as_ref().expect("FirstText requires Metal");
+        assert!(device.layers > 0 && device.backend.as_deref() == Some("MTL"));
+    }
     let mut rng = StdRng::seed_from_u64(7462);
     let trials = trials();
     for phase in ["prefill", "decode"] {
@@ -143,8 +158,25 @@ fn randomized_cancel() {
             };
             let native = std::mem::take(&mut *calls.0.lock().unwrap());
             assert!(native.contains_key(phase), "{native:?}");
+            assert_eq!(
+                runtime
+                    .schedule_plan(report.request_id)
+                    .unwrap()
+                    .prefill_policy,
+                policy
+            );
+            let prefill = runtime.prefill_stats(report.request_id).unwrap();
+            if policy == PrefillPolicy::FirstText {
+                assert_eq!(prefill.first_text_requests, prefill.steps);
+                assert!(prefill.adaptive_steps > 0);
+                assert!((1..=64).contains(&prefill.max_adaptive_tokens));
+                if phase == "prefill" {
+                    assert_eq!(prefill.max_adaptive_tokens, 64);
+                }
+            }
             let sample = json!({
-                "phase":phase,"trial":trial,"after":after,"offset_us":offset_us,
+                "prefill":prefill, "offload":format!("{offload:?}"),
+                "policy":policy, "phase":phase,"trial":trial,"after":after,"offset_us":offset_us,
                 "waited_us":start.duration_since(boundary).as_micros(),
                 "cancel_call_us":cancel_call_us, "release_us":release_us,
                 "terminal_us":terminal_us,"peak_us":native,

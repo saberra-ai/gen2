@@ -11,6 +11,41 @@ def records(name):
 
 
 class ResponsivenessTests(unittest.TestCase):
+    def test_first_text_requires_a_verified_pair_and_actual_batches(self):
+        rows = records("llama-first-text.jsonl")
+        metrics = responsiveness.first_text(rows)
+        self.assertEqual(metrics["cold"]["optimized"]["steps_median"], 10)
+        self.assertGreater(metrics["essay"]["control"]["visible_tps_median"], 0)
+        row = rows[4]
+        for obj, key, new, reason in (
+            (row, "match", False, "different replies"),
+            (row, "fast_first", False, "mixed runs"),
+            (row["control"], "tokens", None, "different replies"),
+            (row["optimized"]["prefill"], "first_text_requests", 0, "live advice"),
+            (row["optimized"]["prefill"], "max_adaptive_tokens", 65, "batch size"),
+        ):
+            with self.subTest(key=key):
+                original = obj[key]
+                obj[key] = new
+                with self.assertRaisesRegex(ValueError, reason):
+                    responsiveness.first_text(rows)
+                obj[key] = original
+        for arm in ("control", "optimized"):
+            row[arm]["tokens"] = None
+        with self.assertRaisesRegex(ValueError, "missing usage"):
+            responsiveness.first_text(rows)
+
+    def test_cancel_requires_policy_and_observed_metal_work(self):
+        rows = records("qwen-cancel-first-text.jsonl")
+        responsiveness.cancellation(rows, 30)
+        rows[1]["policy"] = "Responsive"
+        with self.assertRaisesRegex(ValueError, "mixed cancellation"):
+            responsiveness.cancellation(rows, 30)
+        rows[1]["policy"] = "FirstText"
+        rows[1]["prefill"]["max_adaptive_tokens"] = 8
+        with self.assertRaisesRegex(ValueError, "Metal first text batch"):
+            responsiveness.cancellation(rows, 30)
+
     def test_two_controllers_require_fresh_contention_and_different_models(self):
         rows = records("llama-device-2.jsonl")
         result = responsiveness.fairness(rows)
