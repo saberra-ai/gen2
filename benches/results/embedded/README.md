@@ -162,6 +162,57 @@ GEN2_REPLY_OUTPUT="$(mktemp -d)/replies.json" cargo test --locked \
   --test latency_forecast -- live_reply_forecast --ignored --nocapture
 ```
 
+## Native snapshot compression
+
+**Keep compression off for these local storage profiles.** In the
+[release probe](../../../src/kv/compression/qualification.rs) at `5ca755b6`,
+each model's compressed path won one of eight pairs. Both measured cost
+profiles returned `PredictedCost`, skipping compression before allocation.
+
+| CPU, Q4_K_M | Bytes saved | Raw round trip | LZ4 round trip | Median paired cost of LZ4 | Restored tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Qwen3 0.6B](qwen-compression.json) | 1.12% | 30.36 ms | 33.26 ms | +2.87 ms | 508 |
+| [Llama 3.2 3B](llama-compression.json) | 1.51% | 40.49 ms | 44.58 ms | +4.41 ms | 534 |
+
+The 2026-12-19 runs used a shared M4 Pro with 64 GB, macOS 26.3, Rust
+1.98.0, llama.cpp on CPU, a 2,048-token context, greedy text and reasoning
+disabled. Each run used a new process. The repeated prompt was chosen
+because its native state compresses. Shorter exploratory snapshots sometimes
+grew. This small fixture cannot establish a general compression ratio.
+
+Each pair used the same captured snapshot. The order alternated. Raw time
+included an atomic write, file sync and immediate read. LZ4 time added
+encoding and decoding, with byte equality checked outside timing. The
+columns give medians. The cost column takes the median of differences
+within pairs. Filesystem caches were warm. Measurements exclude capture,
+native restore, generation and model loading.
+
+The fixture supplies optimistic costs to exercise disk compression. It
+then uses median codec and raw storage times per uncompressed MiB and
+rounds observed savings down to a whole percent. The cost check rejected
+both profiles without trying to encode again. The sample rates are local
+observations and are never installed as defaults.
+
+The reader admitted the file and expanded buffer together at 117,251,835
+bytes for Qwen and 121,576,402 for Llama. At one byte less, both prewarms
+refused and each foreground turn reported `Miss(Budget)` and matched the
+retained reply. At the boundary the test removed the file after prewarming,
+then required `ExactRestore`, the live prefix count and the same reply.
+The ledger charged 112 and 116 MiB respectively, dropping to zero working
+MiB after disabling the cache. These figures cover managed cache bytes.
+They do not measure process or GPU peaks.
+
+Replay the cost decisions without model files with
+`cargo test --locked --features snapshot-compression --lib replay_native_compression_decisions`.
+To regenerate, set `PIO_TEST_MODEL` to one of the two pinned files and run
+once per model with a new output path.
+
+```sh
+GEN2_COMPRESSION_OUTPUT="$(mktemp -d)/compression.json" cargo test --release \
+  --locked --features snapshot-compression --lib native_snapshot_compression \
+  -- --ignored --nocapture
+```
+
 ## Quality fixture
 
 Each task has two ranking examples and one held-out example. Each cell gives correct ranking answers out of two, then correct held-out answers out of one. The [fixture](../../fixtures/quality/v1.jsonl) uses greedy decoding, a 2048-token context, 128 output tokens and reasoning disabled. Both models completed all nine cases after the validator accepted nullable numeric annotations. Exact JSON comparisons distinguish omitted keys from nulls.

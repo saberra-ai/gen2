@@ -115,7 +115,23 @@ Keep the hint until the turn starts. If the host loses interest, call `hint.revo
 
 Enable the optional `snapshot-compression` feature and use `KvCachePolicy::with_disk(...).with_compression(costs)`. Supply `gen2::advanced::runtime::KvCompression` from measurements on the target device. Use combined encode and decode time in microseconds per uncompressed MiB, combined read and write time in the same units and the estimated percentage of bytes saved. Gen2 skips encoding unless the expected I/O savings exceed the codec time. It also checks the actual compressed length before writing.
 
-The cache budget covers the uncompressed snapshot, encoded buffer and LZ4 dictionary. Restore admits both buffers together before decoding, checks the resulting length and verifies the ordinary snapshot checksums. A budget miss leaves the file available for a larger cache. A corrupt snapshot falls back to history. Keep sensitive snapshots in a private directory. Compression provides no confidentiality.
+The cache budget covers the uncompressed snapshot, encoded buffer and LZ4 dictionary. Restore admits both buffers together before decoding, checks the resulting length and verifies the ordinary snapshot checksums. A shortage of decode scratch leaves the file available for a later attempt. A smaller disk quota can evict it. A corrupt snapshot falls back to history. Keep sensitive snapshots in a private directory. Compression provides no confidentiality.
+
+Use `costs.explain(original_bytes, available_scratch_bytes)` to check a candidate before encoding. Both sizes are in bytes. Subtract the original, other entries and any in-flight disk read from the cache allowance before passing the remaining scratch budget. Gen2 repeats this check under the cache lock. The combined cache allowance already participates in the runtime admission ledger.
+
+The latest disk save decision appears in `runtime.kv_cache_stats().last_compression`. It includes the input size, available scratch, the upper bound for the output buffer and dictionary, and the encoded length and time when attempted. A representation choice alone cannot confirm a successful write. Check storage misses and `compressed_bytes_saved` too.
+
+| Decision | Meaning |
+| --- | --- |
+| `UnsupportedSize` | The source is empty or exceeds the block size limit. |
+| `PredictedCost` | The estimate is invalid or the expected savings do not cover the codec. |
+| `InsufficientMemory` | Encoding would exceed available scratch. |
+| `TryEncoding` | The preview has enough memory and predicted savings to try. |
+| `EncodingFailed` | Allocation or encoding failed. Gen2 keeps the original. |
+| `KeepOriginal` | The actual length failed the savings check after encoding. |
+| `UseCompressed` | The encoded length passed both checks. |
+
+For a specific turn, enable recording and inspect `response.execution_report().and_then(|r| r.kv_reuse)`. A cold fallback can report `Miss(Budget)`, `Miss(Expired)`, `Miss(Corrupt)` or `Miss(Storage)`. An absent entry starts cold. Successful shared prompt reuse reports the actual prefix length even if the disk lookup missed.
 
 ### Authorize a single fallback
 

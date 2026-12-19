@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "artifact": "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
+  "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
+  "context": 2048,
+  "offload": {
+    "layers": 0,
+    "total": 29,
+    "backend": null,
+    "device": null
+  },
+  "encoding": {
+    "decision": "UseCompressed",
+    "original_bytes": 58957298,
+    "available_scratch_bytes": 209478158,
+    "scratch_bytes": 64869447,
+    "encoded_bytes": 58294537,
+    "encode_time": {
+      "secs": 0,
+      "nanos": 4980083
+    }
+  },
+  "pairs": [
+    {
+      "raw_io_us": 36023,
+      "encode_us": 4658,
+      "packed_io_us": 35315,
+      "decode_us": 1346
+    },
+    {
+      "raw_io_us": 30190,
+      "encode_us": 2107,
+      "packed_io_us": 27350,
+      "decode_us": 1305
+    },
+    {
+      "raw_io_us": 35052,
+      "encode_us": 2207,
+      "packed_io_us": 29987,
+      "decode_us": 1297
+    },
+    {
+      "raw_io_us": 29785,
+      "encode_us": 2209,
+      "packed_io_us": 29575,
+      "decode_us": 1480
+    },
+    {
+      "raw_io_us": 31299,
+      "encode_us": 2176,
+      "packed_io_us": 29385,
+      "decode_us": 1328
+    },
+    {
+      "raw_io_us": 30332,
+      "encode_us": 2143,
+      "packed_io_us": 29718,
+      "decode_us": 1404
+    },
+    {
+      "raw_io_us": 30379,
+      "encode_us": 2343,
+      "packed_io_us": 29580,
+      "decode_us": 1270
+    },
+    {
+      "raw_io_us": 30122,
+      "encode_us": 2210,
+      "packed_io_us": 29978,
+      "decode_us": 1278
+    }
+  ],
+  "codec_us_per_mib": 63,
+  "storage_us_per_mib": 540,
+  "estimated_savings_percent": 1,
+  "decision": "PredictedCost",
+  "restore_peak_bytes": 117251835,
+  "prepared_charge_mb": 112,
+  "released_charge_mb": 0,
+  "prepare_us": 28515,
+  "tokens_skipped": 508,
+  "fallback_reuse": {
+    "Miss": "Budget"
+  },
+  "fallback_matched": true,
+  "reply_matched": true,
+  "denied_one_byte_short": true
+}

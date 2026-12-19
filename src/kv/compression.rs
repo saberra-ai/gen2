@@ -55,11 +55,9 @@ impl KvCompression {
     /// Available scratch excludes the source, other entries and active reads.
     pub fn explain(self, original_bytes: u64, available_scratch_bytes: u64) -> KvCompressionReport {
         use KvCompressionDecision::*;
-        let scratch_bytes = (1..=i32::MAX as u64).contains(&original_bytes).then(|| {
-            block::get_maximum_output_size(original_bytes as usize) as u64
-                + HEADER as u64
-                + DICTIONARY
-        });
+        let scratch_bytes = (1..=i32::MAX as u64)
+            .contains(&original_bytes)
+            .then(|| output_capacity(original_bytes as usize) as u64 + DICTIONARY);
         let decision = match scratch_bytes {
             None => UnsupportedSize,
             Some(_)
@@ -154,6 +152,89 @@ pub(super) fn unpack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_native_compression_decisions() {
+        use serde_json::Value;
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../benches/fixtures/embedded/models.json"))
+                .unwrap();
+        for (model, record, medians_us) in [
+            (
+                "qwen3-0.6b",
+                include_str!("../../benches/results/embedded/qwen-compression.json"),
+                (30355.5, 33264.5, 2873.5),
+            ),
+            (
+                "llama-3.2-3b-instruct",
+                include_str!("../../benches/results/embedded/llama-compression.json"),
+                (40488.5, 44581.0, 4406.0),
+            ),
+        ] {
+            let run: Value = serde_json::from_str(record).unwrap();
+            assert_eq!(run["artifact"].as_str().unwrap(), fixtures[model]["sha256"]);
+            assert_eq!(run["native"], "8642541b255bfb5dc39cd351a178be09013a55d6");
+            assert_eq!(run["version"], 1);
+            assert_eq!(run["offload"]["layers"], 0);
+            assert_eq!(run["context"], 2048);
+            let encoding = &run["encoding"];
+            let raw = encoding["original_bytes"].as_u64().unwrap();
+            let packed = encoding["encoded_bytes"].as_u64().unwrap();
+            assert!(packed > 0 && packed < raw);
+            assert_eq!(run["restore_peak_bytes"], raw + packed);
+            assert_eq!(run["prepared_charge_mb"], (raw + packed).div_ceil(1 << 20));
+            assert_eq!(run["released_charge_mb"], 0);
+            assert_eq!(run["fallback_reuse"]["Miss"], "Budget");
+            assert_eq!(run["denied_one_byte_short"], true);
+            assert_eq!(run["fallback_matched"], true);
+            assert_eq!(run["reply_matched"], true);
+            assert!(run["tokens_skipped"].as_u64().unwrap() > 0);
+
+            let pairs = run["pairs"].as_array().unwrap();
+            assert_eq!(pairs.len(), 8);
+            let median = |mut values: Vec<i64>| {
+                values.sort_unstable();
+                (values[3] + values[4]) as f64 / 2.0
+            };
+            let mut plain = Vec::new();
+            let mut codec = Vec::new();
+            let mut compressed = Vec::new();
+            let mut differences = Vec::new();
+            for pair in pairs {
+                let elapsed = |key: &str| pair[key].as_i64().filter(|&us| us > 0).unwrap();
+                let time = elapsed("raw_io_us");
+                let overhead = elapsed("encode_us") + elapsed("decode_us");
+                let total = overhead + elapsed("packed_io_us");
+                plain.push(time);
+                codec.push(overhead);
+                compressed.push(total);
+                differences.push(total - time);
+            }
+            assert_eq!(differences.iter().filter(|&&d| d < 0).count(), 1);
+            let observed = (median(plain), median(compressed), median(differences));
+            assert_eq!(observed, medians_us);
+            let per_mib = |us: f64| (us * 1048576.0 / raw as f64).ceil() as u64;
+            let costs = KvCompression {
+                codec_us_per_mib: per_mib(median(codec)),
+                storage_us_per_mib: per_mib(observed.0),
+                estimated_savings_percent: ((raw - packed) * 100 / raw) as u8,
+            };
+            assert_eq!(run["codec_us_per_mib"], costs.codec_us_per_mib);
+            assert_eq!(run["storage_us_per_mib"], costs.storage_us_per_mib);
+            assert_eq!(
+                run["estimated_savings_percent"],
+                costs.estimated_savings_percent
+            );
+            let preview = costs.explain(raw, (256 << 20) - raw);
+            assert_eq!(preview.decision, KvCompressionDecision::PredictedCost);
+            assert_eq!(run["decision"], serde_json::json!(preview.decision));
+            assert_eq!(encoding["scratch_bytes"], preview.scratch_bytes.unwrap());
+            assert_eq!(
+                encoding["available_scratch_bytes"],
+                preview.available_scratch_bytes
+            );
+        }
+    }
 
     #[test]
     fn skip_unprofitable_or_unbudgeted_copies() {
