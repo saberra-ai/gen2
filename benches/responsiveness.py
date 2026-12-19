@@ -420,9 +420,54 @@ def prompt_routes(rows):
     return result
 
 
+def prefill_holdout(rows, fast, reason, verify):
+    """Check fresh default and planned turns after freezing the profile."""
+    pairs, cancellations = rows[:35], rows[35:]
+    policy = "FirstText" if fast else "Responsive"
+    for i, row in enumerate(pairs):
+        require(row["held_out"] == i and row["equal"] is True, "wrong holdout order or output")
+        a, b = row["default"], row["planned"]
+        require(a["id"] == 131 + 2*i + i%2 and b["id"] == 132 + 2*i - i%2,
+                "holdout arms ran out of order")
+        require(a["one_word"] is b["one_word"] and type(a["one_word"]) is bool
+                and 0 < a["tokens"] == b["tokens"] <= 32, "holdout quality mismatch")
+        require(a["dispatch_fallback"] is None and b["dispatch_fallback"] == reason,
+                "wrong budget decision")
+        verify(a, "Responsive", False)
+        adaptive_steps(a["stats"], 0)
+        verify(b, policy, fast)
+        if not fast:
+            adaptive_steps(b["stats"], 0)
+    for i, row in enumerate(cancellations):
+        require(row["cancel"] == i and row["policy"] == policy and row["outcome"] == "Cancelled"
+                and row["text_events"] == 0, "missing prefill cancellation")
+        require(0 <= row["offset_us"] < 16_000 and row["offset_us"] <= row["waited_us"]
+                and positive(row["release_us"]) and positive(row["terminal_us"]), "bad cancellation clock")
+        stats = row["stats"]
+        require(stats["steps"] >= 1 and (stats["first_text_requests"] > 0) == fast
+                and (stats["measured_steps"] > 0) == fast, "unexpected cancellation policy")
+    times = {}
+    for arm in ("default", "planned"):
+        group = [row[arm] for row in pairs[1:]]
+        releases = [s["reading"]["elapsed_us"] for s in group]
+        times[arm] = dict(caller_p95_us=p95([s["caller_us"] for s in group]),
+                          release_p50_us=median(releases), release_p95_us=p95(releases),
+                          under_100ms=sum(t < 100_000 for t in releases),
+                          one_word=sum(s["one_word"] for s in group),
+                          process_mj=mean(s["reading"]["energy_nj"] for s in group) / 1e6,
+                          live_veto=sum("fallback" in s["stats"] for s in group))
+    delta = [r["planned"]["reading"]["elapsed_us"] - r["default"]["reading"]["elapsed_us"]
+             for r in pairs[1:]]
+    return dict(policy=policy, paired_median_us=median(delta),
+                cancel_p95_us=p95([r["release_us"] for r in cancellations[1:]]),
+                terminal_p95_us=p95([r["terminal_us"] for r in cancellations[1:]]), **times)
+
+
 def measured_prefill(rows):
     """Replay one warmup, two qualification windows and the live decisions."""
-    require(len(rows) == 62, "expected 60 measured pairs and final checks")
+    require(len(rows) in (62, 128), "expected 60 measured pairs and final checks")
+    rows, holdout = rows[:62], rows[62:]
+    cap = 32 if holdout else 4
     first, checks = rows[0], rows[-1]
     pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
     require(first["sha256"] == pins[first["model"]]["sha256"] and metal(first["offload"])
@@ -430,8 +475,10 @@ def measured_prefill(rows):
             "expected pinned release Metal build")
     prompt = first["responsive"]["prompt"]
 
-    def verify(s, policy, total, skipped=0, measured=True):
-        require(s["policy"] == policy and s["prompt"] == total and s["tokens"] == 1
+    def verify(s, policy, total, skipped=0, measured=True, held=False):
+        if not held:
+            require(s["tokens"] == 1 and s.get("one_word", not holdout) is True, "wrong calibration reply")
+        require(s["policy"] == policy and s["prompt"] == total
                 and s["outcome"] == "Stop" and s["reuse"] == ({"WarmAppend": skipped} if skipped else "Cold"),
                 "wrong policy, prompt or reply")
         meter = s["reading"]
@@ -440,6 +487,14 @@ def measured_prefill(rows):
                 and positive(meter["energy_nj"]), "invalid time, memory or energy")
         stats = s["stats"]
         remaining = total - skipped
+        if held:
+            require(s["dispatch_fallback"] is None or not measured, "unexpected dispatch veto")
+        if measured and (held or s is checks.get("interactive")) and stats.get("fallback") == "StepBudget":
+            require(policy == "FirstText" and stats["max_step_us"] > 20_000
+                    and 0 < stats["first_text_requests"] == stats["measured_steps"] < stats["steps"]
+                    and stats["measured_tokens"] == 64 * stats["measured_steps"] < remaining,
+                    "bad live overrun")
+            return
         if measured:
             require(stats.get("fallback") is None, "unexpected live veto")
             adaptive_steps(stats, 0)
@@ -468,7 +523,7 @@ def measured_prefill(rows):
         review = row["review"]
         require(review["pairs"] == i and review["max_step_us"] == maximum
                 and review["retained_tokens"] == 0 and review["power_saving"] is None
-                and review["prompt_tokens"] == (prompt if i else 0) and review["output_cap"] == (4 if i else None),
+                and review["prompt_tokens"] == (prompt if i else 0) and review["output_cap"] == (cap if i else None),
                 "invalid review")
         if i < 60:
             require(review["recommendation"] == row["shadow"] == "InsufficientEvidence", "early promotion")
@@ -507,13 +562,7 @@ def measured_prefill(rows):
     if "interactive" in checks:
         interactive = checks["interactive"]
         fast = choice == "Candidate" and maximum <= 20_000
-        if fast and interactive["stats"].get("fallback") == "StepBudget":
-            stats = interactive["stats"]
-            require(interactive["policy"] == "FirstText" and stats["max_step_us"] > 20_000
-                    and 0 < stats["first_text_requests"] == stats["measured_steps"] < stats["steps"],
-                    "bad live overrun")
-        else:
-            verify(interactive, "FirstText" if fast else "Responsive", prompt, measured=fast)
+        verify(interactive, "FirstText" if fast else "Responsive", prompt, measured=fast)
         if not fast:
             require(interactive["dispatch_fallback"] == checks["zero_budget"]["dispatch_fallback"],
                     "expected interactive fallback")
@@ -523,6 +572,11 @@ def measured_prefill(rows):
     require(0 < skipped < warm["prompt"], "expected warm prefix")
     for key, policy in zip(arms, ("Responsive", "FirstText")):
         verify(checks["warm_" + key], policy, warm["prompt"], skipped)
+    if holdout:
+        require("interactive" in checks, "missing interactive gate")
+        metrics["holdout"] = prefill_holdout(
+            holdout, fast, interactive["dispatch_fallback"],
+            lambda s, policy, measured: verify(s, policy, prompt, measured=measured, held=True))
     return dict(recommendation=choice, **metrics)
 
 
@@ -530,7 +584,10 @@ def summarize(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     require(rows, "empty file")
     if "responsive" in rows[0] and "first_text" in rows[0]:
-        return dict(file=path.name, trials=60, metrics=measured_prefill(rows))
+        summary = dict(file=path.name, trials=60, metrics=measured_prefill(rows))
+        if "holdout" in summary["metrics"]:
+            summary.update(held_out_pairs=34, planned_cancellations=30)
+        return summary
     if path.name == "host-pressure.jsonl":
         return dict(file=path.name, metrics=pressure(rows))
     if "prompt_routes" in rows[0]:

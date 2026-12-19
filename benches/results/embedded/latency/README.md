@@ -339,3 +339,37 @@ On a separate run with the default policy and no profile, we repeated the [rando
 | [Llama](llama-cancel-cf9257a5.jsonl) | 23.120 | 23.142 | 9.994 | 10.017 | 22.775 |
 
 Llama missed the 20 ms release target during prefill. Its longest cleanup took 22.775 ms and its longest synchronization took 22.132 ms. The trial budget controls the choice of larger batches. It cannot guarantee a cancellation bound even on the fallback path.
+
+### Planned turns on a second prompt
+
+Can the planner deliver a correct answer in under 100 ms on input it did not use for calibration? It did so on 34 of 102 Qwen turns. All 34 came from one launch. The default achieved 0 of 102. Llama failed the one-word requirement on both routes.
+
+Each process calibrated on 60 measured pairs asking for the repeated fruit. We froze the profile and changed the question to the repeated color with 128 copies of “blue”. Both prompts rendered to 190 tokens on Qwen or 204 on Llama. We used a 32-token cap throughout each launch, allowing a natural stop even for a sentence. Loading and calibration precede these measurements. Each turn started with an empty conversation on a resident model.
+
+After one warmup pair, 34 pairs alternated which arm ran first. The default arm had no profile. The planned arm used a 20 ms step budget. All six profiles recommended trying larger batches. Five hit `StepBudget` at dispatch. No turn switched policy mid-prompt. Times below are milliseconds. The maximum step comes from the larger calibration batches. The arrows compare default with planned p95, measured from the caller through first text and through observed slot release. The last column measures p95 from cancellation to slot release on separate planned turns.
+
+| Launch | Max step | Selected | First text | Completion and release | Cancel |
+| --- | ---: | --- | ---: | ---: | ---: |
+| [Qwen 1](qwen-plan-1.jsonl) | 17.8 | FirstText | 111.6 → 84.8 | 115.3 → 88.6 | 17.9 |
+| [Llama 1](llama-plan-1.jsonl) | 81.6 | Responsive | 545.5 → 531.8 | 682.5 → 662.0 | 19.1 |
+| [Llama 2](llama-plan-2.jsonl) | 86.3 | Responsive | 637.7 → 622.5 | 794.3 → 776.0 | 25.3 |
+| [Qwen 2](qwen-plan-2.jsonl) | 25.1 | Responsive | 185.6 → 204.9 | 195.1 → 214.0 | 13.9 |
+| [Qwen 3](qwen-plan-3.jsonl) | 40.1 | Responsive | 182.2 → 183.8 | 185.7 → 194.3 | 17.4 |
+| [Llama 3](llama-plan-3.jsonl) | 95.7 | Responsive | 559.7 → 568.7 | 695.8 → 690.0 | 24.3 |
+
+Both arms produced identical text in every pair. Qwen gave the right one-token answer every time. Llama used ten tokens each time and never returned just the requested word. The check ignores case, surrounding whitespace and trailing periods. This is a repeated fixture, with a single held-out answer. It cannot establish general task accuracy.
+
+Pooling all three launches, Qwen p95 through release rose from 180.4 to 187.0 ms. The median paired difference in the first launch was a 22.9 ms saving. The other two launches used responsive sizing on both arms and had median differences of 0.8 and 5.2 ms in favor of the default. The evidence supports keeping calibration opt-in. It does not establish a general latency improvement.
+
+Each process also ran one warmup and 30 measured cancellations after observing at least one cooperative step, with a seeded delay of 0 to 15,999 µs. No cancelled turn emitted text. Across 90 cancellations per model, Qwen p95 was 17.444 ms with a 36.228 ms maximum. Llama p95 was 24.265 ms with a 26.718 ms maximum. The [default test](#responsive-cancellation-on-the-same-build) uses different arrival points.
+
+The table follows launch order at `b942c065`. The release test binary had SHA-256 `86b10e9fa02c4ded76032b5df355eb009e5bf0aef7ae26c41173db340d9ec3a4`. One-minute host load averages before launches ranged from 7.57 to 17.49. These measurements do not isolate the cause of the spread.
+
+With the matching local GGUF in `PIO_TEST_MODEL`, repeat in a fresh process and use a fresh output file. For Llama use `GEN2_FIRST_TEXT_MODEL=llama-3.2-3b-instruct`.
+
+```sh
+GEN2_PREFILL_HOLDOUT=1 GEN2_FIRST_TEXT_MODEL=qwen3-0.6b GEN2_PREFILL_OUTPUT=plan.jsonl \
+  cargo test --release --offline --locked --features llama-dflash2 \
+    --test prefill_calibration -- --ignored --test-threads=1
+python3 -B benches/responsiveness.py plan.jsonl
+```

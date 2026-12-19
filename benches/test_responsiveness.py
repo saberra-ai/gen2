@@ -11,6 +11,30 @@ def records(name):
 
 
 class ResponsivenessTests(unittest.TestCase):
+    def test_planned_replay_separates_answer_quality_and_cancellation(self):
+        rows = records("qwen-plan-1.jsonl")
+        report = responsiveness.measured_prefill(rows)["holdout"]
+        self.assertEqual(report["planned"]["one_word"], 34)
+        llama = responsiveness.measured_prefill(records("llama-plan-1.jsonl"))["holdout"]
+        self.assertEqual(llama["planned"]["one_word"], 0)
+        self.assertEqual(llama["default"]["one_word"], 0)
+        for obj, key, value, reason in (
+            (rows[64]["planned"], "one_word", False, "quality"),
+            (rows[65]["default"], "id", 12, "order"),
+            (rows[66]["default"]["stats"], "measured_steps", 1, "responsive fallback"),
+            (rows[67]["planned"], "dispatch_fallback", "StepBudget", "budget"),
+            (rows[-1], "text_events", 1, "cancellation"),
+            (rows[-2], "terminal_us", 0, "clock"),
+        ):
+            with self.subTest(key=key):
+                old = obj[key]
+                obj[key] = value
+                try:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        responsiveness.measured_prefill(rows)
+                finally:
+                    obj[key] = old
+
     def test_prefill_needs_two_measured_windows_and_exact_live_batch_counts(self):
         rows = records("qwen-prefill.jsonl")
         self.assertEqual(responsiveness.measured_prefill(rows)["recommendation"], "Candidate")
