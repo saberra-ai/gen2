@@ -1665,7 +1665,7 @@ impl Session {
             .apply(template_messages, tools.clone(), Some(enable_thinking))
             .map_err(ExecError::Other)?;
         if strict_request.is_none() {
-            tracing::info!(target:"pio::gen2::llama::prompt", len=prompt.len(), enable_thinking, prompt=%prompt, "rendered chat prompt");
+            tracing::info!(target:"pio::gen2::llama::prompt", len=prompt.len(), enable_thinking, "rendered chat prompt");
         }
         let mut tokens_list = tokenize_chat_prompt(&bundle.model, &prompt)?;
         ExecError::check_cancelled(cancel)?;
