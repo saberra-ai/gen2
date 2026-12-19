@@ -155,7 +155,34 @@ impl Costs {
     }
 }
 
+impl Requirements {
+    fn ranked_completion_p95(
+        &self,
+        review: Option<&super::CalibrationReview>,
+        id: &str,
+    ) -> Option<Duration> {
+        let review = review?;
+        if !review.applied
+            || self.power != Power::Balanced
+            || self.expected_output_tokens != Some(1)
+        {
+            return None;
+        }
+        // With no decode interval, the linear forecast omits time after the first token.
+        let estimate = if id == review.control_id {
+            review.control?
+        } else if id == review.challenger_id {
+            review.challenger?
+        } else {
+            return None;
+        };
+        Some(Duration::from_micros(estimate.p95_us))
+    }
+}
+
 impl Alternative {
+    /// Linear estimate at the requested length. For qualified one-token
+    /// ranks, [`Explanation::ranked_completion_p95`] includes terminal work.
     pub fn expected_duration(&self, tokens: u32) -> Option<Duration> {
         self.costs?.completion(tokens, self.validation)
     }
@@ -197,8 +224,9 @@ impl Alternative {
                 .map_or(Duration::MAX, |first| first.saturating_sub(t)),
         };
         let cost = match req.power {
-            Power::Balanced => self
-                .expected_duration(req.expected_output_tokens.unwrap_or(1))
+            Power::Balanced => req
+                .ranked_completion_p95(review, &self.id)
+                .or_else(|| self.expected_duration(req.expected_output_tokens.unwrap_or(1)))
                 .map(|t| t.as_nanos()),
             Power::Saving => self
                 .costs
@@ -250,6 +278,12 @@ impl Serialize for Explanation {
 }
 
 impl Explanation {
+    /// Whole-turn p95 used to rank a calibrated one-token request in balanced mode.
+    pub fn ranked_completion_p95(&self, id: &str) -> Option<Duration> {
+        self.requirements
+            .ranked_completion_p95(self.calibration.as_ref(), id)
+    }
+
     pub(crate) fn explain_ranking(&mut self) {
         let Some(best) = self.winner().cloned() else {
             return;
@@ -329,7 +363,9 @@ impl fmt::Display for Explanation {
                     cost.first_visible, cost.per_token, cost.energy_microjoules
                 )?;
             }
-            if let Some(tokens) = self.requirements.expected_output_tokens
+            if let Some(duration) = self.ranked_completion_p95(&a.id) {
+                writeln!(f, "Measured completion p95 {duration:?}")?;
+            } else if let Some(tokens) = self.requirements.expected_output_tokens
                 && let Some(duration) = a.expected_duration(tokens)
             {
                 writeln!(f, "Expected completion {duration:?}")?;

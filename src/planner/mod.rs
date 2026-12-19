@@ -23,7 +23,7 @@ mod calibration;
 pub(crate) use calibration::Pair;
 pub use calibration::{
     Calibration, CalibrationKey, CalibrationReview, CostSample, Estimate, Measurement, MemoryPeaks,
-    Recommendation,
+    Recommendation, ReplyForecast,
 };
 mod decode;
 pub use decode::{DecodeStats, DraftStats, FirstSample};

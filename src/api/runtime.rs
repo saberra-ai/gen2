@@ -1771,6 +1771,18 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Include the legacy Pio Chat identity, device and date in the built-in
+    /// system prompt. Disable this for a host that supplies its own context.
+    /// Does not remove host instructions, personas or model template tokens.
+    /// Call after [`Self::settings`], which replaces all prompt settings.
+    pub fn include_meta(mut self, enabled: bool) -> Self {
+        self.settings
+            .get_or_insert_with(Settings::default)
+            .prompt
+            .include_meta = Some(enabled);
+        self
+    }
+
     /// Register a backend built outside the crate. A path the plugin claims
     /// is routed to it ahead of every built-in rule; see
     /// [`gen2::advanced::plugin`](crate::advanced::plugin).

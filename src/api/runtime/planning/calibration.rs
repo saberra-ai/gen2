@@ -97,14 +97,15 @@ impl Request {
                 cfg!(feature = "llama-dflash2"),
             ))?,
             workload: fingerprint((
-                "gen2.workload.v1",
+                // Old keys did not distinguish the effective process override.
+                "gen2.workload.v2",
                 scope.workload,
                 req.task,
                 req.required_capability_bits,
                 req.reservation,
                 settings.sampling,
                 settings.stopping,
-                settings.prompt.include_meta,
+                crate::session_rt::prompt::include_meta(settings.prompt.include_meta),
             ))?,
             variant: fingerprint((
                 settings.system.llama_identity("gen2.gguf.variant.v1"),

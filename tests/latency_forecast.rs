@@ -51,7 +51,7 @@ fn predict(training: &[Latency]) -> Latency {
     predict_replies(&rows).1
 }
 
-fn predict_replies(training: &[Reply]) -> (u32, Latency, Latency) {
+fn reply_profile(training: &[Reply]) -> (Calibration, CalibrationKey) {
     assert_eq!(training.len(), 30);
     assert!(training.iter().all(|r| (1..=LIMIT).contains(&r.tokens)));
     let key = CalibrationKey {
@@ -81,6 +81,11 @@ fn predict_replies(training: &[Reply]) -> (u32, Latency, Latency) {
         };
         table.record(key, Measurement::Success(sample)).unwrap();
     }
+    (table, key)
+}
+
+fn predict_replies(training: &[Reply]) -> (u32, Latency, Latency) {
+    let (table, key) = reply_profile(training);
     let tokens = table.expected_visible_tokens(key).unwrap();
     let estimate = table.estimate(key).unwrap();
     assert_eq!(estimate.successes, 30);
@@ -320,22 +325,26 @@ fn replay_frozen_reply_forecasts() {
         prediction: Latency,
         ceiling: Latency,
     }
-    for (record, expected) in [
+    for (record, expected, measured) in [
         (
             include_str!("../benches/results/embedded/qwen-replies-1.json"),
             (18, 2.82, 12.47, 144.70),
+            (128909, 184143, 10, 10.19),
         ),
         (
             include_str!("../benches/results/embedded/qwen-replies-2.json"),
             (18, 1.66, 9.37, 131.55),
+            (123004, 146992, 9, 9.80),
         ),
         (
             include_str!("../benches/results/embedded/llama-replies-1.json"),
             (24, 0.93, 7.01, 109.54),
+            (476918, 584215, 10, 7.00),
         ),
         (
             include_str!("../benches/results/embedded/llama-replies-2.json"),
             (24, 1.07, 11.94, 115.19),
+            (466356, 569932, 10, 11.94),
         ),
     ] {
         let run: Run = serde_json::from_str(record).unwrap();
@@ -353,6 +362,20 @@ fn replay_frozen_reply_forecasts() {
         assert!((visible - expected.1).abs() < 0.005);
         assert!((complete - expected.2).abs() < 0.005);
         assert!((baseline - expected.3).abs() < 0.005);
+        let (table, key) = reply_profile(&run.train);
+        let empirical = table.reply_forecast(key).unwrap();
+        let p50 = empirical.completion_p50.as_micros() as u64;
+        let p95 = empirical.completion_p95.as_micros() as u64;
+        let covered = times.iter().filter(|t| t.complete_us <= p95).count();
+        let (_, error) = errors(
+            Latency {
+                visible_us: empirical.first_visible_p50.as_micros() as u64,
+                complete_us: p50,
+            },
+            &times,
+        );
+        assert_eq!((p50, p95, covered), (measured.0, measured.1, measured.2));
+        assert!((error - measured.3).abs() < 0.005);
     }
 }
 

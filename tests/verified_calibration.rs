@@ -772,6 +772,7 @@ fn visible_target_uses_p95_including_setup_and_queue_without_inflating_total_cos
     let b = protected.candidates.iter().find(|v| v.id == "b").unwrap();
     assert_eq!(b.outranked_by, Some(Preference::FirstVisibleTarget));
     assert_eq!(b.expected_duration(8), Some(Duration::from_millis(125)));
+    assert_eq!(protected.ranked_completion_p95("b"), None);
     let review = protected.calibration.as_ref().unwrap();
     assert!(review.applied);
     assert_eq!(
@@ -804,4 +805,141 @@ fn visible_target_uses_p95_including_setup_and_queue_without_inflating_total_cos
         Recommendation::Candidate
     );
     assert!(rt.models().is_empty());
+}
+
+#[test]
+fn one_token_rank_includes_work_after_first_text() {
+    use gen2::planning::Preference;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, digest) = artifact(dir.path(), 4096);
+    let rt = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .catalog([("a", KvType::F16), ("b", KvType::Q8)].map(|(id, kv)| {
+            Candidate::verified_local(id, &path, digest)
+                .unwrap()
+                .gpu_layers(0)
+                .kv_type(kv)
+                .quality(Task::Assistant, 90)
+        }))
+        .build()
+        .unwrap();
+    let request = || {
+        rt.auto()
+            .context(2048)
+            .task(Task::Assistant)
+            .min_quality(85)
+            .expected_output_tokens(1)
+    };
+    assert_eq!(
+        request().explain().unwrap().ranked_completion_p95("a"),
+        None
+    );
+    let mut table = Calibration::new(4);
+    for power in [Power::Balanced, Power::Saving] {
+        for (id, first, tail) in [("a", 20_000, 45_000), ("b", 30_000, 5_000)] {
+            let key = request().power(power).calibration_key(SCOPE, id).unwrap();
+            for i in 0..60 {
+                table
+                    .record(
+                        key,
+                        Measurement::Success(CostSample {
+                            setup_us: 2_000,
+                            queue_us: 3_000,
+                            first_visible_us: first,
+                            remaining_decode_us: if id == "a" && i % 10 != 0 {
+                                1_000
+                            } else {
+                                tail
+                            },
+                            decode_intervals: 0,
+                            validation_us: 4_000,
+                            peak_bytes: 0,
+                            energy_microjoules: Some(if id == "a" { 100 } else { 104 }),
+                        }),
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    let apply = |r: gen2::planning::Request| {
+        let req = r.calibrate_verified_pair(&table, SCOPE, "a", "b").unwrap();
+        let plan = req.explain().unwrap();
+        assert_eq!(req.plan().unwrap().explanation(), &plan);
+        plan
+    };
+    let plan = apply(request());
+    assert!(plan.calibration.as_ref().unwrap().applied);
+    assert_eq!(plan.selected(), Some("b"));
+    let loser = plan.candidates.iter().find(|a| a.id == "a").unwrap();
+    assert_eq!(loser.outranked_by, Some(Preference::Duration));
+    assert_eq!(
+        plan.ranked_completion_p95("a"),
+        Some(Duration::from_millis(74))
+    );
+    assert_eq!(
+        plan.ranked_completion_p95("b"),
+        Some(Duration::from_millis(44))
+    );
+    assert_eq!(plan.ranked_completion_p95("missing"), None);
+    assert!(plan.to_string().contains("Measured completion p95 44ms"));
+    assert!(!plan.to_string().contains("Expected completion"));
+    let json = serde_json::to_value(&plan).unwrap();
+    assert_eq!(json["selected"], "b");
+    assert_eq!(json["calibration"]["challenger"]["p95_us"], 44_000);
+    let saving = apply(request().power(Power::Saving));
+    assert!(saving.calibration.as_ref().unwrap().applied);
+    assert_eq!(saving.selected(), Some("a"));
+    assert_eq!(saving.ranked_completion_p95("b"), None);
+    assert_eq!(
+        saving
+            .candidates
+            .iter()
+            .find(|c| c.id == "b")
+            .unwrap()
+            .outranked_by,
+        Some(Preference::Energy)
+    );
+    let early = apply(request().first_visible_target(Duration::from_millis(30)));
+    assert_eq!(early.selected(), Some("a"));
+    assert_eq!(
+        early
+            .candidates
+            .iter()
+            .find(|a| a.id == "b")
+            .unwrap()
+            .outranked_by,
+        Some(Preference::FirstVisibleTarget)
+    );
+}
+
+#[test]
+fn verified_profiles_follow_effective_meta_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, digest) = artifact(dir.path(), 4096);
+    let key = |include: Option<bool>| {
+        let mut builder = Runtime::builder();
+        if let Some(enabled) = include {
+            builder = builder.include_meta(enabled);
+        }
+        builder
+            .catalog([Candidate::verified_local("local", &path, digest).unwrap()])
+            .build()
+            .unwrap()
+            .auto()
+            .task(Task::Assistant)
+            .expected_output_tokens(1)
+            .context(2048)
+            .calibration_key(SCOPE, "local")
+            .unwrap()
+    };
+    let default = key(None);
+    let disabled = key(Some(false));
+    assert_eq!(key(Some(true)), default);
+    assert_eq!(default.variant, disabled.variant);
+    assert_eq!(default.environment, disabled.environment);
+    assert_eq!(
+        default.workload == disabled.workload,
+        std::env::var("PIO_DISABLE_META_PROMPT").as_deref() == Ok("1")
+    );
 }

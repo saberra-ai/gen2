@@ -307,3 +307,60 @@ fn sampling_tracks_managed_high_water_across_reservation_release() {
     assert_eq!(peaks.managed_bytes, high.managed_bytes);
     assert!(peaks.process_bytes >= high.process_bytes);
 }
+
+#[test]
+fn empirical_completion_keeps_each_reply_together_even_without_a_second_token() {
+    let key = CalibrationKey {
+        output_tokens: 1,
+        ..key(5)
+    };
+    let mut table = Calibration::new(1);
+    table.record(key, Measurement::Failed).unwrap();
+    table.record(key, Measurement::Cancelled).unwrap();
+    for i in 0..30 {
+        assert!(table.reply_forecast(key).is_none());
+        // Slow starts and slow stops occur on different turns. Summing
+        // percentiles of stages would invent a turn that never occurred.
+        let (first_visible_us, remaining_decode_us) = if i < 3 { (80, 10) } else { (20, 50) };
+        table
+            .record(
+                key,
+                Measurement::Success(CostSample {
+                    setup_us: 3,
+                    queue_us: 7,
+                    first_visible_us,
+                    remaining_decode_us,
+                    decode_intervals: 0,
+                    validation_us: 12,
+                    peak_bytes: 0,
+                    energy_microjoules: None,
+                }),
+            )
+            .unwrap();
+    }
+    let timing = table.reply_forecast(key).unwrap();
+    assert_eq!(
+        (timing.successes, timing.failures, timing.cancellations),
+        (30, 1, 1)
+    );
+    assert_eq!(timing.first_visible_p50.as_micros(), 30);
+    assert_eq!(timing.first_visible_p95.as_micros(), 90);
+    assert_eq!(timing.completion_p50.as_micros(), 92);
+    assert_eq!(timing.completion_p95.as_micros(), 112);
+    assert_eq!(table.estimate(key).unwrap().p95_us, 112);
+    assert_eq!(
+        Calibration::import(&table.export().unwrap(), 1)
+            .unwrap()
+            .reply_forecast(key),
+        Some(timing)
+    );
+    assert!(
+        table
+            .reply_forecast(CalibrationKey { warm: false, ..key })
+            .is_none()
+    );
+    for _ in 0..31 {
+        table.record(key, Measurement::Failed).unwrap();
+    }
+    assert!(table.reply_forecast(key).is_none());
+}

@@ -152,9 +152,43 @@ pub struct Estimate {
 }
 
 impl Estimate {
-    /// Time through usable output, including one terminal validation.
+    /// Linear forecast including one terminal validation. At one token this
+    /// omits any work between first text and stream completion. For the same
+    /// workload use [`Calibration::reply_forecast`] to include that interval.
     pub fn expected_duration(&self, tokens: u32) -> Option<Duration> {
         self.costs.completion(tokens, self.validation)
+    }
+}
+
+/// Observed wall times for the same workload and output bucket. Each
+/// percentile is computed on complete observations, including setup and
+/// queueing. Completion also includes terminal delivery and validation.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReplyForecast {
+    pub first_visible_p50: Duration,
+    pub first_visible_p95: Duration,
+    pub completion_p50: Duration,
+    pub completion_p95: Duration,
+    pub successes: usize,
+    pub failures: usize,
+    pub cancellations: usize,
+}
+
+#[derive(Default)]
+struct Samples {
+    rows: Vec<CostSample>,
+    failures: usize,
+    cancellations: usize,
+}
+
+impl Samples {
+    fn visible(&self, p: usize) -> Duration {
+        Duration::from_micros(percentile(&self.rows, |s| s.visible().unwrap(), p))
+    }
+
+    fn completion_us(&self, p: usize) -> u64 {
+        percentile(&self.rows, |s| s.duration().unwrap(), p)
     }
 }
 
@@ -369,37 +403,48 @@ impl Calibration {
         Some(lengths[(lengths.len() - 1) / 2])
     }
 
+    fn samples(&self, key: CalibrationKey) -> Option<Samples> {
+        let mut samples = Samples::default();
+        for row in self.observations(key)? {
+            match row.measurement() {
+                Measurement::Success(s) => samples.rows.push(s),
+                Measurement::Failed => samples.failures += 1,
+                Measurement::Cancelled => samples.cancellations += 1,
+            }
+        }
+        (!samples.rows.is_empty()).then_some(samples)
+    }
+
+    /// Forecast another turn from this profile without extrapolating to a
+    /// different length. Requires 30 successes in the bounded history. Failures
+    /// and cancellations are counted separately and never lower the timings.
+    /// This observation alone does not qualify either side of a comparison.
+    pub fn reply_forecast(&self, key: CalibrationKey) -> Option<ReplyForecast> {
+        let samples = self.samples(key)?;
+        (samples.rows.len() >= WINDOW).then(|| ReplyForecast {
+            first_visible_p50: samples.visible(50),
+            first_visible_p95: samples.visible(95),
+            completion_p50: Duration::from_micros(samples.completion_us(50)),
+            completion_p95: Duration::from_micros(samples.completion_us(95)),
+            successes: samples.rows.len(),
+            failures: samples.failures,
+            cancellations: samples.cancellations,
+        })
+    }
+
     pub(super) fn first_visible_p95(&self, key: CalibrationKey) -> Option<Duration> {
-        let samples: Vec<_> = self
-            .observations(key)?
-            .iter()
-            .filter_map(|row| match row.measurement() {
-                Measurement::Success(sample) => Some(sample),
-                _ => None,
-            })
-            .collect();
-        (!samples.is_empty())
-            .then(|| Duration::from_micros(percentile(&samples, |s| s.visible().unwrap(), 95)))
+        Some(self.samples(key)?.visible(95))
     }
 
     pub fn estimate(&self, key: CalibrationKey) -> Option<Estimate> {
-        let observations = self.observations(key)?;
-        let mut samples = Vec::new();
-        let mut failures = 0;
-        let mut cancellations = 0;
-        for m in observations {
-            match m.measurement() {
-                Measurement::Success(s) => samples.push(s),
-                Measurement::Failed => failures += 1,
-                Measurement::Cancelled => cancellations += 1,
-            }
-        }
-        if samples.is_empty() {
-            return None;
-        }
-        let p95_us = percentile(&samples, |s| s.duration().unwrap(), 95);
-        let first_visible =
-            Duration::from_micros(percentile(&samples, |s| s.visible().unwrap(), 50));
+        let profile = self.samples(key)?;
+        let p95_us = profile.completion_us(95);
+        let first_visible = profile.visible(50);
+        let Samples {
+            rows: samples,
+            failures,
+            cancellations,
+        } = profile;
         let intervals: u128 = samples.iter().map(|s| u128::from(s.decode_intervals)).sum();
         let per_token = if intervals == 0 {
             if key.output_tokens > 1 {

@@ -1561,8 +1561,7 @@ impl Session {
         };
         let mut messages = messages;
 
-        let include_meta = settings.prompt.include_meta.unwrap_or(true)
-            && std::env::var("PIO_DISABLE_META_PROMPT").ok().as_deref() != Some("1");
+        let include_meta = crate::session_rt::prompt::include_meta(settings.prompt.include_meta);
         let meta_prompt = if include_meta {
             crate::session_rt::prompt::build_meta_prompt()
         } else {

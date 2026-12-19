@@ -54,9 +54,7 @@ impl OnnxSession {
             return Err(ExecError::FeatureUnsupported("ONNX KV snapshot import"));
         }
         let mut messages = spec.messages;
-        let meta = if settings.prompt.include_meta.unwrap_or(true)
-            && std::env::var("PIO_DISABLE_META_PROMPT").ok().as_deref() != Some("1")
-        {
+        let meta = if crate::session_rt::prompt::include_meta(settings.prompt.include_meta) {
             crate::session_rt::prompt::build_meta_prompt()
         } else {
             String::new()

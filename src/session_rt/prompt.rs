@@ -24,6 +24,12 @@ pub fn build_prompt_context(persona: Option<Persona>, include_meta: bool) -> Pro
     }
 }
 
+/// llama.cpp and ONNX honor the legacy process override. Resolve it the
+/// same way when identifying a calibration workload and rendering a turn.
+pub(crate) fn include_meta(configured: Option<bool>) -> bool {
+    configured.unwrap_or(true) && env::var("PIO_DISABLE_META_PROMPT").as_deref() != Ok("1")
+}
+
 pub fn build_meta_prompt() -> String {
     let device = env::consts::OS;
     let arch = env::consts::ARCH;
