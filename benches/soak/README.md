@@ -10,6 +10,16 @@ cargo run --example embedded_soak --no-default-features --features backend-llama
   python3 benches/soak/check.py smoke.jsonl
 ```
 
+Set `GEN2_SOAK_ANALYSIS=1` to exercise planned loads with a 2,048-token
+context and two retained reports. Each cycle after the first obtains a new
+planned handle for the same model. The probe checks the cancellation,
+recovery and post-restore reports against their analyses, verifies that
+they share a load ID, and checks that the third report displaces the first.
+The next cycle must receive a new load ID. The checker verifies three
+analyses per cycle and rejects a mid-run change of mode. Older logs count
+as zero analyses. Without the variable the probe keeps the original load
+path with diagnostics disabled. Compare memory only within the same mode.
+
 The argument is the minimum active time in seconds. Zero runs two cycles.
 For a pilot use 86400 seconds and check the completed log with
 `python3 benches/soak/check.py --require-24h pilot.jsonl`. The pilot and

@@ -68,7 +68,11 @@ fn main() -> Result<()> {
 }
 
 fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Result<()> {
-    let runtime = Runtime::builder().resident_memory_budget_mb(4096).build()?;
+    let analyze = std::env::var("GEN2_SOAK_ANALYSIS").as_deref() == Ok("1");
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .execution_history(if analyze { 2 } else { 0 })
+        .build()?;
     let budget = runtime.memory_snapshot().budgets.inference_resident_mb;
     let charge = || -> Result<u64> {
         let ledger = runtime.inspect_local_admission(path)?.ledger;
@@ -78,9 +82,32 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
         Ok(total)
     };
     assert_eq!(charge()?, 0);
-    let model = runtime.load(path)?;
+    let planned = || runtime.load_with(path).context(2048).load();
+    let mut model = if analyze {
+        planned()?
+    } else {
+        runtime.load(path)?
+    };
+    let mut previous_load = None;
+    let mut analyzed = 0u64;
+    let inspect = |response: &gen2::Response| -> Result<_> {
+        let report = response.execution_report().ok_or("missing report")?;
+        let analysis = runtime
+            .explain_analyze(report.request_id)
+            .ok_or("missing analysis")?;
+        assert_eq!(&analysis.report, report);
+        assert_eq!(analysis.failure_code, None);
+        let trace = analysis.load.ok_or("missing planned load")?;
+        assert_eq!(trace.commits.len(), 1);
+        Ok((report.request_id, trace.id))
+    };
     let start = Instant::now();
     for cycle in 1u64.. {
+        if analyze && cycle > 1 {
+            let next = planned()?;
+            assert_eq!(model.id(), next.id());
+            model = next;
+        }
         runtime.preload(&model)?;
         let resident = charge()?;
         assert!(resident > 0);
@@ -112,6 +139,7 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
         assert!(terminal);
         let partial = stream.finish()?;
         assert_eq!(*partial.finish_reason(), FinishReason::Cancelled);
+        let cancelled = analyze.then(|| inspect(&partial)).transpose()?;
         session.remove_message(partial.message_id().ok_or("missing partial reply")?)?;
         let reply = model
             .turn(&mut session)
@@ -133,8 +161,17 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
             .reasoning(ThinkingMode::Off)
             .greedy()
             .max_tokens(12)
-            .text()?;
-        assert!(!restored.trim().is_empty());
+            .run()?;
+        assert!(!restored.text().trim().is_empty());
+        if let Some((oldest, load)) = cancelled {
+            assert_ne!(previous_load, Some(load));
+            previous_load = Some(load);
+            assert_eq!(inspect(&reply)?.1, load);
+            assert_eq!(inspect(&restored)?.1, load);
+            assert!(runtime.explain_analyze(oldest).is_none());
+            assert_eq!(runtime.execution_reports().len(), 2);
+            analyzed += 3;
+        }
         runtime.evict(&model)?;
         let probe = runtime.reserve_working_memory(1)?;
         assert!(runtime.reserve_working_memory(budget).is_err());
@@ -158,7 +195,7 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
             json!({
                 "run_id":run_id, "owners":owners(), "kv_bytes":kv_bytes,
                 "cycle":cycle, "elapsed_ms":elapsed.as_millis(), "cancelled":cycle,
-                "recovered":cycle, "refused":cycle, "reloaded":cycle, "rss_kib":rss,
+                "analyzed":analyzed, "recovered":cycle, "refused":cycle, "reloaded":cycle, "rss_kib":rss,
                 "peak_rss_kib":high, "descriptors":descriptors, "threads":threads,
                 "idle_mb":idle, "active_sessions":stats.active_sessions,
                 "resident_models":stats.resident_models, "working_mb":stats.working_memory_reserved_mb,

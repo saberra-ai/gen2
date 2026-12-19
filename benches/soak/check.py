@@ -71,6 +71,11 @@ class Audit:
         for field in ("cycle", "cancelled", "recovered", "refused", "reloaded"):
             if row[field] != cycle:
                 raise ValueError(f"missed {field} at cycle {cycle}")
+        analyzed = row.get("analyzed", 0)
+        if type(analyzed) is not int or analyzed not in (0, cycle * 3):
+            raise ValueError("missing turn analysis")
+        if cycle > 1 and bool(analyzed) != bool(self.last.get("analyzed", 0)):
+            raise ValueError("analysis mode changed")
         if not 0 < row["elapsed_ms"] - self.last["elapsed_ms"] <= MAX_GAP_MS:
             raise ValueError("missing or stalled activity")
         if any(row[k] for k in ("idle_mb", "active_sessions", "resident_models", "working_mb")):
@@ -120,7 +125,7 @@ class Audit:
             peak = max(peak, self.baseline["peak_rss_kib"])
             delta = teardown["rss_kib"] - self.baseline["rss_kib"]
         return dict(status=f"{required_hours}h_observed" if required_hours else "smoke",
-                    owners_checked=tracked, cycles=self.last["cycle"], elapsed_ms=self.last["elapsed_ms"],
+                    analyzed=self.last.get("analyzed", 0), owners_checked=tracked, cycles=self.last["cycle"], elapsed_ms=self.last["elapsed_ms"],
                     peak_charge_mb=self.max_charge, peak_rss_kib=peak,
                     idle_min_rss_kib=self.idle_min, idle_max_rss_kib=self.idle_max,
                     teardown_rss_delta_kib=delta)

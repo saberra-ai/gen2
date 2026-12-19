@@ -30,6 +30,24 @@ class Qualification(unittest.TestCase):
                 checkpoint(2, audited=audited, final=True)]
         return [checkpoint(0)] + rows if audited else rows
 
+    def test_analysis_checks_cannot_stop_or_switch_mid_run(self):
+        rows = self.fixture()
+        rows[1]["analyzed"] = 3
+        rows[2]["analyzed"] = 6
+        self.assertEqual(run(rows)["analyzed"], 6)
+        for bad in (False, 0, 3, 5, 6.0, None):
+            rows[2]["analyzed"] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                run(rows)
+        del rows[2]["analyzed"]
+        with self.assertRaises(ValueError):
+            run(rows)
+        del rows[1]["analyzed"]
+        self.assertEqual(run(rows)["analyzed"], 0)
+        rows[2]["analyzed"] = 6
+        with self.assertRaises(ValueError):
+            run(rows)
+
     def test_short_and_interrupted_runs_do_not_qualify(self):
         for audited in (False, True):
             rows = self.fixture(audited)
