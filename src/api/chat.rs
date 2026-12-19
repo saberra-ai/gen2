@@ -6,7 +6,7 @@ use std::sync::Arc;
 pub(crate) struct Schedule {
     pub(crate) priority: crate::Priority,
     pub(crate) start_before: Option<std::time::Instant>,
-    pub(crate) queue_delay: Option<Arc<std::sync::OnceLock<u64>>>,
+    pub(crate) clock: Option<Arc<crate::planning::ControllerClock>>,
 }
 
 use std::sync::atomic::AtomicBool;
@@ -533,7 +533,7 @@ impl<'a> Chat<'a> {
         if let Err(error) = engine.send(ControllerCmd::RunTurn {
             priority: schedule.priority,
             start_before: schedule.start_before,
-            queue_delay: schedule.queue_delay,
+            clock: schedule.clock,
             receiver: Arc::downgrade(&stream.receiver_lifetime),
             chat_id: session.id().to_string(),
             messages,

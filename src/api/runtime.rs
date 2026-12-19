@@ -891,6 +891,15 @@ impl Runtime {
         self.inner.history.as_ref()?.get(id)
     }
 
+    /// Read work and slot-release clocks without waiting for the controller.
+    /// A queued cancellation that never reached the controller has no slot.
+    pub fn controller_timing(
+        &self,
+        id: crate::planning::RequestId,
+    ) -> Option<crate::planning::ControllerTiming> {
+        self.inner.history.as_ref()?.timing(id)
+    }
+
     fn load_local(
         &self,
         path: &Path,

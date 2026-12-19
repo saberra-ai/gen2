@@ -242,7 +242,10 @@ pub struct Turn<'a> {
     request_schema: bool,
     raw_grammar: bool,
     schema_prepared: bool,
-    request_id: Option<crate::planning::RequestId>,
+    observation: Option<(
+        crate::planning::RequestId,
+        Arc<crate::planning::ControllerClock>,
+    )>,
     priority: crate::Priority,
     start_before: Option<std::time::Instant>,
     cancel: Arc<AtomicBool>,
@@ -263,7 +266,7 @@ impl<'a> Turn<'a> {
             request_schema: false,
             raw_grammar: false,
             schema_prepared: false,
-            request_id: model.history().map(|h| h.next()),
+            observation: model.history().map(|h| (h.next(), Arc::default())),
             priority: crate::Priority::default(),
             start_before: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -272,7 +275,7 @@ impl<'a> Turn<'a> {
 
     /// Lookup key for this invocation when the runtime collects reports.
     pub fn request_id(&self) -> Option<crate::planning::RequestId> {
-        self.request_id
+        self.observation.as_ref().map(|(id, _)| *id)
     }
 
     /// Preview the request without restoring weights, staging input, or invoking the controller.
@@ -497,6 +500,7 @@ impl<'a> Turn<'a> {
             self.model.clone(),
             self.session.id().to_string(),
             Arc::clone(&self.cancel),
+            self.observation.as_ref().map(|(_, c)| c.clone()),
         )
     }
 
@@ -564,12 +568,18 @@ impl<'a> Turn<'a> {
     }
 
     fn dispatch(self, microphone: bool) -> Result<Dispatch<'a>> {
-        let recording = self
-            .request_id
-            .zip(self.model.history())
-            .map(|(id, history)| {
-                crate::planning::Recording::start(Arc::clone(history), id, self.explain())
-            });
+        let recording =
+            self.observation
+                .as_ref()
+                .zip(self.model.history())
+                .map(|((id, clock), history)| {
+                    crate::planning::Recording::start(
+                        Arc::clone(history),
+                        *id,
+                        self.explain(),
+                        clock.clone(),
+                    )
+                });
         if microphone && self.require_full_context {
             return Err(Error::InvalidRequest(
                 "microphone input cannot be combined with full context enforcement".into(),
@@ -756,7 +766,7 @@ impl<'a> Turn<'a> {
         let schedule = super::chat::Schedule {
             priority: self.priority,
             start_before: self.start_before,
-            queue_delay: recording.as_ref().map(|r| r.queue_delay.clone()),
+            clock: recording.as_ref().map(|r| r.clock.clone()),
         };
         let (stream, session) = if microphone {
             chat.begin_microphone(&staged, self.cancel.clone(), schedule)?
@@ -1039,6 +1049,7 @@ impl<'a> MicrophoneTurn<'a> {
             pending.model.clone(),
             pending.session.id().to_string(),
             Arc::clone(&pending.cancel),
+            pending.settled.recording.as_ref().map(|r| r.clock.clone()),
         )
     }
 

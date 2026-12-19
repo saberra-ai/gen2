@@ -86,10 +86,15 @@ impl fmt::Display for ExecutionReport {
     }
 }
 
+struct Entry {
+    report: Arc<ExecutionReport>,
+    clock: Arc<super::ControllerClock>,
+}
+
 pub(crate) struct History {
     capacity: usize,
     next: AtomicU64,
-    entries: Mutex<VecDeque<Arc<ExecutionReport>>>,
+    entries: Mutex<VecDeque<Entry>>,
 }
 
 impl History {
@@ -112,7 +117,7 @@ impl History {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .cloned()
+            .map(|e| e.report.clone())
             .collect()
     }
 
@@ -122,16 +127,26 @@ impl History {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .rev()
-            .find(|r| r.request_id == id)
-            .cloned()
+            .find(|e| e.report.request_id == id)
+            .map(|e| e.report.clone())
     }
 
-    fn record(&self, report: Arc<ExecutionReport>) {
+    pub(crate) fn timing(&self, id: RequestId) -> Option<super::ControllerTiming> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|e| e.report.request_id == id)
+            .map(|e| e.clock.snapshot())
+    }
+
+    fn record(&self, report: Arc<ExecutionReport>, clock: Arc<super::ControllerClock>) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if entries.len() == self.capacity {
             entries.pop_front();
         }
-        entries.push_back(report);
+        entries.push_back(Entry { report, clock });
     }
 }
 
@@ -187,18 +202,24 @@ pub(crate) struct Recording {
     history: Arc<History>,
     report: Option<ExecutionReport>,
     pub(crate) delivery: Delivery,
-    pub(crate) queue_delay: Arc<OnceLock<u64>>,
+    pub(crate) clock: Arc<super::ControllerClock>,
     pub(crate) reuse: Option<Arc<OnceLock<crate::kv::KvReuse>>>,
 }
 
 impl Recording {
-    pub(crate) fn start(history: Arc<History>, request_id: RequestId, plan: TurnPlan) -> Box<Self> {
+    pub(crate) fn start(
+        history: Arc<History>,
+        request_id: RequestId,
+        plan: TurnPlan,
+        clock: Arc<super::ControllerClock>,
+    ) -> Box<Self> {
+        let start = *clock.dispatch.get_or_init(Instant::now);
         Box::new(Self {
             history,
-            queue_delay: Arc::default(),
+            clock,
             reuse: None,
             delivery: Delivery {
-                start: Instant::now(),
+                start,
                 clocks: Arc::default(),
             },
             report: Some(ExecutionReport {
@@ -235,7 +256,7 @@ impl Recording {
         report.kv_reuse = self.reuse.as_ref().and_then(|r| r.get()).copied();
         report.outcome = outcome;
         report.elapsed_us = elapsed(self.delivery.start);
-        report.queue_delay_us = self.queue_delay.get().copied();
+        report.queue_delay_us = self.clock.queue_delay.get().copied();
         let clocks = &self.delivery.clocks;
         report.first_visible_us = clocks.visible.get().copied();
         report.first_reasoning_us = clocks.reasoning.get().copied();
@@ -244,7 +265,7 @@ impl Recording {
         report.longest_text_gap_us =
             (report.text_events > 1).then(|| clocks.max_gap.load(Ordering::Relaxed));
         let report = Arc::new(report);
-        self.history.record(Arc::clone(&report));
+        self.history.record(Arc::clone(&report), self.clock.clone());
         report
     }
 

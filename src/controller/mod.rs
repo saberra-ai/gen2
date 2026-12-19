@@ -351,7 +351,7 @@ pub enum ControllerCmd {
     RunTurn {
         priority: Priority,
         start_before: Option<std::time::Instant>,
-        queue_delay: Option<Arc<std::sync::OnceLock<u64>>>,
+        clock: Option<Arc<crate::planning::ControllerClock>>,
         receiver: std::sync::Weak<std::sync::OnceLock<crate::kv::KvReuse>>,
         chat_id: String,
         messages: Vec<Message>,
@@ -1145,6 +1145,7 @@ pub const EVENT_CHANNEL_CAPACITY: usize = 512;
 
 /// One active session + outbound events + explicit run state.
 pub(super) struct ChatRuntime {
+    pub(super) slot: Option<crate::planning::Slot>,
     pub(super) session: Arc<crate::session_rt::Session>,
     pub(super) tx: SyncSender<ControllerEvent>,
     pub(super) workload: WorkloadKind,

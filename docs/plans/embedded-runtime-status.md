@@ -9,7 +9,7 @@ This is a development snapshot from the implementation branch based on `eddff569
 | M0 | Frozen admission previews, reports, opt-in bounded history and [paired native pilots](../../benches/results/embedded/README.md). Both optimized follow-ups matched 20 out of 20 greedy retained and rebuilt replies. | Decode overhead was −0.84% on Qwen and −0.11% on Llama across 102 pairs each on a shared host. Repeat on idle devices before accepting overhead or tail latency. |
 | M1 | Capability preflight, explicit full-context request schemas, raw grammars, checked terminal responses under the validation feature and tool checks. Qwen3 passed adversarial enum, empty-domain, strict Lark and validation cases. | Validate other model families, backends, structured streaming and sustained failure workloads. A syntactically valid tool proposal still needs application authorization. |
 | M2 | Local GGUF catalog, explicit loads, deterministic alternatives, quality floors, context and memory checks, runtime-bound plans and single-charge reuse. [Live scoring](../../benches/results/embedded/README.md#quality-fixture) covered all nine examples per model. Each missed one holdout. | Model quality on held-out tasks, trusted catalog distribution and additional backends. Host-supplied scores and costs are assertions. |
-| M3 | Bounded admission, start deadlines, foreground priority, cooperative native text prefill and optional shared GPU permit. | Cancellation during setup and prefill misses the target. Measure long-run fairness, foreground interference, host frame timing and platform support before promising limits. |
+| M3 | Bounded admission, start deadlines, foreground priority, cooperative native text prefill and optional shared GPU permit. | Initial cancellation measurements missed the target. The smaller first batch met it in two short runs at one prefill boundary. Measure long-run fairness, foreground interference, host frame timing and platform support before promising limits. |
 | M4 | Scoped snapshots, miss reasons, warm append receipts and [persistent histories](../../tests/session_store.rs). CPU Qwen native restore matched live continuation and refused an edited assistant history. Two concurrent forks reused 512 input tokens in total and matched cold greedy output under aligned prefill. | Long-idle resumption, device-specific copy costs and broader native parity. |
 | M5 | Pressure samples with expiry, idle eviction, active model pins, checked reservations and opt-in load recovery. Qwen embeddings and BGE reranking shared one ledger and released both charges. A live race forced one authorized smaller model. A separate Qwen run recovered from a 16,384-token refusal with a 2,048-token window covering the declared input and output. The defaults refused. | Optional LZ4 disk compression passed synthetic round-trip and budget tests. Check native compression costs, additional fault categories, every allocation and cleanup path, and [72-hour qualification](../../benches/soak/README.md). Two smoke cycles returned to zero owned charges. |
 | M6 | Bounded device profiles, explicit import and export, separate cancellations and failures, and opt-in two-window comparisons with ranking tests. | The [held-out launch](../../benches/results/embedded/README.md#check-a-frozen-forecast) yielded 7.23% and 9.10% median absolute percentage error for repeated decode only. Measure energy and end-to-end error on held-out prompts and devices. The DFlash2 crossover test uses historical cost inputs. The required 27B pair has not been measured here. |
@@ -19,11 +19,35 @@ This is a development snapshot from the implementation branch based on `eddff569
 
 Reference host for exploratory runs was a shared Apple M4 Pro with 64 GB of memory. The [pilot records](../../benches/results/embedded/) identify model digests, build fingerprints, run order, load and settings. Tool-enabled greedy continuation mismatches fell from 3/20 on Qwen3 0.6B and 17/20 on Llama 3.2 3B to 0/20 on both after verifying the actual token prefix. This is a correctness check on those transcripts.
 
-On a separate exploratory Qwen run with 20 trials, foreground p95 was 230 ms idle and 245 ms with two background peers. Cancellation p95 was approximately 175 ms during setup, 85 ms during active prefill and 20 ms during decode. These shared-host measurements are sensitive to concurrent compilation and native batch duration. They cannot establish a release percentile. The planned scheduler needs earlier cancellation points in setup and a shorter native batch under load.
+On a separate exploratory Qwen run with 20 trials, foreground p95 was 230 ms idle and 245 ms with two background peers. Cancellation p95 was approximately 175 ms during setup, 85 ms during active prefill and 20 ms during decode. These shared-host measurements are sensitive to concurrent compilation and native batch duration. They cannot establish a release percentile. These earlier runs timed the observable end of the turn.
+
+A separate instrumented run distinguished cancellation to terminal event from cancellation to controller release. The test used Qwen3 0.6B Q4_K_M, the debug test profile, 2048 tokens of context, one active session and 20 trials per phase. Setup cancellation was requested immediately after the controller started work. Prefill cancellation waited for the first cooperative step. Decode cancellation waited for visible text or reasoning.
+
+| Phase | p95 to terminal | p95 to controller release |
+| --- | --- | --- |
+| Setup | 2.29 ms | 2.25 ms |
+| Active prefill | 25.68 ms | 25.64 ms |
+| Decode | 4.27 ms | 4.19 ms |
+
+This is a different protocol and host load from the earlier trials. Prefill missed the 20 ms release target. Foreground p95 over 20 trials in the same build was 66.02 ms idle and 62.61 ms with two peers. The peers ran on separate conversations with three active sessions allowed. The difference does not establish an improvement.
 
 The [offline example](../../examples/offline_bundle/) returned a reply from LFM2.5 1.2B on macOS with networking denied, an empty cache and no source weights after installation. Interrupting staging preserved the active version. Retry and rollback succeeded. The [embedded example](../../examples/embedded_runtime.rs) recalled a preference after process restart and returned a cancelled report on its next invocation. Histories are private application data. Protect their directory.
 
 The stripped debug consumers measured 34,383,192 bytes on iOS and 44,476,008 bytes on Android. These are cross-link checks. Android requires the shared C++ runtime and platform dependencies. Neither binary has run on a device. The source and prebuilt native packages matched on a macOS Qwen smoke run. Nine incompatible package cases were rejected. A registry dry run with stock wrappers failed to compile against the fork API. Use a checkout with its pinned dependencies while distribution is unresolved.
+
+## Prefill batch experiment
+
+The same debug workload ran 20 trials per phase in each launch. The cancellation case used 1,300 repetitions of a short word, cancelled immediately after the first cooperative batch. The completion case added a one-word question and measured first visible text, discarding one warmup. The first four launches alternated configuration in the order A, B, B, A. Configuration C ran twice afterward on the shared machine.
+
+| Configuration | First batch limit | Subsequent time target | p95 prefill cancel to release | Median long prompt to visible | p95 long prompt to visible |
+| --- | --- | --- | --- | --- | --- |
+| A | 32 tokens | 16 ms | 30.15 and 26.65 ms | 522 and 540 ms | 545 and 555 ms |
+| B | 32 tokens | 8 ms | 35.23 and 40.24 ms | 944 and 972 ms | 1,031 and 1,041 ms |
+| C | 8 tokens | 16 ms | 12.10 and 16.46 ms | 537 and 615 ms | 556 and 642 ms |
+
+For ordinary cooperative prefill, the implementation uses C when the prompt exceeds 32 tokens. Shorter prompts keep their existing batch limit. The shorter time target increased median batch counts from 30–31 to 111–116. The smaller initial batch used 32–36 steps. It traded a possible increase in long-prompt latency for a faster first cancellation opportunity. The measurements do not cover arbitrary cancellation offsets, other hardware or a sustained thermal load. A change in batch shape can affect greedy decoding. Shared prompt reuse retains its aligned batches.
+
+A separate two-model test compared greedy replies with and without the shared GPU permit. On Qwen and Llama together, three completion times were 576, 538 and 542 ms without the permit and 554, 537 and 490 ms with it. Replies matched. Three samples cannot establish a scheduling advantage. The permit remains optional.
 
 ## Repeat the checks
 
@@ -31,7 +55,7 @@ Start with the pinned submodule and approved local files. Use the smaller Qwen a
 
 ```sh
 git submodule update --init -- vendor/llama-cpp-sys-2/llama.cpp
-features=tokio,validation,backend-external-api
+features=tokio,validation,backend-external-api,snapshot-compression
 cargo test --locked --features "$features" --lib \
   --test calibration --test dflash2_public --test execution_planner \
   --test host_pressure --test kv_cache --test offline_bundle \
@@ -40,7 +64,15 @@ cargo test --locked --features "$features" --lib \
 cargo test --locked --features "$features" --test selection --test request_schema \
   --test execution_planner --test kv_cache --test request_capabilities \
   -- --ignored --test-threads=1
+cargo test --locked --features "$features" --lib -- native_two_controller_compute_permit_comparison \
+  native_prefill_cancel strict_controller_pause incremental_prefill_matches strict_native_preparation \
+  --ignored --test-threads=1 --nocapture
+PIO_SCHEDULER_TRIALS=20 cargo test --locked --features "$features" --test execution_planner \
+  -- live_cancel_to_release_by_phase live_long_prefill_first_visible --ignored --nocapture --test-threads=1
+PIO_SCHEDULER_TRIALS=20 cargo test --locked --features "$features" --test live_inference \
+  foreground_turn_progresses_with_two_background_peers -- --nocapture
 python3 -B benches/embedded_check.py
+python3 -B -m unittest discover -s benches -p test_controller.py
 python3 -B -m unittest discover -s benches -p test_quality.py
 python3 -B -m unittest discover -s benches -p test_sampled.py
 python3 -B -m unittest discover -s benches/soak -p test_check.py

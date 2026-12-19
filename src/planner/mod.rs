@@ -11,6 +11,9 @@ pub use calibration::{
     Recommendation,
 };
 mod report;
+mod timing;
+pub(crate) use timing::Slot;
+pub use timing::{ControllerClock, ControllerTiming};
 mod selection;
 pub use crate::api::runtime::host::{HostSignals, HostState, Pressure, Thermal};
 pub use crate::api::runtime::planning::{

@@ -53,6 +53,7 @@ pub(super) fn finalize_runtime_session(
     deregister_and_end_session(engine, sid);
     drop(chat.state);
     drop(chat.session);
+    drop(chat.slot);
     metrics::emit_must_deliver(metrics, &chat.tx, terminal_event);
 }
 
@@ -212,6 +213,7 @@ pub(super) fn start_ephemeral(
                 }),
             );
             let mut runtime = ChatRuntime {
+                slot: None,
                 session,
                 tx,
                 workload: WorkloadKind::SystemTask(task),

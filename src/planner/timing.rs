@@ -1,0 +1,80 @@
+use serde::Serialize;
+use std::{
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+/// A fresh view of controller work for a retained report. All offsets use
+/// the report's dispatch origin. The receiver may finish before teardown.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ControllerTiming {
+    pub started_us: Option<u64>,
+    pub cooperative_steps: u64,
+    pub cooperative_prefill_us: u64,
+    pub slot_released_us: Option<u64>,
+    pub cancel_to_release_us: Option<u64>,
+}
+
+#[derive(Default, Debug)]
+#[doc(hidden)]
+pub struct ControllerClock {
+    pub(crate) dispatch: OnceLock<Instant>,
+    pub(crate) queue_delay: OnceLock<u64>,
+    pub(crate) cancel: OnceLock<Instant>,
+    started: OnceLock<Instant>,
+    steps: AtomicU64,
+    prefill_us: AtomicU64,
+    released: OnceLock<Instant>,
+}
+
+fn micros(start: Instant, end: Instant) -> Option<u64> {
+    end.checked_duration_since(start)?
+        .as_micros()
+        .try_into()
+        .ok()
+}
+
+impl ControllerClock {
+    pub(crate) fn acquire(self: Arc<Self>) -> Slot {
+        self.started.get_or_init(Instant::now);
+        Slot(self)
+    }
+
+    pub(crate) fn snapshot(&self) -> ControllerTiming {
+        let offset = |at: &OnceLock<Instant>| micros(*self.dispatch.get()?, *at.get()?);
+        let released = self.released.get();
+        ControllerTiming {
+            started_us: offset(&self.started),
+            cooperative_steps: self.steps.load(Ordering::Relaxed),
+            cooperative_prefill_us: self.prefill_us.load(Ordering::Relaxed),
+            slot_released_us: offset(&self.released),
+            cancel_to_release_us: self
+                .cancel
+                .get()
+                .zip(released)
+                .and_then(|(&start, &end)| micros(start, end)),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Slot(Arc<ControllerClock>);
+
+impl Slot {
+    pub(crate) fn step(&self, start: Instant) {
+        self.0.prefill_us.fetch_add(
+            micros(start, Instant::now()).unwrap_or(0),
+            Ordering::Relaxed,
+        );
+        self.0.steps.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.released.get_or_init(Instant::now);
+    }
+}

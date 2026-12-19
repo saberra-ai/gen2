@@ -50,6 +50,16 @@ def check(path):
             require(visible is not None and report["completion_tokens"] > 0, case)
         if case in ("peer_cancel", "decode_cancel"):
             require(0 <= row["cancel_to_terminal_us"] <= row["elapsed_us"], case)
+            if "controller" in row:
+                clock = row["controller"]
+                if clock["started_us"] is not None:
+                    require(clock["slot_released_us"] is not None, "unreleased cancellation")
+                    require(clock["started_us"] <= clock["slot_released_us"], "slot clock order")
+                    active = clock["slot_released_us"] - clock["started_us"]
+                    require(0 <= clock["cooperative_prefill_us"] <= active, "prefill clock order")
+                    delay = clock["cancel_to_release_us"]
+                    require(delay is not None and 0 <= delay <= clock["slot_released_us"],
+                            "invalid cancellation stamp")
         if case in ("foreground", "idle"):
             require(row["deadline_miss"] == (visible > FIXTURE["deadline_us"]), case)
         if case in ("first", "restored"):
@@ -82,6 +92,9 @@ def summarize(runs, require_series):
                 times["spawn to visible"].append(header["launch_to_main_us"] + row["dispatch_us"] + row["visible_us"])
             if case in ("peer_cancel", "decode_cancel"):
                 times[case + " to terminal"].append(row["cancel_to_terminal_us"])
+                clock = row.get("controller")
+                if clock and clock["cancel_to_release_us"] is not None:
+                    times[case + " to release"].append(clock["cancel_to_release_us"])
             if case in ("retained", "rebuilt", "idle", "foreground", "restored"):
                 times[case].append(row["visible_us"])
             if row["equal_text"] is False:

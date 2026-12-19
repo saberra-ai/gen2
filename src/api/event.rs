@@ -384,6 +384,7 @@ impl StreamCore {
             model: self.model.clone(),
             chat_id,
             flag: Arc::clone(&self.cancel),
+            clock: self.recording.as_ref().map(|r| r.clock.clone()),
         }
     }
 
@@ -483,14 +484,21 @@ pub struct Canceller {
     model: Model,
     chat_id: String,
     flag: Arc<AtomicBool>,
+    clock: Option<Arc<crate::planning::ControllerClock>>,
 }
 
 impl Canceller {
-    pub(crate) fn new(model: Model, chat_id: String, flag: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(
+        model: Model,
+        chat_id: String,
+        flag: Arc<AtomicBool>,
+        clock: Option<Arc<crate::planning::ControllerClock>>,
+    ) -> Self {
         Self {
             model,
             chat_id,
             flag,
+            clock,
         }
     }
 
@@ -499,12 +507,21 @@ impl Canceller {
     ///
     /// Before the turn has been dispatched, this makes it not run at all.
     pub fn cancel(&self) {
+        if let Some(c) = &self.clock {
+            c.cancel.get_or_init(std::time::Instant::now);
+        }
         self.flag.store(true, Ordering::SeqCst);
         // A controller that is gone ends the stream by itself.
         let _ = self
             .model
             .engine()
             .stop_turn(self.chat_id.clone(), self.flag.clone());
+    }
+
+    /// Inspect active work without sending a command to the controller.
+    /// Available when the runtime collects execution reports.
+    pub fn controller_timing(&self) -> Option<crate::planning::ControllerTiming> {
+        self.clock.as_ref().map(|c| c.snapshot())
     }
 
     /// Whether [`Canceller::cancel`] has been called.

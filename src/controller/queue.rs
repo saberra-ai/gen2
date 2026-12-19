@@ -157,12 +157,12 @@ impl Envelope {
     pub fn dequeue(self) -> ControllerCmd {
         if let Some(r) = self.reservation {
             if let ControllerCmd::RunTurn {
-                queue_delay: Some(delay),
-                ..
+                clock: Some(clock), ..
             } = &self.cmd
             {
-                let _ =
-                    delay.set(u64::try_from(r.enqueued.elapsed().as_micros()).unwrap_or(u64::MAX));
+                let _ = clock
+                    .queue_delay
+                    .set(u64::try_from(r.enqueued.elapsed().as_micros()).unwrap_or(u64::MAX));
             }
             tracing::debug!(target: "gen2::scheduler", queue_delay_us = r.enqueued.elapsed().as_micros() as u64, queued_bytes = r.bytes, "job dequeued");
         }

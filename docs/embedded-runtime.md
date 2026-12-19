@@ -67,6 +67,12 @@ Only the built-in llama.cpp text route is eligible for automatic selection. Host
 - Keep the logical history in `SessionStore`. The session limit on the runtime bounds active contexts per model. Namespace the history and KV cache separately for each user. The KV memory limit is a standing reservation in bytes rounded up to MiB. Disk caching requires an explicit private directory. `KvCachePolicy::disabled()` overrides legacy environment-based persistence.
 - `execution_history(n)` retains at most n content-free execution reports. Use `Turn::request_id` before dispatch to look up a failed or dropped turn. Reading a report never starts inference. Reported charges are estimates. Monitor actual process and device memory separately.
 
+### Measure cancellation through release
+
+With execution history enabled, read `turn.canceller().controller_timing()` during execution and `runtime.controller_timing(request_id)` after the terminal report. The latter is available until the history evicts the report. Timestamps start at dispatch. A cooperative step measures a backend prompt preparation call. The sum excludes time spent waiting between batches. Other backends may report zero steps.
+
+The caller can observe a terminal event while the controller is still releasing work. Check `slot_released_us` for that boundary. A queued or refused request that never started has no release timestamp. `cancel_to_release_us` measures time since the first explicit cancellation. It stays absent when a turn completed before cancellation. An idle retained conversation can keep its resources after the scheduler stops running the turn.
+
 ### Keep shared work scoped
 
 `KvCachePolicy::memory("profile-1", bytes).with_shared_prompts()` opts an application into input-only checkpoints. Each fork gets its own mutable context. Eligible requests use aligned batches of at most 32 tokens. On the CPU fixture, changing the shape of prefill batches could change greedy output. Measure your workload before enabling this optimization. Exact continuation takes priority. Strict requests, tools, media, speculation and truncated inputs bypass shared prompts. Use a separate runtime and private namespace for each trust boundary.

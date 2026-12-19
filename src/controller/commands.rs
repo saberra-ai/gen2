@@ -879,6 +879,7 @@ fn handle_chat_command(
     cancel: Arc<AtomicBool>,
     receiver: Option<std::sync::Weak<std::sync::OnceLock<crate::kv::KvReuse>>>,
     workload: WorkloadKind,
+    slot: Option<crate::planning::Slot>,
 ) -> ControlFlow {
     if let ControllerCmd::StartChat { chat_id, .. } | ControllerCmd::ContinueChat { chat_id, .. } =
         &cmd
@@ -1029,6 +1030,7 @@ fn handle_chat_command(
                         }),
                     );
                     let mut runtime = ChatRuntime {
+                        slot,
                         session,
                         tx,
                         workload,
@@ -1165,6 +1167,9 @@ fn handle_chat_command(
                         }
                         attach_user_turn(chat, spec, microphone)
                     });
+                if prepared.is_ok() {
+                    chat.slot = slot;
+                }
                 match prepared {
                     Ok(()) if matches!(chat.state, ChatRunState::Preparing { .. }) => {}
                     Ok(()) => {
@@ -1245,6 +1250,7 @@ fn handle_chat_command(
                     cancel,
                     receiver,
                     workload,
+                    slot,
                 );
             }
             ControlFlow::Continue
@@ -1490,7 +1496,7 @@ pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> C
         ControllerCmd::RunTurn {
             priority,
             start_before,
-            queue_delay: _,
+            clock,
             receiver,
             chat_id,
             messages,
@@ -1539,7 +1545,14 @@ pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> C
                     model_size_bytes: None,
                 },
             };
-            handle_chat_command(state, cmd, cancel, Some(receiver), priority.into())
+            handle_chat_command(
+                state,
+                cmd,
+                cancel,
+                Some(receiver),
+                priority.into(),
+                clock.map(|c| c.acquire()),
+            )
         }
         ControllerCmd::StopTurn { chat_id, cancel } => {
             if state
@@ -1563,9 +1576,14 @@ pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> C
         | ControllerCmd::CommitMicrophone { .. }
         | ControllerCmd::StopChat { .. }
         | ControllerCmd::PauseChat { .. }
-        | ControllerCmd::ResumeChat { .. } => {
-            handle_chat_command(state, cmd, Arc::default(), None, WorkloadKind::PrimaryChat)
-        }
+        | ControllerCmd::ResumeChat { .. } => handle_chat_command(
+            state,
+            cmd,
+            Arc::default(),
+            None,
+            WorkloadKind::PrimaryChat,
+            None,
+        ),
         ControllerCmd::SystemInfer { .. } => handle_system_command(state, cmd),
         ControllerCmd::GenerateEmbeddings { .. }
         | ControllerCmd::Rerank { .. }
@@ -1651,7 +1669,12 @@ pub(super) fn tick_active_chats(
                 }
                 let receiver = receiver.clone();
                 let step = catch_unwind(AssertUnwindSafe(|| {
-                    if chat.session.prefill_step(&chat.cancel)?.is_pending() {
+                    let start = chat.slot.as_ref().map(|_| Instant::now());
+                    let progress = chat.session.prefill_step(&chat.cancel);
+                    if let (Some(slot), Some(start)) = (&chat.slot, start) {
+                        slot.step(start);
+                    }
+                    if progress?.is_pending() {
                         return Ok(false);
                     }
                     let spec = chat.last_gen_spec.clone();
@@ -1736,6 +1759,8 @@ pub(super) fn tick_active_chats(
                 chat.state = ChatRunState::Failed(FailureReason::Timeout);
                 if chat.workload.is_system_task() {
                     to_remove.push(id.clone());
+                } else {
+                    chat.slot = None;
                 }
                 continue;
             }
@@ -1755,6 +1780,8 @@ pub(super) fn tick_active_chats(
                         chat.state = ChatRunState::Completed(CompletionReason::ReceiverDropped);
                         if scheduler::should_cleanup(&chat.schedule_view()) {
                             to_remove.push(id.clone());
+                        } else {
+                            chat.slot = None;
                         }
                         continue;
                     }
@@ -1866,6 +1893,8 @@ pub(super) fn tick_active_chats(
             chat.state = state_transitions::apply_receiver_disconnect_override(receiver_dead, st);
             if scheduler::should_cleanup(&chat.schedule_view()) {
                 to_remove.push(id.clone());
+            } else if chat.state.is_terminal() {
+                chat.slot = None;
             }
         }
     }

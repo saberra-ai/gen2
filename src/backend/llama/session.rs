@@ -283,10 +283,11 @@ impl TextPrefill {
         adaptive: bool,
     ) -> Result<i32, ExecError> {
         let adaptive = adaptive && !self.aligned_batches;
-        const FIRST_BATCH_TOKENS: usize = 32;
+        const SINGLE_BATCH_TOKENS: usize = 32;
+        const PROBE_TOKENS: usize = 8;
         const PREFILL_SLICE_US: u128 = 16_000;
-        if adaptive && self.cursor == 0 {
-            self.limit = self.limit.min(FIRST_BATCH_TOKENS);
+        if adaptive && self.cursor == 0 && self.tokens.len() > SINGLE_BATCH_TOKENS {
+            self.limit = self.limit.min(PROBE_TOKENS);
         }
         let boundary = self
             .capture

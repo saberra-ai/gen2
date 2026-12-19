@@ -2169,7 +2169,11 @@ fn foreground_turn_progresses_with_two_background_peers() {
     let Some(path) = test_model() else {
         return;
     };
-    let runtime = Runtime::builder().max_active_sessions(3).build().unwrap();
+    let runtime = Runtime::builder()
+        .max_active_sessions(3)
+        .execution_history(4)
+        .build()
+        .unwrap();
     let model = runtime.load(path).unwrap();
     let prompt = "Reply with one word: hello.";
     let measure = || {
@@ -2188,6 +2192,14 @@ fn foreground_turn_progresses_with_two_background_peers() {
         ));
         let visible = start.elapsed();
         let response = stream.finish().unwrap();
+        let report = response.execution_report().unwrap();
+        assert!(
+            runtime
+                .controller_timing(report.request_id)
+                .unwrap()
+                .started_us
+                .is_some()
+        );
         (response.text().to_string(), visible)
     };
     let (expected, _) = measure();

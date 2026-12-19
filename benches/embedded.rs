@@ -171,6 +171,19 @@ impl Pilot {
             .as_ref()
             .filter(|r| r.stats().reported())
             .map(|r| r.stats().execution());
+        let mut controller = runtime.controller_timing(attempt.id);
+        if attempt.cancel.is_some() {
+            let wait = std::time::Instant::now();
+            while controller.is_some_and(|c| c.started_us.is_some() && c.slot_released_us.is_none())
+            {
+                ensure!(
+                    wait.elapsed().as_secs() < 10,
+                    "controller did not release cancelled work"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                controller = runtime.controller_timing(attempt.id);
+            }
+        }
         let mut row = json!({
             "version": 1, "case": case, "round": pair.map(|p| p.0),
             "visible_bytes": text.len(),
@@ -184,7 +197,7 @@ impl Pilot {
             "cancel_to_terminal_us": terminal.zip(attempt.cancel).map(|(end,start)| end-start),
             "deadline_miss": matches!(case, "idle" | "foreground")
                 .then(|| visible.is_none_or(|v| v > self.fixture.deadline_us)),
-            "report": report.as_ref(), "execution": stats,
+            "report": report.as_ref(), "execution": stats, "controller": controller,
             "rss_mib": runtime.memory_snapshot().estimated_process_mb,
         });
         #[cfg(any(target_os = "macos", target_os = "linux"))]
