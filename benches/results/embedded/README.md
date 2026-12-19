@@ -254,3 +254,49 @@ export GEN2_QUALITY_RUN="$(mktemp -d)/answers.json"
 cargo test --locked --features validation --lib local_quality_fixture -- --ignored
 python3 -B benches/quality.py "$GEN2_QUALITY_RUN"
 ```
+
+## Compare two warm policies on unseen instructions
+
+Run the [paired trial](../../../tests/calibration_matrix.rs) with the pinned Qwen3 0.6B and Llama 3.2 3B Q4_K_M files. Supply a new output path for each run.
+
+```sh
+GEN2_MATRIX_OUTPUT=matrix.json cargo test --locked --test calibration_matrix \
+  paired_warm_policy_matrix -- --ignored --nocapture --test-threads=1
+cargo test --locked --test calibration_matrix replay_verified_profiles
+```
+
+Both models stay resident under one 8,192 MiB quota. Each turn starts with fresh history, a 2,048-token context, four CPU threads, no GPU layers, greedy sampling, thinking disabled and a 12-token limit. The planner expects four visible tokens. The first model alternates between consecutive pairs within each set. The host accepts only a normal stop with an exact, case-sensitive match after trimming surrounding whitespace.
+
+Five two-word repetitions set each candidate's score in 20-point steps. The floor is 80. Another 60 repetitions per model supply two windows for calibration. The harness freezes the recommendation before either evaluation set. It then times 40 fresh calls each to static EXPLAIN and verified comparison plus EXPLAIN, alternating order. Each timing includes request construction and uses the already verified catalog.
+
+The two evaluation sets ask for the same ten unseen phrases. One repeats the training instruction. The other asks the model to copy the text inside brackets. The order of these instructions alternates. The harness runs both models for each phrase and scores each policy using the model it selected. The fixed policy uses Llama. Reusing a recorded outcome when two policies agree avoids counting it as another independent generation.
+
+[The recorded run](calibration-matrix.json) used the debug test profile at runtime revision `2311646d` on a shared 64 GB M4 Pro. Both models passed screening and both training windows. The static planner selected Qwen. The comparison returned `UnmeasuredEnergy` and left that choice in place. Neither model qualified on the second instruction.
+
+| Policy | Model | Repeat | Copy from brackets | Copy p95 across all attempts |
+| --- | --- | ---: | ---: | ---: |
+| Fixed | Llama 3.2 3B | 10/10 | 2/10 | 1,012.82 ms |
+| Static | Qwen3 0.6B | 10/10 | 0/10 | 121.58 ms |
+| With calibration requested | Qwen3 0.6B | 10/10 | 0/10 | 121.58 ms |
+
+All 18 failed copy responses retained the brackets. No correct Qwen task finished in that set, so its successful-task p95 is undefined. The slower of the two successful Llama tasks took 892.444 ms. Wall time includes generation and the host check. The planner's training observations use execution report intervals and the separate check time. Both sets exclude model setup.
+
+Static and calibrated planning took 81 µs and 506 µs at p95 respectively. The largest sampled process footprint across the copy cases was 5,583,863,808 bytes. The ledger reported 3,935,305,728 bytes for both models together. The two samples cover different memory and come from before and after generation. They cannot establish a bound on transient allocation. Other builds ran concurrently. This run measures one device and supplies no energy or release latency evidence.
+
+### Check a structured answer on the same phrases
+
+The initial pilot and the paired trial used the same ten copy cases. The paired trial added the original instruction as a control. Offline replay recomputes the comparisons and summaries from recorded measurements and verdicts. It cannot rejudge the original text.
+
+In a follow-up, both models handled these same ten phrases as extraction tasks. The host requested a JSON object with a `value` field and allowed 64 tokens. Each request used a fresh session and the full-context validation path. The first schema accepted any string. The second allowed the same set of ten phrases on every request. Neither schema identified which one to return. After schema validation, the host called `check` to compare the value with the expected phrase.
+
+| Model | Any string valid | Any string correct | Ten choices valid | Ten choices correct |
+| --- | ---: | ---: | ---: | ---: |
+| Llama 3.2 3B | 10/10 | 10/10 | 10/10 | 10/10 |
+| Qwen3 0.6B | 10/10 | 6/10 | 10/10 | 10/10 |
+
+All 40 results passed schema validation. Four failed the application check. The changed prompt, task, output contract, token cap and known answer set limit this result to the tested workflow. Use new cases before choosing a model for a product.
+
+```sh
+cargo test --locked --features validation --test calibration_matrix \
+  validate_copy_against_the_same_ten_choices -- --ignored --nocapture --test-threads=1
+```

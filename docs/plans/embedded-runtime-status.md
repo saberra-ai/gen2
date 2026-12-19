@@ -2,7 +2,7 @@
 
 This is a development snapshot from the implementation branch based on `eddff569`. The [roadmap](embedded-inference-roadmap.md) defines release criteria. A working example or a passing fixture establishes only the behavior exercised. No Gen2 1.0 performance or platform claim is qualified yet.
 
-The [latest regression checks](#regression-results-for-the-analysis-changes) cover execution analysis, load recovery and the updated mobile clients. The [five-minute Llama run](#five-minute-llama-run-at-5a86cbd0) is the longest instrumented cycle test recorded here.
+The [latest checks](#verified-calibration-profiles) cover calibration and model selection. The [previous regression run](#regression-results-for-the-analysis-changes) covers execution analysis, load recovery and the mobile clients. The [five-minute Llama run](#five-minute-llama-run-at-5a86cbd0) is the longest instrumented cycle test recorded here.
 
 ## What works in the local checkout
 
@@ -369,6 +369,25 @@ At `2311646d` the [profile checks](../../tests/verified_calibration.rs) tied hel
 
 The live CPU test loaded Qwen3 0.6B Q4_K_M at 2,048 tokens, generated twice and checked both load commits. The first was cold and the second reused the same resident model. After eviction the original cold key matched again. Both observations survived export and import without raw scope labels, prompts, paths or catalog IDs. A preview can go stale before commit. [Collection guidance](../embedded-runtime.md#bind-a-comparison-to-approved-files) covers the required host checks.
 
+The [paired CPU trial](../../benches/results/embedded/README.md#compare-two-warm-policies-on-unseen-instructions) exposed a task failure. Both models repeated all ten unseen phrases correctly with the original instruction. When asked to copy the words inside brackets, Llama passed two cases and Qwen passed none. All failures preserved the brackets. Static selection chose Qwen. Missing energy measurements prevented a learned switch. Neither model passed the new instruction. Keep these results out of production recommendations.
+
+In the [structured follow-up](../../benches/results/embedded/README.md#check-a-structured-answer-on-the-same-phrases), Qwen produced ten valid string fields with six correct values. Both models selected all ten correct values when the schema limited the field to the same ten phrases. The follow-up reused the cases and changed the task, prompt and token cap. Host validation remains necessary.
+
+The runtime regression at `2311646d` passed the following checks. Counts overlap across builds. The matrix test was added and run separately.
+
+| Configuration | Passed | Ignored |
+| --- | ---: | ---: |
+| Default library | 1,342 | 28 |
+| Documentation | 78 | 4 |
+| Selected default interfaces | 45 | 14 |
+| Combined features and selected interfaces | 1,526 | 58 |
+| External-only suite | 1,573 | 20 |
+| External-only KV tests with compression | 59 | 0 |
+| Native inference with local fixtures | 36 | 0 |
+| DFlash2 selection, profiles and public tests | 31 | 17 |
+
+Strict all-target Clippy passed with defaults, resource auditing, and auditing plus snapshot compression. The two previous consumer lockfiles reproduced their replies. Package and mobile evidence remains tied to the earlier revisions below.
+
 ## Sampled memory limits
 
 The [planner tests](../../tests/selection.rs) inject peak measurements to check both sides of a calibrated comparison. A managed total one byte above the request limit or a process total exactly at the ceiling excludes the matching variant. A fresh plan, `generate` and a smaller-model retry all respected a recorded overrun when a late working reservation ruled out the other model. After the high observation expired, a new request loaded Qwen and generated text. These checks use injected costs and make no claim about relative speed or energy.
@@ -473,7 +492,7 @@ Start with the pinned submodule and approved local files. Use the smaller Qwen a
 git submodule update --init -- vendor/llama-cpp-sys-2/llama.cpp
 features=tokio,validation,backend-external-api,snapshot-compression
 cargo test --locked --features "$features" --lib \
-  --test calibration --test verified_calibration --test latency_forecast --test dflash2_public --test execution_planner \
+  --test calibration --test calibration_matrix --test verified_calibration --test latency_forecast --test dflash2_public --test execution_planner \
   --test host_pressure --test kv_cache --test offline_bundle \
   --test request_capabilities --test request_schema --test selection \
   --test session_store --test validated --test responsiveness --test warm_history -- --test-threads=2

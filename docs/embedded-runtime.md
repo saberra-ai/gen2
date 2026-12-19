@@ -355,6 +355,8 @@ The reservation still covers up to 64 output tokens. The forecast changes how Ge
 
 `planning::Calibration` keeps bounded observations in memory. Hosts choose whether to persist the exported table. Compare only matched profiles on held-out inputs. A recommendation requires two windows of 30 successful observations with measured energy. In both windows, the same metric must improve by at least 10% and the other can increase by at most 5%. Gen2 compares p95 completion time and total energy over equal numbers of successful tasks. The displayed mean energy rounds up to whole microjoules. By default recommendations remain advisory.
 
+Use an application check when scoring outcomes. In the [paired trial](../benches/results/embedded/README.md#check-a-structured-answer-on-the-same-phrases), four Qwen responses passed a string schema but failed the host’s exact-value check. Record those as failed tasks. Keep qualification, calibration and final evaluation cases separate.
+
 ### Bind a comparison to approved files
 
 Register both models with `Candidate::verified_local` or `verified_hub`. Use `verified_dflash2` for each paired draft. Give both candidates task scores from a separate qualification set. Use the same scope for collection and comparison.
