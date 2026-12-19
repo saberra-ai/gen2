@@ -2281,8 +2281,22 @@ fn native_tool_plans_skip_the_lfm2_list_format() {
     assert_eq!(lfm_plan.selected(), None);
     assert!(lfm_plan.candidates[0].reasons.contains(&Reason::Capability));
     assert!(runtime.models().is_empty());
-    let model = runtime.load(&lfm).unwrap();
+    let model = runtime
+        .load_with(&lfm)
+        .require(Caps::TOOL_DECLARATIONS)
+        .load()
+        .unwrap();
     assert!(model.capabilities().tools);
+    let mut chat = gen2::Session::new()
+        .with_tools(gen2::ToolSet::new().with(gen2::ToolDefinition::new("read_source")));
+    let turn = model
+        .turn(&mut chat)
+        .user("Reply OK.")
+        .max_tokens(8)
+        .greedy()
+        .full_context();
+    assert_eq!(turn.check_request().unwrap(), RequestSupport::Supported);
+    turn.run().unwrap();
     assert_eq!(
         model.check_request(Caps::NATIVE_TOOLS).unwrap(),
         RequestSupport::Unsupported(CapabilityError::Missing(Caps::NATIVE_TOOLS))

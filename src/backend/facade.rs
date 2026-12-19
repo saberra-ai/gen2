@@ -672,6 +672,9 @@ impl Engine {
             return Caps::empty();
         };
         let mut caps = backend.request_capabilities() | Caps::media(backend.capabilities());
+        if caps.contains(Caps::NATIVE_TOOLS) {
+            caps |= Caps::TOOL_DECLARATIONS;
+        }
         caps.set(
             Caps::COOPERATIVE_PREFILL,
             backend.supports_cooperative_prefill(),

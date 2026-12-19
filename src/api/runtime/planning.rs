@@ -667,10 +667,12 @@ impl Request {
             | Caps::EXACT_CONTEXT
             | Caps::REQUEST_SCHEMA
             | Caps::SNAPSHOT_RESTORE
+            | Caps::TOOL_DECLARATIONS
             | Caps::NATIVE_TOOLS
             | Caps::SPECULATION
             | Caps::COOPERATIVE_PREFILL;
         if !text.contains(required)
+            || (required.contains(Caps::TOOL_DECLARATIONS) && !info.supports_tools)
             || (required.contains(Caps::NATIVE_TOOLS) && !info.references_tools_and_calls())
         {
             return Err(Reason::Capability);

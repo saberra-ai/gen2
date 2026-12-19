@@ -362,6 +362,12 @@ fn listing_tools_alone_does_not_qualify_a_template_for_native_tool_calls() {
         let path = fixtures::hybrid_with_template(dir.path(), Some(template));
         let info = gen2::advanced::fit::ModelInfo::read(&path).unwrap();
         assert!(info.supports_tools);
+        let offered = runtime
+            .load_with(&path)
+            .require(Caps::TOOL_DECLARATIONS)
+            .explain()
+            .unwrap();
+        assert!(offered.selected().is_some());
         let decision = runtime
             .load_with(&path)
             .require(Caps::NATIVE_TOOLS)
@@ -386,6 +392,7 @@ fn incompatible_requests_never_start_a_backend() {
         Caps::IMAGES,
         Caps::REQUEST_SCHEMA | Caps::SPECULATION,
         Caps::REQUIRED_TOOL,
+        Caps::TOOL_DECLARATIONS,
         Caps::NATIVE_TOOLS,
         Caps::EXACT_CONTEXT | Caps::SNAPSHOT_RESTORE,
     ] {

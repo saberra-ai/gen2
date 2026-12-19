@@ -441,7 +441,7 @@ impl<'a> Turn<'a> {
         required |= match choice {
             ToolChoice::None => Caps::empty(),
             ToolChoice::Auto if tools.is_empty() => Caps::empty(),
-            ToolChoice::Auto => Caps::NATIVE_TOOLS,
+            ToolChoice::Auto => Caps::TOOL_DECLARATIONS,
             ToolChoice::Required if !tools.is_empty() => Caps::REQUIRED_TOOL,
             ToolChoice::Tool(name) if tools.get(name).is_some() => Caps::NAMED_TOOL,
             _ => return Ok(RequestSupport::Unsupported(CapabilityError::ToolChoice)),

@@ -9,6 +9,7 @@ bitflags::bitflags! {
         const EXACT_CONTEXT = 1 << 0;
         const GRAMMAR = 1 << 1;
         const REQUEST_SCHEMA = 1 << 2;
+        /// A native tool protocol with declarations and assistant call history.
         const NATIVE_TOOLS = 1 << 3;
         /// Decoder-enforced tool use. Instructions alone do not qualify.
         const REQUIRED_TOOL = 1 << 4;
@@ -23,6 +24,8 @@ bitflags::bitflags! {
         const COOPERATIVE_PREFILL = 1 << 12;
         /// A resident speculative decoder. Eligibility still depends on sampling.
         const SPECULATION = 1 << 13;
+        /// Offer tool definitions while permitting an ordinary text response.
+        const TOOL_DECLARATIONS = 1 << 14;
     }
 }
 
@@ -81,7 +84,10 @@ impl Caps {
         }
         let media = Self::IMAGES | Self::AUDIO | Self::VIDEO | Self::MICROPHONE | Self::SPEECH;
         for (requirement, conflicts) in [
-            (Self::REQUEST_SCHEMA, Self::NATIVE_TOOLS),
+            (
+                Self::REQUEST_SCHEMA,
+                Self::NATIVE_TOOLS | Self::TOOL_DECLARATIONS,
+            ),
             (
                 Self::EXACT_CONTEXT,
                 media | Self::SNAPSHOT_RESTORE | Self::SPECULATION | Self::COOPERATIVE_PREFILL,
@@ -116,13 +122,13 @@ impl Model {
         let Some(mut available) = rx.recv().map_err(|_| crate::Error::ControllerGone)? else {
             return Ok(RequestSupport::RequiresLoad);
         };
-        if self
-            .loaded
-            .header
-            .as_ref()
-            .is_some_and(|header| !header.references_tools_and_calls())
-        {
-            available.remove(Caps::NATIVE_TOOLS | Caps::REQUIRED_TOOL | Caps::NAMED_TOOL);
+        if let Some(header) = &self.loaded.header {
+            if !header.supports_tools {
+                available.remove(Caps::TOOL_DECLARATIONS);
+            }
+            if !header.references_tools_and_calls() {
+                available.remove(Caps::NATIVE_TOOLS | Caps::REQUIRED_TOOL | Caps::NAMED_TOOL);
+            }
         }
         let missing = required - available;
         Ok(if missing.is_empty() {
