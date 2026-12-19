@@ -46,7 +46,6 @@ fn direct(engine: &Engine) -> Trace {
                 !model.is_eog_token(token),
                 "control ended at {i} before the decode window"
             );
-            sampler.accept(token);
             batch.clear();
             batch
                 .add(token, (prompt_tokens + i) as i32, &[0], true)
@@ -113,9 +112,21 @@ fn embedded(model: &Model) -> Trace {
 #[test]
 #[ignore = "matched native decode control, requires PIO_TEST_MODEL and an idle reference device"]
 fn paired_sampled_decode() {
-    let model_path = std::path::PathBuf::from(std::env::var_os("PIO_TEST_MODEL").unwrap());
     let reps: usize = std::env::var("GEN2_CONTROL_PAIRS").map_or(10, |s| s.parse().unwrap());
     assert!((1..=1000).contains(&reps));
+    paired_decode(control_settings(), reps);
+}
+
+#[test]
+#[ignore = "matched native frequency penalty control, requires PIO_TEST_MODEL"]
+fn paired_penalty_decode() {
+    let mut settings = control_settings();
+    settings.sampling.penalty_last_n = Some(64);
+    settings.sampling.penalty_freq = Some(0.8);
+    paired_decode(settings, 0);
+}
+
+fn control_settings() -> Settings {
     let mut settings = Settings::default();
     settings.system.ctx_size = Some(2048);
     settings.system.batch_size = Some(32);
@@ -123,6 +134,11 @@ fn paired_sampled_decode() {
     settings.system.threads_batch = Some(4);
     settings.prompt.include_meta = Some(false);
     settings.sampling.temperature = Some(0.0);
+    settings
+}
+
+fn paired_decode(settings: Settings, timed_pairs: usize) {
+    let model_path = std::path::PathBuf::from(std::env::var_os("PIO_TEST_MODEL").unwrap());
     let runtime = Runtime::builder()
         .settings(settings.clone())
         .max_active_sessions(1)
@@ -137,7 +153,7 @@ fn paired_sampled_decode() {
             ..Default::default()
         })
         .unwrap();
-    for index in 0..=reps {
+    for index in 0..=timed_pairs {
         let (control, public) = if index % 2 == 0 {
             (direct(&engine), embedded(&model))
         } else {
@@ -146,10 +162,15 @@ fn paired_sampled_decode() {
         };
         assert_eq!(control.offload, public.offload);
         assert_eq!(control.prompt_tokens, public.prompt_tokens);
-        assert!(
-            control.text == public.text,
-            "native and public greedy output differ"
-        );
+        if control.text != public.text {
+            let offset = control
+                .text
+                .bytes()
+                .zip(public.text.bytes())
+                .take_while(|(native, public)| native == public)
+                .count();
+            panic!("native and public greedy output first differ at byte offset {offset}");
+        }
         if index != 0 {
             println!(
                 "sampled {}",
