@@ -28,6 +28,10 @@ final class NativeSmoke {
                     text |= event.startsWith("{\"text\"");
                 }
                 String report = Native.read(id, Native.REPORT);
+                String analysis = Native.read(id, Native.ANALYSIS);
+                if (!analysis.contains(report) || !analysis.contains("\"commits\":[{")
+                        || analysis.contains("Say hello") || analysis.contains(args[0]))
+                    throw new AssertionError("Invalid analysis");
                 if (!report.contains("request_id") || (turn == 0 && !text)
                         || (turn == 1 && !report.contains("Cancelled"))) throw new AssertionError(report);
             }

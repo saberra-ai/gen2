@@ -70,6 +70,12 @@ actor Engine {
         }
     }
 
+    func analysis() throws -> String? {
+        guard handle != 0 else { return nil }
+        let (status, json) = try read(gen2_v1_explain_analyze)
+        return status == GEN2_PENDING ? nil : json
+    }
+
     func reply(_ prompt: String, emit: @MainActor @Sendable (String, String?) -> Void) async throws -> String {
         guard !prompt.utf8.contains(0) else { throw HostError("Embedded NUL") }
         guard available, Date() >= pressureUntil else { throw HostError("Waiting for device recovery") }

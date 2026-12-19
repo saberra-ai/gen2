@@ -4,7 +4,7 @@ import java.nio.charset.StandardCharsets;
 
 final class Native {
     static { System.loadLibrary("gen2_host"); }
-    static final int PLAN = 0, POLL = 1, REPORT = 2;
+    static final int PLAN = 0, POLL = 1, REPORT = 2, ANALYSIS = 3;
 
     static native long open(byte[] path);
     static native void load(long id);

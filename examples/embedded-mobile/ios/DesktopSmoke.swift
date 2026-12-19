@@ -18,6 +18,10 @@ func smoke(_ engine: Engine) async throws {
     guard explained && !reply.isEmpty && report.contains("outcome") else {
         throw HostError("Missing plan, reply or report")
     }
+    guard let analysis = try await engine.analysis(), analysis.contains(report),
+          analysis.contains("\"commits\":[{"), !analysis.contains("Say hello") else {
+        throw HostError("Invalid execution analysis")
+    }
     try await engine.update(foreground: false, warning: false)
     do {
         _ = try await engine.reply("unavailable") { _, _ in }

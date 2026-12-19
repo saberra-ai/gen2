@@ -6,6 +6,10 @@ budget, 2,048 tokens of context and at most 128 new tokens. Install one
 approved text GGUF as `model.gguf`. The examples never download a model.
 
 The app displays the plan while loading and the execution report on completion.
+For the full execution analysis after a reply, call `try await engine.analysis()`
+in Swift or `Native.read(id, Native.ANALYSIS)` in Java before the next turn.
+Use the library built with the matching header. The smoke tests compare
+the embedded report with the original and check for the load decision.
 Both hosts poll from a worker, send power and thermal observations, and
 interrupt the conversation when it leaves the foreground. A memory warning
 releases the handle and delays reopening for ten seconds. The next message

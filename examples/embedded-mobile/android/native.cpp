@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <new>
 #include "gen2.h"
@@ -60,8 +61,14 @@ extern "C" JNIEXPORT void JNICALL HOST(signals)(JNIEnv *env, jclass, jlong id,
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL HOST(receive)(JNIEnv *env, jclass, jlong id, jint op) {
-    if (op < 0 || op > 2) { fail(env, "Invalid operation"); return nullptr; }
-    auto read = op == 0 ? gen2_v1_explain : op == 1 ? gen2_v1_poll : gen2_v1_report;
+    constexpr decltype(&gen2_v1_report) readers[] = {
+        gen2_v1_explain, gen2_v1_poll, gen2_v1_report, gen2_v1_explain_analyze
+    };
+    if (op < 0 || static_cast<size_t>(op) >= std::size(readers)) {
+        fail(env, "Invalid operation");
+        return nullptr;
+    }
+    auto read = readers[op];
     auto query = read(id, nullptr, 0);
     if (query.code == GEN2_PENDING) return nullptr;
     if (query.code != GEN2_SHORT || !query.value || query.value > 4194304) {
