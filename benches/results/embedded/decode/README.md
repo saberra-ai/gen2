@@ -42,6 +42,23 @@ The timing run used working changes on `52391f7f` that became `0d5609e7`. It pre
 
 For strict JSON under narrow grammars, see the separate [paired candidate comparison](../grammar/README.md). It tests the full native penalty chain on a subset of token IDs. The ordinary greedy experiment below is independent.
 
+## Where generation waits
+
+On both models, most of the time inside backend generation calls passed while Gen2 waited for logits and chose the next token. For 64 tokens, that interval accounted for 69.3% of the caller’s total time on Qwen and 73.1% on Llama. The next useful measurement is a device trace separating pending model work from selection on the host. A faster sampler alone could save much less than these percentages suggest.
+
+The [Qwen repeat](qwen-native-repeat.jsonl) and [Llama run](llama-native.jsonl) used the same paired protocol as above with release binary `342654e2ad83` on the shared M4 Pro. A virtual machine and other builds were active. Each run alternated history off and on across six process pairs per output length. The reply digests matched across all 60 pairs of turns per model including warmups. Each row below uses 18 measured turns with history enabled. Times are independent medians in milliseconds. Parentheses give the full range of completion times. The final column shows the median share of backend pull time in sampling and the range of the six launch medians.
+
+| Model | Tokens | First text | Full reply | Sampling | Decode submissions | Sampling share |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3 0.6B | 16 | 71.6 | 137.2 (122.9–166.2) | 65.5 | 12.1 | 84.2% (77.9–86.1%) |
+| Qwen3 0.6B | 64 | 71.4 | 345.4 (324.4–390.8) | 240.1 | 46.0 | 83.6% (80.0–85.3%) |
+| Llama 3.2 3B | 16 | 232.4 | 444.1 (410.5–528.6) | 210.3 | 21.8 | 90.2% (89.8–90.9%) |
+| Llama 3.2 3B | 64 | 223.8 | 1,058.3 (1,004.9–1,352.5) | 774.3 | 83.8 | 90.4% (89.3–92.4%) |
+
+Each generated token triggered one sampling call and one native context submission. Metal can finish a submission later. The sampling clock includes waiting for those results and updating the sampler. The first sample can wait on prompt evaluation. The [runtime guide](../../../../docs/embedded-runtime.md#explain-a-completed-turn) explains the overlapping clocks. All 36 measured Qwen turns reached first text in under 100 ms. None of the 72 measured turns across these two models completed in that time.
+
+**One earlier comparison failed.** Replay of the [first Qwen run](qwen-native-mismatch.jsonl) rejects pair 4, length 64, trial 2. The prompt and completion counts matched, but the answer digests differed. The other 59 pairs matched. The cause is unresolved. We excluded the full run from the table and repeated the matrix without changing the executable. These results support investigating generation latency. They do not establish deterministic output or qualify history overhead.
+
 ## Greedy token selection
 
 **The direct scan is experimental.** Enable it with the `llama-direct-greedy` Cargo feature. Native sampling remains the default because the longer Llama comparison below showed worse completion time.

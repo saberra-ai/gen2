@@ -1708,6 +1708,10 @@ pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> C
                     model_size_bytes: None,
                 },
             };
+            let _native = clock
+                .as_ref()
+                .and_then(|c| c.native.get())
+                .map(crate::planning::NativeRecorder::enter);
             handle_chat_command(state, cmd, cancel, Some(receiver), priority.into(), clock)
         }
         ControllerCmd::StopTurn { chat_id, cancel } => {
@@ -1879,6 +1883,10 @@ pub(super) fn tick_active_chats(
             if !chat.should_tick() {
                 continue;
             }
+            let _native = chat
+                .slot
+                .as_ref()
+                .and_then(crate::planning::Slot::native_scope);
             chat.last_used = Instant::now();
             if chat.cancel.load(Ordering::Acquire) {
                 to_remove.push(id);

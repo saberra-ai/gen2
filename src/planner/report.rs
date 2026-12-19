@@ -111,6 +111,9 @@ pub struct LoadCommit {
     pub attempt: u8,
     pub elapsed_us: u64,
     pub admission: LoadPreview,
+    /// Operations observed during this exact load attempt.
+    #[serde(skip_serializing_if = "super::NativeTimings::is_empty")]
+    pub native: super::NativeTimings,
     /// Paired comparison in the frozen preview for this attempt, when applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub calibration_evidence: Option<Box<super::CalibrationEvidence>>,
@@ -131,6 +134,9 @@ pub struct ExecutionAnalysis {
     /// Only handles obtained through the load planner have a parent trace.
     pub load: Option<LoadTrace>,
     pub controller: super::ControllerTiming,
+    /// Operations during this invocation, including any on-demand reload.
+    #[serde(skip_serializing_if = "super::NativeTimings::is_empty")]
+    pub native: super::NativeTimings,
     pub schedule: Option<super::SchedulePlan>,
     pub prefill: Option<super::PrefillStats>,
     /// Published on slot release if the controller pulled any events.
@@ -184,6 +190,7 @@ fn format_load(
                 snapshot.already_resident,
                 snapshot.quota_mb
             )?;
+            super::native::display(f, &commit.native)?;
             if let Some(mb) = snapshot.committed_mb {
                 writeln!(f, "Already committed {mb} MiB")?;
             }
@@ -223,6 +230,10 @@ impl fmt::Display for ExecutionAnalysis {
         }
         if let Some(load) = &self.load {
             format_load(f, load.id, &load.attempts, &load.commits)?;
+        }
+        if !self.native.is_empty() {
+            writeln!(f, "Turn operations")?;
+            super::native::display(f, &self.native)?;
         }
         if let Some(plan) = self.schedule {
             writeln!(
@@ -414,6 +425,11 @@ impl History {
             failure_code,
             load: load.as_deref().cloned(),
             controller: clock.snapshot(),
+            native: clock
+                .native
+                .get()
+                .map(super::NativeRecorder::snapshot)
+                .unwrap_or_default(),
             schedule: clock.schedule.get().copied(),
             prefill: clock.prefill.get().map(|stats| **stats),
             decode: clock.decode.get().map(|stats| **stats),
@@ -499,6 +515,8 @@ impl Recording {
         clock: Arc<super::ControllerClock>,
     ) -> Box<Self> {
         let start = *clock.dispatch.get_or_init(Instant::now);
+        #[cfg(feature = "backend-llamacpp")]
+        clock.native.get_or_init(Default::default);
         Box::new(Self {
             history,
             load,

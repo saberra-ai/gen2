@@ -60,7 +60,7 @@ impl DecodeState {
                         .add(token, self.cur_pos + i as i32, &[0], i + 1 == chunk.len())
                         .map_err(|err| ExecError::Other(err.into()))?;
                 }
-                ctx.decode(&mut batch, cancel, "prefill")?;
+                ctx.decode(&mut batch, cancel, crate::planning::NativePhase::Prefill)?;
                 self.cur_pos += chunk.len() as i32;
                 self.logits_i = chunk.len() as i32 - 1;
             }

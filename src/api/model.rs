@@ -397,7 +397,7 @@ mod tests {
                 2 => hints.paused = true,
                 _ => hints.pressure = Some(Pressure::Constrained),
             }
-            assert!(model.runtime().update_host_signals(hints));
+            crate::api::runtime::host::publish_host_sample(&model.runtime(), hints);
             assert!(matches!(model.prepare_grammar(), Err(crate::Error::Busy)));
             assert!(model.engine().controller().model.idle());
         }

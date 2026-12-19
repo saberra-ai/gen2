@@ -29,12 +29,18 @@ pub use puller::TokenPuller;
 pub use session::Session;
 pub(crate) use session::{DecodeState, SessionCtxCell};
 
-fn timed<T>(phase: &'static str, work: impl FnOnce() -> T) -> T {
-    if !tracing::enabled!(target: "gen2::llama::blocking", tracing::Level::DEBUG) {
+fn timed<T>(phase: crate::planning::NativePhase, work: impl FnOnce() -> T) -> T {
+    use crate::planning::NativeRecorder;
+    let debug = tracing::enabled!(target: "gen2::llama::blocking", tracing::Level::DEBUG);
+    if !debug && !NativeRecorder::active() {
         return work();
     }
     let start = std::time::Instant::now();
     let result = work();
-    tracing::debug!(target: "gen2::llama::blocking", phase, elapsed_us = start.elapsed().as_micros() as u64);
+    let elapsed_us = start.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
+    NativeRecorder::observe(phase, elapsed_us);
+    if debug {
+        tracing::debug!(target: "gen2::llama::blocking", phase = phase.as_str(), elapsed_us);
+    }
     result
 }

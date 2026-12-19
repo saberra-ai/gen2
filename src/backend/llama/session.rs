@@ -26,6 +26,7 @@ use crate::kv::{
     KvLoadReport, KvLoadSpec, KvMeta, KvMiss, KvReuse, KvSaveSpec, KvSnapshot, build_blob,
     parse_blob, read_from_path, write_to_path,
 };
+use crate::planning::NativePhase;
 use crate::session_rt::media_util::{media_parts, with_media_markers};
 use crate::session_rt::prompt::merge_prompts;
 use crate::types::message::{MessageBody, MessageChunk, MessageContent, TokenizerConfigToken};
@@ -142,7 +143,7 @@ impl<'a> DepCtx<'a> {
         &mut self,
         batch: &mut LlamaBatch<'_>,
         cancel: &AtomicBool,
-        phase: &'static str,
+        phase: NativePhase,
     ) -> Result<(), ExecError> {
         ExecError::check_cancelled(cancel)?;
         let result = super::timed(phase, || self.deref_mut().decode(batch));
@@ -150,7 +151,7 @@ impl<'a> DepCtx<'a> {
         result.map_err(|e| ExecError::Other(e.into()))?;
         #[cfg(feature = "llama-dflash2")]
         if let Self::DFlash2(spec) = self {
-            let result = super::timed("draft_injection", || spec.process(batch));
+            let result = super::timed(NativePhase::DraftInjection, || spec.process(batch));
             ExecError::check_cancelled(cancel)?;
             result.map_err(|e| {
                 ExecError::Other(anyhow::Error::new(e).context("DFlash2 feature injection failed"))
@@ -354,7 +355,7 @@ impl TextPrefill {
         }
         let start = Instant::now();
         ctx.with_dependent_mut(|_, ctx| {
-            ctx.decode(&mut self.batch, cancel, "prefill")?;
+            ctx.decode(&mut self.batch, cancel, NativePhase::Prefill)?;
             // Bound speculative work between yields. Ordinary aligned capture
             // needs one synchronization to measure the complete prefix.
             if metal
@@ -364,7 +365,7 @@ impl TextPrefill {
                     .as_ref()
                     .is_none_or(|capture| capture.preparing() || end == boundary)
             {
-                super::timed("prefill_wait", || ctx.synchronize());
+                super::timed(NativePhase::PrefillWait, || ctx.synchronize());
                 ExecError::check_cancelled(cancel)?;
             }
             Ok::<_, ExecError>(())
@@ -578,8 +579,10 @@ pub(crate) fn tokenize_chat_prompt(
     model: &llama_cpp_2::model::LlamaModel,
     prompt: &str,
 ) -> Result<Vec<llama_cpp_2::token::LlamaToken>, ExecError> {
-    super::timed("tokenization", || model.str_to_token(prompt, AddBos::Never))
-        .map_err(|e| ExecError::Other(e.into()))
+    super::timed(NativePhase::Tokenization, || {
+        model.str_to_token(prompt, AddBos::Never)
+    })
+    .map_err(|e| ExecError::Other(e.into()))
 }
 
 impl Session {
@@ -611,7 +614,7 @@ impl Session {
         ) {
             Ok(count) => count,
             Err(error) => {
-                super::timed("prefill_cleanup", || *guard = None);
+                super::timed(NativePhase::PrefillCleanup, || *guard = None);
                 self.stop();
                 return Err(error);
             }
@@ -806,7 +809,7 @@ impl Session {
             }
             return Ok(Sampler::Native(Self::native_sampler(settings, chain)));
         };
-        let matcher = super::timed("grammar_setup", || {
+        let matcher = super::timed(NativePhase::GrammarSetup, || {
             bundle.grammar.matcher_cancellable(
                 || {
                     read_grammar_vocab(&bundle.model, || !cancel.load(Ordering::Acquire))
@@ -1484,7 +1487,7 @@ impl Session {
         // SAFETY: payload came from copy_state_data on a context validated
         // compatible by the identity checks above.
         ExecError::check_cancelled(cancel)?;
-        let read = super::timed("restore", || {
+        let read = super::timed(NativePhase::Restore, || {
             ctx_cell.with_dependent_mut(|_, ctx| unsafe { ctx.set_state_data(payload) })
         });
         ExecError::check_cancelled(cancel)?;

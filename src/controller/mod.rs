@@ -1411,6 +1411,10 @@ fn run_loop_with_engine(
                 }
             }
             Ok(envelope) => {
+                let _native = envelope
+                    .native_load
+                    .as_ref()
+                    .map(crate::planning::NativeRecorder::enter);
                 let cmd = envelope.dequeue();
                 let changing_model = matches!(
                     cmd,

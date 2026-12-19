@@ -54,6 +54,60 @@ class DecodeTests(unittest.TestCase):
                 finally:
                     obj[key] = old
 
+    def test_native_archives_match_the_pins_and_delivery_clocks(self):
+        here = Path(__file__).parent
+        pins = json.loads((here / "fixtures/embedded/models.json").read_text())
+        for file, name in (("qwen-native-repeat", "qwen3-0.6b"), ("llama-native", "llama-3.2-3b-instruct")):
+            path = here / f"results/embedded/decode/{file}.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertEqual(rows[0]["target"], pins[name]["sha256"])
+            for arms in decode.summarize(rows).values():
+                observed = arms["candidate"]
+                self.assertEqual(observed["trials"], 18)
+                self.assertLessEqual(observed["sampling_percent_of_wall"]["median"],
+                                     observed["sampling_percent_of_pulls"]["median"])
+                self.assertNotIn("native_ms", arms["control"])
+
+    def test_native_replay_rejects_the_mismatched_qwen_reply(self):
+        root = Path(__file__).parent / "results/embedded/decode"
+        rows = [json.loads(line) for line in (root / "qwen-native-mismatch.jsonl").read_text().splitlines()]
+        with self.assertRaisesRegex(ValueError, "different greedy replies or prompts for pair 4, 64 tokens, trial 2"):
+            decode.summarize(rows)
+
+    def test_native_timing_requires_complete_consistent_coverage(self):
+        source = Path(__file__).parent / "results/embedded/decode/qwen-history.jsonl"
+        rows = [json.loads(line) for line in source.read_text().splitlines()]
+        for row in rows:
+            for sample in row["candidate"]["trials"]:
+                n = row["length"]
+                sample["native"] = {
+                    phase: dict(calls=n, total_us=n * 10, max_us=10)
+                    for phase in ("tokenization", "prefill", "sampling", "decode")
+                }
+        result = decode.summarize(rows)
+        self.assertEqual(result[64]["candidate"]["native_ms"]["sampling"]["median"], 0.64)
+        self.assertNotIn("native_ms", result[64]["control"])
+        sample = rows[0]["candidate"]["trials"][2]
+        phases = sample.pop("native")
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            decode.summarize(rows)
+        sample["native"] = phases
+        for change, message in (
+            (dict(calls=20), "ordinary native activity"),
+            (dict(max_us=0), "native clock"),
+            (dict(calls=True), "native clock"),
+            (dict(total_us=10**7, max_us=10**7), "exceed pull time"),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
+                altered = phases | {"sampling": phases["sampling"] | change}
+                decode.check_step(sample | {"native": altered}, 16, True, False)
+        del phases["prefill"]
+        with self.assertRaisesRegex(ValueError, "missing native phase"):
+            decode.check_step(sample, 16, True, False)
+        control = rows[0]["control"]["trials"][2]
+        with self.assertRaisesRegex(ValueError, "unexpected history"):
+            decode.check_step(control | {"native": phases}, 16, False, False)
+
     def test_binary_comparison_runs_both_unobserved_and_pins_each_executable(self):
         source = Path(__file__).parent / "results/embedded/decode/qwen-history.jsonl"
         archive = [json.loads(line) for line in source.read_text().splitlines()]

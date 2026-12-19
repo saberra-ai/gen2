@@ -16,7 +16,7 @@ use crate::backend::common::stop_matcher::StopMatcher;
 use crate::engine::ExecError;
 use crate::engine::{ExecutionStats, HookBus, HookEvent};
 use crate::generation::{GenSpec, OutputMode, SpeechChunk, TokenEvent};
-use crate::planning::{DraftStats, FirstSample};
+use crate::planning::{DraftStats, FirstSample, NativePhase};
 use std::collections::VecDeque;
 
 use parking_lot::Mutex;
@@ -297,6 +297,10 @@ impl TokenPuller {
 
     /// Sample and accept one token at the current logits row.
     fn sample_one(&mut self) -> Result<LlamaToken, ExecError> {
+        super::timed(NativePhase::Sampling, || self.sample_and_accept())
+    }
+
+    fn sample_and_accept(&mut self) -> Result<LlamaToken, ExecError> {
         let logits_i = self.logits_i;
         let ctx_ref = self
             .ctx_cell
@@ -469,7 +473,9 @@ impl TokenPuller {
             .ctx_cell
             .as_mut()
             .ok_or(ExecError::InvalidArg("context already consumed"))?
-            .with_dependent_mut(|_, ctx| ctx.decode(&mut self.batch, &self.cancel, "decode"));
+            .with_dependent_mut(|_, ctx| {
+                ctx.decode(&mut self.batch, &self.cancel, NativePhase::Decode)
+            });
         #[cfg(feature = "llama-dflash2")]
         if result.is_err() && self.bundle.draft.is_some() {
             self.dflash.failed = true;
@@ -513,8 +519,9 @@ impl TokenPuller {
                             ExecError::check_cancelled(&self.cancel)?;
                             // Include cleanup of the temporary noise block in proposal time.
                             let timer = draft.map(|stats| (stats, Instant::now()));
-                            let proposed =
-                                super::timed("draft", || spec.draft(self.cur_pos, anchor, &[]));
+                            let proposed = super::timed(NativePhase::Draft, || {
+                                spec.draft(self.cur_pos, anchor, &[])
+                            });
                             ExecError::check_cancelled(&self.cancel)?;
                             let proposed = proposed.map_err(|e| ExecError::Other(e.into()))?;
                             // Drafting writes a temporary noise block. As in llama-server,
@@ -548,7 +555,9 @@ impl TokenPuller {
         self.ctx_cell
             .as_mut()
             .unwrap()
-            .with_dependent_mut(|_, ctx| ctx.decode(&mut self.batch, &self.cancel, "decode"))?;
+            .with_dependent_mut(|_, ctx| {
+                ctx.decode(&mut self.batch, &self.cancel, NativePhase::Decode)
+            })?;
         self.logits_i = 0;
         let mut accepted = 0usize;
         for token in proposed.iter().copied() {

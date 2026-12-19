@@ -111,7 +111,7 @@ impl Engine {
         // self.hooks.emit(HookEvent::EngineLoadStart { path: req.model_path.display().to_string() });
         let backend = get_backend()?;
 
-        let bundle = super::timed("weight_load", || {
+        let bundle = super::timed(crate::planning::NativePhase::WeightLoad, || {
             super::loader::build_bundle(
                 &backend,
                 &req,

@@ -2,7 +2,7 @@
 
 use gen2::{
     Error, Runtime,
-    planning::{Degradation, DegradationPolicy, LoadStatus},
+    planning::{Degradation, DegradationPolicy, LoadStatus, NativePhase},
 };
 use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock,
@@ -80,6 +80,7 @@ fn cancellation_during_failed_native_load() {
     let request = rt.load_with(&path).gpu_layers(0).context(2048);
     let control = request.load_with_policy(&DegradationPolicy::default());
     assert_eq!(control.failure_code, Some("load_failed"));
+    assert_eq!(control.commits[0].native[&NativePhase::WeightLoad].calls, 1);
     let flag = trigger.arm();
     let report = request.load_with_policy(&DegradationPolicy::default().cancel_when(flag.clone()));
     assert!(
@@ -94,6 +95,7 @@ fn cancellation_during_failed_native_load() {
     );
     assert_eq!(report.attempts.len(), 1);
     assert_eq!(report.attempts[0].status, LoadStatus::Cancelled);
+    assert_eq!(report.commits[0].native[&NativePhase::WeightLoad].calls, 1);
     assert!(rt.models().is_empty());
     assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(0));
 }
@@ -161,6 +163,9 @@ fn native_cancellation_before_publication() {
         assert!(matches!(report.result, Err(Error::LoadCancelled)));
         assert_eq!(report.failure_code, Some("load_cancelled"));
         assert_eq!(last.status, LoadStatus::Cancelled);
+        let commit = report.commits.last().unwrap();
+        assert_eq!(commit.attempt, last.attempt);
+        assert_eq!(commit.native[&NativePhase::WeightLoad].calls, 1);
         assert_eq!(rt.models(), ids);
         assert_eq!(rt.stats().resident_models, 0);
         assert_eq!(rt.stats().active_sessions, 0);

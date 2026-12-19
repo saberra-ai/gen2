@@ -383,6 +383,7 @@ mod tests {
                 snapshot_release: None,
             }],
             commits: vec![LoadCommit {
+                native: Default::default(),
                 calibration_evidence: None,
                 attempt: 1,
                 elapsed_us: 77,

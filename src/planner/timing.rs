@@ -44,6 +44,7 @@ pub struct ControllerClock {
     pub(crate) output_slots: OnceLock<Arc<AtomicUsize>>,
     #[cfg(feature = "validation")]
     pub(crate) validation: OnceLock<Arc<super::ValidationTrace>>,
+    pub(crate) native: OnceLock<super::NativeRecorder>,
     pub(crate) decode: OnceLock<Box<super::DecodeStats>>,
     pub(crate) yields: OnceLock<YieldStats>,
     pub(crate) priority: OnceLock<super::PriorityHandle>,
@@ -156,6 +157,10 @@ impl Slot {
             *total = total.saturating_add(micros(since, now).unwrap_or(0));
         }
         self.waiting = reason.map(|why| (why, now));
+    }
+
+    pub(crate) fn native_scope(&self) -> Option<super::NativeScope> {
+        self.clock.native.get().map(super::NativeRecorder::enter)
     }
 
     pub(crate) fn observed(&self) -> bool {

@@ -889,7 +889,13 @@ impl<'a> Turn<'a> {
             return Err(Error::Busy);
         }
         let pin = residency.pin?;
-        self.model.ensure_resident()?;
+        {
+            let _scope = clock
+                .as_ref()
+                .and_then(|c| c.native.get())
+                .map(crate::planning::NativeRecorder::enter);
+            self.model.ensure_resident()?;
+        }
         if self.require_full_context && self.options.max_tokens.is_some_and(|n| n > 0) {
             use crate::model::{CapabilityError, RequestSupport};
             match self.check_request()? {

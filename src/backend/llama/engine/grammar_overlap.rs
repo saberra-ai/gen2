@@ -192,7 +192,7 @@ fn grammar_wait_releases_controller_before_preparation_finishes() {
             }
             let mut hints = HostSignals::at(Instant::now());
             hints.power_saving = Some(true);
-            assert!(background.runtime().update_host_signals(hints));
+            crate::api::runtime::host::publish_host_sample(&background.runtime(), hints);
             background.runtime().host_state().schedule().prewarm_allowed
         })
     });
@@ -228,6 +228,9 @@ fn grammar_wait_releases_controller_before_preparation_finishes() {
         assert_eq!(a.report.outcome, Outcome::Cancelled);
         assert_ne!(a.validation.unwrap().outcome, ValidationOutcome::Accepted);
         assert_eq!(a.report.first_visible_us, None);
+        use crate::planning::NativePhase;
+        assert_eq!(a.native[&NativePhase::GrammarSetup].calls, 1);
+        assert!(!a.native.contains_key(&NativePhase::Decode));
         assert!(matches!(a.report.completion_tokens, None | Some(0)));
         assert!(!worker.is_finished());
         println!("cancel_to_release_us={elapsed}");

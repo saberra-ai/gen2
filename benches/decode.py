@@ -103,7 +103,7 @@ def check_step(row, length, observed, paired):
     if not paired:
         require(counts == {"draft_n": 0, "draft_n_accepted": 0}, "unexpected speculation")
     if not observed:
-        require(row.keys().isdisjoint({"decode", "yields", "kv_reuse", "outcome", "longest_text_gap_us"}),
+        require(row.keys().isdisjoint({"native", "decode", "yields", "kv_reuse", "outcome", "longest_text_gap_us"}),
                 "unexpected history")
         return
     require(row["kv_reuse"] == "Cold" and row["outcome"] == "Length"
@@ -115,6 +115,20 @@ def check_step(row, length, observed, paired):
     work = row["decode"]
     require(work["pulls"] >= row["events"] and 0 <= work["first_us"] <= work["max_us"]
             and 0 < work["max_us"] <= work["total_us"], "invalid pull clock")
+    if "native" in row:
+        phases = row["native"]
+        require(isinstance(phases, dict) and {"tokenization", "prefill", "sampling", "decode"} <= phases.keys(),
+                "missing native phase")
+        for clock in phases.values():
+            require(isinstance(clock, dict) and all(type(clock.get(k)) is int for k in ("calls", "total_us", "max_us"))
+                    and clock["calls"] > 0
+                    and 0 <= clock["max_us"] <= clock["total_us"] <= clock["calls"] * clock["max_us"],
+                    "invalid native clock")
+        require(phases["sampling"]["total_us"] + phases["decode"]["total_us"] <= work["total_us"],
+                "native clocks exceed pull time")
+        if not paired:
+            require(phases["decode"]["calls"] == phases["sampling"]["calls"] == n,
+                    "unexpected ordinary native activity")
     if not paired:
         require("draft" not in work, "unexpected blocks")
         return
@@ -148,6 +162,7 @@ def summarize(rows, *, tail=False):
         require(start["draft"] is None and start["control_binary"] != start["binary"],
                 "invalid control binary")
     groups = {n: {"control": [], "candidate": []} for n in schedule.lengths}
+    native = None
     for row, (pair, length, order) in zip(rows, expected):
         require((row["pair"], row["length"], row["order"]) == (pair, length, order),
                 "wrong launch order")
@@ -164,11 +179,15 @@ def summarize(rows, *, tail=False):
                 phase = ["first_request", "warmup_short", "short"][min(2, index)]
                 require(sample["trial"] == index - 2 and sample["phase"] == phase, "wrong trial")
                 check_step(sample, length, observed, paired)
+                if observed:
+                    if native is None:
+                        native = "native" in sample
+                    require(("native" in sample) == native, "inconsistent native timing coverage")
                 if index >= 2:
                     groups[length][side].append(sample)
         for a, b in zip(row["control"]["trials"], row["candidate"]["trials"]):
             require(a["sha256"] == b["sha256"] and a["prompt_tokens"] == b["prompt_tokens"],
-                    "different greedy replies or prompts")
+                    f"different greedy replies or prompts for pair {pair}, {length} tokens, trial {a['trial']}")
     return {n: {k: metrics(v) for k, v in groups[n].items()} for n in schedule.lengths}
 
 
@@ -189,6 +208,15 @@ def metrics(samples):
         results["active_ms"] = spread(s["decode"]["total_us"] / 1000 for s in samples)
         results["active_percent"] = spread(s["decode"]["total_us"] / (s["wall_s"] * 10000)
                                             for s in samples)
+        if "native" in samples[0]:
+            results["sampling_percent_of_wall"] = spread(
+                s["native"]["sampling"]["total_us"] / (s["wall_s"] * 10000) for s in samples)
+            results["sampling_percent_of_pulls"] = spread(
+                100 * s["native"]["sampling"]["total_us"] / s["decode"]["total_us"] for s in samples)
+            results["native_ms"] = {
+                phase: spread(s["native"][phase]["total_us"] / 1000 for s in samples)
+                for phase in ("tokenization", "prefill", "sampling", "decode")
+            }
         drafts = [s["decode"]["draft"] for s in samples if "draft" in s["decode"]]
         if drafts:
             results["draft"] = {k: sum(d[k] for d in drafts) for k in

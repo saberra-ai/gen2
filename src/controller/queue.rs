@@ -128,7 +128,18 @@ impl Queue {
         } else {
             None
         };
-        Ok(Envelope { cmd, reservation })
+        let native_load = match cmd {
+            ControllerCmd::LoadPlannedModel { .. }
+            | ControllerCmd::ReloadPlannedModel { .. }
+            | ControllerCmd::LoadModel { .. }
+            | ControllerCmd::ReloadModel { .. } => crate::planning::NativeRecorder::current(),
+            _ => None,
+        };
+        Ok(Envelope {
+            cmd,
+            reservation,
+            native_load,
+        })
     }
 }
 
@@ -170,6 +181,7 @@ impl Drop for Reservation {
 
 pub(super) struct Envelope {
     pub cmd: ControllerCmd,
+    pub(super) native_load: Option<crate::planning::NativeRecorder>,
     reservation: Option<Reservation>,
 }
 

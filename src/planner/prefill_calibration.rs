@@ -366,6 +366,7 @@ mod tests {
             validation: None,
             failure_code: None,
             load: None,
+            native: Default::default(),
             controller: ControllerTiming {
                 slot_released_us: Some(3100),
                 ..Default::default()

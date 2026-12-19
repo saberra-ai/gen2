@@ -491,11 +491,20 @@ impl Runtime {
     ) -> Result<Model> {
         let recording = commits.map(|sink| (sink, std::time::Instant::now()));
         let mut admission = None;
+        let native = recording
+            .as_ref()
+            .filter(|_| cfg!(feature = "backend-llamacpp"))
+            .map(|_| crate::planning::NativeRecorder::default());
+        let _scope = native.as_ref().map(crate::planning::NativeRecorder::enter);
         let result = self.admit_plan(plan, &mut admission, released);
         if let (Some((commits, start)), Some(admission)) = (recording, admission) {
             commits.push(crate::planning::LoadCommit {
                 attempt,
                 elapsed_us: start.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+                native: native
+                    .as_ref()
+                    .map(crate::planning::NativeRecorder::snapshot)
+                    .unwrap_or_default(),
                 calibration_evidence: plan.calibration_evidence.clone(),
                 admission,
             });
