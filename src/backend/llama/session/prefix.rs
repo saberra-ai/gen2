@@ -209,10 +209,13 @@ impl Session {
                 let count = prepared
                     .filter(|&n| n < boundary)
                     .ok_or(PromptStatus::Ineligible)?;
-                cache
-                    .restore_parent(request, key_at(count), count, |bytes| restore(count, bytes))?;
+                cache.restore_parent(request, key_at(count), count, boundary, |bytes| {
+                    restore(count, bytes)
+                })?;
                 state.cur_pos = count as i32;
                 prompt.cursor = count;
+            } else {
+                cache.plan_capture(request, boundary)?;
             }
         } else {
             for count in boundaries(boundary, prepared).take_while(|&n| n >= MIN) {

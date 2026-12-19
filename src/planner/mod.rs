@@ -13,6 +13,12 @@ mod prompt;
 pub use crate::kv::{PromptReport, PromptStats, PromptStatus};
 #[cfg(feature = "backend-llamacpp")]
 pub use prompt::PromptHint;
+#[cfg(feature = "backend-llamacpp")]
+mod prompt_cost;
+#[cfg(feature = "backend-llamacpp")]
+pub use prompt_cost::PromptPlan;
+#[cfg(feature = "backend-llamacpp")]
+pub(crate) use prompt_cost::{PromptDeadline, PromptHistory};
 mod calibration;
 pub(crate) use calibration::Pair;
 pub use calibration::{

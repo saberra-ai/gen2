@@ -22,6 +22,12 @@ pub enum PromptStatus {
     Busy,
     Prepared,
     Failed,
+    /// The publication deadline was reached.
+    DeadlineExceeded,
+    /// Both measurement windows predicted a substantial deadline overrun.
+    PredictedLate,
+    /// A matching checkpoint previously needed more than the spare cache.
+    PredictedBudget,
 }
 
 /// Terminal preparation result. Withdrawal does not rewrite this history.
@@ -62,6 +68,7 @@ pub(crate) struct PromptRequest {
     parent: Option<Arc<AtomicBool>>,
     restored: OnceLock<usize>,
     pub(crate) user_prefix: OnceLock<()>,
+    pub(crate) deadline: OnceLock<crate::planning::PromptDeadline>,
     report: OnceLock<PromptReport>,
 }
 
@@ -76,6 +83,7 @@ impl Cache {
             parent: None,
             restored: OnceLock::new(),
             user_prefix: OnceLock::new(),
+            deadline: OnceLock::new(),
             report: OnceLock::new(),
         })
     }
@@ -91,6 +99,7 @@ impl PromptRequest {
             parent: Some(self.cancel()),
             restored: OnceLock::new(),
             user_prefix: OnceLock::new(),
+            deadline: OnceLock::new(),
             report: OnceLock::new(),
         })
     }
@@ -149,6 +158,9 @@ impl PromptRequest {
             || self.generation != state.generation
         {
             return Revoked;
+        }
+        if self.deadline.get().is_some_and(|d| Instant::now() >= d.at) {
+            return DeadlineExceeded;
         }
         let Some(policy) = state.active().filter(|p| p.shared_prompts) else {
             return Disabled;
@@ -214,6 +226,56 @@ impl PromptCache {
         state.generation == self.generation && state.resident(key)
     }
 
+    pub(crate) fn plan_capture(
+        &self,
+        request: &PromptRequest,
+        tokens: usize,
+    ) -> Result<(), PromptStatus> {
+        if request.deadline.get().is_none() {
+            return Ok(());
+        }
+        let mut state = self.cache.state.try_lock().ok_or(PromptStatus::CacheBusy)?;
+        let status = request.check(&state);
+        if status != PromptStatus::Eligible {
+            return Err(status);
+        }
+        self.evaluate(&mut state, request, tokens, 0)
+    }
+
+    fn evaluate(
+        &self,
+        state: &mut State,
+        request: &PromptRequest,
+        tokens: usize,
+        parent: usize,
+    ) -> Result<(), PromptStatus> {
+        use sha2::Digest;
+        let Some(deadline) = request.deadline.get() else {
+            return Ok(());
+        };
+        if self.generation != request.generation
+            || !Arc::ptr_eq(&self.cache.state, &request.cache.state)
+        {
+            return Err(PromptStatus::Revoked);
+        }
+        let retention = state.active().ok_or(PromptStatus::Disabled)?.retention;
+        let expired: u64 = state
+            .entries
+            .iter()
+            .take_while(|e| e.1.elapsed() >= retention)
+            .map(|e| e.2.len() as u64)
+            .sum();
+        let available = state.available().saturating_add(expired);
+        deadline.evaluate(
+            self.identity.clone().finalize().into(),
+            (tokens, parent),
+            state.signals.schedule().host,
+            &mut state.prompt_history,
+            available,
+            retention,
+        )
+    }
+
     /// Borrow the parent in place. A real request can still consume it
     /// between batches, which invalidates the unfinished successor.
     pub(crate) fn restore_parent(
@@ -221,6 +283,7 @@ impl PromptCache {
         request: &PromptRequest,
         key: Key,
         count: usize,
+        boundary: usize,
         load: impl FnOnce(&[u8]) -> bool,
     ) -> Result<(), PromptStatus> {
         use PromptStatus::*;
@@ -241,6 +304,8 @@ impl PromptCache {
         {
             return Err(Ineligible);
         }
+        self.evaluate(&mut state, request, boundary, count)?;
+        let parent = state.prepared.as_ref().ok_or(Revoked)?;
         let start = Instant::now();
         let loaded = load(&parent.bytes);
         state.stats.copy_time += start.elapsed();
@@ -307,6 +372,10 @@ impl PromptCache {
         if elapsed.saturating_mul(2) >= prefill {
             return request.finish(Ineligible);
         }
+        let publication = request.deadline.get().map(|d| (d, Instant::now()));
+        if publication.is_some_and(|(d, at)| at >= d.at) {
+            return request.finish(DeadlineExceeded);
+        }
         if request
             .report
             .set(PromptReport {
@@ -338,6 +407,10 @@ impl PromptCache {
         state.stats.memory_bytes += size as u64;
         state.stats.prompt.prepared += 1;
         state.stats.prompt.prepared_tokens += tokens as u64;
+        if let Some((deadline, at)) = publication {
+            let host = state.signals.schedule().host;
+            deadline.published(host, size as u64, at);
+        }
     }
 }
 
@@ -506,15 +579,15 @@ mod tests {
         let other = parent.successor();
         assert_eq!(next.status(), PromptStatus::Eligible);
         assert_eq!(
-            prompts.restore_parent(&next, OTHER, 32, |_| panic!()),
+            prompts.restore_parent(&next, OTHER, 32, 96, |_| panic!()),
             Err(PromptStatus::Ineligible)
         );
         assert_eq!(
-            prompts.restore_parent(&next, PREFIX, 64, |_| panic!()),
+            prompts.restore_parent(&next, PREFIX, 64, 96, |_| panic!()),
             Err(PromptStatus::Ineligible)
         );
         assert_eq!(
-            prompts.restore_parent(&next, PREFIX, 32, |bytes| bytes == b"test"),
+            prompts.restore_parent(&next, PREFIX, 32, 96, |bytes| bytes == b"test"),
             Ok(())
         );
         assert_eq!(next.restored(), 32);
@@ -553,7 +626,9 @@ mod tests {
         );
         for (size, status) in [(5, PromptStatus::Budget), (4, PromptStatus::Failed)] {
             let next = parent.successor();
-            prompts.restore_parent(&next, PREFIX, 32, |_| true).unwrap();
+            prompts
+                .restore_parent(&next, PREFIX, 32, 96, |_| true)
+                .unwrap();
             prompts.prepare(&next, OTHER, 64, size, PREFILL, |_| {
                 assert_eq!(size, 4);
                 0
@@ -576,7 +651,9 @@ mod tests {
             let parent = cache.prompt_request();
             prepare(&prompts, &parent);
             let next = parent.successor();
-            prompts.restore_parent(&next, PREFIX, 32, |_| true).unwrap();
+            prompts
+                .restore_parent(&next, PREFIX, 32, 96, |_| true)
+                .unwrap();
             if !revoke {
                 assert!(prompts.restore(PREFIX, |bytes| bytes == b"test"));
             }
@@ -603,7 +680,7 @@ mod tests {
             prepare(&prompts, &parent);
             let stale = parent.successor();
             prompts
-                .restore_parent(&stale, PREFIX, 32, |_| true)
+                .restore_parent(&stale, PREFIX, 32, 96, |_| true)
                 .unwrap();
             if clear {
                 cache.clear().unwrap();
@@ -629,15 +706,85 @@ mod tests {
         let next = parent.successor();
         let (_, unrelated) = fixture();
         assert_eq!(
-            unrelated.restore_parent(&next, PREFIX, 32, |_| panic!()),
+            unrelated.restore_parent(&next, PREFIX, 32, 96, |_| panic!()),
             Err(PromptStatus::Revoked)
         );
         assert_eq!(
-            prompts.restore_parent(&next, PREFIX, 32, |_| false),
+            prompts.restore_parent(&next, PREFIX, 32, 96, |_| false),
             Err(PromptStatus::Failed)
         );
         assert_eq!(next.restored(), 0);
         assert_eq!(cache.stats().prompt.offered, 0);
         assert!(prompts.restore(PREFIX, |bytes| bytes == b"test"));
+    }
+
+    fn timed(request: &PromptRequest) {
+        assert!(
+            request
+                .deadline
+                .set(crate::planning::PromptDeadline::new(
+                    Instant::now() + PREFILL,
+                    1,
+                    1
+                ))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn measured_update_that_exceeds_spare_space_skips_even_the_parent_copy() {
+        let (cache, prompts) = fixture();
+        let learn = || {
+            let parent = cache.prompt_request();
+            prepare(&prompts, &parent);
+            let update = parent.successor();
+            timed(&update);
+            (parent, update)
+        };
+        for _ in 0..60 {
+            let (_parent, update) = learn();
+            prompts
+                .restore_parent(&update, PREFIX, 32, 64, |_| true)
+                .unwrap();
+            prompts.prepare(&update, OTHER, 64, 4, PREFILL, |buf| buf.len());
+            assert_eq!(update.report().unwrap().status, PromptStatus::Prepared);
+            update.revoke();
+        }
+        let key = [3; 32];
+        prompts.capture(key, 1, PREFILL, |buf| buf.len());
+        let (_parent, update) = learn();
+        assert_eq!(
+            prompts.restore_parent(&update, PREFIX, 32, 64, |_| panic!()),
+            Err(PromptStatus::PredictedBudget)
+        );
+        let plan = update.deadline.get().unwrap().plan().unwrap();
+        assert_eq!((plan.available_bytes, plan.checkpoint_bytes), (3, Some(4)));
+        assert_eq!(plan.observations, 60);
+        assert_eq!(cache.stats().memory_bytes, 5);
+        assert!(prompts.restore(PREFIX, |bytes| bytes == b"test"));
+        assert!(prompts.restore(key, |bytes| bytes.len() == 1));
+        assert_eq!(cache.stats().evictions, 0);
+    }
+
+    #[test]
+    fn untimed_publications_do_not_train_and_profile_clear_forgets_every_shape() {
+        let (cache, prompts) = fixture();
+        let plain = cache.prompt_request();
+        prepare(&prompts, &plain);
+        plain.revoke();
+        let attempt = |prompts: &PromptCache| {
+            let r = cache.prompt_request();
+            timed(&r);
+            prompts.plan_capture(&r, 32).unwrap();
+            let n = r.deadline.get().unwrap().plan().unwrap().observations;
+            prepare(prompts, &r);
+            assert_eq!(r.report().unwrap().status, PromptStatus::Prepared);
+            r.revoke();
+            n
+        };
+        assert_eq!(attempt(&prompts), 0);
+        assert_eq!(attempt(&prompts), 1);
+        cache.clear().unwrap();
+        assert_eq!(attempt(&cache.prompts([0; 32]).unwrap()), 0);
     }
 }

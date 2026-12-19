@@ -1,4 +1,6 @@
-use super::{ControllerClock, ControllerTiming, PromptReport, PromptStatus};
+use super::{
+    ControllerClock, ControllerTiming, PromptDeadline, PromptPlan, PromptReport, PromptStatus,
+};
 use crate::controller::ControllerCmd;
 use crate::generation::ThinkingMode;
 use crate::kv::PromptRequest;
@@ -13,6 +15,7 @@ use std::time::Instant;
 pub struct PromptHint {
     model: Model,
     thinking: ThinkingMode,
+    deadline: Option<Instant>,
     clock: Arc<ControllerClock>,
     request: Arc<PromptRequest>,
     result: OnceLock<PromptReport>,
@@ -27,6 +30,7 @@ impl Model {
         PromptHint {
             model: self.clone(),
             thinking: ThinkingMode::default(),
+            deadline: None,
             clock: Arc::default(),
             request: cache.prompt_request(),
             result: OnceLock::new(),
@@ -41,6 +45,26 @@ impl PromptHint {
         self
     }
 
+    /// Opt this preparation into local forecasts and a publication deadline.
+    /// The controller checks between batches and at publication. A running
+    /// native call can finish later. Each extension needs its own deadline.
+    pub fn ready_by(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Decision at the verified token boundary, if reached by a timed hint.
+    /// A later deadline, pressure or memory check can still prevent publication.
+    pub fn plan(&self) -> Option<PromptPlan> {
+        self.request.deadline.get()?.plan()
+    }
+
+    /// Observed time from the planning boundary through a successful copy.
+    /// Absent for untimed work, failures and a changed host profile.
+    pub fn measured_work_us(&self) -> Option<u64> {
+        self.request.deadline.get()?.measured_us()
+    }
+
     /// Make a new, single-use hint for a longer input. Keep the parent
     /// alive until this hint publishes. An edit before the saved boundary
     /// cannot extend it. The parent's report remains unchanged.
@@ -48,6 +72,7 @@ impl PromptHint {
         Self {
             model: self.model.clone(),
             thinking: self.thinking,
+            deadline: None,
             clock: Arc::default(),
             request: self.request.successor(),
             result: OnceLock::new(),
@@ -73,6 +98,9 @@ impl PromptHint {
 
     fn eligibility(&self, session: &Session, text: Option<&str>) -> PromptStatus {
         use PromptStatus::*;
+        if self.deadline.is_some_and(|at| Instant::now() >= at) {
+            return DeadlineExceeded;
+        }
         let model = self.model.loaded();
         if !model.source.is_local() || !model.is_resident() || model.draft_configured {
             return Ineligible;
@@ -132,6 +160,13 @@ impl PromptHint {
         let status = self.eligibility(session, text);
         if status != Eligible {
             return status;
+        }
+        if let Some(at) = self.deadline {
+            let _ = self.request.deadline.set(PromptDeadline::new(
+                at,
+                self.model.id().0,
+                self.model.loaded().residency_generation(),
+            ));
         }
         let mut messages = session.transcript();
         if let Some(text) = text {

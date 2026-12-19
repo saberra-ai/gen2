@@ -55,6 +55,8 @@ struct State {
     staging: u64,
     prepared: Option<prewarm::Prepared>,
     observations: VecDeque<prewarm::Observation>,
+    #[cfg(feature = "backend-llamacpp")]
+    prompt_history: crate::planning::PromptHistory,
 }
 
 impl KvCachePolicy {
@@ -371,6 +373,10 @@ impl Cache {
         self.interrupt_prewarm();
         state.release_prepared();
         state.observations.clear();
+        #[cfg(feature = "backend-llamacpp")]
+        {
+            state.prompt_history = Default::default();
+        }
         state.entries.clear();
         state.stats.memory_bytes = 0;
     }
