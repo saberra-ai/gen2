@@ -73,7 +73,13 @@ With execution history enabled, read `turn.canceller().controller_timing()` duri
 
 The caller can observe a terminal event while the controller is still releasing work. Check `slot_released_us` for that boundary. A queued or refused request that never started has no release timestamp. `cancel_to_release_us` measures time since the first explicit cancellation. It stays absent when a turn completed before cancellation. An idle retained conversation can keep its resources after the scheduler stops running the turn.
 
+On Metal, ordinary adaptive text prefill waits for outstanding work between unfinished batches. Measure both the native submission and the `prefill_wait` span. A GPU call can still outlast a cancellation deadline. The [randomized cancellation probe](../benches/results/embedded/latency/) reports slot release and caller completion separately.
+
 ### Keep shared work scoped
+
+A retained text turn renders the full new transcript and compares token IDs against the actual prefill and sampled IDs. A template can rewrite the end of the previous turn. `KvReuse::WarmAppend(n)` and `KvReuse::ExactRestore(n)` count only tokens retained. The backend trims an incompatible tail or rebuilds if it cannot confirm the native position. It evaluates at least the last token for logits.
+
+Version 4 snapshots bind sampled tokens to the transcript with a digest. Older blobs become misses during automatic reuse. Keep the logical conversation separately so it can rebuild. A manual `load_cache` requires current logits at the matching position with the same input and sampled tokens. Strict loading returns an error on mismatch. Lenient loading reports an incompatible live prefix without changing it. Both modes can return a decode error for unreadable or obsolete files.
 
 `KvCachePolicy::memory("profile-1", bytes).with_shared_prompts()` opts an application into input-only checkpoints. Each fork gets its own mutable context. Eligible requests use aligned batches of at most 32 tokens. On the CPU fixture, changing the shape of prefill batches could change greedy output. Measure your workload before enabling this optimization. Exact continuation takes priority. Strict requests, tools, media, speculation and truncated inputs bypass shared prompts. Use a separate runtime and private namespace for each trust boundary.
 
