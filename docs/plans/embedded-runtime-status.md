@@ -35,14 +35,52 @@ The [offline example](../../examples/offline_bundle/) returned a reply from LFM2
 
 The stripped debug consumers measured 34,383,192 bytes on iOS and 44,476,008 bytes on Android. These are cross-link checks. Android requires the shared C++ runtime and platform dependencies. Neither binary has run on a device. The source and prebuilt native packages matched on a macOS Qwen smoke run. Nine incompatible package cases were rejected. The stock wrappers failed to compile against the fork API. The coordinated Gen2 fork archives passed a clean publish dry run. No packages were uploaded.
 
+## Planning a fresh request against a warm catalog
+
+On Unix the runtime keeps the parsed GGUF header with the approved file
+identity, including the inode and change timestamp. Catalog entries for the
+same approved file share the header. Other targets reparse the header on
+every fresh request. Each new request
+checks file metadata and reevaluates quality, compatibility, residency and
+budget. Committing the plan checks the artifacts and memory plan again.
+Use immutable, trusted storage for the catalog. A metadata check cannot
+establish a new file digest.
+
+The [catalog probe](../../tests/selection.rs) times `runtime.auto()` through
+`plan()` with a 2,048-token context and an assistant quality floor of 15.
+Each timed call creates a new request. The first plan includes header reads.
+The next 500 calls per row use a warm catalog. Catalog registration, plan
+destruction and loading weights fall outside the measured interval.
+
+| Catalog on a shared M4 Pro, debug test profile | First plan | Warm median | Warm p95 |
+| --- | ---: | ---: | ---: |
+| 32 separate sparse GGUF files | 3.80 ms | 0.50 ms | 0.87 ms |
+| 128 separate sparse GGUF files | 9.98 ms | 2.15 ms | 4.45 ms |
+| 32 IDs for one Qwen3 0.6B Q4_K_M file | 51.10 ms | 0.29 ms | 0.75 ms |
+| 128 IDs for the same Qwen file | 69.71 ms | 1.20 ms | 3.62 ms |
+
+Before caching, the sparse 32-entry run had a p95 of 2.07 ms over 200 calls.
+Caching headers individually produced 1.52 ms on the same fixture. The final
+version also shares identical approved headers and uses known GGUF sizes for
+weight estimates. The host load varied between runs. The two 32-entry probes
+were below 1 ms at p95 in these sessions. Neither measures 32 different real
+models, draft pairs, concurrent placement changes or device pressure.
+
+```sh
+export GEN2_PLANNER_TRIALS=500
+features=snapshot-compression,tokio,validation,backend-external-api
+env -u PIO_TEST_MODEL cargo test --locked --features "$features" --test selection warm_catalog_latency -- --ignored --nocapture
+PIO_TEST_MODEL=/path/to/Qwen3-0.6B-Q4_K_M.gguf cargo test --locked --features "$features" --test selection warm_catalog_latency -- --ignored --nocapture
+```
+
 ## Mobile text hosts
 
 The [mobile examples](../../examples/embedded-mobile/) share ABI v1. On macOS the Swift actor and the Java 21 JNI probe ran Qwen3 0.6B Q4_K_M. Both checked embedded NUL rejection, a plan, streamed text, a report and cancellation. The SwiftUI app also passed the Swift probe inside a fresh iPhone 16 simulator running iOS 26.5. This included direct calls to suspend, resume and signal a memory warning. The test launched the installed app with a local GGUF. It did not drive the UI or provoke OS memory pressure.
 
 | Device build | Target | Measured artifact |
 | --- | --- | --- |
-| SwiftUI | arm64, iOS 16 minimum, SDK 26.5 | 46,352,112-byte stripped executable linked to the static Gen2 library |
-| Android | arm64-v8a, API 28 minimum, SDK 36, NDK 29 | 47,159,669-byte unsigned APK with JNI, Gen2 and the shared C++ runtime |
+| SwiftUI | arm64, iOS 16 minimum, SDK 26.5 | 46,391,216-byte stripped executable linked to the static Gen2 library |
+| Android | arm64-v8a, API 28 minimum, SDK 36, NDK 29 | 47,192,437-byte unsigned APK with JNI, Gen2 and the shared C++ runtime |
 
 Both use the Rust debug profile. These sizes exclude model weights. Host checks inspected the target architectures, linked libraries and ABI symbols. The APK also passed the alignment check. The Android activity has yet to run. No physical device result is available.
 
@@ -101,6 +139,16 @@ Two further debug workload runs replayed 49 admission decisions each. The Qwen3 
 
 The all-target Clippy run with the features below passed with vendor warnings. A separate build with no default features compiled. The external API validation tests passed, and the C11 and C++17 external-backend consumers passed against the standalone ABI build.
 
+## Catalog regression checks
+
+After the catalog changes, 1,473 selected library and integration tests
+passed and 46 were ignored by default. Separate runs passed six native
+library tests and 18 integration tests from that set. The live preview
+test above also ran separately on each model. The suite rejects a file
+replacement even when length and modification time match. Budget changes
+remain effective after a header becomes warm. Formatting and all-target
+Clippy with `--no-deps` and warnings denied passed in the same configuration.
+
 ## Repeat the checks
 
 Start with the pinned submodule and approved local files. Use the smaller Qwen artifact for `PIO_TEST_MODEL` and the larger Llama artifact for `PIO_TEST_SECOND_MODEL`. For the utility ledger check, set `GEN2_TEST_EMBEDDER` to the Qwen3 Embedding 0.6B Q8_0 GGUF and `GEN2_TEST_RERANKER` to the BGE reranker v2 M3 Q4_K_M GGUF. Tests that need a real model are opt-in. Do not count an ignored test as a pass.
@@ -109,7 +157,7 @@ Start with the pinned submodule and approved local files. Use the smaller Qwen a
 git submodule update --init -- vendor/llama-cpp-sys-2/llama.cpp
 features=tokio,validation,backend-external-api,snapshot-compression
 cargo test --locked --features "$features" --lib \
-  --test calibration --test dflash2_public --test execution_planner \
+  --test calibration --test latency_forecast --test dflash2_public --test execution_planner \
   --test host_pressure --test kv_cache --test offline_bundle \
   --test request_capabilities --test request_schema --test selection \
   --test session_store --test validated -- --test-threads=2
