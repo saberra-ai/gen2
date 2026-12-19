@@ -132,6 +132,20 @@ The local controller reads the latest value while queued and between compute ste
 
 Dropping an unfinished stream releases its local decoder at a scheduling boundary even while background work is paused. To retain a partial answer, cancel the turn explicitly and finish reading its stream.
 
+### Explain where an admitted turn waited
+
+For a retained request, read `runtime.yield_stats(id)` after `slot_released_us` is present. The controller attributes each interval to the last scheduling decision until work resumes, the reason changes or the slot is released.
+
+| Field | Reason |
+| --- | --- |
+| `host_us` | The host deferred this background turn. |
+| `gpu_permit_us` | An eligible turn waited for the optional shared GPU permit. |
+| `other_turn_us` | The controller dispatched or stepped another job. |
+
+These intervals are mutually exclusive within a turn. A deferred background turn accrues host time even when another job runs. The counters include time until the controller notices a change. They exclude initial queue delay and the turn's own compute. An admitted turn with no waits returns zeros. A request that never started has no slot and returns `None`.
+
+Wall-clock latency already includes these waits. Keep contended samples separate when training an idle-device profile. Subtracting one aggregate from first visible time can erase time actually spent waiting during decode.
+
 ### Keep shared work scoped
 
 A retained text turn renders the full new transcript and compares token IDs against the actual prefill and sampled IDs. A template can rewrite the end of the previous turn. `KvReuse::WarmAppend(n)` and `KvReuse::ExactRestore(n)` count only tokens retained. The backend trims an incompatible tail or rebuilds if it cannot confirm the native position. It evaluates at least the last token for logits.

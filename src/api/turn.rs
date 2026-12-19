@@ -1672,14 +1672,15 @@ mod tests {
             vec![Step::token("second"), Step::eos()],
         ]);
         script.block_next_prefill(gate.clone());
-        let model = Runtime::scripted(script);
+        let runtime = Runtime::builder().execution_history(4).build().unwrap();
+        let model = runtime.scripted_in(script, 1);
         let mut peer = Session::new();
-        let background = model
+        let turn = model
             .turn(&mut peer)
             .priority(crate::Priority::Background)
-            .user("background")
-            .stream()
-            .unwrap();
+            .user("background");
+        let id = turn.request_id().unwrap();
+        let background = turn.stream().unwrap();
         assert!(gate.wait_until_reached());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
@@ -1699,6 +1700,10 @@ mod tests {
             assert_eq!(worker.join().unwrap().text(), "first");
         });
         assert_eq!(background.finish().unwrap().text(), "second");
+        model.info();
+        let waits = runtime.yield_stats(id).unwrap();
+        assert!(waits.other_turn_us > 0);
+        assert_eq!(waits.host_us + waits.gpu_permit_us, 0);
     }
 
     #[test]
@@ -1717,13 +1722,15 @@ mod tests {
                 ],
                 vec![Step::token("foreground"), Step::eos()],
             ]);
-            let model = Runtime::scripted(script);
-            let runtime = model.runtime();
+            let runtime = Runtime::builder().execution_history(4).build().unwrap();
+            let model = runtime.scripted_in(script, 1);
+
             let mut peer = Session::new();
             let turn = model
                 .turn(&mut peer)
                 .priority(crate::Priority::Background)
                 .user("peer");
+            let id = turn.request_id().unwrap();
             let cancel = turn.canceller();
             let background = turn.stream().unwrap();
             assert!(gate.wait_until_reached());
@@ -1745,7 +1752,55 @@ mod tests {
                 after_pause.open();
                 assert_eq!(background.finish().unwrap().text(), "onetwo");
             }
+            model.info();
+            let waits = runtime.yield_stats(id).unwrap();
+            assert!(waits.host_us > 0);
+            assert_eq!(waits.gpu_permit_us, 0);
         }
+    }
+
+    #[test]
+    fn yield_stats_separate_active_permit_wait_from_queue_delay() {
+        use std::time::{Duration, Instant};
+        let runtime = Runtime::builder()
+            .execution_history(4)
+            .shared_gpu_permit(true)
+            .build()
+            .unwrap();
+        let first = Gate::new();
+        let second = Gate::new();
+        let a = Script::new().on_gpu().say(["one"]);
+        let b = Script::new().on_gpu().say(["two"]);
+        a.block_next_prefill(first.clone());
+        b.block_next_prefill(second.clone());
+        let a = runtime.scripted_in(a, 1);
+        let b = runtime.scripted_in(b, 1);
+        let mut session = Session::new();
+        let turn = a.turn(&mut session).user("go");
+        let id = turn.request_id().unwrap();
+        let stream = turn.stream().unwrap();
+        assert!(first.wait_until_reached());
+        let peer = b.generate("peer").stream().unwrap();
+        let wait_for_peer = || {
+            let until = Instant::now() + Duration::from_secs(2);
+            while runtime.gpu_permit_stats().unwrap().waiters == 0 {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait_for_peer();
+        first.open();
+        assert!(second.wait_until_reached());
+        wait_for_peer();
+        // Let the first controller observe the denied permit before release.
+        a.info();
+        second.open();
+        assert_eq!(stream.finish().unwrap().text(), "one");
+        assert_eq!(peer.finish().unwrap().text(), "two");
+        a.info();
+        let waits = runtime.yield_stats(id).unwrap();
+        assert!(waits.gpu_permit_us > 0);
+        assert_eq!(waits.host_us + waits.other_turn_us, 0);
     }
 
     #[test]

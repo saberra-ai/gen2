@@ -1209,6 +1209,37 @@ fn refresh_active_turns(state: &mut ControllerState) {
     }
 }
 
+enum SchedulingStep<'a> {
+    AwaitPermit,
+    Dispatch,
+    Tick(Option<&'a str>),
+}
+
+fn record_yields(state: &mut ControllerState, background_allowed: bool, step: SchedulingStep<'_>) {
+    use crate::planning::YieldReason;
+    let mut instant = None;
+    for (id, chat) in &mut state.chats {
+        if !chat.should_tick() {
+            continue;
+        }
+        let eligible = chat.can_tick(background_allowed);
+        let Some(slot) = chat.slot.as_mut().filter(|slot| slot.observed()) else {
+            continue;
+        };
+        let reason = if !eligible {
+            Some(YieldReason::Host)
+        } else {
+            match step {
+                SchedulingStep::AwaitPermit => Some(YieldReason::GpuPermit),
+                SchedulingStep::Dispatch => Some(YieldReason::OtherTurn),
+                SchedulingStep::Tick(Some(key)) if key != id => Some(YieldReason::OtherTurn),
+                SchedulingStep::Tick(_) => None,
+            }
+        };
+        slot.wait_for(reason, || *instant.get_or_insert_with(Instant::now));
+    }
+}
+
 fn run_loop_with_engine(
     rx: Receiver<queue::Envelope>,
     config: ControllerConfig,
@@ -1342,6 +1373,7 @@ fn run_loop_with_engine(
             {
                 permit = client.try_acquire();
                 if permit.is_none() {
+                    record_yields(&mut state, background, SchedulingStep::AwaitPermit);
                     // A new command and a permit release both unpark us.
                     // Drain commands first, since unpark tokens coalesce.
                     if drained {
@@ -1366,6 +1398,7 @@ fn run_loop_with_engine(
                 .flatten()
             });
         if let Some(job) = first.and_then(|i| pending.remove(i)) {
+            record_yields(&mut state, background, SchedulingStep::Dispatch);
             if let ControlFlow::Break = commands::dispatch_cmd(job.dequeue(), &mut state) {
                 break;
             }

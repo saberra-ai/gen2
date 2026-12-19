@@ -290,6 +290,10 @@ fn native_priority_updates_resume_a_deferred_prompt_while_paused() {
         std::thread::yield_now();
     }
     let stats = rt.prefill_stats(id).unwrap();
+    let waits = rt.yield_stats(id).unwrap();
+    assert!(waits.host_us > 0);
+    assert_eq!(waits.gpu_permit_us, 0);
+    assert!(waits.host_us <= rt.controller_timing(id).unwrap().slot_released_us.unwrap());
     assert!(stats.limited_steps > 0);
     assert_eq!(stats.limited_steps + paused_at, stats.steps);
     assert!(stats.max_limited_tokens <= 8);
@@ -318,6 +322,6 @@ fn native_priority_updates_resume_a_deferred_prompt_while_paused() {
     assert_eq!(reply.finish_reason(), control.finish_reason());
     eprintln!(
         "priority={}",
-        serde_json::json!({"offload":format!("{:?}",model.info().offload),"paused_at":paused_at,"stats":stats})
+        serde_json::json!({"offload":format!("{:?}",model.info().offload),"paused_at":paused_at,"stats":stats,"waits":waits})
     );
 }

@@ -41,6 +41,7 @@ pub struct ControllerTiming {
 #[derive(Default, Debug)]
 #[doc(hidden)]
 pub struct ControllerClock {
+    pub(crate) yields: OnceLock<YieldStats>,
     pub(crate) priority: OnceLock<super::PriorityHandle>,
     pub(crate) refused_start: OnceLock<()>,
     pub(crate) resume: OnceLock<Box<super::ResumeRequest>>,
@@ -71,7 +72,12 @@ impl ControllerClock {
             return None;
         }
         self.started.get_or_init(Instant::now);
-        Some(Slot(self, Default::default()))
+        Some(Slot {
+            clock: self,
+            prefill: Default::default(),
+            waiting: None,
+            yields: Default::default(),
+        })
     }
 
     pub(crate) fn snapshot(&self) -> ControllerTiming {
@@ -91,20 +97,62 @@ impl ControllerClock {
     }
 }
 
+/// Disjoint wall time between controller scheduling decisions for one
+/// admitted invocation. Excludes time in the admission queue. Each interval
+/// retains its last observed reason until the next transition or teardown.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct YieldStats {
+    /// Host policy deferred this background invocation.
+    pub host_us: u64,
+    /// The controller could not acquire the shared GPU permit.
+    pub gpu_permit_us: u64,
+    /// The controller dispatched or stepped another eligible job.
+    pub other_turn_us: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum YieldReason {
+    Host,
+    GpuPermit,
+    OtherTurn,
+}
+
 #[derive(Debug)]
-pub(crate) struct Slot(Arc<ControllerClock>, super::PrefillStats);
+pub(crate) struct Slot {
+    clock: Arc<ControllerClock>,
+    prefill: super::PrefillStats,
+    waiting: Option<(YieldReason, Instant)>,
+    yields: YieldStats,
+}
 
 impl Slot {
+    pub(crate) fn wait_for(&mut self, reason: Option<YieldReason>, now: impl FnOnce() -> Instant) {
+        if self.waiting.map(|(why, _)| why) == reason {
+            return;
+        }
+        let now = now();
+        if let Some((why, since)) = self.waiting {
+            let total = match why {
+                YieldReason::Host => &mut self.yields.host_us,
+                YieldReason::GpuPermit => &mut self.yields.gpu_permit_us,
+                YieldReason::OtherTurn => &mut self.yields.other_turn_us,
+            };
+            *total = total.saturating_add(micros(since, now).unwrap_or(0));
+        }
+        self.waiting = reason.map(|why| (why, now));
+    }
+
     pub(crate) fn observed(&self) -> bool {
-        self.0.dispatch.get().is_some()
+        self.clock.dispatch.get().is_some()
     }
 
     pub(crate) fn priority(&self) -> Option<crate::Priority> {
-        self.0.priority.get().map(super::PriorityHandle::get)
+        self.clock.priority.get().map(super::PriorityHandle::get)
     }
 
     pub(crate) fn resume(&self) -> Option<&super::ResumeRequest> {
-        self.0.resume.get().map(Box::as_ref)
+        self.clock.resume.get().map(Box::as_ref)
     }
 
     pub(crate) fn step(
@@ -114,18 +162,54 @@ impl Slot {
         tokens: Option<usize>,
     ) {
         let elapsed = micros(start, Instant::now()).unwrap_or(0);
-        self.1.observe(plan, elapsed, tokens);
-        self.0.prefill_us.fetch_add(elapsed, Ordering::Relaxed);
-        self.0.steps.fetch_add(1, Ordering::Relaxed);
+        self.prefill.observe(plan, elapsed, tokens);
+        self.clock.prefill_us.fetch_add(elapsed, Ordering::Relaxed);
+        self.clock.steps.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
         let released = Instant::now();
-        if self.1.steps != 0 {
-            let _ = self.0.prefill.set(Box::new(self.1));
+        if self.prefill.steps != 0 {
+            let _ = self.clock.prefill.set(Box::new(self.prefill));
         }
-        let _ = self.0.released.set(released);
+        if self.observed() {
+            self.wait_for(None, || released);
+            let _ = self.clock.yields.set(self.yields);
+        }
+        let _ = self.clock.released.set(released);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn yield_stats_bill_each_interval_once_even_after_repeated_polls() {
+        let start = Instant::now();
+        let clock = Arc::new(ControllerClock::default());
+        clock.dispatch.set(start).unwrap();
+        let mut slot = clock.clone().acquire().unwrap();
+        let at = |us| start + Duration::from_micros(us);
+        slot.wait_for(Some(YieldReason::GpuPermit), || at(1));
+        slot.wait_for(Some(YieldReason::GpuPermit), || panic!("unchanged"));
+        slot.wait_for(Some(YieldReason::Host), || at(11));
+        slot.wait_for(Some(YieldReason::OtherTurn), || at(34));
+        slot.wait_for(None, || at(71));
+        slot.wait_for(Some(YieldReason::Host), || at(100));
+        slot.wait_for(None, || at(110));
+        assert!(clock.yields.get().is_none());
+        drop(slot);
+        assert_eq!(
+            clock.yields.get(),
+            Some(&YieldStats {
+                host_us: 33,
+                gpu_permit_us: 10,
+                other_turn_us: 37,
+            })
+        );
     }
 }

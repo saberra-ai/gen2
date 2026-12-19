@@ -918,6 +918,21 @@ impl Runtime {
         Some(self.inner.history.as_ref()?.clock(id)?.snapshot())
     }
 
+    /// Active scheduling waits after slot release. Absent for a queued
+    /// refusal, a running turn or a report no longer retained.
+    pub fn yield_stats(
+        &self,
+        id: crate::planning::RequestId,
+    ) -> Option<crate::planning::YieldStats> {
+        self.inner
+            .history
+            .as_ref()?
+            .clock(id)?
+            .yields
+            .get()
+            .copied()
+    }
+
     /// The host scheduling decision at dispatch for a retained request.
     /// Later updates can change individual steps without changing this record.
     pub fn schedule_plan(

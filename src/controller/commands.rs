@@ -1629,10 +1629,15 @@ pub(super) fn tick_active_chats(
 
     let metrics = state.metrics.clone();
     let metrics_ref = metrics.as_ref();
-    let keys = scheduler::tick_order(&scheduler::views(&state.chats))
+    let selected = scheduler::tick_order(&scheduler::views(&state.chats))
         .into_iter()
-        .find(|id| state.chats[id].can_tick(plan.background_allowed))
-        .into_iter();
+        .find(|id| state.chats[id].can_tick(plan.background_allowed));
+    super::record_yields(
+        state,
+        plan.background_allowed,
+        super::SchedulingStep::Tick(selected.as_deref()),
+    );
+    let keys = selected.into_iter();
     let mut to_remove: Vec<String> = Vec::new();
 
     for id in keys {
