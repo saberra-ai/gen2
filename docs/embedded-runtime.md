@@ -130,6 +130,14 @@ For `auto()` and `load_with(path)`, `load.id` identifies a successful load withi
 
 Use non-sensitive catalog IDs. Analyses include these IDs, estimates and any verified artifact digests. While history is enabled, each planned handle and its retained turns share the corresponding load trace. The capacity bounds the number of terminal reports. A handle can outlive its reports.
 
+### Budget for a complete reply
+
+Measure first visible text and completion separately. For one token per delivery at a steady rate, estimate the time to the last token in milliseconds as `first_ms + 1000 × (tokens − 1) / tokens_per_second`. Add any remaining validation and teardown time. Hidden reasoning, buffered events and bursty delivery require an end-to-end measurement.
+
+For example, the [64-token Qwen control](../benches/results/embedded/decode/README.md#larger-64-token-sample) took a median 67 ms to first text and delivered about 254 tokens/s. A 100 ms budget leaves room for roughly nine visible tokens before teardown. A 64-token reply at the same first-text latency would need about 1,909 tokens/s. These figures combine medians to estimate capacity. Check actual completion percentiles on the target device.
+
+For a short decision, request just the answer and validate it. A tight output cap can cut off a valid reply. On a [checked recall task](../benches/results/embedded/latency/README.md#preparing-a-known-prompt), Qwen returned eight tokens with a 64-token cap. With the known prefix prepared in advance, median completion was 98.1 ms and p95 was 116.3 ms. Only 14 of 20 replies finished within 100 ms. For longer answers, [stream the first text](#favor-earlier-text-on-a-quiet-device) and measure the gaps between deliveries.
+
 ## Handle resource changes
 
 - Use `Turn::priority(Priority::Background)` for disposable work. A full queue returns a retryable busy error. A start deadline limits waiting to begin work. Native calls can delay cancellation.

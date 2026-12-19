@@ -256,6 +256,8 @@ agent = []
 validation = ["dep:jsonschema"]
 
 backend-llamacpp = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2"]
+# Experimental direct logit scan for unmodified greedy text sampling.
+llama-direct-greedy = ["backend-llamacpp"]
 # Experimental in-process DFlash2 drafting. Native source is pinned in .gitmodules.
 llama-dflash2 = ["backend-llamacpp"]
 backend-mlx = ["dep:mlx-rs", "dep:safetensors"]

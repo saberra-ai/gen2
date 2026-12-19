@@ -27,6 +27,64 @@ The timing run used working changes on `52391f7f` that became `0d5609e7`. It pre
 | After the sampler fix at `2d0959ae` | 40 | 16 and 64 | `0232c1fbd6c172c5b00459cce07650ca59c1ef2bd26607ac8e65767af3040b9f` |
 | After rejecting silent draft fallback in the example | 20 | 16 | `059050541ed5bcc2b81bb902e7eab294a188affa0c79a0d8598b7a45da5ecbe8` |
 
+## Greedy token selection
+
+**The direct scan is experimental.** Enable it with the `llama-direct-greedy` Cargo feature. Native sampling remains the default because the longer Llama comparison below showed worse completion time.
+
+For text with zero temperature and no grammar, active penalty or architecture bias, Gen2 can read the maximum logit directly. The [scan](../../../../src/backend/llama/puller/greedy.rs) tracks 16 independent maxima and picks the earliest token on ties. This avoids constructing a candidate record per vocabulary entry. The native chain still handles modified logits and sampling. The grammar path still advances its matcher.
+
+The [fixed-row control](../../../../src/backend/llama/session/control.rs) used one prefilled context per model. It sampled the same row 100 times per arm, alternating which arm ran first over 20 pairs after warmup. Every call selected the same token as the native sampler. The [raw records](greedy-sampling.jsonl) contain nanoseconds per 100 calls. Divide by 100,000 for microseconds per selection.
+
+| Model | Vocabulary size | Native median µs | Direct median µs | Direct faster in |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3 0.6B | 151,936 | 71.7 | 12.3 | 20 of 20 pairs |
+| Llama 3.2 3B | 128,256 | 144.1 | 15.0 | 19 of 20 pairs |
+
+These measurements isolate CPU selection on an already computed row. They exclude the model forward pass. Compilations were running on the shared Mac, so the difference between models also reflects variations in host load. Reproduce with one of the pinned local models in `PIO_TEST_MODEL`.
+
+```sh
+cargo test --release --locked --offline --lib --features llama-dflash2 paired_greedy_sampling -- --ignored --test-threads=1 --nocapture
+```
+
+## Complete generations with direct greedy selection
+
+The first comparison used the same workload and six alternating process pairs as the history test. It compared the retained release example `05905054` with working-tree build `9c9917ef` containing the direct scanner. Both sides disabled history and drafting. The first candidate was built before the sampler commit, while the planner was also changing. Its exact source revision is unverified. Only the fixed-row test isolates token selection.
+
+The arrows run from the original build to the new build. Each row has 18 measured turns per arm after two warmups per launch. The last column counts process pairs where the new build had a higher median delivery rate. All 72 measured pairs matched on prompt count, generated token count and output digest.
+
+| Model | Tokens | Median first text ms | Median tokens/s | Median total ms | p95 total ms | Faster launches |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Qwen3 0.6B](qwen-greedy.jsonl) | 16 | 67.4 → 65.6 | 232.1 → 245.2 | 132.0 → 127.8 | 148.5 → 151.9 | 5/6 |
+| [Qwen3 0.6B](qwen-greedy.jsonl) | 64 | 67.1 → 67.9 | 228.6 → 246.3 | 343.6 → 326.1 | 388.6 → 443.5 | 5/6 |
+| [Llama 3.2 3B](llama-greedy.jsonl) | 16 | 204.9 → 204.7 | 87.2 → 89.1 | 377.5 → 374.2 | 395.2 → 382.4 | 4/6 |
+| [Llama 3.2 3B](llama-greedy.jsonl) | 64 | 206.7 → 203.4 | 86.3 → 87.9 | 936.1 → 918.4 | 980.3 → 1,038.4 | 4/6 |
+
+Median 64-token completion improved 5.1% on Qwen and 1.9% on Llama. Both slowest 64-token requests took longer. At 18 samples, nearest-rank p95 is the maximum. The one-minute load average on the shared M4 Pro fell from 18.23 to 8.81 during this run.
+
+### Larger 64-token sample
+
+The second run kept the original control and used `390aac88`, which also includes the explicit trial API and controller eviction fix. Direct selection was active in this build. Each arm ran six launches with two warmups and ten measured requests per launch. Nearest-rank p95 is now the 57th of 60 observations. All 120 measured pairs matched on output digest and token counts.
+
+| Model | Tokens | Median first text ms | Median tokens/s | Median total ms | p95 total ms | Faster launches |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Qwen3 0.6B](qwen-greedy-tail.jsonl) | 64 | 67.0 → 67.9 | 254.5 → 260.5 | 314.7 → 310.6 | 359.9 → 325.7 | 6/6 |
+| [Llama 3.2 3B](llama-greedy-tail.jsonl) | 64 | 232.9 → 250.4 | 72.0 → 69.7 | 1,108.4 → 1,142.7 | 1,276.8 → 1,753.8 | 2/6 |
+
+Qwen delivered tokens faster in every launch pair and cut median completion time by 1.3%. Llama took 3.1% longer at the median and 37.4% longer at p95. One-minute host load was 7.83 at the start, 9.44 before Llama and 50.20 at the end. That change in load complicates attribution. The fixed-row saving alone is insufficient to promote the scanner. Repeat on a controlled device before enabling it for an application.
+
+### Reproduce the binary comparison
+
+The archived builds used `--features llama-dflash2` before the scan became optional. To isolate the feature today, build the release example twice at the same revision. Use `--features llama-dflash2` for the control and `--features llama-dflash2,llama-direct-greedy` for the candidate. Retain both executables outside the build directory. Set `CONTROL` and `CANDIDATE` to their paths and `PIO_TEST_MODEL` to the same pinned GGUF for both. Use two unused filenames.
+
+```sh
+python3 -B benches/decode.py comparison.jsonl --run "$CANDIDATE" --control-binary "$CONTROL" --model "$PIO_TEST_MODEL"
+python3 -B benches/decode.py longer.jsonl --run "$CANDIDATE" --control-binary "$CONTROL" --model "$PIO_TEST_MODEL" --tail
+python3 -B benches/decode.py comparison.jsonl
+python3 -B benches/decode.py longer.jsonl --tail
+```
+
+The archives contain executable and artifact digests. The original executable’s SHA-256 starts with `05905054`, the first candidate’s with `9c9917ef` and the later candidate’s with `8cd116ed`. The fixed-row test used the separate optimized test binary `4795588b`.
+
 ## Reproduce
 
 Use a [pinned local model](../../../fixtures/embedded/models.json) in `PIO_TEST_MODEL`. From the repository root, run the following with an unused filename. Replaying an existing file needs only Python.

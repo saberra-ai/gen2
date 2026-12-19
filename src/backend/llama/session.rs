@@ -748,7 +748,8 @@ impl Session {
             let chain = Self::sampler_modifiers(settings, bundle, gen_spec.output_mode);
             // These contexts have no backend sampler. Only an unmodified
             // text row has token IDs equal to its raw logit offsets.
-            if chain.is_empty()
+            if cfg!(feature = "llama-direct-greedy")
+                && chain.is_empty()
                 && settings.sampling.temperature == Some(0.0)
                 && gen_spec.output_mode == crate::generation::OutputMode::Text
             {

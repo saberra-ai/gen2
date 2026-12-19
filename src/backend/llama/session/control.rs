@@ -212,9 +212,11 @@ fn paired_greedy_sampling() {
         ..Default::default()
     };
     let settings = session.settings.with_gen_spec_overrides(&spec);
+    let direct = cfg!(feature = "llama-direct-greedy");
+    let selected = Session::build_sampler_and_grammar(&settings, &spec, &session.bundle).unwrap();
     assert!(matches!(
-        Session::build_sampler_and_grammar(&settings, &spec, &session.bundle).unwrap(),
-        Sampler::Greedy
+        (direct, selected),
+        (true, Sampler::Greedy) | (false, Sampler::Native(_))
     ));
     let mut native = Session::sampler_from_settings(&settings, &session.bundle, OutputMode::Text);
     let guard = session.state.lock();
@@ -247,6 +249,7 @@ fn paired_greedy_sampling() {
         }
         println!("{}", serde_json::json!({
             "benchmark":"paired_greedy_sampling", "calls_per_series":CALLS,
+            "scope":"fixed_row_microprobe", "llama_direct_greedy":direct,
             "vocab_size":ctx.get_logits_ith(row).len(), "optimized":!cfg!(debug_assertions),
             "pairs":pairs
         }));
