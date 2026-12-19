@@ -1,3 +1,4 @@
+mod calibration;
 mod recovery;
 use super::{
     Engine, Error, Loaded, Model, ModelId, ModelSourceKind, Result, Runtime, RuntimeBuilder,
@@ -9,6 +10,7 @@ use crate::planning::{
     Requirements, Speculation, Task,
 };
 use crate::residency_policy::ModelMemoryPlan;
+pub use calibration::CalibrationScope;
 pub use recovery::{Degradation, DegradationPolicy, LoadAttempt, LoadReport, LoadStatus};
 use std::{
     collections::BTreeMap,
@@ -62,6 +64,13 @@ impl Artifact {
     }
 }
 
+#[derive(Clone)]
+struct DraftArtifact {
+    file: Option<Artifact>,
+    width: usize,
+    digest: Option<[u8; 32]>,
+}
+
 /// A host-approved local variant. IDs appear in reports and must be safe to log.
 #[derive(Clone)]
 pub struct Candidate {
@@ -70,7 +79,7 @@ pub struct Candidate {
     approved: Option<Artifact>,
     header: Arc<OnceLock<crate::api::fit::ModelInfo>>,
     digest: Option<[u8; 32]>,
-    draft: Option<(Option<Artifact>, usize)>,
+    draft: Option<DraftArtifact>,
     scores: BTreeMap<Task, u8>,
     costs: Option<Costs>,
 }
@@ -131,7 +140,11 @@ impl Candidate {
     /// Approve a specific target and draft pair. Register a separate ordinary
     /// candidate to make both configurations available for scoring.
     pub fn dflash2(mut self, path: impl AsRef<Path>, width: usize) -> Self {
-        self.draft = Some((Artifact::read(path.as_ref()), width));
+        self.draft = Some(DraftArtifact {
+            file: Artifact::read(path.as_ref()),
+            width,
+            digest: None,
+        });
         self
     }
 
@@ -152,7 +165,11 @@ impl Candidate {
         let draft = Artifact::read(path.as_ref())
             .ok_or_else(|| Error::InvalidRequest("approved draft is unavailable".into()))?;
         draft.verify(sha256)?;
-        self.draft = Some((Some(draft), width));
+        self.draft = Some(DraftArtifact {
+            file: Some(draft),
+            width,
+            digest: Some(sha256),
+        });
         Ok(self)
     }
 
@@ -683,6 +700,22 @@ impl Request {
         }))
     }
 
+    fn variant_settings(&self, a: &Alternative) -> Settings {
+        let mut settings = self.runtime.inner.settings.clone();
+        let system = &mut settings.system;
+        system.gpu_layers = a.gpu_layers;
+        if let Some(kv) = a.kv_type {
+            system.kv_cache_type = Some(
+                match kv {
+                    KvType::F16 => "f16",
+                    KvType::Q8 => "q8_0",
+                }
+                .into(),
+            );
+        }
+        settings
+    }
+
     fn prepare(
         &self,
         c: &Candidate,
@@ -716,9 +749,8 @@ impl Request {
         a.quantization = info.quantization.clone();
         let req = &self.requirements;
         let inner = &self.runtime.inner;
-        let mut settings = inner.settings.clone();
+        let mut settings = self.variant_settings(a);
         let system = &mut settings.system;
-        system.gpu_layers = a.gpu_layers;
         system.ctx_size = req.context.or(system.ctx_size).or(req.context_at_least);
         if let Some(reservation) = req.reservation
             && reservation
@@ -732,15 +764,6 @@ impl Request {
             .is_some_and(|n| n == 0 || info.train_context.is_some_and(|limit| n > limit))
         {
             return Err(Reason::Context);
-        }
-        if let Some(kv) = req.kv_type {
-            system.kv_cache_type = Some(
-                match kv {
-                    KvType::F16 => "f16",
-                    KvType::Q8 => "q8_0",
-                }
-                .into(),
-            );
         }
         let required = Caps::from_bits_retain(req.required_capability_bits)
             .requirements()
@@ -765,14 +788,14 @@ impl Request {
         if !self.pinned || req.speculation == Some(Speculation::Off) {
             system.dflash2 = None;
         }
-        if let Some((file, width)) = &c.draft {
+        if let Some(pair) = &c.draft {
             if req.speculation == Some(Speculation::Off) {
                 return Err(Reason::IncompatibleDraft);
             }
-            let draft = file.as_ref().ok_or(Reason::MissingArtifact)?;
+            let draft = pair.file.as_ref().ok_or(Reason::MissingArtifact)?;
             system.dflash2 = Some(crate::engine::DFlash2Config {
                 model_path: draft.path.clone(),
-                max_tokens: *width,
+                max_tokens: pair.width,
             });
         }
         let draft = if let Some(d) = system.dflash2.as_mut() {
@@ -790,8 +813,8 @@ impl Request {
                 return Err(Reason::IncompatibleDraft);
             }
             let file = Artifact::read(&d.model_path).ok_or(Reason::MissingArtifact)?;
-            if let Some((approved, _)) = &c.draft
-                && approved.as_ref() != Some(&file)
+            if let Some(pair) = &c.draft
+                && pair.file.as_ref() != Some(&file)
             {
                 return Err(Reason::StaleEvidence);
             }
