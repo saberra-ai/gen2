@@ -1376,7 +1376,7 @@ impl Runtime {
             self.make_room(loaded.estimated_mb, Some(id));
         }
         self.require_admission(loaded.estimated_mb)?;
-        let reload = if plan.is_some() {
+        let reload = if loaded.binding.is_some() {
             loaded.engine.reload_planned_model()
         } else {
             loaded.engine.reload_model()
