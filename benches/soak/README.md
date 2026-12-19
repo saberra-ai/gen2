@@ -11,7 +11,13 @@ cargo run --example embedded_soak --no-default-features --features backend-llama
 ```
 
 The argument is the minimum active time in seconds. Zero runs two cycles.
-For a pilot use 86400 seconds. For a release observation run the following
+For a pilot use 86400 seconds and check the completed log with
+`python3 benches/soak/check.py --require-24h pilot.jsonl`. The pilot and
+release checks both require instrumented owners, continuous activity
+and a clean teardown. They report `24h_observed` and `72h_observed`
+respectively. The default smoke check makes no duration claim.
+
+For a release observation run the following
 on an otherwise idle host and retain the log, device, compiler, model
 digest, runtime revision and features together.
 

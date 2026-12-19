@@ -3,7 +3,8 @@ import argparse
 import json
 from collections import deque
 
-RELEASE_MS = 72 * 60 * 60 * 1000
+HOUR_MS = 3_600_000
+RELEASE_MS = 72 * HOUR_MS
 MAX_GAP_MS = 300_000
 
 
@@ -87,7 +88,7 @@ class Audit:
         rss = row["rss_kib"]
         self.idle_min = rss if self.idle_min is None else min(self.idle_min, rss)
         self.idle_max = max(self.idle_max, rss)
-        hour = row["elapsed_ms"] // 3_600_000
+        hour = row["elapsed_ms"] // HOUR_MS
         if hour != self.window:
             self.windows.append(self.floor)
             if len(self.windows) == 4:
@@ -98,7 +99,7 @@ class Audit:
         self.floor = host if self.floor is None else list(map(min, host, self.floor))
         self.last = row
 
-    def finish(self, teardown, require_72h):
+    def finish(self, teardown, required_hours):
         if not teardown or self.last["cycle"] < 2:
             raise ValueError("incomplete run")
         reconcile(self.last, teardown, teardown=True)
@@ -107,25 +108,28 @@ class Audit:
             for key in ("descriptors", "threads"):
                 if teardown[key] > self.baseline[key]:
                     raise ValueError(f"{key} above warmed baseline at teardown")
-        if require_72h and not tracked:
-            raise ValueError("72-hour observations require resource-audit")
+        if required_hours and not tracked:
+            raise ValueError(f"{required_hours}-hour observations require resource-audit")
         if self.growth:
             raise ValueError("investigate four increasing hourly idle minima")
-        if require_72h and self.last["elapsed_ms"] < RELEASE_MS:
-            raise ValueError("less than 72 hours of continuous activity")
+        if self.last["elapsed_ms"] < required_hours * HOUR_MS:
+            raise ValueError(f"less than {required_hours} hours of continuous activity")
         peak = max(self.max_rss, teardown["peak_rss_kib"])
         delta = None
         if self.baseline:
             peak = max(peak, self.baseline["peak_rss_kib"])
             delta = teardown["rss_kib"] - self.baseline["rss_kib"]
-        return dict(status="72h_observed" if require_72h else "smoke",
+        return dict(status=f"{required_hours}h_observed" if required_hours else "smoke",
                     owners_checked=tracked, cycles=self.last["cycle"], elapsed_ms=self.last["elapsed_ms"],
                     peak_charge_mb=self.max_charge, peak_rss_kib=peak,
                     idle_min_rss_kib=self.idle_min, idle_max_rss_kib=self.idle_max,
                     teardown_rss_delta_kib=delta)
 
 
-def check(lines, require_72h):
+def check(lines, require_72h, *, require_24h=False):
+    if require_72h and require_24h:
+        raise ValueError("choose a single qualification duration")
+    required_hours = 72 if require_72h else 24 if require_24h else 0
     audit = Audit()
     end = None
     for line in lines:
@@ -150,15 +154,17 @@ def check(lines, require_72h):
                 end = row
         else:
             audit.accept(row)
-    return audit.finish(end, require_72h)
+    return audit.finish(end, required_hours)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=argparse.FileType("r"))
-    parser.add_argument("--require-72h", action="store_true")
+    duration = parser.add_mutually_exclusive_group()
+    duration.add_argument("--require-24h", action="store_true")
+    duration.add_argument("--require-72h", action="store_true")
     args = parser.parse_args()
     try:
-        print(json.dumps(check(args.log, args.require_72h)))
+        print(json.dumps(check(args.log, args.require_72h, require_24h=args.require_24h)))
     except ValueError as error:
         parser.error(str(error))

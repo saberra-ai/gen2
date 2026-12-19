@@ -129,3 +129,23 @@ class Qualification(unittest.TestCase):
     def test_concatenation_cannot_extend_a_run(self):
         with self.assertRaisesRegex(ValueError, "after teardown"):
             run(self.fixture() * 2)
+
+    def test_pilot_needs_audited_continuous_day_and_cannot_pass_release(self):
+        cycles = 24 * 3_600_000 // MAX_GAP_MS
+        rows = [checkpoint(i) for i in range(cycles + 1)]
+        rows.append(checkpoint(cycles, final=True))
+
+        def pilot(records):
+            return check(map(json.dumps, records), False, require_24h=True)
+
+        self.assertEqual(pilot(rows)["status"], "24h_observed")
+        self.assertEqual(run(rows)["status"], "smoke")
+        with self.assertRaisesRegex(ValueError, "72 hours"):
+            run(rows, True)
+        rows[-2]["elapsed_ms"] -= 1
+        with self.assertRaisesRegex(ValueError, "24 hours"):
+            pilot(rows)
+        with self.assertRaisesRegex(ValueError, "resource-audit"):
+            pilot(self.fixture(False))
+        with self.assertRaises(ValueError):
+            check(map(json.dumps, rows), True, require_24h=True)
