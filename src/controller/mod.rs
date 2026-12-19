@@ -1397,7 +1397,8 @@ fn run_loop_with_engine(
                 .then(|| pending.iter().position(|job| job.ready(background)))
                 .flatten()
             });
-        if let Some(job) = first.and_then(|i| pending.remove(i)) {
+        if let Some(mut job) = first.and_then(|i| pending.remove(i)) {
+            job.recheck_draft(plan.host);
             record_yields(&mut state, background, SchedulingStep::Dispatch);
             if let ControlFlow::Break = commands::dispatch_cmd(job.dequeue(), &mut state) {
                 break;

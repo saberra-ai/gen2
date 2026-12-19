@@ -289,6 +289,31 @@ let decision = request.explain()?;
 
 Use trusted SHA-256 values for both files. Keep the files immutable after registration. A verified digest establishes file identity. Qualify compatibility, task quality and timing separately. Include setup in the first-visible cost once. The draft consumes memory for weights, contexts and working buffers whenever loaded, even if a later turn skips speculative pulls.
 
+### Choose whether to draft on a loaded pair
+
+Use separate measurements for greedy calls on the same loaded pair with and without speculative pulls. Disabling pulls still leaves the draft allocated and can incur feature extraction. Measure that path directly. Supplying a profile opts one turn into the comparison. Other turns keep the backend’s configured behavior.
+
+```rust
+use gen2::planning::DraftCosts;
+
+let turn = model.turn(&mut session).user(prompt).greedy().max_tokens(128)
+    .draft_costs(DraftCosts {
+        ordinary: pulls_off,
+        drafted: pulls_on,
+        expected_output_tokens: estimated_length,
+        first_visible_target: None,
+    });
+let preview = turn.explain_draft();
+let id = turn.request_id();
+let reply = turn.run()?;
+let dispatched = id.and_then(|id| runtime.draft_plan(id));
+let proposals = reply.stats.execution().spec_drafted;
+```
+
+The output cap bounds the forecast. The planner counts the first visible delivery once. When one path misses the first-visible target by less, it wins even in power-saving mode. Otherwise Gen2 prefers the faster completion or, in power-saving mode, lower measured energy for the same task. A tie, an unknown output length or a missing required measurement keeps proposals off. The host must qualify the model pair and the workload.
+
+The planner resolves temperature and output limits from the turn and runtime defaults. It checks host signals at dispatch and can disable proposals again as the controller dequeues the request. Pressure, serious thermal load, a paused or background host, sampling, media, offered tools, grammar, exact context and explicit resume costs can disable proposals. A draft-loaded handle can still refuse an incompatible turn. Choose the ordinary model up front when you need exact context or snapshots. Enable execution history to retrieve the dispatch decision. Inspect `spec_drafted` and `spec_accepted` to see how many proposals actually ran and were accepted.
+
 ## Estimate reply length for planning
 
 For ordinary text where each delivery contains one token, `Calibration::expected_visible_tokens` returns the lower median length after at least 30 successful observations for the exact profile. A failed or cancelled observation cannot supply a length. Keep separate profiles for distinct tasks, devices, model variants and power settings. Hidden reasoning, multi-token deliveries and tools require separate measurements.

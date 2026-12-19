@@ -178,6 +178,7 @@ impl Drop for DecisionReservation {
 /// One model the runtime has loaded.
 pub(crate) struct Loaded {
     pub(crate) session_cache: Option<crate::kv::Cache>,
+    pub(crate) draft_configured: bool,
     binding: Option<planning::Binding>,
     pub(crate) load_preview: Option<crate::planning::LoadPreview>,
     pub(crate) memory_plan: Option<crate::residency_policy::ModelMemoryPlan>,
@@ -236,6 +237,7 @@ impl Loaded {
             #[cfg(feature = "resource-audit")]
             _owner: crate::advanced::ownership::Owner::new("model_handles"),
             session_cache: None,
+            draft_configured: false,
             binding: None,
             load_preview: None,
             memory_plan: None,
@@ -933,6 +935,21 @@ impl Runtime {
             .copied()
     }
 
+    pub(super) fn apply_generation_defaults(&self, spec: &mut crate::generation::GenSpec) {
+        self.inner.settings.apply_to_gen_spec(spec);
+    }
+
+    /// Optional resident draft decision for a retained request.
+    pub fn draft_plan(&self, id: crate::planning::RequestId) -> Option<crate::planning::DraftPlan> {
+        self.inner
+            .history
+            .as_ref()?
+            .clock(id)?
+            .draft
+            .get()
+            .map(|request| request.decision())
+    }
+
     /// The host scheduling decision at dispatch for a retained request.
     /// Later updates can change individual steps without changing this record.
     pub fn schedule_plan(
@@ -1036,6 +1053,7 @@ impl Runtime {
         if let Some(plan) = &memory_plan {
             settings.system.ctx_size = Some(plan.context_tokens);
         }
+        let draft_configured = settings.system.dflash2.is_some() && memory_plan.is_some();
         let session_cache = self.inner.kv_cache.for_model();
         let engine = {
             self.require_admission(estimated_mb)?;
@@ -1068,6 +1086,7 @@ impl Runtime {
         loaded.load_preview = memory_plan.as_ref().map(|plan| {
             crate::planning::LoadSnapshot::capture(plan.clone(), &ledger, &governor).into()
         });
+        loaded.draft_configured = draft_configured;
         loaded.binding = binding;
         loaded.memory_plan = memory_plan;
         let model = self.register(loaded);
@@ -1845,6 +1864,186 @@ mod tests {
     use crate::engine::Capabilities;
     use crate::test_support::{Script, Step};
     use crate::types::message::{FunctionDefinition, ToolSpec};
+
+    #[test]
+    fn resident_drafting_rechecks_pressure_and_drives_the_backend_spec() {
+        use crate::backend::common::speculative::SpeculativeMode;
+        use crate::{
+            Session,
+            planning::{Costs, DraftCosts, DraftReason, HostSignals, Pressure, Speculation},
+        };
+        use std::time::Duration;
+        let mut settings = Settings::default();
+        settings.sampling.temperature = Some(0.0);
+        settings.stopping.max_tokens = Some(4);
+        let rt = Runtime::builder()
+            .settings(settings)
+            .execution_history(4)
+            .build()
+            .unwrap();
+        let script = Script::new().say(["hello"]);
+        let mut entry = Loaded::new(
+            Engine::scripted(script.clone()),
+            None,
+            ModelSourceKind::LocalFile,
+            None,
+            1,
+        );
+        entry.draft_configured = true;
+        let model = rt.register(entry);
+        let timing = |first, per| Costs {
+            first_visible: Duration::from_millis(first),
+            per_token: Duration::from_millis(per),
+            energy_microjoules: None,
+        };
+        let profile = DraftCosts {
+            ordinary: timing(20, 10),
+            drafted: timing(40, 5),
+            expected_output_tokens: 50,
+            first_visible_target: None,
+        };
+        let mut session = Session::new();
+        let inherited = model.turn(&mut session).user("hi").draft_costs(profile);
+        let preview = inherited.explain_draft().unwrap();
+        assert_eq!(preview.output_tokens, 4);
+        assert_eq!(preview.reason, DraftReason::Completion);
+        assert_eq!(preview.choice, Speculation::Off);
+        inherited.run().unwrap();
+        let inherited_spec = script.specs_seen().pop().unwrap();
+        assert_eq!(inherited_spec.temperature, Some(0.0));
+        assert_eq!(inherited_spec.max_tokens, Some(4));
+        let mut with_tools = Session::new()
+            .with_tools(crate::ToolSet::new().with(crate::ToolDefinition::new("read")));
+        let offered = model
+            .turn(&mut with_tools)
+            .max_tokens(32)
+            .draft_costs(profile);
+        assert_eq!(
+            offered.explain_draft().unwrap().reason,
+            DraftReason::Incompatible
+        );
+        let suppressed = offered.tool_choice(crate::ToolChoice::None);
+        assert_eq!(
+            suppressed.explain_draft().unwrap().choice,
+            Speculation::DFlash2
+        );
+        for (cap, pressure, choice, reason) in [
+            (4, false, Speculation::Off, DraftReason::Completion),
+            (32, false, Speculation::DFlash2, DraftReason::Completion),
+            (32, true, Speculation::Off, DraftReason::HostPressure),
+        ] {
+            let mut session = Session::new();
+            let turn = model
+                .turn(&mut session)
+                .user("hi")
+                .max_tokens(cap)
+                .greedy()
+                .draft_costs(profile);
+            let id = turn.request_id().unwrap();
+            let preview = turn.explain_draft().unwrap();
+            assert_eq!(preview.choice == Speculation::DFlash2, cap == 32);
+            if pressure {
+                let mut signals = HostSignals::at(Instant::now());
+                signals.pressure = Some(Pressure::Constrained);
+                assert!(rt.update_host_signals(signals));
+            }
+            turn.run().unwrap();
+            let decision = rt.draft_plan(id).unwrap();
+            assert_eq!((decision.choice, decision.reason), (choice, reason));
+            let actual = script.specs_seen().pop().unwrap();
+            assert_eq!(
+                actual.speculative == Some(SpeculativeMode::Off),
+                choice == Speculation::Off
+            );
+            assert_eq!(rt.residency().resident_mb(), 1);
+        }
+        let mut session = Session::new();
+        assert!(model.turn(&mut session).explain_draft().is_none());
+        let strict = model
+            .turn(&mut session)
+            .greedy()
+            .full_context()
+            .draft_costs(profile);
+        assert_eq!(
+            strict.explain_draft().unwrap().reason,
+            DraftReason::Incompatible
+        );
+        let sampling = model
+            .turn(&mut session)
+            .temperature(0.7)
+            .draft_costs(profile);
+        assert_eq!(
+            sampling.explain_draft().unwrap().reason,
+            DraftReason::NonGreedy
+        );
+    }
+
+    #[test]
+    fn resident_drafting_stops_when_pressure_arrives_behind_a_permit() {
+        use crate::backend::common::speculative::SpeculativeMode;
+        use crate::{
+            Session,
+            planning::{Costs, DraftCosts, DraftReason, HostSignals, Pressure, Speculation},
+            test_support::Gate,
+        };
+        use std::time::Duration;
+        let rt = Runtime::builder()
+            .execution_history(2)
+            .shared_gpu_permit(true)
+            .build()
+            .unwrap();
+        let gate = Gate::new();
+        let owner = Script::new().on_gpu().say(["held"]);
+        owner.block_next_prefill(gate.clone());
+        let first = rt.scripted_in(owner, 1);
+        let script = Script::new().on_gpu().say(["ok"]);
+        let engine = Engine::scripted_with_scheduling(
+            script.clone(),
+            rt.inner.config.clone(),
+            None,
+            rt.inner.scheduler.clone(),
+        );
+        let mut entry = Loaded::new(engine, None, ModelSourceKind::LocalFile, None, 1);
+        entry.draft_configured = true;
+        let model = rt.register(entry);
+        let held = first.generate("hold").stream().unwrap();
+        assert!(gate.wait_until_reached());
+        let mut session = Session::new();
+        let costs = |ms| Costs {
+            first_visible: Duration::from_millis(5),
+            per_token: Duration::from_millis(ms),
+            energy_microjoules: None,
+        };
+        let turn = model
+            .turn(&mut session)
+            .user("next")
+            .greedy()
+            .draft_costs(DraftCosts {
+                ordinary: costs(10),
+                drafted: costs(5),
+                expected_output_tokens: 50,
+                first_visible_target: None,
+            });
+        let id = turn.request_id().unwrap();
+        assert_eq!(turn.explain_draft().unwrap().choice, Speculation::DFlash2);
+        let stream = turn.stream().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rt.gpu_permit_stats().unwrap().waiters == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut signals = HostSignals::at(Instant::now());
+        signals.pressure = Some(Pressure::Constrained);
+        assert!(rt.update_host_signals(signals));
+        gate.open();
+        assert_eq!(held.finish().unwrap().text(), "held");
+        assert_eq!(stream.finish().unwrap().text(), "ok");
+        assert_eq!(
+            script.specs_seen().pop().unwrap().speculative,
+            Some(SpeculativeMode::Off)
+        );
+        assert_eq!(rt.draft_plan(id).unwrap().reason, DraftReason::HostPressure);
+    }
 
     #[test]
     fn a_queued_deadline_can_expire_while_another_controller_holds_the_gpu() {

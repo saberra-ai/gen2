@@ -233,6 +233,7 @@ pub struct Turn<'a> {
     model: &'a Model,
     session: &'a mut Session,
     resume_costs: Option<crate::planning::ResumeCosts>,
+    draft_costs: Option<crate::planning::DraftCosts>,
     staged: Vec<Message>,
     options: GenerationOptions,
     tool_choice: ToolChoice,
@@ -269,6 +270,7 @@ impl<'a> Turn<'a> {
             raw_grammar: false,
             schema_prepared: false,
             resume_costs: None,
+            draft_costs: None,
             observation: model.history().map(|h| (h.next(), Arc::default())),
             priority: crate::Priority::default(),
             priority_handle: Default::default(),
@@ -282,6 +284,71 @@ impl<'a> Turn<'a> {
     pub fn resume_costs(mut self, costs: crate::planning::ResumeCosts) -> Self {
         self.resume_costs = Some(costs);
         self
+    }
+
+    /// Compare ordinary and drafted pulls on the same qualified pair.
+    /// This changes neither model residency nor the sampling temperature.
+    pub fn draft_costs(mut self, costs: crate::planning::DraftCosts) -> Self {
+        self.draft_costs = Some(costs);
+        self
+    }
+
+    /// Preview the optional draft decision without restoring the model.
+    pub fn explain_draft(&self) -> Option<crate::planning::DraftPlan> {
+        self.draft_costs?;
+        self.plan_draft(&self.generation_spec(), self.explain_schedule().host, false)
+    }
+
+    fn generation_spec(&self) -> GenSpec {
+        let mut spec = self.model.engine().default_gen_spec();
+        self.options.apply_to(&mut spec);
+        if self.draft_costs.is_some() {
+            self.model.runtime().apply_generation_defaults(&mut spec);
+        }
+        spec.require_full_context = self.require_full_context;
+        spec
+    }
+
+    fn plan_draft(
+        &self,
+        spec: &GenSpec,
+        host: crate::planning::HostState,
+        microphone: bool,
+    ) -> Option<crate::planning::DraftPlan> {
+        use crate::planning::DraftReason;
+        let costs = self.draft_costs?;
+        let refusal = if !self.model.loaded().draft_configured {
+            Some(DraftReason::NoPair)
+        } else if matches!(
+            spec.speculative,
+            Some(crate::backend::common::speculative::SpeculativeMode::Off)
+        ) {
+            Some(DraftReason::ExplicitOff)
+        } else if microphone
+            || self.require_full_context
+            || self.grammar.is_some()
+            || spec.grammar.is_some()
+            || self.resume_costs.is_some()
+            || spec.output_mode != OutputMode::Text
+            || (!matches!(self.tool_choice, ToolChoice::None)
+                && !self
+                    .tools_override
+                    .as_ref()
+                    .unwrap_or(self.session.tools())
+                    .is_empty())
+            || crate::session_rt::media_util::media_parts(
+                self.session.messages().iter().chain(&self.staged),
+            )
+            .next()
+            .is_some()
+        {
+            Some(DraftReason::Incompatible)
+        } else if spec.temperature != Some(0.0) {
+            Some(DraftReason::NonGreedy)
+        } else {
+            None
+        };
+        Some(costs.plan(host, spec.max_tokens, refusal))
     }
 
     /// Lookup key for this invocation when the runtime collects reports.
@@ -609,6 +676,8 @@ impl<'a> Turn<'a> {
 
     fn dispatch(self, microphone: bool) -> Result<Dispatch<'a>> {
         let schedule = self.explain_schedule();
+        let mut spec = self.generation_spec();
+        let draft = self.plan_draft(&spec, schedule.host, microphone);
         let priority = self.current_priority();
         let recording =
             self.observation
@@ -623,6 +692,15 @@ impl<'a> Turn<'a> {
                         clock.clone(),
                     )
                 });
+        let mut clock = recording.as_ref().map(|r| r.clock.clone());
+        if let Some(plan) = draft
+            && (clock.is_some() || plan.choice == crate::planning::Speculation::DFlash2)
+        {
+            let _ = clock
+                .get_or_insert_with(Arc::default)
+                .draft
+                .set(Box::new(crate::planning::DraftRequest::new(plan)));
+        }
         if microphone && self.require_full_context {
             return Err(Error::InvalidRequest(
                 "microphone input cannot be combined with full context enforcement".into(),
@@ -775,10 +853,12 @@ impl<'a> Turn<'a> {
             session.opened = false;
         }
 
-        let mut spec = engine.default_gen_spec();
-        self.options.apply_to(&mut spec);
-        spec.require_full_context = self.require_full_context;
-        if self.require_full_context {
+        if self.require_full_context
+            || draft.is_some_and(|plan| {
+                plan.choice == crate::planning::Speculation::Off
+                    && plan.reason != crate::planning::DraftReason::NoPair
+            })
+        {
             spec.speculative = Some(crate::backend::common::speculative::SpeculativeMode::Off);
         }
         let max_tokens = spec.max_tokens;
@@ -806,7 +886,6 @@ impl<'a> Turn<'a> {
         if let Some(system) = self.system_override {
             chat = chat.system_override(Some(system));
         }
-        let mut clock = recording.as_ref().map(|r| r.clock.clone());
         let pending_input = session_has_staged_input.then(|| super::event::PendingInput {
             mark,
             clock: clock.get_or_insert_with(Arc::default).clone(),

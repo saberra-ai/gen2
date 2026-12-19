@@ -175,6 +175,48 @@ mod live {
 
     #[test]
     #[ignore = "requires local Saluki and DFlash2 GGUFs; run serially"]
+    fn resident_pair_switches_pulls_without_reloading_or_changing_greedy_output() {
+        use gen2::{Session, planning::Speculation};
+        let runtime = runtime(true);
+        let model = runtime
+            .load(std::env::var("GEN2_DFLASH2_TARGET").unwrap())
+            .unwrap();
+        let charge = runtime.admission_ledger().unwrap().resident_models_mb;
+        let mut reference = None;
+        for (forecast, choice) in [
+            (4, Speculation::Off),
+            (64, Speculation::DFlash2),
+            (4, Speculation::Off),
+        ] {
+            let mut session = Session::new();
+            let turn = model
+                .turn(&mut session)
+                .user(PROMPT)
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(64)
+                .draft_costs(resident_profile(forecast));
+            assert_eq!(turn.explain_draft().unwrap().choice, choice);
+            let reply = turn.run().unwrap();
+            assert_eq!(reply.usage.completion_tokens, 64);
+            assert_eq!(
+                reply.stats.execution().spec_drafted > 0,
+                choice == Speculation::DFlash2
+            );
+            assert_eq!(
+                runtime.admission_ledger().unwrap().resident_models_mb,
+                charge
+            );
+            let text = reply.text();
+            if let Some(previous) = &reference {
+                assert_eq!(previous, &text);
+            }
+            reference = Some(text);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local Saluki and DFlash2 GGUFs; run serially"]
     fn cancellation_and_multiturn_reuse_remain_usable() {
         use gen2::{Session, event::Event, output::FinishReason};
         let runtime = runtime(true);
@@ -261,4 +303,54 @@ mod live {
             "{error}"
         );
     }
+}
+
+#[cfg(feature = "backend-llamacpp")]
+fn resident_profile(expected_output_tokens: u32) -> gen2::planning::DraftCosts {
+    use gen2::planning::{Costs, DraftCosts};
+    use std::time::Duration;
+    let timing = |first, per| Costs {
+        first_visible: Duration::from_millis(first),
+        per_token: Duration::from_millis(per),
+        energy_microjoules: None,
+    };
+    DraftCosts {
+        ordinary: timing(20, 10),
+        drafted: timing(40, 5),
+        expected_output_tokens,
+        first_visible_target: None,
+    }
+}
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn native_ordinary_turn_records_why_drafting_stayed_off() {
+    use gen2::{
+        Runtime, Session,
+        model::ThinkingMode,
+        planning::{DraftReason, Speculation},
+    };
+    let runtime = Runtime::builder().execution_history(1).build().unwrap();
+    let model = runtime
+        .load(std::env::var_os("PIO_TEST_MODEL").unwrap())
+        .unwrap();
+    let mut session = Session::new();
+    let turn = model
+        .turn(&mut session)
+        .user("Tell me a story about a lake.")
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(8)
+        .draft_costs(resident_profile(128));
+    let preview = turn.explain_draft().unwrap();
+    assert_eq!(preview.choice, Speculation::Off);
+    assert_eq!(preview.reason, DraftReason::NoPair);
+    assert_eq!(preview.output_tokens, 8);
+    let id = turn.request_id().unwrap();
+    let result = turn.run().unwrap();
+    assert!(!result.text().is_empty());
+    assert_eq!(result.stats.execution().spec_drafted, 0);
+    assert_eq!(runtime.draft_plan(id), Some(preview));
+    assert_eq!(result.execution_report().unwrap().request_id, id);
 }

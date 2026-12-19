@@ -11,6 +11,9 @@ pub use calibration::{
     Calibration, CalibrationKey, CalibrationReview, CostSample, Estimate, Measurement, MemoryPeaks,
     Recommendation,
 };
+mod draft;
+pub(crate) use draft::DraftRequest;
+pub use draft::{DraftCosts, DraftPlan, DraftReason};
 mod report;
 mod schedule;
 #[cfg(feature = "backend-llamacpp")]

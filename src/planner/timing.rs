@@ -49,6 +49,7 @@ pub struct ControllerClock {
     pub(crate) queue_delay: OnceLock<u64>,
     pub(crate) cancel: OnceLock<Instant>,
     pub(crate) schedule: OnceLock<super::SchedulePlan>,
+    pub(crate) draft: OnceLock<Box<super::DraftRequest>>,
     pub(crate) prefill: OnceLock<Box<super::PrefillStats>>,
     started: OnceLock<Instant>,
     steps: AtomicU64,

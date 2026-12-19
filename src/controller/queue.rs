@@ -117,6 +117,19 @@ impl Envelope {
         }
     }
 
+    pub(super) fn recheck_draft(&mut self, host: crate::planning::HostState) {
+        if let ControllerCmd::RunTurn {
+            gen_spec,
+            clock: Some(clock),
+            ..
+        } = &mut self.cmd
+            && let Some(request) = clock.draft.get()
+            && request.recheck(host)
+        {
+            gen_spec.speculative = Some(crate::backend::common::speculative::SpeculativeMode::Off);
+        }
+    }
+
     pub fn background(&self) -> bool {
         matches!(
             self.cmd,
