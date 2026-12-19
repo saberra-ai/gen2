@@ -580,3 +580,77 @@ fn host_pressure_during_generation_preserves_the_pin_and_restores_after_cooldown
     assert_eq!(rt.admission_ledger()?.total_mb, Some(0));
     Ok(())
 }
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn restored_history_respects_the_flash_attention_layout() {
+    use gen2::{
+        Session, advanced::generation::Settings, advanced::runtime::KvReuse, model::ThinkingMode,
+    };
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let open = |auto| {
+        let mut settings = Settings::default();
+        settings.system.flash_attn = Some(auto);
+        Runtime::builder()
+            .settings(settings)
+            .max_active_sessions(1)
+            .execution_history(4)
+            .kv_cache(
+                KvCachePolicy::memory("same-user", 128 * MIB).with_disk(dir.path(), 128 * MIB),
+            )
+            .build()
+            .unwrap()
+            .load_with(&path)
+            .context(2048)
+            .load()
+            .unwrap()
+    };
+    let ask = |model: &gen2::Model, chat: &mut Session, text: &str| {
+        let reply = model
+            .turn(chat)
+            .user(text)
+            .reasoning(ThinkingMode::Off)
+            .greedy()
+            .max_tokens(8)
+            .run()
+            .unwrap();
+        assert!(!reply.text().is_empty());
+        (reply.text(), reply.execution_report().unwrap().kv_reuse)
+    };
+    let seed = "Remember the code word river. Say OK.";
+    let question = "What is the code word?";
+    let model = open(false);
+    let mut chat = Session::new();
+    ask(&model, &mut chat, seed);
+    let (expected, Some(KvReuse::WarmAppend(kept))) = ask(&model, &mut chat, question) else {
+        panic!("missing live prefix")
+    };
+    assert!(kept > 0);
+    drop((chat, model));
+
+    for auto in [false, true] {
+        // The cache keeps the latest turn for each session ID.
+        let writer = open(false);
+        let mut source = Session::new();
+        ask(&writer, &mut source, seed);
+        let saved = serde_json::to_vec(&source).unwrap();
+        assert_eq!(writer.runtime().kv_cache_stats().saves, 1);
+        drop((writer, source));
+
+        let reader = open(auto);
+        let mut restored = serde_json::from_slice(&saved).unwrap();
+        let (text, reuse) = ask(&reader, &mut restored, question);
+        if auto {
+            assert_eq!(
+                reuse,
+                Some(KvReuse::Miss(gen2::advanced::runtime::KvMiss::Incompatible))
+            );
+            assert_eq!(reader.runtime().kv_cache_stats().tokens_skipped, 0);
+        } else {
+            assert_eq!(reuse, Some(KvReuse::ExactRestore(kept)));
+            assert_eq!(text, expected);
+        }
+    }
+}

@@ -1,11 +1,19 @@
 #![cfg(feature = "backend-llamacpp")]
 
 use gen2::{
-    Event, Model, Priority, Runtime, Session, advanced::runtime::KvReuse, model::ThinkingMode,
-    planning::Outcome,
+    Event, Model, Priority, Runtime, Session,
+    advanced::generation::Settings,
+    advanced::runtime::KvReuse,
+    model::ThinkingMode,
+    planning::{Candidate, Outcome, Task},
 };
 use serde_json::json;
-use std::{env, fs::File, io::Write, time::Instant};
+use std::{
+    env,
+    fs::File,
+    io::Write,
+    time::{Duration, Instant},
+};
 
 const HISTORY: usize = 2048;
 const ADDITION: usize = 32;
@@ -46,16 +54,29 @@ fn measure(
     assert!(stream.any(|e| matches!(e.unwrap(), Event::TextDelta(t) if !t.is_empty())));
     let visible = start.elapsed().as_micros() as u64;
     let response = stream.finish().unwrap();
+    let complete = start.elapsed().as_micros();
     let report = response.execution_report().unwrap();
-    let controller = model
-        .runtime()
-        .controller_timing(report.request_id)
-        .unwrap();
+    let runtime = model.runtime();
+    let wait = Instant::now();
+    let controller = loop {
+        let clock = runtime.controller_timing(report.request_id).unwrap();
+        if clock.slot_released_us.is_some() {
+            break clock;
+        }
+        assert!(wait.elapsed() < Duration::from_secs(10));
+        std::thread::yield_now();
+    };
+    let released = start.elapsed().as_micros();
+    let text = response.text();
     assert!(matches!(report.outcome, Outcome::Length | Outcome::Stop));
     assert!(report.first_reasoning_us.is_none());
     let sample = json!({
         "trial":trial, "case":case, "caller_visible_us":visible,
         "controller":controller, "report":report,
+        "caller_complete_us":complete,"caller_release_us":released,
+        "prefill":runtime.prefill_stats(report.request_id),
+        "decode":runtime.explain_analyze(report.request_id).unwrap().decode,
+        "correct":text.trim().trim_end_matches('.').eq_ignore_ascii_case("apple"),
     });
     writeln!(output, "{sample}").unwrap();
     if case == "rebuilt" {
@@ -69,7 +90,7 @@ fn measure(
             report.kv_reuse
         );
     }
-    ((response.text(), response.usage().prompt_tokens), visible)
+    ((text, response.usage().prompt_tokens), visible)
 }
 
 #[test]
@@ -78,16 +99,51 @@ fn retained_history() {
     let mut output = File::create_new(env::var_os("GEN2_LATENCY_OUTPUT").unwrap()).unwrap();
     let trials: usize = env::var("PIO_SCHEDULER_TRIALS").map_or(20, |n| n.parse().unwrap());
     assert!((1..=1000).contains(&trials));
-    let runtime = Runtime::builder()
+    let path = env::var_os("PIO_TEST_MODEL").unwrap();
+    let builder = Runtime::builder()
         .execution_history(8)
-        .max_active_sessions(3)
-        .build()
-        .unwrap();
-    let model = runtime
-        .load_with(env::var_os("PIO_TEST_MODEL").unwrap())
-        .context(4096)
-        .load()
-        .unwrap();
+        .max_active_sessions(3);
+    let (model, profile) = if let Ok(attention) = env::var("GEN2_WARM_ATTENTION") {
+        let mut settings = Settings::default();
+        settings.system.flash_attn = match attention.as_str() {
+            "auto" => Some(true),
+            "disabled" => Some(false),
+            _ => panic!("expected auto or disabled"),
+        };
+        let pins: serde_json::Value =
+            serde_json::from_str(include_str!("../benches/fixtures/embedded/models.json")).unwrap();
+        let name = env::var("GEN2_FIRST_TEXT_MODEL").unwrap();
+        let hash = pins[&name]["sha256"].as_str().unwrap();
+        let digest = hex::decode(hash).unwrap().try_into().unwrap();
+        let candidate = Candidate::verified_local(&name, path, digest).unwrap();
+        let model = builder
+            .settings(settings)
+            .catalog([candidate])
+            .build()
+            .unwrap()
+            .auto()
+            .task(Task::Assistant)
+            .context(4096)
+            .load()
+            .unwrap();
+        let offload = model.info().offload.unwrap();
+        assert!(offload.layers > 0 && offload.backend.as_deref() == Some("MTL"));
+        let profile = json!({"model":name,"sha256":hash,"offload":offload,
+            "native":env!("GEN2_LLAMA_REVISION"),"debug":cfg!(debug_assertions),
+            "attention":attention,"history":HISTORY,"addition":ADDITION});
+        (model, Some(profile))
+    } else {
+        (
+            builder
+                .build()
+                .unwrap()
+                .load_with(path)
+                .context(4096)
+                .load()
+                .unwrap(),
+            None,
+        )
+    };
     let single = history(&model, 1).1;
     assert_eq!(history(&model, ADDITION).1 - single, ADDITION - 1);
     let repeats = HISTORY - (single - 1);
@@ -145,7 +201,7 @@ fn retained_history() {
         writeln!(
             output,
             "{}",
-            json!({"trial":trial,"matches":[actual==expected,contended==expected]})
+            json!({"trial":trial,"profile":profile,"matches":[actual==expected,contended==expected]})
         )
         .unwrap();
         if trial > 0 {

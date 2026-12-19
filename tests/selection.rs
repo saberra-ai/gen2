@@ -1456,3 +1456,32 @@ fn failed_load_diagnostics_exclude_paths_and_unknown_filters_without_history() {
     }
     assert!(rt.models().is_empty());
 }
+
+#[test]
+fn disabled_flash_attention_refuses_quantized_values_before_admission() {
+    use gen2::{advanced::generation::Settings, planning::KvType};
+    let d = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(d.path());
+    let mut settings = Settings::default();
+    settings.system.flash_attn = Some(false);
+    let runtime = Runtime::builder()
+        .settings(settings)
+        .resident_memory_budget_mb(4096)
+        .catalog([Candidate::local("local", &path)])
+        .build()
+        .unwrap();
+    for request in [runtime.auto(), runtime.load_with(&path)] {
+        let request = request.kv_type(KvType::Q8);
+        let plan = request.explain().unwrap();
+        assert_eq!(plan.selected(), None);
+        assert!(
+            plan.candidates[0]
+                .reasons
+                .contains(&Reason::InvalidSettings)
+        );
+        assert!(plan.candidates[0].admission.is_none());
+        assert!(request.plan().is_err());
+        assert!(request.kv_type(KvType::F16).plan().is_ok());
+    }
+    assert!(runtime.models().is_empty());
+}

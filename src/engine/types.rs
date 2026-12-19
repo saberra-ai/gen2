@@ -168,6 +168,13 @@ impl Settings {
                 "build with llama-dflash2 for embedded drafting",
             ));
         }
+        if self.system.flash_attn == Some(false)
+            && self.system.kv_cache_type.as_deref() == Some("q8_0")
+        {
+            return Err(ExecError::SettingsError(
+                "q8_0 value cache requires flash attention".into(),
+            ));
+        }
         if let Some(kind) = &self.system.kv_cache_type
             && !matches!(kind.as_str(), "f16" | "q8_0")
         {
@@ -428,6 +435,7 @@ pub struct SystemSettings {
     pub batch_size: Option<u32>,
     pub gpu_layers: Option<u32>,
     pub ctx_size: Option<u32>,
+    /// For llama.cpp, false disables flash attention. True and unset use native auto selection.
     pub flash_attn: Option<bool>,
     /// Experimental llama.cpp DFlash2 draft; requires `llama-dflash2`.
     #[serde(default)]
@@ -435,6 +443,18 @@ pub struct SystemSettings {
     /// llama.cpp KV storage (`f16` or `q8_0`); None keeps native defaults.
     #[serde(default)]
     pub kv_cache_type: Option<String>,
+}
+
+impl SystemSettings {
+    // Older builds encoded false while still running AUTO. Keep the existing
+    // null/true identities and distinguish only the newly disabled layout.
+    pub(crate) fn llama_identity<'a>(&self, revision: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.flash_attn == Some(false) {
+            format!("{revision}:flash-disabled").into()
+        } else {
+            revision.into()
+        }
+    }
 }
 
 /// An external GGUF draft used by embedded llama.cpp, never a server address.

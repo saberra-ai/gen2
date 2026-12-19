@@ -169,8 +169,24 @@ impl<'a> DepCtx<'a> {
     }
 }
 
-fn kv_params(mut params: LlamaContextParams, settings: &Settings) -> LlamaContextParams {
+fn context_params(settings: &Settings, ctx_size: u32, batch_size: u32) -> LlamaContextParams {
     use llama_cpp_2::context::params::KvCacheType;
+    // The native physical micro-batch would otherwise cap larger prefill batches.
+    let mut params = LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(ctx_size))
+        .with_n_batch(batch_size)
+        .with_n_ubatch(batch_size)
+        .with_flash_attention_policy(if settings.system.flash_attn == Some(false) {
+            llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_DISABLED
+        } else {
+            llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_AUTO
+        });
+    if let Some(n) = settings.system.threads {
+        params = params.with_n_threads(n as i32);
+    }
+    if let Some(n) = settings.system.threads_batch {
+        params = params.with_n_threads_batch(n as i32);
+    }
     if settings.system.kv_cache_type.as_deref() == Some("q8_0") {
         params = params
             .with_type_k(KvCacheType::Q8_0)
@@ -1410,25 +1426,12 @@ impl Session {
         }
 
         let batch_size = settings.system.batch_size.unwrap_or(DEFAULT_BATCH_SIZE);
-        // n_ubatch must track n_batch: llama.cpp caps physical prefill
-        // micro-batches at n_ubatch (default 512), so raising n_batch alone
-        // does nothing above 512.
-        let mut ctx_params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(ctx_size))
-            .with_n_batch(batch_size)
-            .with_n_ubatch(batch_size);
-        if let Some(n) = settings.system.threads {
-            ctx_params = ctx_params.with_n_threads(n as i32);
-        }
-        if let Some(n) = settings.system.threads_batch {
-            ctx_params = ctx_params.with_n_threads_batch(n as i32);
-        }
-        if settings.system.flash_attn.unwrap_or(true) {
-            ctx_params =
-                ctx_params.with_flash_attention_policy(llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_AUTO);
-        }
         let mut ctx_cell = SessionCtxCell::try_new(bundle.clone(), |owner| {
-            DepCtx::create(owner, backend, kv_params(ctx_params, settings))
+            DepCtx::create(
+                owner,
+                backend,
+                context_params(settings, ctx_size, batch_size),
+            )
         })
         .map_err(|e| ExecError::Other(e.into()))?;
 
@@ -1668,7 +1671,7 @@ impl Session {
             let native = option_env!("GEN2_LLAMA_REVISION")
                 .unwrap_or_else(|| PROCESS_SCOPE.get_or_init(|| uuid::Uuid::new_v4().to_string()));
             let identity = serde_json::to_vec(&(
-                native,
+                settings.system.llama_identity(native),
                 bundle.meta.template_fingerprint,
                 ctx_size,
                 &settings.system.kv_cache_type,
@@ -1764,24 +1767,12 @@ impl Session {
         }
         ExecError::check_cancelled(cancel)?;
         let batch_size = settings.system.batch_size.unwrap_or(DEFAULT_BATCH_SIZE);
-        // n_ubatch must track n_batch (see the restore path above).
-        let mut ctx_params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(ctx_size))
-            .with_n_batch(batch_size)
-            .with_n_ubatch(batch_size);
-        if let Some(n) = settings.system.threads {
-            ctx_params = ctx_params.with_n_threads(n as i32);
-        }
-        if let Some(n) = settings.system.threads_batch {
-            ctx_params = ctx_params.with_n_threads_batch(n as i32);
-        }
-        // Flash attention: default to AUTO (let llama.cpp decide based on model)
-        if settings.system.flash_attn.unwrap_or(true) {
-            ctx_params =
-                ctx_params.with_flash_attention_policy(llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_AUTO);
-        }
         let ctx_cell = SessionCtxCell::try_new(bundle.clone(), |owner| {
-            DepCtx::create(owner, &backend, kv_params(ctx_params, &settings))
+            DepCtx::create(
+                owner,
+                &backend,
+                context_params(&settings, ctx_size, batch_size),
+            )
         })
         .map_err(|e| ExecError::Other(e.into()))?;
 
@@ -2341,6 +2332,24 @@ mod tests {
     use super::*;
     use llama_cpp_2::model::params::LlamaModelParams;
     use std::path::PathBuf;
+
+    #[test]
+    fn native_context_respects_explicit_attention_opt_out() {
+        use llama_cpp_sys_2::{
+            LLAMA_FLASH_ATTN_TYPE_AUTO as AUTO, LLAMA_FLASH_ATTN_TYPE_DISABLED as OFF,
+        };
+        let mut settings = Settings::default();
+        settings.system.threads = Some(2);
+        settings.system.threads_batch = Some(4);
+        for (setting, policy) in [(None, AUTO), (Some(true), AUTO), (Some(false), OFF)] {
+            settings.system.flash_attn = setting;
+            let params = context_params(&settings, 4096, 1024);
+            assert_eq!(params.flash_attention_policy(), policy);
+            assert_eq!(params.n_ctx().unwrap().get(), 4096);
+            assert_eq!((params.n_batch(), params.n_ubatch()), (1024, 1024));
+            assert_eq!((params.n_threads(), params.n_threads_batch()), (2, 4));
+        }
+    }
 
     #[test]
     fn match_actual_kv_tokens_and_keep_a_final_logits_input() {

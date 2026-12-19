@@ -107,10 +107,10 @@ impl Request {
                 settings.prompt.include_meta,
             ))?,
             variant: fingerprint((
-                "gen2.gguf.variant.v1",
+                settings.system.llama_identity("gen2.gguf.variant.v1"),
                 target,
                 draft,
-                settings.system,
+                &settings.system,
                 memory.concurrent_sessions,
             ))?,
             context_tokens: memory.context_tokens,
