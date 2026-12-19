@@ -46,6 +46,7 @@ pub struct ControllerState {
     /// Residency identity (name, estimated MB) of an LLM that keepwarm
     /// idle-unloaded, so wake-on-demand can re-admit the same runtime.
     pub(super) idle_unloaded_llm: Option<(String, u64)>,
+    pub(super) last_background_start: Option<Instant>,
     /// When residency maintenance last ran.
     ///
     /// The tick pulls one token per call, so anything it does unconditionally
@@ -94,6 +95,7 @@ impl ControllerState {
             loaded_model_file_bytes: None,
             last_llm_activity_unix: chrono::Utc::now().timestamp(),
             idle_unloaded_llm: None,
+            last_background_start: None,
             last_maintenance: None,
         }
     }

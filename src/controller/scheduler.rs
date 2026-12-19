@@ -26,7 +26,8 @@ impl super::ChatRuntime {
     pub(super) fn schedule_view(&self) -> ScheduleView {
         ScheduleView {
             ephemeral: self.workload.is_system_task(),
-            background: !matches!(self.workload, super::WorkloadKind::PrimaryChat),
+            background: !matches!(self.workload, super::WorkloadKind::PrimaryChat)
+                && !self.cancel.load(std::sync::atomic::Ordering::Acquire),
             finished: self.state.is_terminal(),
             paused: self.state.is_paused(),
             runnable: self.state.is_runnable(),
@@ -57,18 +58,28 @@ pub(super) fn pick_eviction_target(views: &HashMap<String, ScheduleView>) -> Opt
 
 const BACKGROUND_AGE: std::time::Duration = std::time::Duration::from_millis(64);
 
-fn rank<'a>(now: Instant, id: &'a str, view: &ScheduleView) -> (bool, Instant, &'a str) {
-    let aged = now.duration_since(view.last_used) >= BACKGROUND_AGE;
+fn rank<'a>(
+    now: Instant,
+    promotion_available: bool,
+    id: &'a str,
+    view: &ScheduleView,
+) -> (bool, Instant, &'a str) {
+    let aged = promotion_available && now.duration_since(view.last_used) >= BACKGROUND_AGE;
     (view.background && !aged, view.last_used, id)
 }
 
-pub(super) fn tick_order(views: &HashMap<String, ScheduleView>) -> Vec<String> {
-    let now = Instant::now();
+pub(super) fn tick_order(
+    views: &HashMap<String, ScheduleView>,
+    now: Instant,
+    last_background_start: Option<Instant>,
+) -> Vec<String> {
+    let promotion_available =
+        last_background_start.is_none_or(|at| now.duration_since(at) >= BACKGROUND_AGE);
     let mut entries: Vec<_> = views
         .iter()
         .filter(|(_, view)| view.runnable && !view.finished && !view.paused)
         .collect();
-    entries.sort_unstable_by_key(|(id, view)| rank(now, id, view));
+    entries.sort_unstable_by_key(|(id, view)| rank(now, promotion_available, id, view));
     entries.into_iter().map(|(id, _)| id.clone()).collect()
 }
 
@@ -132,15 +143,44 @@ mod tests {
         let recent = view(true, false, false, true, 5);
         let primary = view(false, false, false, true, 0);
         let now = Instant::now();
-        assert!(rank(now, "old", &old) < rank(now, "primary", &primary));
-        assert!(rank(now, "primary", &primary) < rank(now, "recent", &recent));
-        assert!(rank(now, "a", &primary) < rank(now, "b", &primary));
+        assert!(rank(now, true, "old", &old) < rank(now, true, "primary", &primary));
+        assert!(rank(now, true, "primary", &primary) < rank(now, true, "recent", &recent));
+        assert!(rank(now, true, "a", &primary) < rank(now, true, "b", &primary));
+    }
+
+    #[test]
+    fn background_peers_share_the_promotion_interval() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let peer = |at| ScheduleView {
+            last_used: at,
+            ..view(true, false, false, true, 0)
+        };
+        let mut m = HashMap::from([
+            ("a".into(), peer(start)),
+            ("b".into(), peer(start)),
+            (
+                "p".into(),
+                ScheduleView {
+                    background: false,
+                    ..peer(start + ms(60))
+                },
+            ),
+        ]);
+        assert_eq!(tick_order(&m, start + ms(63), None)[0], "p");
+        let first = start + ms(64);
+        assert_eq!(tick_order(&m, first, None)[0], "a");
+        m.get_mut("a").unwrap().last_used = first + ms(18);
+        assert_eq!(tick_order(&m, first + ms(63), Some(first))[0], "p");
+        assert_eq!(tick_order(&m, first + ms(64), Some(first))[0], "b");
+        m.remove("p");
+        assert_eq!(tick_order(&m, first + ms(18), Some(first))[0], "b");
     }
 
     #[test]
     fn tick_order_empty() {
         let m: HashMap<String, ScheduleView> = HashMap::new();
-        assert!(tick_order(&m).is_empty());
+        assert!(tick_order(&m, Instant::now(), None).is_empty());
     }
 
     #[test]
@@ -149,7 +189,7 @@ mod tests {
         m.insert("paused".into(), view(false, true, false, true, 0));
         m.insert("finished".into(), view(false, false, true, true, 0));
         m.insert("no_puller".into(), view(false, false, false, false, 0));
-        assert!(tick_order(&m).is_empty());
+        assert!(tick_order(&m, Instant::now(), None).is_empty());
     }
 
     #[test]
@@ -158,7 +198,7 @@ mod tests {
         m.insert("eph1".into(), view(true, false, false, true, 0));
         m.insert("primary".into(), view(false, false, false, true, 0));
         m.insert("eph2".into(), view(true, false, false, true, 0));
-        let order = tick_order(&m);
+        let order = tick_order(&m, Instant::now(), None);
         // Primary must come first
         assert_eq!(order[0], "primary");
         // Ephemerals after
@@ -173,7 +213,7 @@ mod tests {
         m.insert("p1".into(), view(false, false, false, true, 0));
         m.insert("p2".into(), view(false, false, false, true, 0));
         m.insert("e2".into(), view(true, false, false, true, 0));
-        let order = tick_order(&m);
+        let order = tick_order(&m, Instant::now(), None);
         assert_eq!(order.len(), 4);
         let primaries: Vec<_> = order.iter().take(2).collect();
         assert!(primaries.iter().all(|k| k.starts_with("p")));
@@ -186,7 +226,7 @@ mod tests {
         let mut m = HashMap::new();
         m.insert("e1".into(), view(true, false, false, true, 0));
         m.insert("e2".into(), view(true, false, false, true, 0));
-        let order = tick_order(&m);
+        let order = tick_order(&m, Instant::now(), None);
         assert_eq!(order.len(), 2);
     }
 
@@ -195,7 +235,7 @@ mod tests {
         let mut m = HashMap::new();
         m.insert("p1".into(), view(false, false, false, true, 0));
         m.insert("p2".into(), view(false, false, false, true, 0));
-        let order = tick_order(&m);
+        let order = tick_order(&m, Instant::now(), None);
         assert_eq!(order.len(), 2);
     }
 

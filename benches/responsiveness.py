@@ -1,4 +1,4 @@
-"""Validate and summarize Gen2's cancellation, retained-history and pressure probes."""
+"""Validate and summarize Gen2's cancellation, retained-history, pressure and fairness probes."""
 import argparse
 import json
 from itertools import product
@@ -147,11 +147,88 @@ def pressure(rows):
     return result
 
 
+def fairness_turn(turn, peer):
+    clock = turn["controller"]
+    batches = turn["prefill"]
+    require(clock["cooperative_steps"] == batches["steps"] > 0
+            and 0 <= batches["steps"] - batches["adaptive_steps"] <= int(peer),
+            "unverified prefill steps")
+    require(0 <= turn["queue_us"] <= clock["started_us"] < clock["slot_released_us"]
+            and positive(clock["cooperative_prefill_us"]), "missing dispatch or release")
+    if peer:
+        require(turn["outcome"] == "Cancelled" and turn["first_visible_us"] is None
+                and clock["cancel_to_release_us"] is not None
+                and 0 <= clock["cancel_to_release_us"] <= clock["slot_released_us"]
+                and positive(turn["yields"]["other_turn_us"]), "peer cancellation")
+    else:
+        require(turn["outcome"] in ("Stop", "Length") and turn["kv_reuse"] == "Cold"
+                and positive(turn["completion_tokens"]) and turn["prompt_tokens"] >= 512
+                and 0 < turn["first_visible_us"] <= turn["elapsed_us"], "foreground result")
+    return batches["adaptive_steps"]
+
+
+def fairness(rows):
+    pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
+    first = rows[0]
+    require(first["model"] in pins and first["sha256"] == pins[first["model"]]["sha256"]
+            and bool(first["native"]) and bool(first["offload"]), "model provenance")
+    measured = {"idle": [], "loaded": []}
+    progress = [[], []]
+    waits = []
+    previous_id = -1
+    for trial, row in enumerate(rows):
+        require(row["trial"] == trial and row["warmup"] is (trial == 0)
+                and row["loaded_first"] is (trial % 2 == 0), "order")
+        require(all(row[k] == first[k] for k in ("model", "sha256", "native", "offload", "debug"))
+                and (row["context"], row["slots"], row["foreground_words"], row["background_words"])
+                == (2048, 3, 512, 1300), "mixed profiles")
+        idle, busy = row["idle"], row["loaded"]
+        require(row["output_match"] is True and not idle["peers"] and len(busy["peers"]) == 2,
+                "missing peer or changed reply")
+        control, foreground = idle["foreground"], busy["foreground"]
+        require(all(control[k] == foreground[k] for k in ("prompt_tokens", "completion_tokens", "outcome")),
+                "different foreground work")
+        require(control["yields"]["other_turn_us"] == 0
+                and positive(foreground["yields"]["other_turn_us"]), "contention")
+        ids = [peer["final"]["id"] for peer in busy["peers"]]
+        require(previous_id < min(ids[0], control["id"]), "reused request")
+        previous_id = max(foreground["id"], control["id"])
+        require(ids[0] < ids[1] < foreground["id"]
+                and (foreground["id"] < control["id"] if row["loaded_first"] else control["id"] < ids[0]),
+                "submission order")
+        for case, sample in (("idle", idle), ("loaded", busy)):
+            steps = fairness_turn(sample["foreground"], False)
+            visible = sample["caller_visible_us"]
+            require(sample["foreground"]["first_visible_us"] <= visible <= sample["caller_terminal_us"]
+                    and sample["foreground"]["elapsed_us"] <= sample["caller_terminal_us"], "caller clock")
+            if trial:
+                measured[case].append(visible)
+            for i, peer in enumerate(sample["peers"]):
+                completed = fairness_turn(peer["final"], True)
+                require(peer["submission_index"] == i
+                        and 0 < peer["prior_steps"] <= peer["after_first_fg_steps"]
+                        < peer["observed_steps"] <= peer["steps_at_fg_terminal"] <= completed,
+                        "peer progress")
+                require(0 < peer["baseline_us"] <= peer["observed_us"] <= visible
+                        and 0 < peer["fg_steps_at_observation"] < steps, "unproven overlap")
+                if trial:
+                    progress[i].append(peer["observed_us"])
+        if trial:
+            waits.append(foreground["yields"]["other_turn_us"])
+    idle_us, loaded_us = (p95(times) for times in measured.values())
+    return dict(idle_p95_us=idle_us, loaded_p95_us=loaded_us, ratio=loaded_us / idle_us,
+                peer_progress_p95_us=list(map(p95, progress)), peer_progress_max_us=list(map(max, progress)),
+                other_turn_p95_us=p95(waits))
+
+
 def summarize(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     require(rows, "empty file")
     if path.name == "host-pressure.jsonl":
         return dict(file=path.name, metrics=pressure(rows))
+    if "loaded_first" in rows[0]:
+        require(len(rows) >= 21, "need at least 20 measured pairs")
+        return dict(file=path.name, trials=len(rows) - 1, metrics=fairness(rows))
     cancel = "phase" in rows[0]
     trials = len(rows) // (2 if cancel else 4) - 1
     require(trials >= 20, "need at least 20 measured trials")

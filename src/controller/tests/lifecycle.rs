@@ -860,52 +860,69 @@ fn dropping_a_full_stream_reclaims_its_session_without_another_pull() {
 
 #[test]
 fn an_aged_background_reader_resumes_before_the_next_foreground_pull() {
+    one_aged_reader_per_foreground_gap(1);
+}
+
+#[test]
+fn two_aged_readers_do_not_both_run_before_the_next_foreground_pull() {
+    one_aged_reader_per_foreground_gap(2);
+}
+
+fn one_aged_reader_per_foreground_gap(count: usize) {
     use crate::{Priority, Runtime, Session};
 
     let capacity = ControllerConfig::default().event_channel_capacity;
-    let resumed = Gate::new();
     let first = Gate::new();
     let second = Gate::new();
-    let mut fill = vec![Step::token("x"); capacity];
-    fill.extend([Step::Hold(resumed.clone()), Step::eos()]);
-    let script = Script::new().on_gpu().turns([
-        fill,
-        vec![
-            Step::Hold(first.clone()),
-            Step::token("live"),
-            Step::Hold(second.clone()),
-            Step::eos(),
-        ],
-    ]);
+    let resumed = (0..count).map(|_| Gate::new()).collect::<Vec<_>>();
+    let readers = resumed.iter().map(|marker| {
+        marker.open();
+        let mut fill = vec![Step::token("x"); capacity];
+        fill.extend([Step::Hold(marker.clone()), Step::eos()]);
+        fill
+    });
+    let foreground = vec![
+        Step::Hold(first.clone()),
+        Step::token("live"),
+        Step::Hold(second.clone()),
+        Step::eos(),
+    ];
+    let script = Script::new().on_gpu().turns(readers.chain([foreground]));
     let rt = Runtime::builder()
         .shared_gpu_permit(true)
-        .max_active_sessions(2)
+        .max_active_sessions(count + 1)
         .build()
         .unwrap();
     let model = rt.scripted_in(script, 0);
-    let mut session = Session::new();
-    let mut background = model
-        .turn(&mut session)
-        .user("index")
-        .priority(Priority::Background)
-        .stream()
-        .unwrap();
-    assert!(wait_until(
-        || rt.gpu_permit_stats().unwrap().grants >= capacity as u64
-    ));
+    let mut sessions = (0..count).map(|_| Session::new()).collect::<Vec<_>>();
+    let mut background = Vec::new();
+    for (index, session) in sessions.iter_mut().enumerate() {
+        background.push(
+            model
+                .turn(session)
+                .user("index")
+                .priority(Priority::Background)
+                .stream()
+                .unwrap(),
+        );
+        assert!(wait_until(
+            || rt.gpu_permit_stats().unwrap().grants >= ((index + 1) * capacity) as u64
+        ));
+    }
     let live = model.generate("foreground").stream().unwrap();
     assert!(first.wait_until_reached());
-    assert!(matches!(background.next(), Some(Ok(crate::Event::TextDelta(t))) if t == "x"));
+    for stream in &mut background {
+        assert!(matches!(stream.next(), Some(Ok(crate::Event::TextDelta(t))) if t == "x"));
+    }
     std::thread::sleep(Duration::from_millis(80));
     first.open();
-    assert!(wait_until(|| resumed.is_reached() || second.is_reached()));
-    let won = resumed.is_reached();
-    resumed.open();
+    assert!(second.wait_until_reached());
+    let before_next_pull = resumed.iter().filter(|m| m.is_reached()).count();
     second.open();
-    assert!(
-        won,
-        "the foreground pulled twice despite an eligible aged peer"
-    );
+    assert_eq!(before_next_pull, 1);
     assert_eq!(live.finish().unwrap().text(), "live");
-    assert_eq!(background.finish().unwrap().text(), "x".repeat(capacity));
+    for stream in background {
+        assert_eq!(stream.finish().unwrap().text(), "x".repeat(capacity));
+    }
+    assert!(resumed.iter().all(|m| m.is_reached()));
 }

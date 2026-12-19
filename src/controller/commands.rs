@@ -1663,14 +1663,25 @@ pub(super) fn tick_active_chats(
 
     let metrics = state.metrics.clone();
     let metrics_ref = metrics.as_ref();
-    let selected = scheduler::tick_order(&scheduler::views(&state.chats))
-        .into_iter()
-        .find(|id| state.chats[id].can_tick(plan.background_allowed));
+    let selected = scheduler::tick_order(
+        &scheduler::views(&state.chats),
+        Instant::now(),
+        state.last_background_start,
+    )
+    .into_iter()
+    .find(|id| state.chats[id].can_tick(plan.background_allowed));
     super::record_yields(
         state,
         plan.background_allowed,
         super::SchedulingStep::Tick(selected.as_deref()),
     );
+    let primary_ready = selected
+        .as_ref()
+        .is_some_and(|id| !matches!(state.chats[id].workload, WorkloadKind::PrimaryChat))
+        && state.chats.values().any(|chat| {
+            matches!(chat.workload, WorkloadKind::PrimaryChat)
+                && chat.can_tick(plan.background_allowed)
+        });
     let keys = selected.into_iter();
     let mut to_remove: Vec<String> = Vec::new();
 
@@ -1683,6 +1694,9 @@ pub(super) fn tick_active_chats(
             if chat.cancel.load(Ordering::Acquire) {
                 to_remove.push(id);
                 continue;
+            }
+            if !matches!(chat.workload, WorkloadKind::PrimaryChat) {
+                state.last_background_start = primary_ready.then_some(chat.last_used);
             }
             if let ChatRunState::Preparing {
                 delivered,
