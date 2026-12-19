@@ -162,7 +162,7 @@ impl PromptRequest {
         if self.deadline.get().is_some_and(|d| Instant::now() >= d.at) {
             return DeadlineExceeded;
         }
-        let Some(policy) = state.active().filter(|p| p.shared_prompts) else {
+        let Some(policy) = state.shared_prompts() else {
             return Disabled;
         };
         if !state.signals.schedule().prewarm_allowed {

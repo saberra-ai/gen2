@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
 use super::store::Directory;
-use super::types::CacheMode;
+use super::types::{CacheMode, Snapshots};
 use super::{KvCachePolicy, KvCacheStats, KvMiss, KvReuse, codec, store};
 use crate::api::runtime::host::Signals;
 
@@ -86,6 +86,16 @@ impl State {
         self.policy
             .as_ref()
             .filter(|p| p.mode == CacheMode::Enabled)
+    }
+
+    fn continuations(&self) -> Option<&KvCachePolicy> {
+        self.active().filter(|p| p.snapshots != Snapshots::Prompts)
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    fn shared_prompts(&self) -> Option<&KvCachePolicy> {
+        self.active()
+            .filter(|p| p.snapshots != Snapshots::Continuations)
     }
 
     fn reclaimable(&self) -> Option<SnapshotRelease> {
@@ -285,7 +295,7 @@ impl Cache {
     #[cfg(feature = "backend-llamacpp")]
     pub(crate) fn prompts(&self, model: Key) -> Option<PromptCache> {
         let state = self.state.lock();
-        let p = state.active().filter(|p| p.shared_prompts)?;
+        let p = state.shared_prompts()?;
         Some(PromptCache {
             cache: self.clone(),
             generation: state.generation,
@@ -313,6 +323,14 @@ impl Cache {
         policy: Option<KvCachePolicy>,
         signals: Arc<Signals>,
     ) -> crate::Result<Self> {
+        if let Some(p) = &policy
+            && p.snapshots == Snapshots::Prompts
+            && p.disk.is_some()
+        {
+            return Err(crate::Error::InvalidRequest(
+                "disk storage requires continuation snapshots".into(),
+            ));
+        }
         if let Some(p) = &policy
             && p.mode == CacheMode::Enabled
             && (p.namespace.is_empty()
@@ -342,7 +360,7 @@ impl Cache {
 
     pub(crate) fn generation(&self) -> Option<u64> {
         let state = self.state.lock();
-        state.active().map(|_| state.generation)
+        state.continuations().map(|_| state.generation)
     }
 
     pub(crate) fn reserved_mb(&self) -> u64 {
@@ -517,7 +535,7 @@ impl Cache {
         capture: impl FnOnce(Key) -> Option<Bytes>,
     ) {
         let mut state = self.state.lock();
-        let Some(policy) = state.active().cloned() else {
+        let Some(policy) = state.continuations().cloned() else {
             return;
         };
         if state.generation != generation || !state.can_save() {
@@ -629,7 +647,7 @@ impl Cache {
             return (start(None).0, None);
         };
         let mut state = self.state.lock();
-        let Some(policy) = state.active().cloned() else {
+        let Some(policy) = state.continuations().cloned() else {
             drop(state);
             return (start(None).0, None);
         };
@@ -1022,6 +1040,31 @@ mod tests {
                 (candidate.map(|(bytes, _)| bytes.to_vec()), false)
             })
             .0
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn prompts_only_keeps_prefixes_without_checkpointing_replies() {
+        let policy = KvCachePolicy::prompts_only("scope", 64).with_shared_prompts();
+        assert!(Cache::new(Some(policy.clone().with_disk("unused", 64))).is_err());
+        let cache = Cache::new(Some(policy)).unwrap();
+        assert!(cache.generation().is_none());
+        assert_eq!(cache.reserved_mb(), 1);
+        let prompts = cache.prompts([1; 32]).unwrap();
+        let key = [2; 32];
+        prompts.capture(key, 16, Duration::from_secs(60), |bytes| bytes.len());
+        let generation = cache.state.lock().generation;
+        cache.save([5; 32], "chat", generation, 16, |_| panic!("checkpoint"));
+        assert!(read(&cache, "chat").is_none());
+        assert!(prompts.restore(key, |bytes| bytes.len() == 16));
+        assert_eq!(cache.stats().saves, 1);
+        cache.suspend();
+        assert_eq!(cache.reserved_mb(), 0);
+        assert!(cache.prompts([1; 32]).is_none());
+        assert!(cache.resume());
+        assert!(cache.generation().is_none());
+        assert!(!prompts.restore(key, |_| panic!("stale prefix")));
+        assert!(cache.prompts([1; 32]).is_some());
     }
 
     #[cfg(feature = "backend-llamacpp")]

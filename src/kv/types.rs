@@ -62,6 +62,13 @@ pub(super) enum CacheMode {
     Disabled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Snapshots {
+    Continuations,
+    Prompts,
+    Both,
+}
+
 /// Optional snapshot storage. Live inference contexts have a separate limit.
 ///
 /// The memory budget covers idle snapshots and temporary copies together.
@@ -73,7 +80,7 @@ pub struct KvCachePolicy {
     pub(crate) disk: Option<(std::path::PathBuf, u64)>,
     pub(crate) retention: std::time::Duration,
     pub(super) mode: CacheMode,
-    pub(crate) shared_prompts: bool,
+    pub(super) snapshots: Snapshots,
     #[cfg(feature = "snapshot-compression")]
     pub(crate) compression: Option<super::KvCompression>,
 }
@@ -95,9 +102,19 @@ impl KvCachePolicy {
             disk: None,
             retention: std::time::Duration::from_secs(3600),
             mode: CacheMode::Enabled,
-            shared_prompts: false,
+            snapshots: Snapshots::Continuations,
             #[cfg(feature = "snapshot-compression")]
             compression: None,
+        }
+    }
+
+    /// Share verified input prefixes in memory and skip full continuation
+    /// checkpoints after each reply. Live sessions still append normally.
+    /// Disk storage requires continuation checkpoints.
+    pub fn prompts_only(namespace: impl Into<String>, max_bytes: u64) -> Self {
+        Self {
+            snapshots: Snapshots::Prompts,
+            ..Self::memory(namespace, max_bytes)
         }
     }
 
@@ -105,7 +122,9 @@ impl KvCachePolicy {
     /// input token prefixes. Prompt checkpoints stay in memory, including
     /// when exact continuation snapshots are also written to disk.
     pub fn with_shared_prompts(mut self) -> Self {
-        self.shared_prompts = true;
+        if self.snapshots == Snapshots::Continuations {
+            self.snapshots = Snapshots::Both;
+        }
         self
     }
 

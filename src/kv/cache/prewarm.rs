@@ -173,7 +173,7 @@ impl State {
     ) -> ResumePlan {
         use PrewarmStatus::*;
         let available = self.available();
-        let (Some(key), Some(policy)) = (key, self.active()) else {
+        let (Some(key), Some(policy)) = (key, self.continuations()) else {
             return Snapshot::default().evaluate(
                 costs,
                 lead_us,
@@ -306,7 +306,7 @@ impl Prewarm {
     pub(super) fn new(runtime: Runtime, cache: Cache, model: Option<Key>, id: &str) -> Self {
         let target = model.and_then(|model| {
             let state = cache.state.lock();
-            let policy = state.active()?;
+            let policy = state.continuations()?;
             Some((Cache::key(policy, model, id), state.generation))
         });
         Self {
