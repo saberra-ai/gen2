@@ -120,7 +120,7 @@ impl Model {
             .loaded
             .header
             .as_ref()
-            .is_some_and(|header| !header.supports_tools)
+            .is_some_and(|header| !header.references_tools_and_calls())
         {
             available.remove(Caps::NATIVE_TOOLS | Caps::REQUIRED_TOOL | Caps::NAMED_TOOL);
         }

@@ -427,6 +427,7 @@ mod tests {
             parameters: None,
             train_context: Some(8192),
             supports_tools: false,
+            references_tool_calls: false,
             metadata: crate::types::ModelMetadata {
                 block_count: Some(32),
                 head_count_kv: Some(8),

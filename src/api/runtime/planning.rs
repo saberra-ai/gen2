@@ -671,7 +671,7 @@ impl Request {
             | Caps::SPECULATION
             | Caps::COOPERATIVE_PREFILL;
         if !text.contains(required)
-            || (required.contains(Caps::NATIVE_TOOLS) && !info.supports_tools)
+            || (required.contains(Caps::NATIVE_TOOLS) && !info.references_tools_and_calls())
         {
             return Err(Reason::Capability);
         }

@@ -38,6 +38,7 @@ pub struct ModelInfo {
     pub train_context: Option<u32>,
     /// Whether the chat template references tool-use variables.
     pub supports_tools: bool,
+    pub(crate) references_tool_calls: bool,
     /// The full header metadata, for anything the fields above don't cover.
     pub metadata: ModelMetadata,
 }
@@ -65,8 +66,16 @@ impl ModelInfo {
             parameters: metadata.parameter_count,
             train_context: metadata.context_length.map(|c| c as u32),
             supports_tools: metadata.supports_tools.unwrap_or(false),
+            references_tool_calls: gguf
+                .chat_template
+                .as_deref()
+                .is_some_and(|t| t.contains("tool_calls")),
             metadata,
         })
+    }
+
+    pub(crate) fn references_tools_and_calls(&self) -> bool {
+        self.supports_tools && self.references_tool_calls
     }
 
     /// Bytes of memory needed to run at `context`.
@@ -298,6 +307,7 @@ mod tests {
             parameters: None,
             train_context: Some(32768),
             supports_tools: false,
+            references_tool_calls: false,
             metadata,
         }
     }

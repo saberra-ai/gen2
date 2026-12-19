@@ -7,10 +7,22 @@ fn string(bytes: &mut Vec<u8>, text: &str) {
 }
 
 pub(crate) fn hybrid_header(directory: &std::path::Path) -> std::path::PathBuf {
+    hybrid_with_template(directory, None)
+}
+
+pub(crate) fn hybrid_with_template(
+    directory: &std::path::Path,
+    template: Option<&str>,
+) -> std::path::PathBuf {
     let mut bytes = b"GGUF".to_vec();
     bytes.extend_from_slice(&3u32.to_le_bytes());
     bytes.extend_from_slice(&0u64.to_le_bytes());
-    bytes.extend_from_slice(&6u64.to_le_bytes());
+    bytes.extend_from_slice(&(6 + u64::from(template.is_some())).to_le_bytes());
+    if let Some(template) = template {
+        string(&mut bytes, "tokenizer.chat_template");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        string(&mut bytes, template);
+    }
     string(&mut bytes, "general.architecture");
     bytes.extend_from_slice(&8u32.to_le_bytes());
     string(&mut bytes, "lfm2");

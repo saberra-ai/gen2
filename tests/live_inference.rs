@@ -414,6 +414,7 @@ fn runs_a_tool_loop_and_answers_from_the_result() {
 
     let done = engine
         .chat(&mut session)
+        .greedy()
         .user("What is the weather in Paris? Use the tool.")
         .tools(vec![weather_tool()], "Call a tool when you need data.")
         .on_tool(|call| {
@@ -457,6 +458,7 @@ fn tool_depth_bounds_the_loop() {
 
     let done = engine
         .chat(&mut session)
+        .greedy()
         .user("What is the weather in Paris? Use the tool.")
         .tools(vec![weather_tool()], "Call a tool when you need data.")
         .on_tool(|_| {
@@ -576,6 +578,7 @@ fn an_agent_dispatches_a_registered_tool_and_answers_from_it() {
 
     let done = engine
         .agent(&mut session)
+        .greedy()
         .add_tool(weather_agent_tool())
         .max_steps(4)
         .run_streaming(
@@ -618,6 +621,7 @@ fn an_agent_hydrates_a_deferred_tool_through_search() {
 
     engine
         .agent(&mut session)
+        .greedy()
         .add_tool(weather_agent_tool())
         .defer_tool(resize_agent_tool())
         .tool_search(gen2::agent::ToolSearch::Bm25)
@@ -731,6 +735,7 @@ fn parallel_safe_tools_in_one_turn_run_concurrently() {
 
     let _ = engine
         .agent(&mut session)
+        .greedy()
         .add_tool(slow("alpha", live.clone(), peak.clone(), total.clone()))
         .add_tool(slow("beta", live.clone(), peak.clone(), total.clone()))
         .add_tool(slow("gamma", live.clone(), peak.clone(), total.clone()))
@@ -937,11 +942,11 @@ fn named_tool(name: &'static str) -> gen2::agent::FunctionTool<WeatherArgs> {
 /// worth testing, because getting it wrong means answering from another
 /// model's state with no symptom until the output is subtly wrong.
 ///
-/// Needs `PIO_TEST_MODEL` and `PIO_TEST_TOOL_MODEL` to be different files.
+/// Uses the second chat model, falling back to a distinct tool model.
 #[test]
 fn a_model_can_be_swapped_on_a_live_engine() {
-    let (Some(first), Some(second)) = (test_model(), tool_model()) else {
-        eprintln!("SKIP: set PIO_TEST_MODEL and PIO_TEST_TOOL_MODEL");
+    let (Some(first), Some(second)) = (test_model(), second_model().or_else(tool_model)) else {
+        eprintln!("SKIP: set PIO_TEST_MODEL and PIO_TEST_SECOND_MODEL or PIO_TEST_TOOL_MODEL");
         return;
     };
     if first == second {
@@ -2241,5 +2246,45 @@ fn foreground_turn_progresses_with_two_background_peers() {
         idle[p95],
         loaded[p95],
         loaded[p95].as_secs_f64() / idle[p95].as_secs_f64()
+    );
+}
+
+#[test]
+#[ignore = "requires GEN2_TEST_LFM2 and a Qwen3 PIO_TEST_MODEL"]
+fn native_tool_plans_skip_the_lfm2_list_format() {
+    use gen2::{
+        Runtime,
+        model::{CapabilityError, RequestCapabilities as Caps, RequestSupport},
+        planning::{Candidate, Reason},
+    };
+
+    let lfm = std::env::var("GEN2_TEST_LFM2").unwrap();
+    let qwen = test_model().unwrap();
+    let runtime = Runtime::builder()
+        .catalog([
+            Candidate::local("lfm", &lfm),
+            Candidate::local("qwen", &qwen),
+        ])
+        .build()
+        .unwrap();
+    let plan = runtime
+        .auto()
+        .require(Caps::NATIVE_TOOLS)
+        .explain()
+        .unwrap();
+    assert_eq!(plan.selected(), Some("qwen"));
+    let lfm_plan = runtime
+        .load_with(&lfm)
+        .require(Caps::NATIVE_TOOLS)
+        .explain()
+        .unwrap();
+    assert_eq!(lfm_plan.selected(), None);
+    assert!(lfm_plan.candidates[0].reasons.contains(&Reason::Capability));
+    assert!(runtime.models().is_empty());
+    let model = runtime.load(&lfm).unwrap();
+    assert!(model.capabilities().tools);
+    assert_eq!(
+        model.check_request(Caps::NATIVE_TOOLS).unwrap(),
+        RequestSupport::Unsupported(CapabilityError::Missing(Caps::NATIVE_TOOLS))
     );
 }

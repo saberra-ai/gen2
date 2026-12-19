@@ -348,6 +348,35 @@ fn historical_draft_crossover_includes_setup_and_first_visible_costs() {
 }
 
 #[test]
+fn listing_tools_alone_does_not_qualify_a_template_for_native_tool_calls() {
+    use gen2::model::RequestCapabilities as Caps;
+    let runtime = Runtime::new().unwrap();
+    for (template, accepted) in [
+        ("{{ tools | tojson }}", false),
+        (
+            "{{ tools | tojson }} {{ message.tool_calls | tojson }}",
+            true,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixtures::hybrid_with_template(dir.path(), Some(template));
+        let info = gen2::advanced::fit::ModelInfo::read(&path).unwrap();
+        assert!(info.supports_tools);
+        let decision = runtime
+            .load_with(&path)
+            .require(Caps::NATIVE_TOOLS)
+            .explain()
+            .unwrap();
+        assert_eq!(decision.selected().is_some(), accepted);
+        assert_eq!(
+            decision.candidates[0].reasons.contains(&Reason::Capability),
+            !accepted
+        );
+    }
+    assert!(runtime.models().is_empty());
+}
+
+#[test]
 fn incompatible_requests_never_start_a_backend() {
     use gen2::model::RequestCapabilities as Caps;
     let dir = tempfile::tempdir().unwrap();

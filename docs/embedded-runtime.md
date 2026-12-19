@@ -60,6 +60,8 @@ The first preview freezes the request's observations. Reusing that request for `
 
 Only the built-in llama.cpp text route is eligible for automatic selection. Host plugins and remote endpoints remain explicit. `require` constrains the selected backend. The turn must still supply the schema, tool choice, and output budget. Enable the `validation` feature for `validated_json`, `validated_request` and `validated_tools`. Treat streaming deltas as provisional. Only the application authorizes and executes actions.
 
+For GGUF, `model.capabilities().tools` means the template mentions tools. Request `RequestCapabilities::NATIVE_TOOLS` when the application needs a tool round trip. The planner and loaded-model check also look for `tool_calls` in the template. This excludes declaration-only templates such as the tested LFM2.5 1.2B file. It can exclude custom templates with different field names. A template match alone cannot guarantee the model will emit a parseable call. Verify your task with the chosen model and validate each proposal.
+
 ## Handle resource changes
 
 - Use `Turn::priority(Priority::Background)` for disposable work. A full queue returns a retryable busy error. A start deadline limits waiting to begin work. Native calls can delay cancellation.
