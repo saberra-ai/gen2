@@ -162,13 +162,11 @@ impl Requirements {
         id: &str,
     ) -> Option<Duration> {
         let review = review?;
-        if !review.applied
-            || self.power != Power::Balanced
-            || self.expected_output_tokens != Some(1)
-        {
+        if !review.applied || self.power != Power::Balanced {
             return None;
         }
-        // With no decode interval, the linear forecast omits time after the first token.
+        // Pair::evaluate checked the requested output bucket before applying
+        // these measurements. Rank the same whole-turn clock used to qualify it.
         let estimate = if id == review.control_id {
             review.control?
         } else if id == review.challenger_id {
@@ -181,8 +179,8 @@ impl Requirements {
 }
 
 impl Alternative {
-    /// Linear estimate at the requested length. For qualified one-token
-    /// ranks, [`Explanation::ranked_completion_p95`] includes terminal work.
+    /// Linear estimate at an arbitrary length. For a qualified comparison,
+    /// [`Explanation::ranked_completion_p95`] reports the measured ranking cost.
     pub fn expected_duration(&self, tokens: u32) -> Option<Duration> {
         self.costs?.completion(tokens, self.validation)
     }
@@ -278,7 +276,7 @@ impl Serialize for Explanation {
 }
 
 impl Explanation {
-    /// Whole-turn p95 used to rank a calibrated one-token request in balanced mode.
+    /// Whole-turn p95 used to rank a calibrated request in balanced mode.
     pub fn ranked_completion_p95(&self, id: &str) -> Option<Duration> {
         self.requirements
             .ranked_completion_p95(self.calibration.as_ref(), id)

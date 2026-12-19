@@ -772,7 +772,10 @@ fn visible_target_uses_p95_including_setup_and_queue_without_inflating_total_cos
     let b = protected.candidates.iter().find(|v| v.id == "b").unwrap();
     assert_eq!(b.outranked_by, Some(Preference::FirstVisibleTarget));
     assert_eq!(b.expected_duration(8), Some(Duration::from_millis(125)));
-    assert_eq!(protected.ranked_completion_p95("b"), None);
+    assert_eq!(
+        protected.ranked_completion_p95("b"),
+        Some(Duration::from_millis(205))
+    );
     let review = protected.calibration.as_ref().unwrap();
     assert!(review.applied);
     assert_eq!(
@@ -809,19 +812,31 @@ fn visible_target_uses_p95_including_setup_and_queue_without_inflating_total_cos
 
 #[test]
 fn one_token_rank_includes_work_after_first_text() {
+    check_completion_rank(1);
+}
+
+#[test]
+fn multi_token_rank_uses_observed_completion_when_the_linear_order_is_reversed() {
+    check_completion_rank(8);
+}
+
+fn check_completion_rank(tokens: u32) {
     use gen2::planning::Preference;
     use std::time::Duration;
     let dir = tempfile::tempdir().unwrap();
     let (path, digest) = artifact(dir.path(), 4096);
-    let rt = Runtime::builder()
-        .resident_memory_budget_mb(4096)
-        .catalog([("a", KvType::F16), ("b", KvType::Q8)].map(|(id, kv)| {
+    let variants = |quality| {
+        [("a", KvType::F16, 90), ("b", KvType::Q8, quality)].map(|(id, kv, score)| {
             Candidate::verified_local(id, &path, digest)
                 .unwrap()
                 .gpu_layers(0)
                 .kv_type(kv)
-                .quality(Task::Assistant, 90)
-        }))
+                .quality(Task::Assistant, score)
+        })
+    };
+    let rt = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .catalog(variants(90))
         .build()
         .unwrap();
     let request = || {
@@ -829,7 +844,7 @@ fn one_token_rank_includes_work_after_first_text() {
             .context(2048)
             .task(Task::Assistant)
             .min_quality(85)
-            .expected_output_tokens(1)
+            .expected_output_tokens(tokens)
     };
     assert_eq!(
         request().explain().unwrap().ranked_completion_p95("a"),
@@ -852,7 +867,7 @@ fn one_token_rank_includes_work_after_first_text() {
                             } else {
                                 tail
                             },
-                            decode_intervals: 0,
+                            decode_intervals: tokens - 1,
                             validation_us: 4_000,
                             peak_bytes: 0,
                             energy_microjoules: Some(if id == "a" { 100 } else { 104 }),
@@ -870,6 +885,15 @@ fn one_token_rank_includes_work_after_first_text() {
     };
     let plan = apply(request());
     assert!(plan.calibration.as_ref().unwrap().applied);
+    let linear = |id| {
+        plan.candidates
+            .iter()
+            .find(|a| a.id == id)
+            .unwrap()
+            .expected_duration(tokens)
+            .unwrap()
+    };
+    assert!(linear("a") < linear("b"));
     assert_eq!(plan.selected(), Some("b"));
     let loser = plan.candidates.iter().find(|a| a.id == "a").unwrap();
     assert_eq!(loser.outranked_by, Some(Preference::Duration));
@@ -887,6 +911,26 @@ fn one_token_rank_includes_work_after_first_text() {
     let json = serde_json::to_value(&plan).unwrap();
     assert_eq!(json["selected"], "b");
     assert_eq!(json["calibration"]["challenger"]["p95_us"], 44_000);
+    let stronger = apply(request().candidates(variants(89)));
+    assert!(stronger.calibration.as_ref().unwrap().applied);
+    assert_eq!(stronger.selected(), Some("a"));
+    assert_eq!(
+        stronger
+            .candidates
+            .iter()
+            .find(|a| a.id == "b")
+            .unwrap()
+            .outranked_by,
+        Some(Preference::Quality)
+    );
+    let below_floor = apply(request().candidates(variants(84)));
+    assert_eq!(below_floor.selected(), Some("a"));
+    assert_eq!(below_floor.ranked_completion_p95("b"), None);
+    assert!(!below_floor.calibration.unwrap().applied);
+    let different = apply(request().expected_output_tokens(tokens + 1));
+    assert_eq!(different.selected(), Some("a"));
+    assert_eq!(different.ranked_completion_p95("a"), None);
+    assert!(!different.calibration.unwrap().applied);
     let saving = apply(request().power(Power::Saving));
     assert!(saving.calibration.as_ref().unwrap().applied);
     assert_eq!(saving.selected(), Some("a"));
