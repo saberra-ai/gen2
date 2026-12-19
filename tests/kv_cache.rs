@@ -135,7 +135,51 @@ fn native_restore_matches_live_append_and_rejects_an_edited_assistant() {
 
     let (reader, model) = open("alice");
     let mut restored = serde_json::from_slice(&bytes).unwrap();
+    {
+        use gen2::planning::{HostSignals, PrewarmStatus};
+        let hint = model.prewarm(&restored);
+        assert_eq!(hint.explain().status, PrewarmStatus::Eligible);
+        assert_eq!(reader.kv_cache_stats().memory_bytes, 0);
+        let mut signal = HostSignals::at(std::time::Instant::now());
+        signal.paused = true;
+        assert!(reader.update_host_signals(signal));
+        assert_eq!(hint.prepare().status, PrewarmStatus::HostBusy);
+        assert_eq!(reader.kv_cache_stats().memory_bytes, 0);
+        assert!(reader.update_host_signals(HostSignals::at(std::time::Instant::now())));
+        let receipt = hint.prepare();
+        assert_eq!(receipt.status, PrewarmStatus::Prepared);
+        assert!(receipt.bytes > 0);
+        assert_eq!(reader.kv_cache_stats().memory_bytes, receipt.bytes);
+        assert_eq!(reader.kv_cache_stats().exact_restores, 0);
+        let mut signal = HostSignals::at(std::time::Instant::now());
+        signal.power_saving = Some(true);
+        assert!(reader.update_host_signals(signal));
+        assert_eq!(reader.kv_cache_stats().memory_bytes, 0);
+        assert!(reader.update_host_signals(HostSignals::at(std::time::Instant::now())));
+        assert_eq!(hint.prepare().status, PrewarmStatus::Prepared);
+        hint.revoke();
+        assert_eq!(reader.kv_cache_stats().memory_bytes, 0);
+        assert_eq!(hint.prepare().status, PrewarmStatus::Revoked);
+    }
+    let hint = model.prewarm(&restored);
+    assert_eq!(
+        hint.prepare().status,
+        gen2::planning::PrewarmStatus::Prepared
+    );
+    // Force restore to use the prepared bytes, with no disk fallback.
+    let mut removed = 0;
+    for scope in dir.path().read_dir().unwrap() {
+        for item in scope.unwrap().path().read_dir().unwrap() {
+            let path = item.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "piokv") {
+                std::fs::remove_file(path).unwrap();
+                removed += 1;
+            }
+        }
+    }
+    assert!(removed > 0);
     assert_eq!(run(&model, &mut restored, second), expected);
+    drop(hint);
     let stats = reader.kv_cache_stats();
     assert_eq!(stats.exact_restores, 1, "{stats:?}");
     assert_eq!(

@@ -87,6 +87,28 @@ A pause holds running background turns at cooperative boundaries while allowing 
 
 `Runtime::admission_ledger()` reports managed charges. Embeddings and rerankers reserve working memory through their last handle. The ledger counts a cloned handle once. Use a separate process memory measurement to detect underestimated native allocations.
 
+### Prepare a saved conversation on a worker
+
+When a host expects a conversation to reopen, it can stage an existing disk snapshot. Configure a private namespace with `KvCachePolicy::memory(...).with_disk(...)` and load the same model. Reopen the logical history first. The handle captures the session ID without borrowing the conversation.
+
+```rust
+use gen2::planning::PrewarmStatus;
+
+let hint = model.prewarm(&session);
+if hint.explain().status == PrewarmStatus::Eligible {
+    let report = hint.prepare();
+    println!("{report:?}");
+}
+let reply = model.turn(&mut session).user("Continue").run()?;
+drop(hint);
+```
+
+Keep the hint until the turn starts. If the host loses interest, call `hint.revoke()` or drop it. A second thread can withdraw an in-flight hint through an `Arc`. Revocation signals immediately. When a restore owns the cache lock, reclamation waits for a subsequent sweep or statistics read. A read checks for interruption between 256 KiB chunks, before expanding a compressed snapshot and before publication. A blocking filesystem call or decompression already underway must return before that worker can stop.
+
+`explain()` reads cache and host state without opening a file. It reports available bytes and the last successful preparation's size and elapsed time for this cache. The specific file can still be absent, expired or too large. `prepare()` runs synchronously and rechecks admission. A runtime allows one speculative snapshot from spare cache space. A foreground allocation can evict it. Pause, power saving, thermal or pressure signals that suspend background work invalidate the prepared copy. Clearing or disabling the cache also invalidates older hints.
+
+`Prepared` means validated snapshot bytes are available in memory. The next eligible turn still checks the transcript, execution settings and token prefix, and may rebuild. Use the execution report for the actual count. A hint neither starts generation nor loads weights. It cannot compute a missing prefix.
+
 ### Compress cold snapshots
 
 Enable the optional `snapshot-compression` feature and use `KvCachePolicy::with_disk(...).with_compression(costs)`. Supply `gen2::advanced::runtime::KvCompression` from measurements on the target device. Use combined encode and decode time in microseconds per uncompressed MiB, combined read and write time in the same units and the estimated percentage of bytes saved. Gen2 skips encoding unless the expected I/O savings exceed the codec time. It also checks the actual compressed length before writing.

@@ -143,7 +143,16 @@ impl super::RuntimeInner {
 impl Runtime {
     /// Nonblocking last-value update. Returns false for contention or an out-of-date sample.
     pub fn update_host_signals(&self, sample: HostSignals) -> bool {
-        self.inner.scheduler.signals.update(sample, Instant::now())
+        let now = Instant::now();
+        let accepted = self.inner.scheduler.signals.update(sample, now);
+        if accepted
+            && !(Observation { sample, hold: None })
+                .state(now)
+                .allows_background()
+        {
+            self.inner.kv_cache.interrupt_prewarm();
+        }
+        accepted
     }
 
     pub fn host_state(&self) -> HostState {

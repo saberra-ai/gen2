@@ -1,0 +1,394 @@
+use super::{Cache, Directory, Key, State, codec};
+use crate::{Model, Runtime, Session};
+use bytes::Bytes;
+use serde::Serialize;
+use std::{
+    io::{ErrorKind, Read},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum PrewarmStatus {
+    Eligible,
+    Disabled,
+    HostBusy,
+    CacheBusy,
+    Resident,
+    Missing,
+    Budget,
+    Invalid,
+    Storage,
+    Revoked,
+    Prepared,
+}
+
+/// Preview uses only local observations. The last sample belongs to this
+/// cache and may have a different size or compression ratio.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct PrewarmPlan {
+    pub status: PrewarmStatus,
+    pub available_bytes: u64,
+    pub last_snapshot_bytes: Option<u64>,
+    pub last_prepare_us: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct PrewarmReport {
+    pub status: PrewarmStatus,
+    /// Uncompressed bytes retained on successful preparation.
+    pub bytes: u64,
+    pub elapsed_us: u64,
+}
+
+/// Scope for one speculative disk read. Keep it alive until the next turn
+/// consumes the snapshot. Drop or revoke to withdraw an unused hint.
+#[must_use]
+pub struct Prewarm {
+    runtime: Runtime,
+    cache: Cache,
+    target: Option<(Key, u64)>,
+    revoked: Arc<AtomicBool>,
+}
+
+pub(super) struct Prepared {
+    pub(super) key: Key,
+    owner: Arc<AtomicBool>,
+    interrupts: Arc<std::sync::atomic::AtomicU64>,
+    started_at: u64,
+    bytes: Bytes,
+    since: Instant,
+    remaining: Duration,
+}
+
+impl Prepared {
+    pub(super) fn expired(&self) -> bool {
+        self.owner.load(Ordering::Acquire)
+            || self.started_at != self.interrupts.load(Ordering::Acquire)
+            || self.since.elapsed() >= self.remaining
+    }
+}
+
+impl State {
+    pub(super) fn release_prepared(&mut self) {
+        if let Some(p) = self.prepared.take() {
+            self.stats.memory_bytes -= p.bytes.len() as u64;
+        }
+    }
+
+    pub(super) fn take_prepared(&mut self, key: Key) -> Option<Bytes> {
+        if self.prepared.as_ref()?.key != key {
+            return None;
+        }
+        let p = self.prepared.take()?;
+        // The cache lock stays held until native restore releases the borrow.
+        self.stats.memory_bytes -= p.bytes.len() as u64;
+        (!p.expired()).then_some(p.bytes)
+    }
+}
+
+impl Cache {
+    pub(crate) fn interrupt_prewarm(&self) {
+        self.interrupts.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl Model {
+    /// Offer one persisted conversation for background preparation. This
+    /// captures identity without reading disk or changing model residency.
+    pub fn prewarm(&self, session: &Session) -> Prewarm {
+        let cache = self.loaded().session_cache.clone().unwrap_or_default();
+        let model = *cache.model.lock();
+        Prewarm::new(self.runtime(), cache, model, session.id().as_ref())
+    }
+}
+
+impl Drop for Prewarm {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+struct Staging<'a>(Option<&'a Cache>);
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        if let Some(cache) = self.0 {
+            cache.state.lock().staging = 0;
+        }
+    }
+}
+
+impl Prewarm {
+    pub(super) fn new(runtime: Runtime, cache: Cache, model: Option<Key>, id: &str) -> Self {
+        let target = model.and_then(|model| {
+            let state = cache.state.lock();
+            let policy = state
+                .policy
+                .as_ref()
+                .filter(|p| !p.disabled && p.disk.is_some())?;
+            Some((Cache::key(policy, model, id), state.generation))
+        });
+        Self {
+            runtime,
+            cache,
+            target,
+            revoked: Arc::default(),
+        }
+    }
+
+    /// Signal withdrawal without waiting for a running restore. A busy
+    /// cache reclaims the bytes on its next access.
+    pub fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+        let Some(mut state) = self.cache.state.try_lock() else {
+            return;
+        };
+        if state
+            .prepared
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(&p.owner, &self.revoked))
+        {
+            state.release_prepared();
+        }
+    }
+
+    fn check(&self) -> Result<(), PrewarmStatus> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(PrewarmStatus::Revoked);
+        }
+        if !self.runtime.host_state().allows_background() {
+            return Err(PrewarmStatus::HostBusy);
+        }
+        Ok(())
+    }
+
+    fn eligible(&self, state: &State) -> Result<Key, PrewarmStatus> {
+        self.check()?;
+        let (key, generation) = self.target.ok_or(PrewarmStatus::Disabled)?;
+        if state.generation != generation {
+            return Err(PrewarmStatus::Revoked);
+        }
+        if state.entries.iter().any(|e| e.0 == key) {
+            return Err(PrewarmStatus::Resident);
+        }
+        if let Some(p) = state.prepared.as_ref().filter(|p| !p.expired()) {
+            return Err(if p.key == key {
+                PrewarmStatus::Resident
+            } else {
+                PrewarmStatus::CacheBusy
+            });
+        }
+        Ok(key)
+    }
+
+    pub fn explain(&self) -> PrewarmPlan {
+        let state = self.cache.state.lock();
+        let expired = state
+            .prepared
+            .as_ref()
+            .filter(|p| p.expired())
+            .map_or(0, |p| p.bytes.len() as u64);
+        let available_bytes = state
+            .policy
+            .as_ref()
+            .filter(|p| !p.disabled)
+            .map_or(0, |p| {
+                p.memory
+                    .saturating_sub(state.stats.memory_bytes - expired + state.staging)
+            });
+        let status = match self.eligible(&state) {
+            Err(reason) => reason,
+            Ok(_) if state.staging > 0 => PrewarmStatus::CacheBusy,
+            Ok(_) if available_bytes == 0 => PrewarmStatus::Budget,
+            Ok(_) => PrewarmStatus::Eligible,
+        };
+        PrewarmPlan {
+            status,
+            available_bytes,
+            last_snapshot_bytes: state.last_read.map(|v| v.0),
+            last_prepare_us: state.last_read.map(|v| v.1),
+        }
+    }
+
+    /// Blocking. Run on a worker. Preparation never samples tokens or
+    /// evicts existing entries. Exact restore still validates the transcript.
+    pub fn prepare(&self) -> PrewarmReport {
+        let start = Instant::now();
+        let result = self.read(start);
+        PrewarmReport {
+            status: result
+                .as_ref()
+                .err()
+                .copied()
+                .unwrap_or(PrewarmStatus::Prepared),
+            bytes: result.unwrap_or(0),
+            elapsed_us: start.elapsed().as_micros() as u64,
+        }
+    }
+
+    fn check_interrupt(&self, started_at: u64) -> Result<(), PrewarmStatus> {
+        if started_at != self.cache.interrupts.load(Ordering::Acquire) {
+            return Err(PrewarmStatus::Revoked);
+        }
+        self.check()
+    }
+
+    fn stage(&self, size: u64, started_at: u64) -> Result<Staging<'_>, PrewarmStatus> {
+        use PrewarmStatus::*;
+        let mut state = self.cache.state.try_lock().ok_or(CacheBusy)?;
+        self.check_interrupt(started_at)?;
+        self.eligible(&state)?;
+        if state.staging != 0 {
+            return Err(CacheBusy);
+        }
+        state.release_prepared();
+        let limit = state.policy.as_ref().ok_or(Disabled)?.memory;
+        if size > limit.saturating_sub(state.stats.memory_bytes) {
+            return Err(Budget);
+        }
+        state.staging = size;
+        Ok(Staging(Some(&self.cache)))
+    }
+
+    #[cfg(feature = "snapshot-compression")]
+    fn unpack(&self, bytes: Bytes, started_at: u64) -> Result<Bytes, PrewarmStatus> {
+        use PrewarmStatus::*;
+        let mut denied = Budget;
+        crate::kv::compression::unpack(bytes, |peak| {
+            let mut state = self.cache.state.lock();
+            if let Err(reason) = self
+                .check_interrupt(started_at)
+                .and_then(|_| self.eligible(&state))
+            {
+                denied = reason;
+                return false;
+            }
+            let Some(policy) = state.policy.as_ref().filter(|p| !p.disabled) else {
+                denied = Revoked;
+                return false;
+            };
+            if peak > policy.memory.saturating_sub(state.stats.memory_bytes) {
+                return false;
+            }
+            state.staging = peak;
+            true
+        })
+        .map_err(|e| {
+            if e == crate::kv::KvMiss::Budget {
+                denied
+            } else {
+                Invalid
+            }
+        })
+    }
+
+    fn read(&self, start: Instant) -> Result<u64, PrewarmStatus> {
+        use PrewarmStatus::*;
+        let started_at = self.cache.interrupts.load(Ordering::Acquire);
+        let (key, policy) = {
+            let state = self.cache.state.try_lock().ok_or(CacheBusy)?;
+            let key = self.eligible(&state)?;
+            (key, state.policy.clone().ok_or(Disabled)?)
+        };
+        let (root, limit) = policy.disk.as_ref().ok_or(Disabled)?;
+        let path = Directory::snapshot(root, &policy.namespace, &key);
+        let mut file = std::fs::File::open(path).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                Missing
+            } else {
+                Storage
+            }
+        })?;
+        let meta = file.metadata().map_err(|_| Storage)?;
+        let size = meta.len();
+        if !meta.is_file() || size == 0 {
+            return Err(Invalid);
+        }
+        if size > *limit {
+            return Err(Budget);
+        }
+        let mut charge = self.stage(size, started_at)?;
+        let len = usize::try_from(size).map_err(|_| Budget)?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|_| Budget)?;
+        buf.resize(len, 0);
+        for chunk in buf.chunks_mut(256 * 1024) {
+            self.check_interrupt(started_at)?;
+            file.read_exact(chunk).map_err(|_| Storage)?;
+        }
+        if file.read(&mut [0]).map_err(|_| Storage)? != 0 {
+            return Err(Invalid);
+        }
+        self.check_interrupt(started_at)?;
+        let bytes = Bytes::from(buf);
+        #[cfg(feature = "snapshot-compression")]
+        let bytes = self.unpack(bytes, started_at)?;
+        let (header, _) = codec::parse_blob(&bytes).map_err(|_| Invalid)?;
+        let age = chrono::Utc::now()
+            .timestamp_micros()
+            .checked_sub(header.meta.created_at_us)
+            .and_then(|v| u64::try_from(v).ok())
+            .ok_or(Invalid)?;
+        let remaining = policy
+            .retention
+            .checked_sub(Duration::from_micros(age))
+            .filter(|t| !t.is_zero())
+            .ok_or(Invalid)?;
+        let mut state = self.cache.state.lock();
+        self.check_interrupt(started_at)?;
+        self.eligible(&state)?;
+        let size = bytes.len() as u64;
+        charge.0 = None;
+        state.staging = 0;
+        state.prepared = Some(self::Prepared {
+            key,
+            owner: self.revoked.clone(),
+            interrupts: self.cache.interrupts.clone(),
+            started_at,
+            bytes,
+            since: Instant::now(),
+            remaining,
+        });
+        state.stats.memory_bytes += size;
+        state.last_read = Some((size, start.elapsed().as_micros() as u64));
+        Ok(size)
+    }
+}
+
+#[cfg(all(test, feature = "snapshot-compression"))]
+#[test]
+fn disabling_between_file_read_and_expansion_cannot_reclaim_released_budget() {
+    use crate::kv::{KvCachePolicy, KvCompression};
+    let mib = 1024 * 1024;
+    let root = tempfile::tempdir().unwrap();
+    let policy = KvCachePolicy::memory("user", 8 * mib).with_disk(root.path(), 8 * mib);
+    let cache = Cache::new(Some(policy)).unwrap();
+    let hint = Prewarm::new(
+        Runtime::new().unwrap(),
+        cache.clone(),
+        Some([5; 32]),
+        "chat",
+    );
+    let packed = KvCompression {
+        codec_us_per_mib: 100,
+        storage_us_per_mib: 1000,
+        estimated_savings_percent: 50,
+    }
+    .pack(&vec![7; 4 * mib as usize], 8 * mib)
+    .unwrap();
+    let size = packed.len() as u64;
+    let charge = hint.stage(size, 0).unwrap();
+    assert_eq!(cache.reserved_mb(), 8);
+    cache.disable();
+    assert_eq!(cache.reserved_mb(), 1);
+    assert_eq!(hint.unpack(packed.into(), 0), Err(PrewarmStatus::Revoked));
+    assert_eq!(cache.stats().memory_bytes, size);
+    drop(charge);
+    assert_eq!(cache.reserved_mb(), 0);
+    assert_eq!(cache.stats().memory_bytes, 0);
+}

@@ -173,6 +173,7 @@ impl Drop for DecisionReservation {
 
 /// One model the runtime has loaded.
 pub(crate) struct Loaded {
+    pub(crate) session_cache: Option<crate::kv::Cache>,
     binding: Option<planning::Binding>,
     pub(crate) load_preview: Option<crate::planning::LoadPreview>,
     pub(crate) memory_plan: Option<crate::residency_policy::ModelMemoryPlan>,
@@ -226,6 +227,7 @@ impl Loaded {
         estimated_mb: u64,
     ) -> Self {
         Self {
+            session_cache: None,
             binding: None,
             load_preview: None,
             memory_plan: None,
@@ -956,6 +958,7 @@ impl Runtime {
         if let Some(plan) = &memory_plan {
             settings.system.ctx_size = Some(plan.context_tokens);
         }
+        let session_cache = self.inner.kv_cache.for_model();
         let engine = {
             self.require_admission(estimated_mb)?;
             let mut config = self.inner.config.clone();
@@ -964,7 +967,7 @@ impl Runtime {
             }
             let mut builder = Engine::builder()
                 .scheduling(self.inner.scheduler.clone())
-                .kv_cache(self.inner.kv_cache.clone())
+                .kv_cache(session_cache.clone())
                 .model(path)
                 .settings(settings)
                 .planned(binding.is_some())
@@ -983,6 +986,7 @@ impl Runtime {
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty());
         let mut loaded = Loaded::new(engine, name, source, header, estimated_mb);
+        loaded.session_cache = Some(session_cache);
         loaded.load_preview = memory_plan.as_ref().map(|plan| {
             crate::planning::LoadSnapshot::capture(plan.clone(), &ledger, &governor).into()
         });

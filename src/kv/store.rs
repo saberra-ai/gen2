@@ -122,12 +122,20 @@ pub(super) struct Directory {
 }
 
 impl Directory {
-    pub(super) fn lock(root: &Path, namespace: &str) -> std::io::Result<Self> {
+    fn scoped(root: &Path, namespace: &str) -> PathBuf {
         use sha2::{Digest, Sha256};
-        let root = root.join(format!(
+        root.join(format!(
             "gen2-kv-{}",
             hex::encode(Sha256::digest(namespace.as_bytes()))
-        ));
+        ))
+    }
+
+    pub(super) fn snapshot(root: &Path, namespace: &str, key: &[u8; 32]) -> PathBuf {
+        Self::scoped(root, namespace).join(format!("{}.piokv", hex::encode(key)))
+    }
+
+    pub(super) fn lock(root: &Path, namespace: &str) -> std::io::Result<Self> {
+        let root = Self::scoped(root, namespace);
         std::fs::create_dir_all(&root)?;
         let lock = std::fs::File::options()
             .create(true)

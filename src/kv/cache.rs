@@ -13,10 +13,17 @@ use sha2::{Digest, Sha256};
 use super::store::Directory;
 use super::{KvCachePolicy, KvCacheStats, KvMiss, KvReuse, codec, store};
 
+mod prewarm;
+pub use prewarm::{Prewarm, PrewarmPlan, PrewarmReport, PrewarmStatus};
+
 type Key = [u8; 32];
 
 #[derive(Clone, Default)]
-pub(crate) struct Cache(Arc<Mutex<State>>);
+pub(crate) struct Cache {
+    state: Arc<Mutex<State>>,
+    model: Arc<Mutex<Option<Key>>>,
+    interrupts: Arc<std::sync::atomic::AtomicU64>,
+}
 
 #[derive(Default)]
 struct State {
@@ -24,6 +31,9 @@ struct State {
     stats: KvCacheStats,
     entries: VecDeque<(Key, Instant, Bytes)>,
     generation: u64,
+    staging: u64,
+    prepared: Option<prewarm::Prepared>,
+    last_read: Option<(u64, u64)>,
 }
 
 impl State {
@@ -39,10 +49,17 @@ impl State {
     }
 
     fn make_room(&mut self, bytes: u64, policy: &KvCachePolicy) -> bool {
-        let Some(free) = policy.memory.checked_sub(bytes) else {
+        let Some(free) = policy
+            .memory
+            .checked_sub(self.staging)
+            .and_then(|n| n.checked_sub(bytes))
+        else {
             self.miss(KvMiss::Budget);
             return false;
         };
+        if self.stats.memory_bytes > free || self.prepared.as_ref().is_some_and(|p| p.expired()) {
+            self.release_prepared();
+        }
         while self.stats.memory_bytes > free
             || self
                 .entries
@@ -74,7 +91,7 @@ impl std::fmt::Debug for PromptCache {
 #[cfg(feature = "backend-llamacpp")]
 impl PromptCache {
     pub(crate) fn restore(&self, key: Key, load: impl FnOnce(&[u8]) -> bool) -> bool {
-        let mut state = self.cache.0.lock();
+        let mut state = self.cache.state.lock();
         if state.generation != self.generation {
             return false;
         }
@@ -102,7 +119,7 @@ impl PromptCache {
         prefill: std::time::Duration,
         write: impl FnOnce(&mut [u8]) -> usize,
     ) {
-        let mut state = self.cache.0.lock();
+        let mut state = self.cache.state.lock();
         if state.generation != self.generation || size == 0 {
             return;
         }
@@ -137,7 +154,7 @@ impl PromptCache {
 impl Cache {
     #[cfg(feature = "backend-llamacpp")]
     pub(crate) fn prompts(&self, model: Key) -> Option<PromptCache> {
-        let state = self.0.lock();
+        let state = self.state.lock();
         let p = state
             .policy
             .as_ref()
@@ -166,18 +183,21 @@ impl Cache {
                 "KV cache requires a namespace, positive limits and nonzero retention".into(),
             ));
         }
-        Ok(Self(Arc::new(Mutex::new(State {
-            policy,
+        Ok(Self {
+            state: Arc::new(Mutex::new(State {
+                policy,
+                ..Default::default()
+            })),
             ..Default::default()
-        }))))
+        })
     }
 
     pub(crate) fn environment(&self) -> bool {
-        self.0.lock().policy.is_none() && store::keepwarm_enabled()
+        self.state.lock().policy.is_none() && store::keepwarm_enabled()
     }
 
     pub(crate) fn generation(&self) -> Option<u64> {
-        let state = self.0.lock();
+        let state = self.state.lock();
         state
             .policy
             .as_ref()
@@ -186,17 +206,22 @@ impl Cache {
     }
 
     pub(crate) fn reserved_mb(&self) -> u64 {
-        self.0
-            .lock()
+        let state = self.state.lock();
+        state
             .policy
             .as_ref()
             .filter(|p| !p.disabled)
-            .map_or(0, |p| p.memory.div_ceil(1024 * 1024))
+            .map_or(state.staging, |p| p.memory)
+            .div_ceil(1024 * 1024)
     }
 
     pub(crate) fn stats(&self) -> KvCacheStats {
-        let state = self.0.lock();
+        let mut state = self.state.lock();
+        if state.prepared.as_ref().is_some_and(|p| p.expired()) {
+            state.release_prepared();
+        }
         let mut stats = state.stats.clone();
+        stats.memory_bytes += state.staging;
         stats.enabled = state
             .policy
             .as_ref()
@@ -205,10 +230,13 @@ impl Cache {
     }
 
     pub(crate) fn disable(&self) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
+        state.prepared = None;
+        state.last_read = None;
         state.entries.clear();
         state.stats.memory_bytes = 0;
         state.generation += 1;
+        self.interrupt_prewarm();
         state
             .policy
             .get_or_insert_with(KvCachePolicy::disabled)
@@ -216,8 +244,11 @@ impl Cache {
     }
 
     pub(crate) fn clear(&self) -> std::io::Result<()> {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         state.generation += 1;
+        self.interrupt_prewarm();
+        state.prepared = None;
+        state.last_read = None;
         state.entries.clear();
         state.stats.memory_bytes = 0;
         if let Some(policy) = &state.policy
@@ -236,7 +267,7 @@ impl Cache {
         if let Some(receipt) = receiver.and_then(std::sync::Weak::upgrade) {
             let _ = receipt.set(reuse);
         }
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let stats = &mut state.stats;
         let tokens = match reuse {
             KvReuse::Cold => {
@@ -264,14 +295,22 @@ impl Cache {
         stats.tokens_skipped = stats.tokens_skipped.saturating_add(tokens as u64);
     }
 
+    pub(crate) fn for_model(&self) -> Self {
+        Self {
+            model: Default::default(),
+            ..self.clone()
+        }
+    }
+
     /// Hash the actual artifact once for an explicitly managed controller.
     /// The inexpensive legacy model UUID alone cannot identify same-size weights.
     pub(crate) fn model_key(&self, path: &Path) -> Option<Key> {
-        self.generation()?;
-        if !path.is_file() {
-            return None;
-        }
-        crate::planning::artifact_digest(path).ok()
+        let key = self
+            .generation()
+            .filter(|_| path.is_file())
+            .and_then(|_| crate::planning::artifact_digest(path).ok());
+        *self.model.lock() = key;
+        key
     }
 
     fn key(policy: &KvCachePolicy, model: Key, id: &str) -> Key {
@@ -291,7 +330,7 @@ impl Cache {
         size: usize,
         capture: impl FnOnce(Key) -> Option<Bytes>,
     ) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let Some(policy) = state.policy.clone().filter(|p| !p.disabled) else {
             return;
         };
@@ -305,6 +344,9 @@ impl Cache {
             return;
         }
         let key = Self::key(&policy, model, id);
+        if state.prepared.as_ref().is_some_and(|p| p.key == key) {
+            state.release_prepared();
+        }
         let start = Instant::now();
         let Some(bytes) = capture(key) else {
             state.miss(KvMiss::Unsupported);
@@ -323,6 +365,7 @@ impl Cache {
                 let available = policy
                     .memory
                     .checked_sub(state.stats.memory_bytes)?
+                    .checked_sub(state.staging)?
                     .checked_sub(size)?;
                 costs.pack(stored, available)
             });
@@ -371,19 +414,21 @@ impl Cache {
         let Some(model) = model else {
             return start(None).0;
         };
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let Some(policy) = state.policy.clone().filter(|p| !p.disabled) else {
             drop(state);
             return start(None).0;
         };
         let key = Self::key(&policy, model, id);
         state.make_room(0, &policy);
+        let prepared = state.take_prepared(key);
+        let prewarmed = prepared.is_some();
         let memory = state
             .entries
             .iter()
             .find(|e| e.0 == key)
             .map(|e| e.2.clone());
-        let bytes = memory.or_else(|| {
+        let bytes = memory.or(prepared).or_else(|| {
             let (root, limit) = policy.disk.as_ref()?;
             let mut load = || -> anyhow::Result<Option<Bytes>> {
                 let dir = Directory::lock(root, &policy.namespace)?;
@@ -443,7 +488,7 @@ impl Cache {
             if let Some(i) = state.entries.iter().position(|e| e.0 == key) {
                 state.discard(i);
             }
-            if let Some((root, _)) = &policy.disk {
+            if !prewarmed && let Some((root, _)) = &policy.disk {
                 let removed = Directory::lock(root, &policy.namespace)
                     .and_then(|dir| std::fs::remove_file(dir.path(&key)));
                 match removed {
@@ -481,6 +526,78 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn prepared_bytes_are_consumed_once_and_revocation_cannot_remove_a_later_save() {
+        use PrewarmStatus::*;
+        let root = tempfile::tempdir().unwrap();
+        let policy = KvCachePolicy::memory("scope", 128 * 1024).with_disk(root.path(), 128 * 1024);
+        let key = Cache::key(&policy, [5; 32], "thread");
+        let path = Directory::lock(root.path(), "scope").unwrap().path(&key);
+        let blob = snapshot();
+        fs::write(&path, &blob).unwrap();
+        let cache = Cache::new(Some(policy.clone())).unwrap();
+        let runtime = crate::Runtime::new().unwrap();
+        let hint = || Prewarm::new(runtime.clone(), cache.clone(), Some([5; 32]), "thread");
+        let first = hint();
+        assert_eq!(first.prepare().status, Prepared);
+        assert_eq!(first.explain().last_snapshot_bytes, Some(blob.len() as u64));
+        assert_eq!(first.explain().status, Resident);
+        let second = hint();
+        assert_eq!(second.prepare().status, Resident);
+        drop(second);
+        assert_eq!(cache.stats().memory_bytes, blob.len() as u64);
+        {
+            let _busy = cache.state.lock();
+            first.revoke();
+        }
+        assert_eq!(cache.stats().memory_bytes, 0);
+        let first = hint();
+        assert_eq!(first.prepare().status, Prepared);
+        cache.interrupt_prewarm();
+        assert_eq!(cache.stats().memory_bytes, 0);
+        assert_eq!(first.prepare().status, Prepared);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read(&cache, "thread").as_deref(), Some(blob.as_ref()));
+        assert_eq!(cache.stats().memory_bytes, 0);
+        assert_eq!(first.prepare().status, Missing);
+        fs::write(&path, &blob).unwrap();
+        assert_eq!(first.prepare().status, Prepared);
+        let newer = snapshot();
+        cache.save([5; 32], "thread", 0, 4096, |_| Some(newer.clone()));
+        first.revoke();
+        assert_eq!(read(&cache, "thread").as_deref(), Some(newer.as_ref()));
+        assert_eq!(cache.stats().memory_bytes, newer.len() as u64);
+    }
+
+    #[test]
+    fn prewarm_obeys_the_remaining_budget_scope_and_clear_generation() {
+        use PrewarmStatus::*;
+        let root = tempfile::tempdir().unwrap();
+        let policy = KvCachePolicy::memory("scope", 128 * 1024).with_disk(root.path(), 128 * 1024);
+        let key = Cache::key(&policy, [5; 32], "thread");
+        let path = Directory::lock(root.path(), "scope").unwrap().path(&key);
+        let cache = Cache::new(Some(policy)).unwrap();
+        let runtime = crate::Runtime::new().unwrap();
+        let hint = Prewarm::new(runtime.clone(), cache.clone(), Some([5; 32]), "thread");
+        let other = Prewarm::new(runtime, cache.clone(), Some([6; 32]), "thread");
+        let saved = snapshot();
+        cache.save([5; 32], "important", 0, 4096, |_| Some(saved.clone()));
+        fs::write(&path, vec![1; 128 * 1024]).unwrap();
+        assert_eq!(hint.prepare().status, Budget);
+        assert_eq!(cache.stats().evictions, 0);
+        assert_eq!(cache.stats().memory_bytes, saved.len() as u64);
+        fs::write(&path, b"truncated").unwrap();
+        assert_eq!(hint.prepare().status, Invalid);
+        assert_eq!(cache.stats().memory_bytes, saved.len() as u64);
+        fs::write(&path, &saved).unwrap();
+        assert_eq!(other.prepare().status, Missing);
+        assert_eq!(hint.prepare().status, Prepared);
+        cache.clear().unwrap();
+        assert_eq!(cache.stats().memory_bytes, 0);
+        assert_eq!(hint.prepare().status, Revoked);
+        assert_eq!(other.prepare().status, Revoked);
+    }
+
     fn read(cache: &Cache, id: &str) -> Option<Vec<u8>> {
         cache.restore(Some([5; 32]), id, |candidate| {
             (candidate.map(|(bytes, _)| bytes.to_vec()), false)
@@ -507,7 +624,7 @@ mod tests {
             buf.len()
         });
         assert!(prompt.restore(key, |buf| buf == [7; 16]));
-        cache.0.lock().entries[0].1 -= Duration::from_secs(3601);
+        cache.state.lock().entries[0].1 -= Duration::from_secs(3601);
         assert!(!prompt.restore(key, |_| panic!("expired")));
         assert_eq!(cache.stats().last_miss, Some(KvMiss::Expired));
         cache.clear().unwrap();
@@ -560,6 +677,16 @@ mod tests {
         let mut small = policy.clone();
         small.memory = (blob.len() + packed.len() - 1) as u64;
         let tight = Cache::new(Some(small)).unwrap();
+        let runtime = crate::Runtime::new().unwrap();
+        let hint = Prewarm::new(runtime.clone(), tight.clone(), Some([5; 32]), "id");
+        assert_eq!(hint.prepare().status, PrewarmStatus::Budget);
+        assert_eq!(tight.stats().memory_bytes, 0);
+        let enough = open();
+        let hint = Prewarm::new(runtime, enough.clone(), Some([5; 32]), "id");
+        assert_eq!(hint.prepare().status, PrewarmStatus::Prepared);
+        assert_eq!(enough.stats().memory_bytes, blob.len() as u64);
+        drop(hint);
+        assert_eq!(enough.stats().memory_bytes, 0);
         assert!(read(&tight, "id").is_none());
         assert_eq!(tight.stats().last_miss, Some(KvMiss::Budget));
         assert!(path.exists());
