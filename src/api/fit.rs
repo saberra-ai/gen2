@@ -69,7 +69,7 @@ impl ModelInfo {
             references_tool_calls: gguf
                 .chat_template
                 .as_deref()
-                .is_some_and(|t| t.contains("tool_calls")),
+                .is_some_and(crate::backend::common::chat_template::references_tool_calls),
             metadata,
         })
     }

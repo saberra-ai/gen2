@@ -64,6 +64,17 @@ fn fallback_tool_messages(messages: Vec<Message>) -> Vec<Message> {
     rendered
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolRendering {
+    Prompt,
+    Declarations,
+    Native,
+}
+
+pub(crate) fn references_tool_calls(template: &str) -> bool {
+    template.contains("tool_calls")
+}
+
 /// A model's Jinja chat template, parsed once and rendered per turn.
 ///
 /// Built from the raw template string (see
@@ -76,7 +87,7 @@ pub struct ChatTemplate {
     environment: Arc<Environment<'static>>,
     bos_token: Option<String>,
     eos_token: Option<String>,
-    use_default_tool_template: bool,
+    tool_rendering: ToolRendering,
 }
 
 /// Raise a exception (custom function) used in the chat templates
@@ -131,14 +142,19 @@ impl ChatTemplate {
             .get_template("chat")
             .expect("owned template exists")
             .undeclared_variables(true);
-        // check if the `tools` variable is used in the template
-        let use_default_tool_template = !variables.contains("tools");
+        let tool_rendering = if !variables.contains("tools") {
+            ToolRendering::Prompt
+        } else if references_tool_calls(&template) {
+            ToolRendering::Native
+        } else {
+            ToolRendering::Declarations
+        };
 
         Self {
             environment: Arc::new(env),
             bos_token: bos_token.map(|token| token.as_str().to_string()),
             eos_token: eos_token.map(|token| token.as_str().to_string()),
-            use_default_tool_template,
+            tool_rendering,
         }
     }
 
@@ -200,14 +216,14 @@ impl ChatTemplate {
         enable_thinking: Option<bool>,
         add_generation_prompt: bool,
     ) -> Result<String> {
-        if self.use_default_tool_template {
+        if self.tool_rendering == ToolRendering::Prompt {
             messages = fallback_tool_messages(messages);
         }
         let tools = match tools_and_prompt {
             Some((tools, tool_prompt)) => {
                 // check if the `tools` variable is used in the template
                 // if not, we need to append the tools to the last message
-                let text = if self.use_default_tool_template {
+                let text = if self.tool_rendering == ToolRendering::Prompt {
                     let definitions: Vec<_> = tools
                         .iter()
                         .map(|tool| {
@@ -252,7 +268,21 @@ impl ChatTemplate {
             None => None,
         };
 
-        let messages: Vec<TextMessage> = messages.into_iter().map(|c| c.into()).collect();
+        let mut messages: Vec<TextMessage> = messages.into_iter().map(Into::into).collect();
+        if self.tool_rendering == ToolRendering::Declarations
+            && messages.iter().any(|m| !m.tool_calls.is_empty())
+        {
+            for message in &mut messages {
+                if !message.tool_calls.is_empty() {
+                    message.content = serde_json::to_string(&message.tool_calls)?;
+                } else if message.role == "tool" && message.tool_call_id.is_some() {
+                    message.content = serde_json::json!({
+                        "tool_call_id": message.tool_call_id, "content": message.content
+                    })
+                    .to_string();
+                }
+            }
+        }
         let final_message = messages.last().cloned();
         let mut rendered_template =
             self.environment
@@ -382,6 +412,36 @@ mod tests {
         assert!(out.contains("tool:native result"));
         assert!(!out.contains(FALLBACK_TOOL_PROMPT));
         assert!(!out.contains("Tool result (data)"));
+    }
+
+    #[test]
+    fn declaration_only_template_preserves_prior_tool_calls_and_results() {
+        let template = r#"{{ tools | tojson }}{% for m in messages %}{{ m.role }}:{{ m.content }}
+{% endfor %}"#;
+        let ct = ChatTemplate::new(template.into(), None, None);
+        let messages = vec![
+            Message::user("look up a note"),
+            Message::assistant_tool_calls(vec![ToolCall {
+                id: "lookup-42".into(),
+                r#type: "function".into(),
+                function: FunctionDefinition {
+                    name: "prior_lookup".into(),
+                    description: None,
+                    arguments: serde_json::json!({"source_id":"note-992"}),
+                },
+            }]),
+            Message::tool_result_for("lookup-42", "green-317"),
+            Message::user("repeat the result"),
+        ];
+        for offer in [None, Some((vec![test_tool()], "Use tools.".into()))] {
+            let output = ct.apply(messages.clone(), offer, None).unwrap();
+            for entry in ["prior_lookup", "note-992", "green-317", "repeat the result"] {
+                assert_eq!(output.matches(entry).count(), 1, "{output}");
+            }
+            assert_eq!(output.matches("lookup-42").count(), 2);
+            assert!(output.find("note-992") < output.find("green-317"));
+            assert!(!output.contains(FALLBACK_TOOL_PROMPT));
+        }
     }
 
     #[test]
