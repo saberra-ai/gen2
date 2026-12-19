@@ -210,6 +210,11 @@ impl GenerationOptions {
     }
 }
 
+struct DraftPolicy {
+    costs: crate::planning::DraftCosts,
+    review: Option<Box<crate::planning::DraftReview>>,
+}
+
 /// One invocation of a model against a session, being configured.
 ///
 /// Built by [`Model::turn`]. Stage messages, set controls, then
@@ -233,7 +238,7 @@ pub struct Turn<'a> {
     model: &'a Model,
     session: &'a mut Session,
     resume_costs: Option<crate::planning::ResumeCosts>,
-    draft_costs: Option<crate::planning::DraftCosts>,
+    draft_policy: Option<DraftPolicy>,
     staged: Vec<Message>,
     options: GenerationOptions,
     tool_choice: ToolChoice,
@@ -270,7 +275,7 @@ impl<'a> Turn<'a> {
             raw_grammar: false,
             schema_prepared: false,
             resume_costs: None,
-            draft_costs: None,
+            draft_policy: None,
             observation: model.history().map(|h| (h.next(), Arc::default())),
             priority: crate::Priority::default(),
             priority_handle: Default::default(),
@@ -289,20 +294,44 @@ impl<'a> Turn<'a> {
     /// Compare ordinary and drafted pulls on the same qualified pair.
     /// This changes neither model residency nor the sampling temperature.
     pub fn draft_costs(mut self, costs: crate::planning::DraftCosts) -> Self {
-        self.draft_costs = Some(costs);
+        self.draft_policy = Some(DraftPolicy {
+            costs,
+            review: None,
+        });
+        self
+    }
+
+    /// Freeze evidence for this resident model and fixed output cap. Use only
+    /// on the calibrated workload. The optional target applies to p95 time to
+    /// first visible text. The last draft policy set on the turn wins.
+    pub fn calibrated_draft(
+        mut self,
+        profile: &crate::planning::DraftCalibration,
+        first_visible_target: Option<std::time::Duration>,
+    ) -> Self {
+        let (costs, review) = profile.snapshot(self.model, first_visible_target);
+        self.draft_policy = Some(DraftPolicy {
+            costs,
+            review: Some(Box::new(review)),
+        });
         self
     }
 
     /// Preview the optional draft decision without restoring the model.
     pub fn explain_draft(&self) -> Option<crate::planning::DraftPlan> {
-        self.draft_costs?;
-        self.plan_draft(&self.generation_spec(), self.explain_schedule().host, false)
+        self.draft_policy.as_ref()?;
+        self.plan_draft(
+            &self.generation_spec(),
+            self.explain_schedule().host,
+            false,
+            self.model.loaded().requires_restore(),
+        )
     }
 
     fn generation_spec(&self) -> GenSpec {
         let mut spec = self.model.engine().default_gen_spec();
         self.options.apply_to(&mut spec);
-        if self.draft_costs.is_some() {
+        if self.draft_policy.is_some() {
             self.model.runtime().apply_generation_defaults(&mut spec);
         }
         spec.require_full_context = self.require_full_context;
@@ -331,7 +360,7 @@ impl<'a> Turn<'a> {
     fn prefill_policy(&self, microphone: bool) -> crate::planning::PrefillPolicy {
         use crate::planning::PrefillPolicy;
         let policy = self.model.runtime().prefill_policy();
-        if policy == PrefillPolicy::Responsive || microphone || self.draft_costs.is_some() {
+        if policy == PrefillPolicy::Responsive || microphone || self.draft_policy.is_some() {
             return PrefillPolicy::Responsive;
         }
         let spec = self.generation_spec();
@@ -352,9 +381,10 @@ impl<'a> Turn<'a> {
         spec: &GenSpec,
         host: crate::planning::HostState,
         microphone: bool,
+        requires_restore: bool,
     ) -> Option<crate::planning::DraftPlan> {
         use crate::planning::DraftReason;
-        let costs = self.draft_costs?;
+        let policy = self.draft_policy.as_ref()?;
         let refusal = if !self.model.loaded().draft_configured {
             Some(DraftReason::NoPair)
         } else if matches!(
@@ -362,14 +392,22 @@ impl<'a> Turn<'a> {
             Some(crate::backend::common::speculative::SpeculativeMode::Off)
         ) {
             Some(DraftReason::ExplicitOff)
-        } else if microphone || !self.ordinary_text(spec) {
+        } else if microphone
+            || !self.ordinary_text(spec)
+            || (policy.review.is_some() && requires_restore)
+        {
             Some(DraftReason::Incompatible)
         } else if spec.temperature != Some(0.0) {
             Some(DraftReason::NonGreedy)
         } else {
             None
         };
-        Some(costs.plan(host, spec.max_tokens, refusal))
+        Some(policy.costs.plan(
+            host,
+            spec.max_tokens,
+            refusal,
+            policy.review.as_deref().copied(),
+        ))
     }
 
     /// Lookup key for this invocation when the runtime collects reports.
@@ -389,10 +427,17 @@ impl<'a> Turn<'a> {
 
     /// Preview the request without restoring weights, staging input, or invoking the controller.
     pub fn explain(&self) -> crate::planning::TurnPlan {
-        self.explain_at(self.current_priority())
+        self.explain_at(
+            self.current_priority(),
+            self.model.loaded().requires_restore(),
+        )
     }
 
-    fn explain_at(&self, priority: crate::Priority) -> crate::planning::TurnPlan {
+    fn explain_at(
+        &self,
+        priority: crate::Priority,
+        requires_restore: bool,
+    ) -> crate::planning::TurnPlan {
         crate::planning::TurnPlan {
             priority,
             has_start_deadline: self.start_before.is_some(),
@@ -404,7 +449,7 @@ impl<'a> Turn<'a> {
             max_tokens: self.options.max_tokens,
             full_context: self.require_full_context,
             grammar: self.grammar.is_some(),
-            requires_restore: !self.model.loaded().is_resident(),
+            requires_restore,
             load: self.model.loaded().load_preview.clone(),
         }
     }
@@ -713,6 +758,12 @@ impl<'a> Turn<'a> {
             .host_state()
             .schedule()
             .for_prefill(policy, priority);
+        // Pin before freezing the plan. Defer a pin error to the usual
+        // admission point so rejected turns still get a report.
+        let residency = DispatchResidency {
+            pin: self.model.loaded().pin(),
+            requires_restore: self.model.loaded().requires_restore(),
+        };
         let mut recording =
             self.observation
                 .as_ref()
@@ -722,12 +773,19 @@ impl<'a> Turn<'a> {
                     crate::planning::Recording::start(
                         Arc::clone(history),
                         *id,
-                        self.explain_at(priority),
+                        self.explain_at(priority, residency.requires_restore),
                         self.model.handle_load_trace.clone(),
                         clock.clone(),
                     )
                 });
-        let result = self.begin_dispatch(microphone, schedule, priority, policy, &mut recording);
+        let result = self.begin_dispatch(
+            microphone,
+            schedule,
+            priority,
+            policy,
+            residency,
+            &mut recording,
+        );
         if let (Err(error), Some(recording)) = (&result, recording.as_mut()) {
             recording.fail(error);
         }
@@ -740,10 +798,11 @@ impl<'a> Turn<'a> {
         schedule: crate::planning::SchedulePlan,
         priority: crate::Priority,
         policy: crate::planning::PrefillPolicy,
+        residency: DispatchResidency,
         recording: &mut Option<Box<crate::planning::Recording>>,
     ) -> Result<Dispatch<'a>> {
         let mut spec = self.generation_spec();
-        let draft = self.plan_draft(&spec, schedule.host, microphone);
+        let draft = self.plan_draft(&spec, schedule.host, microphone, residency.requires_restore);
         let mut clock = recording.as_ref().map(|r| r.clock.clone());
         if policy == crate::planning::PrefillPolicy::FirstText {
             let _ = clock
@@ -787,7 +846,7 @@ impl<'a> Turn<'a> {
         {
             return Err(Error::Busy);
         }
-        let pin = self.model.loaded().pin()?;
+        let pin = residency.pin?;
         self.model.ensure_resident()?;
         if self.require_full_context && self.options.max_tokens.is_some_and(|n| n > 0) {
             use crate::model::{CapabilityError, RequestSupport};
@@ -1146,6 +1205,11 @@ fn strip_fence(text: &str) -> &str {
     };
     let rest = rest.strip_prefix("json").unwrap_or(rest);
     rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+}
+
+struct DispatchResidency {
+    pin: Result<super::runtime::ResidencyPin>,
+    requires_restore: bool,
 }
 
 enum Dispatch<'a> {

@@ -12,7 +12,7 @@ use std::{
 };
 
 /// Unique within one runtime. Never derived from conversation contents.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct RequestId(u64);
 
 /// Frozen before validation, residency restoration, and message staging.
@@ -237,6 +237,18 @@ impl fmt::Display for ExecutionAnalysis {
         }
         if let Some(plan) = self.draft_at_dispatch {
             writeln!(f, "Draft {:?}   {:?}", plan.choice, plan.reason)?;
+            if let Some(r) = plan.review {
+                writeln!(
+                    f,
+                    "Draft calibration {:?}   {} pairs   Accepted {} of {} verified   Proposal {} µs   Verification {} µs",
+                    r.recommendation,
+                    r.pairs,
+                    r.work.accepted,
+                    r.work.verified,
+                    r.work.proposal_us,
+                    r.work.verification_us
+                )?;
+            }
         }
         if let Some(plan) = self.draft.filter(|p| Some(*p) != self.draft_at_dispatch) {
             writeln!(f, "Rechecked draft {:?}   {:?}", plan.choice, plan.reason)?;
@@ -691,5 +703,146 @@ mod tests {
         assert_ne!(a.plan.model_id, b.plan.model_id);
         assert!(a.first_visible_us.is_some() && b.first_visible_us.is_some());
         assert_eq!(runtime.execution_reports().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod resident_tests {
+    use super::*;
+    use crate::{
+        Model, Runtime, Session,
+        planning::{
+            ControllerClock, Costs, DraftCalibration, DraftCosts, DraftReason, DraftRequest,
+            DraftStats, HostState, Recommendation, Speculation,
+        },
+        test_support::Script,
+    };
+    use std::time::Duration;
+
+    fn trial(model: &Model, accepted: Option<u64>, first: u64) -> RequestId {
+        let history = model.history().unwrap();
+        let id = history.next();
+        let plan = model.turn(&mut Session::new()).max_tokens(4).explain();
+        let clock = Arc::new(ControllerClock::default());
+        let mut recording = Recording::start(history.clone(), id, plan, None, clock.clone());
+        let host = HostState::default();
+        clock.schedule.set(host.schedule()).unwrap();
+        let timing = |us| Costs {
+            first_visible: Duration::from_micros(us),
+            per_token: Duration::ZERO,
+            energy_microjoules: None,
+        };
+        let drafted = accepted.is_some();
+        let costs = DraftCosts {
+            ordinary: timing(100),
+            drafted: timing(if drafted { 70 } else { 130 }),
+            expected_output_tokens: 4,
+            first_visible_target: None,
+        };
+        let decision = costs.plan(host, Some(4), None, None);
+        clock
+            .draft
+            .set(Box::new(DraftRequest::new(decision)))
+            .unwrap();
+        let mut slot = clock.clone().acquire().unwrap();
+        let decode = slot.decode().unwrap();
+        decode.observe(30);
+        decode.draft = accepted.map(|accepted| DraftStats {
+            blocks: 1,
+            proposed: 5,
+            verified: 3,
+            accepted,
+            proposal_us: 8,
+            verification_us: 12,
+            max_block_us: 20,
+        });
+        drop(slot);
+        let mut report = recording.report.take().unwrap();
+        report.outcome = Outcome::Length;
+        report.elapsed_us = if drafted { 70 } else { 100 };
+        report.queue_delay_us = Some(2);
+        report.first_visible_us = Some(first);
+        report.text_events = 4;
+        report.prompt_tokens = Some(15);
+        report.completion_tokens = Some(4);
+        history.record(Entry {
+            failure_code: None,
+            load: None,
+            report: Arc::new(report),
+            clock,
+        });
+        id
+    }
+
+    #[test]
+    fn resident_profile_requires_two_productive_windows_and_preserves_vetoes() {
+        let rt = Runtime::builder().execution_history(2).build().unwrap();
+        let script = Script::new();
+        let model = rt.scripted_in(script.clone(), 0);
+        let mut profile = DraftCalibration::new(&model, 4).unwrap();
+        let pair = |accepted, first| {
+            (
+                trial(&model, None, 10),
+                trial(&model, Some(accepted), first),
+            )
+        };
+        let (a, b) = pair(4, 10);
+        assert!(profile.record_pair(a, b, true, None).is_err());
+        for i in 0..60 {
+            let (a, b) = pair(
+                if i < 30 { 0 } else { 2 },
+                if i % 10 == 0 { 20 } else { 10 },
+            );
+            profile.record_pair(a, b, true, Some([100, 100])).unwrap();
+            assert!(profile.record_pair(a, b, true, None).is_err());
+        }
+        assert_eq!(profile.review().recommendation, Recommendation::KeepControl);
+        let (a, b) = pair(2, 10);
+        profile.record_pair(a, b, true, Some([100, 100])).unwrap();
+        let (mut costs, review) = profile.snapshot(&model, None);
+        assert_eq!(review.pairs, 60);
+        assert_eq!(review.work.accepted, 62);
+        assert_eq!(review.work.proposal_us, 480);
+        assert_eq!(review.work.max_block_us, 20);
+        assert_eq!(review.recommendation, Recommendation::Candidate);
+        let other = Runtime::builder()
+            .execution_history(2)
+            .build()
+            .unwrap()
+            .scripted_in(Script::new(), 0);
+        assert_eq!(
+            profile.snapshot(&other, None).1.recommendation,
+            Recommendation::Incompatible
+        );
+        let host = HostState::default();
+        let plan = costs.plan(host, Some(4), None, Some(review));
+        assert_eq!(plan.choice, Speculation::DFlash2);
+        assert_eq!(plan.drafted_time, Some(Duration::from_micros(70)));
+        assert_eq!(
+            costs.plan(host, Some(3), None, Some(review)).reason,
+            DraftReason::Unqualified
+        );
+        costs.first_visible_target = Some(Duration::from_micros(15));
+        assert_eq!(
+            costs.plan(host, Some(4), None, Some(review)).reason,
+            DraftReason::FirstVisibleTarget
+        );
+        let request = DraftRequest::new(plan);
+        assert!(request.recheck(HostState {
+            power_saving: Some(true),
+            ..host
+        }));
+        assert_eq!(request.decision().choice, Speculation::Off);
+        let (a, b) = pair(2, 10);
+        profile.record_pair(a, b, true, None).unwrap();
+        assert_eq!(
+            profile.review().recommendation,
+            Recommendation::UnmeasuredEnergy
+        );
+        let (a, b) = pair(2, 10);
+        assert!(profile.record_pair(a, b, false, None).is_err());
+        assert_eq!(profile.review().pairs, 0);
+        assert!(profile.record_pair(a, b, true, None).is_err());
+        assert!(script.specs_seen().is_empty());
     }
 }

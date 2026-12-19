@@ -275,6 +275,12 @@ impl Loaded {
         !self.source.is_local() || self.resident.load(Ordering::SeqCst)
     }
 
+    /// A controller can unload idle weights before the runtime updates its
+    /// ledger. Preview reads only atomics, leaving confirmation to restore.
+    pub(crate) fn requires_restore(&self) -> bool {
+        self.source.is_local() && (!self.is_resident() || !self.engine.controller().model_ready())
+    }
+
     fn set_resident(&self, resident: bool) {
         self.resident.store(resident, Ordering::SeqCst);
     }
@@ -2067,6 +2073,143 @@ mod tests {
             sampling.explain_draft().unwrap().reason,
             DraftReason::NonGreedy
         );
+    }
+
+    #[test]
+    fn resident_calibration_keeps_sparse_turns_off_and_rejects_missing_work() {
+        use crate::backend::common::speculative::SpeculativeMode;
+        use crate::{
+            Session,
+            planning::{Costs, DraftCalibration, DraftCosts, DraftReason, Speculation},
+        };
+        use std::time::Duration;
+        let rt = Runtime::builder().execution_history(2).build().unwrap();
+        let script = Script::new().say(["hello"; 32]);
+        let mut entry = Loaded::new(
+            Engine::scripted(script.clone()),
+            None,
+            ModelSourceKind::LocalFile,
+            None,
+            1,
+        );
+        entry.draft_configured = true;
+        let model = rt.register(entry);
+        let mut calibration = DraftCalibration::new(&model, 32).unwrap();
+        let timing = |per| Costs {
+            first_visible: Duration::from_millis(20),
+            per_token: Duration::from_millis(per),
+            energy_microjoules: None,
+        };
+        let costs = DraftCosts {
+            ordinary: timing(10),
+            drafted: timing(5),
+            expected_output_tokens: 32,
+            first_visible_target: None,
+        };
+        let mut session = Session::new();
+        let turn = model
+            .turn(&mut session)
+            .user("hi")
+            .greedy()
+            .max_tokens(32)
+            .draft_costs(costs)
+            .calibrated_draft(&calibration, None);
+        let preview = turn.explain_draft().unwrap();
+        assert_eq!(preview.choice, Speculation::Off);
+        assert_eq!(preview.reason, DraftReason::Unqualified);
+        assert_eq!(preview.review, Some(calibration.review()));
+        let ordinary = turn.request_id().unwrap();
+        turn.run().unwrap();
+        assert_eq!(
+            script.specs_seen().pop().unwrap().speculative,
+            Some(SpeculativeMode::Off)
+        );
+        let analysis = rt.explain_analyze(ordinary).unwrap();
+        assert_eq!(analysis.draft_at_dispatch, Some(preview));
+        assert_eq!(analysis.draft, Some(preview));
+
+        let mut session = Session::new();
+        let turn = model
+            .turn(&mut session)
+            .user("hi")
+            .greedy()
+            .max_tokens(32)
+            .calibrated_draft(&calibration, None)
+            .draft_costs(costs);
+        let preview = turn.explain_draft().unwrap();
+        assert_eq!(preview.choice, Speculation::DFlash2);
+        assert_eq!(preview.review, None);
+        let drafted = turn.request_id().unwrap();
+        turn.run().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rt
+            .controller_timing(drafted)
+            .unwrap()
+            .slot_released_us
+            .is_none()
+        {
+            assert!(Instant::now() < deadline, "slot still held");
+            std::thread::yield_now();
+        }
+        let analysis = rt.explain_analyze(drafted).unwrap();
+        assert_eq!(analysis.draft, Some(preview));
+        assert!(analysis.decode.unwrap().draft.is_none());
+        assert!(
+            calibration
+                .record_pair(ordinary, drafted, true, None)
+                .is_err()
+        );
+        assert_eq!(calibration.review().pairs, 0);
+    }
+
+    #[test]
+    fn resident_draft_refuses_controller_idle_restore_at_preview_and_dispatch() {
+        use crate::backend::common::speculative::SpeculativeMode;
+        use crate::{
+            Session,
+            planning::{DraftCalibration, DraftReason, Speculation},
+        };
+
+        let rt = Runtime::builder().execution_history(2).build().unwrap();
+        let script = Script::new().say(["hello"]);
+        let mut entry = Loaded::new(
+            Engine::scripted(script.clone()),
+            None,
+            ModelSourceKind::LocalFile,
+            None,
+            1,
+        );
+        entry.draft_configured = true;
+        let model = rt.register(entry);
+        let calibration = DraftCalibration::new(&model, 4).unwrap();
+        let mut session = Session::new();
+        let turn = model
+            .turn(&mut session)
+            .user("hi")
+            .greedy()
+            .max_tokens(4)
+            .calibrated_draft(&calibration, None);
+        let id = turn.request_id().unwrap();
+        assert!(model.loaded().engine.is_model_loaded());
+        assert!(!turn.explain().requires_restore);
+
+        model.loaded().engine.unload_model().unwrap();
+        assert!(model.loaded().is_resident());
+        assert!(turn.explain().requires_restore);
+        let preview = turn.explain_draft().unwrap();
+        assert_eq!(preview.choice, Speculation::Off);
+        assert_eq!(preview.reason, DraftReason::Incompatible);
+        assert!(!model.loaded().engine.is_model_loaded());
+
+        turn.run().unwrap();
+        let analysis = rt.explain_analyze(id).unwrap();
+        assert!(analysis.report.plan.requires_restore);
+        assert_eq!(analysis.draft_at_dispatch, Some(preview));
+        assert_eq!(
+            script.specs_seen().pop().unwrap().speculative,
+            Some(SpeculativeMode::Off)
+        );
+        assert!(model.loaded().engine.is_model_loaded());
     }
 
     #[test]

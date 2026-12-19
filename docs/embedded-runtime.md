@@ -544,6 +544,38 @@ The output cap bounds the forecast. The planner counts the first visible deliver
 
 The planner resolves temperature and output limits from the turn and runtime defaults. It checks host signals at dispatch and can disable proposals again as the controller dequeues the request. Pressure, serious thermal load, a paused or background host, sampling, media, offered tools, grammar, exact context and explicit resume costs can disable proposals. A draft-loaded handle can still refuse an incompatible turn. Choose the ordinary model up front when you need exact context or snapshots. Enable execution history to retrieve the dispatch decision. Inspect `spec_drafted` and `spec_accepted` to see how many proposals actually ran and were accepted.
 
+### Qualify a fixed-length workload on a resident pair
+
+If you already run matched evaluations, Gen2 can use the measurements from those turns. Enable `execution_history` with space for both reports and any intervening requests. Keep one `DraftCalibration` per model handle, workload and power mode. The profile holds at most 60 pairs in memory. It never generates a trial or saves data to disk.
+
+Run the same prompt on fresh sessions with identical settings, alternating which arm goes first. Use the [manual comparison](#choose-whether-to-draft-on-a-loaded-pair) to exercise both choices, then check the final decisions. Wait for both controller slots to be released. The host checks output equivalence, task quality and memory use. Record each pair once, in request order, before either report expires.
+
+```rust
+use gen2::planning::DraftCalibration;
+use std::time::Duration;
+
+let mut profile = DraftCalibration::new(&model, 64)?;
+for trial in held_out_trials {
+    profile.record_pair(
+        trial.ordinary_id,
+        trial.drafted_id,
+        trial.accepted,
+        trial.energy_microjoules, // Some([ordinary, drafted]) or None
+    )?;
+}
+let evidence = profile.review();
+let turn = model.turn(&mut session).user(prompt).greedy().max_tokens(64)
+    .calibrated_draft(&profile, Some(Duration::from_millis(100)));
+let decision = turn.explain_draft();
+let reply = turn.run()?;
+```
+
+This comparison covers visible text with one token per delivery. Both arms must actually produce the specified length, with matching prompt token counts and KV reuse. Keep the same workload when applying the result. Gen2 cannot verify prompt identity or task success from content-free reports. Rejecting a fresh matched pair clears the evidence. Use `reset()` when the workload changes.
+
+Each window of 30 pairs must include accepted draft tokens. The same metric must improve by at least 10% in both windows, with the other no more than 5% worse. The metrics are p95 completion time and mean energy per task. Missing energy prevents promotion. Proposal and verification times already contribute to completion time.
+
+`calibrated_draft` snapshots the review for one turn. A missing qualification, different model or power mode, changed cap, or drafted p95 time to first text above the target keeps proposals off. The planner still checks ordinary completion cost, power preference and host pressure. The last call to `draft_costs` or `calibrated_draft` supplies the policy. Inspect `DraftPlan.review` for the evidence behind the choice and `explain_analyze` for the work the backend performed.
+
 ## Estimate reply length for planning
 
 For ordinary text where each delivery contains one token, `Calibration::expected_visible_tokens` returns the lower median length after at least 30 successful observations for the exact profile. A failed or cancelled observation cannot supply a length. Keep separate profiles for distinct tasks, devices, model variants and power settings. Hidden reasoning, multi-token deliveries and tools require separate measurements.

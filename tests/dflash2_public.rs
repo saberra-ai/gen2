@@ -114,7 +114,7 @@ mod live {
         }
         Runtime::builder()
             .settings(settings)
-            .execution_history(1)
+            .execution_history(2)
             .build()
             .unwrap()
     }
@@ -180,17 +180,22 @@ mod live {
     #[test]
     #[ignore = "requires local Saluki and DFlash2 GGUFs; run serially"]
     fn resident_pair_switches_pulls_without_reloading_or_changing_greedy_output() {
-        use gen2::{Session, planning::Speculation};
+        use gen2::{
+            Session,
+            planning::{DraftCalibration, DraftReason, Recommendation, Speculation},
+        };
         let runtime = runtime(true);
         let model = runtime
             .load(std::env::var("GEN2_DFLASH2_TARGET").unwrap())
             .unwrap();
         let charge = runtime.admission_ledger().unwrap().resident_models_mb;
+        let mut calibration = DraftCalibration::new(&model, 64).unwrap();
+        let mut ordinary = None;
         let mut reference = None;
         for (forecast, choice) in [
-            (4, Speculation::Off),
-            (64, Speculation::DFlash2),
-            (4, Speculation::Off),
+            (Some(4), Speculation::Off),
+            (Some(64), Speculation::DFlash2),
+            (None, Speculation::Off),
         ] {
             let mut session = Session::new();
             let turn = model
@@ -198,9 +203,17 @@ mod live {
                 .user(PROMPT)
                 .greedy()
                 .reasoning(ThinkingMode::Off)
-                .max_tokens(64)
-                .draft_costs(resident_profile(forecast));
-            assert_eq!(turn.explain_draft().unwrap().choice, choice);
+                .max_tokens(64);
+            let turn = match forecast {
+                Some(tokens) => turn.draft_costs(resident_profile(tokens)),
+                None => turn.calibrated_draft(&calibration, None),
+            };
+            let preview = turn.explain_draft().unwrap();
+            assert_eq!(preview.choice, choice);
+            if forecast.is_none() {
+                assert_eq!(preview.reason, DraftReason::Unqualified);
+                assert_eq!(preview.review, Some(calibration.review()));
+            }
             let id = turn.request_id().unwrap();
             let reply = turn.run().unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -214,6 +227,7 @@ mod live {
                 std::thread::yield_now();
             }
             let analysis = runtime.explain_analyze(id).unwrap();
+            assert_eq!(analysis.draft, Some(preview));
             let draft = analysis.decode.unwrap().draft;
             if choice == Speculation::DFlash2 {
                 let draft = draft.unwrap();
@@ -246,6 +260,17 @@ mod live {
             let text = reply.text();
             if let Some(previous) = &reference {
                 assert_eq!(previous, &text);
+            }
+            if let Some(work) = draft {
+                calibration
+                    .record_pair(ordinary.unwrap(), id, true, None)
+                    .unwrap();
+                let review = calibration.review();
+                assert_eq!(review.pairs, 1);
+                assert_eq!(review.work, work);
+                assert_eq!(review.recommendation, Recommendation::InsufficientEvidence);
+            } else if ordinary.is_none() {
+                ordinary = Some(id);
             }
             reference = Some(text);
         }
@@ -365,12 +390,13 @@ fn native_ordinary_turn_records_why_drafting_stayed_off() {
     use gen2::{
         Runtime, Session,
         model::ThinkingMode,
-        planning::{DraftReason, Speculation},
+        planning::{DraftCalibration, DraftReason, Speculation},
     };
     let runtime = Runtime::builder().execution_history(1).build().unwrap();
     let model = runtime
         .load(std::env::var_os("PIO_TEST_MODEL").unwrap())
         .unwrap();
+    let calibration = DraftCalibration::new(&model, 128).unwrap();
     let mut session = Session::new();
     let turn = model
         .turn(&mut session)
@@ -378,8 +404,10 @@ fn native_ordinary_turn_records_why_drafting_stayed_off() {
         .greedy()
         .reasoning(ThinkingMode::Off)
         .max_tokens(8)
-        .draft_costs(resident_profile(128));
+        .draft_costs(resident_profile(128))
+        .calibrated_draft(&calibration, None);
     let preview = turn.explain_draft().unwrap();
+    assert_eq!(preview.review, Some(calibration.review()));
     assert_eq!(preview.choice, Speculation::Off);
     assert_eq!(preview.reason, DraftReason::NoPair);
     assert_eq!(preview.output_tokens, 8);

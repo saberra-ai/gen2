@@ -4,8 +4,8 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, time::Duration};
 
-const WINDOW: usize = 30;
-const HISTORY: usize = 2 * WINDOW;
+pub(super) const WINDOW: usize = 30;
+pub(super) const HISTORY: usize = 2 * WINDOW;
 const MAX_PROFILES: usize = 256;
 
 /// Host-defined fingerprints avoid saving prompts, filesystem paths or device IDs.
@@ -360,6 +360,19 @@ impl Calibration {
         }
         lengths.sort_unstable();
         Some(lengths[(lengths.len() - 1) / 2])
+    }
+
+    pub(super) fn first_visible_p95(&self, key: CalibrationKey) -> Option<Duration> {
+        let samples: Vec<_> = self
+            .observations(key)?
+            .iter()
+            .filter_map(|row| match row.measurement() {
+                Measurement::Success(sample) => Some(sample),
+                _ => None,
+            })
+            .collect();
+        (!samples.is_empty())
+            .then(|| Duration::from_micros(percentile(&samples, |s| s.visible().unwrap(), 95)))
     }
 
     pub fn estimate(&self, key: CalibrationKey) -> Option<Estimate> {
