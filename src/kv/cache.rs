@@ -14,6 +14,8 @@ use super::store::Directory;
 use super::{KvCachePolicy, KvCacheStats, KvMiss, KvReuse, codec, store};
 
 mod prewarm;
+#[cfg(all(test, feature = "backend-llamacpp"))]
+mod qualification;
 pub use prewarm::{Prewarm, PrewarmPlan, PrewarmReport, PrewarmStatus};
 
 type Key = [u8; 32];

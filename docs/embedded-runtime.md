@@ -107,9 +107,36 @@ drop(hint);
 
 Keep the hint until the turn starts. If the host loses interest, call `hint.revoke()` or drop it. A second thread can withdraw an in-flight hint through an `Arc`. Revocation signals immediately. When a restore owns the cache lock, reclamation waits for a subsequent sweep or statistics read. A read checks for interruption between 256 KiB chunks, before expanding a compressed snapshot and before publication. A blocking filesystem call or decompression already underway must return before that worker can stop.
 
-`explain()` reads cache and host state without opening a file. It reports available bytes and the last successful preparation's size and elapsed time for this cache. The specific file can still be absent, expired or too large. `prepare()` runs synchronously and rechecks admission. A runtime allows one speculative snapshot from spare cache space. A foreground allocation can evict it. Pause, power saving, thermal or pressure signals that suspend background work invalidate the prepared copy. Clearing or disabling the cache also invalidates older hints.
+`explain()` reads cache and host state without opening a file. It reports available bytes and the last successful read's size and elapsed time for this namespace, model and session. The specific file can still be absent, expired or too large. `prepare()` runs synchronously and rechecks admission. A runtime allows one speculative snapshot from spare cache space. A foreground allocation can evict it. Pause, power saving, thermal or pressure signals that suspend background work invalidate the prepared copy. Clearing or disabling the cache also invalidates older hints.
 
 `Prepared` means validated snapshot bytes are available in memory. The next eligible turn still checks the transcript, execution settings and token prefix, and may rebuild. Use the execution report for the actual count. A hint neither starts generation nor loads weights. It cannot compute a missing prefix.
+
+### Choose a reconstruction path
+
+Use `hint.plan_resume(costs, lead_us)` to compare cold prefill, on-demand restore and preparing the disk snapshot early. Supply microsecond measurements for the same prefix length, model, settings and device. Compare cold prefill to restore from memory over the same interval. Keep the file read, validation and decompression separate. Common suffix and generation costs cancel when comparing the two paths.
+
+```rust
+use gen2::planning::ResumeCosts;
+
+let costs = ResumeCosts {
+    cold_prefill_us: measured_cold,
+    restore_us: measured_restore_from_memory,
+    prepare_us: None,
+};
+let hint = model.prewarm(&session);
+let preview = hint.plan_resume(costs, lead_us);
+println!("{preview:?}");
+let preparation = hint.prepare_if_faster(costs, lead_us);
+let reply = model.turn(&mut session).user("Continue").resume_costs(costs).run()?;
+drop(hint);
+if let Some(report) = reply.execution_report() {
+    println!("{:?} -> {:?}", runtime.resume_plan(report.request_id), report.kv_reuse);
+}
+```
+
+Run preparation on a worker. Pass the remaining lead time when the worker starts. A known disk snapshot needs room for the full read and enough time to finish before the request. A successful read replaces the optional host estimate for that snapshot. The runtime retains up to 512 scoped size and timing observations in memory, separate from snapshot payload bytes. A save replaces the previous measurement. Trimming disk entries can discard observations. A fresh runtime has none. `Probe` leaves the lookup to the foreground turn. The explicit `prepare()` method can still stage a file whose cost is unknown.
+
+The preview reserves nothing. `prepare_if_faster` rechecks the decision and returns `None` when it skips work. A report describes the actual attempt. The controller rechecks a turn with `resume_costs` under the cache lock when rebuilding. A foreground restore can reclaim idle entries. If the known read peak still exceeds the limit, the turn skips the read. Ties favor cold prefill. Omit `resume_costs` to keep the existing restore behavior. Live appends and verified shared prompts remain independent. Enable execution history to inspect the dispatch decision with `Runtime::resume_plan`.
 
 ### Compress cold snapshots
 
