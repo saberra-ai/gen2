@@ -12,56 +12,11 @@ use std::{
     env,
     fs::File,
     io::Write,
-    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tracing::{
-    Subscriber,
-    field::{Field, Visit},
-};
-use tracing_subscriber::{Layer, layer::SubscriberExt};
-
-#[derive(Clone, Default)]
-struct NativeCalls(Arc<Mutex<BTreeMap<String, u64>>>);
-
-#[derive(Default)]
-struct Blocking {
-    phase: String,
-    elapsed: Option<u64>,
-}
-
-impl Visit for Blocking {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "phase" {
-            self.phase = value.into();
-        }
-    }
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        if field.name() == "elapsed_us" {
-            self.elapsed = Some(value);
-        }
-    }
-    fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
-}
-
-impl<S: Subscriber> Layer<S> for NativeCalls {
-    fn enabled(
-        &self,
-        metadata: &tracing::Metadata<'_>,
-        _: tracing_subscriber::layer::Context<'_, S>,
-    ) -> bool {
-        metadata.target() == "gen2::llama::blocking"
-    }
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        let mut call = Blocking::default();
-        event.record(&mut call);
-        if let Some(us) = call.elapsed {
-            let mut calls = self.0.lock().unwrap();
-            let peak = calls.entry(call.phase).or_default();
-            *peak = (*peak).max(us);
-        }
-    }
-}
+#[path = "support/native_calls.rs"]
+mod native_calls;
+use native_calls::NativeCalls;
 
 fn p95(samples: &mut [u64]) -> u64 {
     samples.sort_unstable();
@@ -78,9 +33,7 @@ fn trials() -> usize {
 #[ignore = "requires a local GGUF and a new GEN2_LATENCY_OUTPUT file"]
 fn randomized_cancel() {
     let mut output = File::create_new(env::var_os("GEN2_LATENCY_OUTPUT").unwrap()).unwrap();
-    let calls = NativeCalls::default();
-    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(calls.clone()))
-        .unwrap();
+    let calls = NativeCalls::install();
     let policy = if env::var_os("GEN2_CANCEL_FIRST_TEXT").is_some() {
         PrefillPolicy::FirstText
     } else {
@@ -117,7 +70,7 @@ fn randomized_cancel() {
             } else {
                 "Write a long essay on the Amazon rainforest.".into()
             };
-            calls.0.lock().unwrap().clear();
+            calls.take();
             let turn = model
                 .turn(&mut chat)
                 .user(prompt)
@@ -156,7 +109,7 @@ fn randomized_cancel() {
                 assert!(start.elapsed() < Duration::from_secs(10));
                 std::thread::yield_now();
             };
-            let native = std::mem::take(&mut *calls.0.lock().unwrap());
+            let native = calls.take();
             assert!(native.contains_key(phase), "{native:?}");
             assert_eq!(
                 runtime
