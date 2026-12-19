@@ -18,7 +18,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Artifact {
     path: PathBuf,
     size: u64,
@@ -57,6 +57,7 @@ pub struct Candidate {
     id: String,
     path: PathBuf,
     approved: Option<Artifact>,
+    header: Arc<OnceLock<crate::api::fit::ModelInfo>>,
     digest: Option<[u8; 32]>,
     draft: Option<(Option<Artifact>, usize)>,
     scores: BTreeMap<Task, u8>,
@@ -69,6 +70,7 @@ impl Candidate {
             id: id.into(),
             path: path.as_ref().to_owned(),
             approved: Artifact::read(path.as_ref()),
+            header: Arc::default(),
             digest: None,
             draft: None,
             scores: BTreeMap::new(),
@@ -263,9 +265,26 @@ pub struct Request {
     calibration: Option<crate::planning::Pair>,
 }
 
+fn collect_catalog(candidates: impl IntoIterator<Item = Candidate>) -> Vec<Candidate> {
+    let mut headers = BTreeMap::new();
+    candidates
+        .into_iter()
+        .take(257)
+        .map(|mut candidate| {
+            if let Some(file) = &candidate.approved {
+                let header = headers
+                    .entry(file.clone())
+                    .or_insert_with(|| candidate.header.clone());
+                candidate.header = header.clone();
+            }
+            candidate
+        })
+        .collect()
+}
+
 impl RuntimeBuilder {
     pub fn catalog(mut self, candidates: impl IntoIterator<Item = Candidate>) -> Self {
-        self.catalog = candidates.into_iter().take(257).collect();
+        self.catalog = collect_catalog(candidates);
         self
     }
 }
@@ -378,7 +397,7 @@ impl Request {
     pub fn candidates(mut self, candidates: impl IntoIterator<Item = Candidate>) -> Self {
         self.frozen.take();
         self.calibration = None;
-        self.candidates = candidates.into_iter().take(257).collect();
+        self.candidates = collect_catalog(candidates);
         self.pinned = false;
         self
     }
@@ -598,9 +617,21 @@ impl Request {
         {
             return Err(Reason::UnsupportedBackend);
         }
-        let info =
-            crate::api::fit::ModelInfo::read(&model.path).map_err(|_| Reason::InvalidArtifact)?;
-        a.quantization = info.quantization;
+        #[cfg(unix)]
+        let cache = &c.header;
+        #[cfg(not(unix))]
+        let cache = OnceLock::new();
+        let info = if let Some(header) = cache.get() {
+            header
+        } else {
+            let header = crate::api::fit::ModelInfo::read(&model.path)
+                .map_err(|_| Reason::InvalidArtifact)?;
+            if !model.current() {
+                return Err(Reason::StaleEvidence);
+            }
+            cache.get_or_init(|| header)
+        };
+        a.quantization = info.quantization.clone();
         let req = &self.requirements;
         let inner = &self.runtime.inner;
         let mut settings = inner.settings.clone();
@@ -710,14 +741,14 @@ impl Request {
                 .max();
             settings.system.ctx_size = warm;
         }
-        let memory = crate::residency_policy::inspect_gguf_plan(
+        let memory = crate::residency_policy::inspect_header(
             &model.path,
+            info,
             &settings,
             inner.config.max_active_chats,
             available,
         )
-        .map_err(|_| Reason::InvalidArtifact)?
-        .ok_or(Reason::InvalidArtifact)?;
+        .map_err(|_| Reason::InvalidArtifact)?;
         settings.system.ctx_size = Some(memory.context_tokens);
         let binding = Binding {
             model,

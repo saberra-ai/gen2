@@ -728,3 +728,118 @@ fn context_recovery_loads_only_the_authorized_window_on_a_real_model() {
             .is_empty()
     );
 }
+
+#[test]
+#[ignore = "measures fresh requests against a resident catalog"]
+fn warm_catalog_latency() {
+    use std::time::Instant;
+    let trials: usize = std::env::var("GEN2_PLANNER_TRIALS")
+        .map(|n| n.parse().unwrap())
+        .unwrap_or(200);
+    assert!(trials > 0);
+    let directory = tempfile::tempdir().unwrap();
+    let real = std::env::var_os("PIO_TEST_MODEL");
+    for size in [32, 128] {
+        let catalog = (0..size).map(|index| {
+            let path = match &real {
+                Some(path) => std::path::PathBuf::from(path),
+                None => {
+                    let parent = directory.path().join(format!("{size}-{index}"));
+                    std::fs::create_dir(&parent).unwrap();
+                    fixtures::hybrid_header(&parent)
+                }
+            };
+            Candidate::local(format!("id-{index:03}"), path)
+                .quality(Task::Assistant, (index % 100) as u8)
+        });
+        let runtime = Runtime::builder()
+            .catalog(catalog)
+            .resident_memory_budget_mb(4096)
+            .build()
+            .unwrap();
+        let measure = || {
+            let start = Instant::now();
+            let plan = runtime
+                .auto()
+                .task(Task::Assistant)
+                .min_quality(15)
+                .context(2048)
+                .plan()
+                .unwrap();
+            let ns = start.elapsed().as_nanos();
+            assert_eq!(plan.explanation().candidates.len(), size);
+            assert_eq!(
+                plan.explanation().selected(),
+                Some(if size == 32 { "id-031" } else { "id-099" })
+            );
+            ns
+        };
+        let first = measure();
+        let mut samples = (0..trials).map(|_| measure()).collect::<Vec<_>>();
+        samples.sort_unstable();
+        println!(
+            "catalog={size} real={} trials={trials} first_ns={first} median_ns={} p95_ns={}",
+            real.is_some(),
+            samples[(trials - 1) / 2],
+            samples[(trials * 95).div_ceil(100) - 1]
+        );
+        assert!(runtime.models().is_empty());
+    }
+}
+
+#[test]
+fn resident_catalog_rechecks_the_budget_and_rejects_replaced_files() {
+    let d = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(d.path());
+    let candidate = Candidate::local("approved", &path);
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .catalog([candidate])
+        .build()
+        .unwrap();
+    let request = || runtime.auto().context(2048);
+    let initial = request().plan().unwrap();
+    assert!(request().memory_budget_mb(1).plan().is_err());
+    assert_eq!(
+        request().plan().unwrap().explanation().selected(),
+        Some("approved")
+    );
+    std::fs::write(path, b"new file").unwrap();
+    let decision = request().explain().unwrap();
+    assert_eq!(decision.selected(), None);
+    assert!(
+        decision.candidates[0]
+            .reasons
+            .contains(&Reason::StaleEvidence)
+    );
+    assert!(runtime.load_plan(&initial).is_err());
+    assert!(runtime.models().is_empty());
+}
+
+#[test]
+fn a_matching_size_and_modified_time_cannot_reuse_a_replaced_header() {
+    let d = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(d.path());
+    let approved = std::fs::metadata(&path).unwrap();
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .catalog([Candidate::local("approved", &path)])
+        .build()
+        .unwrap();
+    assert!(runtime.auto().plan().is_ok());
+    std::fs::rename(&path, d.path().join("old.gguf")).unwrap();
+    let replacement = std::fs::File::create(&path).unwrap();
+    replacement.set_len(approved.len()).unwrap();
+    replacement
+        .set_modified(approved.modified().unwrap())
+        .unwrap();
+    drop(replacement);
+    let decision = runtime.auto().explain().unwrap();
+    assert_eq!(decision.selected(), None);
+    assert!(
+        decision.candidates[0]
+            .reasons
+            .iter()
+            .any(|r| matches!(r, Reason::StaleEvidence | Reason::InvalidArtifact))
+    );
+}

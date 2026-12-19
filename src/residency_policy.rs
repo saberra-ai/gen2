@@ -194,10 +194,55 @@ fn plan_gguf_inner(
         }
         Err(_) => return Ok(None),
     };
-    let weights = estimate_resident_mb_for_path_offloaded(path, settings.system.gpu_layers)
+    let weights = gguf_weights_mb(path, info.file_bytes, settings.system.gpu_layers)
         .saturating_add(projector.map_or(0, |p| {
             estimate_resident_mb_for_path_offloaded(p, settings.system.gpu_layers)
         }));
+    plan_from_header(
+        &info,
+        weights,
+        projector.is_some(),
+        settings,
+        concurrent,
+        budget_mb,
+        retain_denied,
+    )
+    .map(Some)
+}
+
+fn gguf_weights_mb(path: &std::path::Path, bytes: u64, gpu_layers: Option<u32>) -> u64 {
+    if path
+        .parent()
+        .is_some_and(|dir| dir.join("genai_config.json").is_file())
+    {
+        return estimate_resident_mb_for_path_offloaded(path, gpu_layers);
+    }
+    let backend = crate::hardware::HardwareProfile::cached()
+        .gpu_backend
+        .clone();
+    resident_mb_from_file_mb(bytes.div_ceil(1024 * 1024), backend, gpu_layers)
+}
+
+pub(crate) fn inspect_header(
+    path: &std::path::Path,
+    info: &crate::api::fit::ModelInfo,
+    settings: &crate::engine::Settings,
+    concurrent: usize,
+    budget_mb: u64,
+) -> Result<ModelMemoryPlan, String> {
+    let weights = gguf_weights_mb(path, info.file_bytes, settings.system.gpu_layers);
+    plan_from_header(info, weights, false, settings, concurrent, budget_mb, true)
+}
+
+fn plan_from_header(
+    info: &crate::api::fit::ModelInfo,
+    weights: u64,
+    has_projector: bool,
+    settings: &crate::engine::Settings,
+    concurrent: usize,
+    budget_mb: u64,
+    retain_denied: bool,
+) -> Result<ModelMemoryPlan, String> {
     // Draft weights are shared, but every session owns a second context and
     // target-feature buffers. Reserve these before selecting the target plan.
     // This is conservative sizing, not an RSS bound (as with the target plan).
@@ -230,21 +275,21 @@ fn plan_gguf_inner(
     let draft_mb = draft_plan.as_ref().map_or(0, |p| p.total_mb);
     let mut plan = if retain_denied {
         ModelMemoryPlan::candidate(
-            &info,
+            info,
             weights,
             settings.system.ctx_size,
             concurrent,
             budget_mb.saturating_sub(draft_mb),
-            projector.is_some(),
+            has_projector,
         )
     } else {
         ModelMemoryPlan::select(
-            &info,
+            info,
             weights,
             settings.system.ctx_size,
             concurrent,
             budget_mb.saturating_sub(draft_mb),
-            projector.is_some(),
+            has_projector,
         )?
     };
     if let Some(draft) = draft_plan {
@@ -254,7 +299,7 @@ fn plan_gguf_inner(
         plan.total_mb = plan.total_mb.saturating_add(draft.total_mb);
     }
     plan.admission_budget_mb = budget_mb;
-    Ok(Some(plan))
+    Ok(plan)
 }
 
 pub(crate) fn available_for_model_mb(governor: &crate::memory::MemoryGovernor) -> u64 {
@@ -322,7 +367,9 @@ pub fn estimate_resident_mb_for_path_offloaded(
     if onnx_bundle_directory(path).is_some() {
         return resident_mb_from_file_mb(file_mb_of(path), GpuBackend::Cpu, Some(0));
     }
-    let backend = crate::hardware::HardwareProfile::detect().gpu_backend;
+    let backend = crate::hardware::HardwareProfile::cached()
+        .gpu_backend
+        .clone();
     resident_mb_from_file_mb(file_mb_of(path), backend, gpu_layers)
 }
 
