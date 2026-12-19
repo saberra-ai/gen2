@@ -62,6 +62,49 @@ Only the built-in llama.cpp text route is eligible for automatic selection. Host
 
 For GGUF, `model.capabilities().tools` means the template mentions tools. A turn with `ToolChoice::Auto` checks `RequestCapabilities::TOOL_DECLARATIONS` when tools are offered. The model can reply with text. Request `RequestCapabilities::NATIVE_TOOLS` when the application needs a tool round trip. The planner and loaded-model check also look for `tool_calls` in the template. This excludes declaration-only templates such as the tested LFM2.5 1.2B file. It can exclude custom templates with different field names. A template match alone cannot guarantee the model will emit a parseable call. Verify your task with the chosen model and validate each proposal.
 
+## Stream a checked result
+
+Enable the `validation` feature. The [offline example](../examples/validated_stream.rs) plans an extraction, restricts the result to three order references and checks the selected reference against the message. It writes provisional text and diagnostics to stderr. Only the accepted reference reaches stdout.
+
+```sh
+cargo run --offline --locked --features validation --example validated_stream -- "$PIO_TEST_MODEL"
+```
+
+Prepare the contract once, after setting the turn options. Preparing a turn compiles the local validator without starting inference. The prepared turn owns the contract. The normal runtime and native capability checks still run at dispatch.
+
+| Operation | What Gen2 checks at completion |
+| --- | --- |
+| `prepare_json::<T>()?` | The strict schema derived from `T`, the exact-context receipt and typed deserialization |
+| `prepare_request(&schema)?` | The same checks with the supplied request-specific domains |
+| `prepare_tools()?` | The effective tool definitions, choice, call IDs and assembled arguments |
+
+For JSON, set a positive output limit and use a backend that supports request schemas and exact context. To inspect the turn before dispatch, use `prepared.explain()`. To run without reading deltas, use `prepared.run()` or the existing `validated_json`, `validated_request` and `validated_tools` helpers.
+
+```rust
+let choices = gen2::RequestSchema::<String>::new()?
+    .string_enum_at("", ["billing", "delivery"])?;
+let mut stream = model.turn(&mut session)
+    .user("Choose the department for a missing invoice.")
+    .max_tokens(32)
+    .prepare_request(&choices)?
+    .stream()?;
+for event in stream.by_ref() {
+    if let gen2::Event::TextDelta(delta) = event? {
+        eprint!("{delta}");
+    }
+}
+let department = stream.finish()?;
+println!("{}", department.value());
+```
+
+All events from a prepared stream are provisional, including `ToolCallEnd`. The iterator withholds the raw `Finished` event. Always call `finish()`, even after the iterator ends. It drains remaining events and checks the assembled response once. Use `Validated::check` for application rules. Only the host authorizes or executes a tool.
+
+With the `tokio` feature, use `prepared.stream_async().await?`, `futures::StreamExt::next` and `stream.finish().await`, or `prepared.run_async().await`. Preparation is synchronous. Tokio runs the terminal check on a blocking worker.
+
+Cancellation followed by `finish` preserves the partial response in `ValidationError::Rejected`. A generation error can leave no response. Rejection keeps any messages the generation already appended. Inspect `error.response()` and its message ID before deciding how to continue the session.
+
+With execution history enabled, `runtime.explain_analyze(id)` shows the generation outcome and a separate `validation` field. A normal stop can still fail a required tool check. Reading a finished generation before validation shows `Pending`. Dropping the stream without finishing or a generation error leaves `Skipped`. Read the analysis again after finishing to see `Accepted` or `Rejected(reason)`. Later host rules and manual response checks leave this record unchanged. It contains no schema, argument values or text.
+
 ## Explain a completed turn
 
 Enable `execution_history(n)` with a positive capacity. Run the streaming example with `GEN2_EXPLAIN_ANALYZE=1` to print the analysis alongside the original report. Use `GEN2_EXPLAIN_ANALYZE=json` for a second JSON record. Save the turn ID before dispatch to investigate a refusal or a dropped stream.
@@ -431,6 +474,10 @@ The reservation still covers up to 64 output tokens. The forecast changes how Ge
 `planning::Calibration` keeps bounded observations in memory. Hosts choose whether to persist the exported table. Compare only matched profiles on held-out inputs. A recommendation requires two windows of 30 successful observations with measured energy. In both windows, the same metric must improve by at least 10% and the other can increase by at most 5%. Gen2 compares p95 completion time and total energy over equal numbers of successful tasks. The displayed mean energy rounds up to whole microjoules. By default recommendations remain advisory.
 
 Use an application check when scoring outcomes. In the [paired trial](../benches/results/embedded/README.md#check-a-structured-answer-on-the-same-phrases), four Qwen responses passed a string schema but failed the host’s exact-value check. Record those as failed tasks. Keep qualification, calibration and final evaluation cases separate.
+
+For strict JSON, call `Measurement::validated_json(&analysis, task_accepted, setup_us, peak_bytes, energy_microjoules)`. It adds schema preparation to the supplied setup and records terminal validation separately. Include only setup outside the turn and preparation. Pass zero for a turn-only sample with a resident model. Use a separate workload scope for each schema, cache state and relevant configuration.
+
+The helper records host or structural rejection as failure and cancellation separately. It returns no success sample for an unfinished check, tool proposal, hidden reasoning or batched text delivery. The timing covers Gen2’s checks. Measure application rules, idle time before calling `finish` and async worker scheduling separately if they affect the time to a usable answer.
 
 ### Bind a comparison to approved files
 

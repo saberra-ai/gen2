@@ -8,6 +8,7 @@ llama.cpp, mistral.rs, MLX, LiteRT-LM, or an OpenAI-compatible endpoint.
 
 [Embed offline text generation](docs/embedded-runtime.md) with a local catalog,
 inspectable plans, bounded scheduling and persistent conversations.
+For strict JSON and tool proposals, [stream a checked result](docs/embedded-runtime.md#stream-a-checked-result).
 For offline text in other languages, see the [C and C++ ABI](bindings/gen2-ffi/README.md),
 [Python binding](bindings/gen2-python/README.md) and [mobile examples](examples/embedded-mobile/README.md).
 
