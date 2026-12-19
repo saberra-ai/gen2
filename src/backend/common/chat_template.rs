@@ -219,6 +219,26 @@ impl ChatTemplate {
         if self.tool_rendering == ToolRendering::Prompt {
             messages = fallback_tool_messages(messages);
         }
+        let mut messages: Vec<TextMessage> = messages.into_iter().map(Into::into).collect();
+        if self.tool_rendering == ToolRendering::Declarations
+            && messages.iter().any(|m| !m.tool_calls.is_empty())
+        {
+            for message in &mut messages {
+                if !message.tool_calls.is_empty() {
+                    message.content = serde_json::to_string(&message.tool_calls)?;
+                } else if message.role == "tool" && message.tool_call_id.is_some() {
+                    message.content = serde_json::json!({
+                        "tool_call_id": message.tool_call_id, "content": message.content
+                    })
+                    .to_string();
+                } else {
+                    continue;
+                }
+                if message.content.contains('<') {
+                    message.content = message.content.replace('<', r"\u003c");
+                }
+            }
+        }
         let tools = match tools_and_prompt {
             Some((tools, tool_prompt)) => {
                 // check if the `tools` variable is used in the template
@@ -245,9 +265,9 @@ impl ChatTemplate {
                     format!("\n---\n{}", tool_prompt)
                 };
                 if let Some(last_message) = messages.last_mut()
-                    && let MessageBody::Content { content } = &mut last_message.body
+                    && last_message.tool_calls.is_empty()
                 {
-                    content.push(MessageChunk::Text { text });
+                    last_message.content.push_str(&text);
                 }
                 // Templates expect tool *definitions* with an object-valued
                 // parameters schema, distinct from a call's arguments payload.
@@ -268,26 +288,6 @@ impl ChatTemplate {
             None => None,
         };
 
-        let mut messages: Vec<TextMessage> = messages.into_iter().map(Into::into).collect();
-        if self.tool_rendering == ToolRendering::Declarations
-            && messages.iter().any(|m| !m.tool_calls.is_empty())
-        {
-            for message in &mut messages {
-                if !message.tool_calls.is_empty() {
-                    message.content = serde_json::to_string(&message.tool_calls)?;
-                } else if message.role == "tool" && message.tool_call_id.is_some() {
-                    message.content = serde_json::json!({
-                        "tool_call_id": message.tool_call_id, "content": message.content
-                    })
-                    .to_string();
-                } else {
-                    continue;
-                }
-                if message.content.contains('<') {
-                    message.content = message.content.replace('<', r"\u003c");
-                }
-            }
-        }
         let final_message = messages.last().cloned();
         let mut rendered_template =
             self.environment
@@ -447,6 +447,20 @@ mod tests {
             assert!(output.find("note-992") < output.find("green-317"));
             assert!(!output.contains(FALLBACK_TOOL_PROMPT));
         }
+
+        let output = ct
+            .apply(
+                messages[..3].to_vec(),
+                Some((vec![test_tool()], "Use tools.".into())),
+                None,
+            )
+            .unwrap();
+        let result = output.split_once("tool:").unwrap().1;
+        let (value, instruction) = result.split_once("\n---\n").unwrap();
+        let value: serde_json::Value = serde_json::from_str(value).unwrap();
+        assert_eq!(value["content"], "green-317");
+        assert_eq!(value["tool_call_id"], "lookup-42");
+        assert_eq!(instruction.trim(), "Use tools.");
     }
 
     #[test]
