@@ -3,7 +3,7 @@ use crate::controller::ControllerCmd;
 use crate::generation::ThinkingMode;
 use crate::kv::PromptRequest;
 use crate::types::message::MessageBody;
-use crate::{Model, Priority, Session};
+use crate::{Message, Model, Priority, Session};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Instant;
 
@@ -41,16 +41,45 @@ impl PromptHint {
         self
     }
 
+    /// Make a new, single-use hint for a longer input. Keep the parent
+    /// alive until this hint publishes. An edit before the saved boundary
+    /// cannot extend it. The parent's report remains unchanged.
+    pub fn extend(&self) -> Self {
+        Self {
+            model: self.model.clone(),
+            thinking: self.thinking,
+            clock: Arc::default(),
+            request: self.request.successor(),
+            result: OnceLock::new(),
+        }
+    }
+
+    /// Tokens restored from the parent, even if later preparation failed.
+    /// This counts worker reuse. The real turn reports its own KV reuse.
+    pub fn restored_tokens(&self) -> usize {
+        self.request.restored()
+    }
+
     /// Preview eligibility without tokenization, a native context or model loading.
     /// The controller checks the actual rendered token boundary and available slots.
     pub fn explain(&self, session: &Session) -> PromptStatus {
+        self.eligibility(session, None)
+    }
+
+    /// Preview a draft without committing a message or running the model.
+    pub fn explain_user_prefix(&self, session: &Session, text: &str) -> PromptStatus {
+        self.eligibility(session, Some(text))
+    }
+
+    fn eligibility(&self, session: &Session, text: Option<&str>) -> PromptStatus {
         use PromptStatus::*;
         let model = self.model.loaded();
         if !model.source.is_local() || !model.is_resident() || model.draft_configured {
             return Ineligible;
         }
         if !session.tools().is_empty()
-            || (session.messages().is_empty() && session.system().is_none())
+            || text.is_some_and(|s| s.trim().is_empty())
+            || (text.is_none() && session.messages().is_empty() && session.system().is_none())
             || session.messages().iter().any(|m| {
                 !matches!(m.role.as_str(), "system" | "user" | "assistant")
                     || matches!(m.body, MessageBody::Tool { .. })
@@ -69,6 +98,17 @@ impl PromptHint {
     /// output is sampled. A repeated call returns the original result or Busy
     /// while the first call runs. A fresh hint is required for a new prediction.
     pub fn prepare(&self, session: &Session) -> PromptReport {
+        self.run(session, None)
+    }
+
+    /// Prepare an authorized prefix of a future user message on a worker.
+    /// Supply the entire known text, including any part already prepared by
+    /// the parent. This neither submits the turn nor changes the session.
+    pub fn prepare_user_prefix(&self, session: &Session, text: &str) -> PromptReport {
+        self.run(session, Some(text))
+    }
+
+    fn run(&self, session: &Session, text: Option<&str>) -> PromptReport {
         use PromptStatus::*;
         if self.clock.dispatch.set(Instant::now()).is_err() {
             return self.result.get().copied().unwrap_or(PromptReport {
@@ -77,21 +117,26 @@ impl PromptHint {
                 bytes: 0,
             });
         }
-        let status = self.dispatch(session);
+        let status = self.dispatch(session, text);
         self.request.finish(status);
         let result = self.request.report().expect("finished prompt request");
         let _ = self.result.set(result);
         result
     }
 
-    fn dispatch(&self, session: &Session) -> PromptStatus {
+    fn dispatch(&self, session: &Session, text: Option<&str>) -> PromptStatus {
         use PromptStatus::*;
         let Ok(_pin) = self.model.loaded().pin() else {
             return Busy;
         };
-        let status = self.explain(session);
+        let status = self.eligibility(session, text);
         if status != Eligible {
             return status;
+        }
+        let mut messages = session.transcript();
+        if let Some(text) = text {
+            messages.push(Message::user(text));
+            let _ = self.request.user_prefix.set(());
         }
         let _ = self.clock.prompt.set(self.request.clone());
         let (tx, rx) = mpsc::sync_channel(1);
@@ -102,7 +147,7 @@ impl PromptHint {
             clock: Some(self.clock.clone()),
             receiver: Arc::downgrade(&lifetime),
             chat_id: Session::new().id().to_string(),
-            messages: session.transcript(),
+            messages,
             transcript: None,
             gen_spec: Default::default(),
             thinking: self.thinking,

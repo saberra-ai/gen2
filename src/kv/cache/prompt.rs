@@ -38,12 +38,17 @@ pub struct PromptReport {
 #[non_exhaustive]
 pub struct PromptStats {
     pub prepared: u64,
+    /// Sum of published prefix lengths, including inherited tokens.
     pub prepared_tokens: u64,
-    /// Handed to the backend for validation.
+    /// Replaced after a successor restored the exact checkpoint.
+    pub extended: u64,
+    /// Parent tokens included in those published successors.
+    pub extended_tokens: u64,
+    /// Handed to the foreground backend for validation.
     pub offered: u64,
     /// Tokens accepted by the backend.
     pub skipped_tokens: u64,
-    /// Published but never offered.
+    /// Released without an offer or a published extension.
     pub discarded: u64,
     /// Tokens discarded or rejected by the backend.
     pub unused_tokens: u64,
@@ -54,6 +59,9 @@ pub(crate) struct PromptRequest {
     generation: u64,
     started_at: u64,
     revoked: Arc<AtomicBool>,
+    parent: Option<Arc<AtomicBool>>,
+    restored: OnceLock<usize>,
+    pub(crate) user_prefix: OnceLock<()>,
     report: OnceLock<PromptReport>,
 }
 
@@ -65,12 +73,36 @@ impl Cache {
             generation: state.generation,
             started_at: self.interrupts.load(Ordering::Acquire),
             revoked: Arc::default(),
+            parent: None,
+            restored: OnceLock::new(),
+            user_prefix: OnceLock::new(),
             report: OnceLock::new(),
         })
     }
 }
 
 impl PromptRequest {
+    pub(crate) fn successor(&self) -> Arc<Self> {
+        Arc::new(Self {
+            cache: self.cache.clone(),
+            generation: self.generation,
+            started_at: self.started_at,
+            revoked: Arc::default(),
+            parent: Some(self.cancel()),
+            restored: OnceLock::new(),
+            user_prefix: OnceLock::new(),
+            report: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn extending(&self) -> bool {
+        self.parent.is_some()
+    }
+
+    pub(crate) fn restored(&self) -> usize {
+        self.restored.get().copied().unwrap_or_default()
+    }
+
     pub(crate) fn cancel(&self) -> Arc<AtomicBool> {
         self.revoked.clone()
     }
@@ -124,7 +156,15 @@ impl PromptRequest {
         if !state.signals.schedule().prewarm_allowed {
             return HostBusy;
         }
-        if state.reading.is_some() || state.prepared.as_ref().is_some_and(|p| !p.expired()) {
+        let live = state.prepared.as_ref().filter(|p| !p.expired());
+        if let Some(parent) = &self.parent {
+            if !live.is_some_and(|p| Arc::ptr_eq(parent, &p.owner)) {
+                return Revoked;
+            }
+        } else if live.is_some() {
+            return CacheBusy;
+        }
+        if state.reading.is_some() {
             return CacheBusy;
         }
         if state.available() == 0
@@ -174,6 +214,42 @@ impl PromptCache {
         state.generation == self.generation && state.resident(key)
     }
 
+    /// Borrow the parent in place. A real request can still consume it
+    /// between batches, which invalidates the unfinished successor.
+    pub(crate) fn restore_parent(
+        &self,
+        request: &PromptRequest,
+        key: Key,
+        count: usize,
+        load: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<(), PromptStatus> {
+        use PromptStatus::*;
+        if !request.extending()
+            || !Arc::ptr_eq(&self.cache.state, &request.cache.state)
+            || self.generation != request.generation
+        {
+            return Err(Revoked);
+        }
+        let mut state = self.cache.state.try_lock().ok_or(CacheBusy)?;
+        let status = request.check(&state);
+        if status != Eligible {
+            return Err(status);
+        }
+        let parent = state.prepared.as_ref().ok_or(Revoked)?;
+        if parent.key != key
+            || !matches!(parent.source, Source::Prompt { tokens } if tokens == count as u64)
+        {
+            return Err(Ineligible);
+        }
+        let start = Instant::now();
+        let loaded = load(&parent.bytes);
+        state.stats.copy_time += start.elapsed();
+        if !loaded {
+            return Err(Failed);
+        }
+        request.restored.set(count).map_err(|_| Failed)
+    }
+
     /// Prefill is complete before entry. Only copy a finished native state
     /// while holding the cache lock, as in ordinary prompt capture.
     pub(crate) fn prepare(
@@ -201,14 +277,20 @@ impl PromptCache {
         if state.resident(key) {
             return request.finish(Resident);
         }
-        if tokens == 0 || size == 0 {
+        let restored = request.restored();
+        if request.extending() != (restored > 0) || tokens <= restored || size == 0 {
             return request.finish(Ineligible);
         }
         let policy = state.active().unwrap().clone();
         state.make_room(0, &policy);
         let start = Instant::now();
         let mut buf = Vec::new();
-        if size as u64 > state.available() || buf.try_reserve_exact(size).is_err() {
+        // Even a parent revoked during this copy occupies memory until release.
+        let spare = policy
+            .memory
+            .saturating_sub(state.stats.memory_bytes)
+            .saturating_sub(state.staging);
+        if size as u64 > spare || buf.try_reserve_exact(size).is_err() {
             return request.finish(Budget);
         }
         buf.resize(size, 0);
@@ -235,6 +317,11 @@ impl PromptCache {
             .is_err()
         {
             return;
+        }
+        if let Some(parent) = state.prepared.take() {
+            state.stats.memory_bytes -= parent.bytes.len() as u64;
+            state.stats.prompt.extended += 1;
+            state.stats.prompt.extended_tokens += restored as u64;
         }
         state.prepared = Some(prewarm::Prepared {
             key,
@@ -408,5 +495,149 @@ mod tests {
         assert_eq!(stats.prompt.skipped_tokens, 0);
         assert_eq!(stats.prompt.unused_tokens, 32);
         assert_eq!(stats.memory_bytes, 0);
+    }
+
+    #[test]
+    fn successor_requires_exact_live_parent_and_replaces_it_once() {
+        let (cache, prompts) = fixture();
+        let parent = cache.prompt_request();
+        prepare(&prompts, &parent);
+        let next = parent.successor();
+        let other = parent.successor();
+        assert_eq!(next.status(), PromptStatus::Eligible);
+        assert_eq!(
+            prompts.restore_parent(&next, OTHER, 32, |_| panic!()),
+            Err(PromptStatus::Ineligible)
+        );
+        assert_eq!(
+            prompts.restore_parent(&next, PREFIX, 64, |_| panic!()),
+            Err(PromptStatus::Ineligible)
+        );
+        assert_eq!(
+            prompts.restore_parent(&next, PREFIX, 32, |bytes| bytes == b"test"),
+            Ok(())
+        );
+        assert_eq!(next.restored(), 32);
+        prompts.prepare(&next, OTHER, 64, 4, PREFILL, |buf| {
+            buf.copy_from_slice(b"next");
+            4
+        });
+        assert_eq!(next.report().unwrap().status, PromptStatus::Prepared);
+        parent.revoke();
+        assert_eq!(other.status(), PromptStatus::Revoked);
+        assert_eq!(cache.stats().memory_bytes, 4);
+        let stats = cache.stats().prompt;
+        assert_eq!(
+            (stats.prepared, stats.extended, stats.extended_tokens),
+            (2, 1, 32)
+        );
+        assert_eq!(
+            (stats.offered, stats.discarded, stats.unused_tokens),
+            (0, 0, 0)
+        );
+        assert!(prompts.restore(OTHER, |bytes| bytes == b"next"));
+        assert_eq!(cache.stats().memory_bytes, 0);
+        assert_eq!(next.successor().status(), PromptStatus::Revoked);
+    }
+
+    #[test]
+    fn rejected_successor_keeps_parent_and_never_borrows_its_budget() {
+        let (cache, prompts) = fixture();
+        let parent = cache.prompt_request();
+        prepare(&prompts, &parent);
+        let unverified = parent.successor();
+        prompts.prepare(&unverified, OTHER, 64, 4, PREFILL, |_| panic!());
+        assert_eq!(
+            unverified.report().unwrap().status,
+            PromptStatus::Ineligible
+        );
+        for (size, status) in [(5, PromptStatus::Budget), (4, PromptStatus::Failed)] {
+            let next = parent.successor();
+            prompts.restore_parent(&next, PREFIX, 32, |_| true).unwrap();
+            prompts.prepare(&next, OTHER, 64, size, PREFILL, |_| {
+                assert_eq!(size, 4);
+                0
+            });
+            assert_eq!(next.report().unwrap().status, status);
+            assert_eq!(cache.stats().memory_bytes, 4);
+        }
+        assert!(prompts.restore(PREFIX, |bytes| bytes == b"test"));
+        let stats = cache.stats().prompt;
+        assert_eq!(
+            (stats.extended, stats.discarded, stats.skipped_tokens),
+            (0, 0, 32)
+        );
+    }
+
+    #[test]
+    fn consuming_or_revoking_the_parent_fences_publication() {
+        for revoke in [false, true] {
+            let (cache, prompts) = fixture();
+            let parent = cache.prompt_request();
+            prepare(&prompts, &parent);
+            let next = parent.successor();
+            prompts.restore_parent(&next, PREFIX, 32, |_| true).unwrap();
+            if !revoke {
+                assert!(prompts.restore(PREFIX, |bytes| bytes == b"test"));
+            }
+            prompts.prepare(&next, OTHER, 64, 4, PREFILL, |buf| {
+                assert!(revoke);
+                parent.revoke();
+                buf.len()
+            });
+            assert_eq!(next.report().unwrap().status, PromptStatus::Revoked);
+            let stats = cache.stats();
+            assert_eq!(stats.memory_bytes, 0);
+            assert_eq!(stats.prompt.prepared, 1);
+            assert_eq!(stats.prompt.extended, 0);
+            assert_eq!(stats.prompt.discarded, u64::from(revoke));
+            assert_eq!(stats.prompt.offered, u64::from(!revoke));
+        }
+    }
+
+    #[test]
+    fn a_matching_key_does_not_transfer_an_extension_to_a_new_owner() {
+        for clear in [false, true] {
+            let (cache, prompts) = fixture();
+            let parent = cache.prompt_request();
+            prepare(&prompts, &parent);
+            let stale = parent.successor();
+            prompts
+                .restore_parent(&stale, PREFIX, 32, |_| true)
+                .unwrap();
+            if clear {
+                cache.clear().unwrap();
+            } else {
+                parent.revoke();
+            }
+            let current = cache.prompts([0; 32]).unwrap();
+            let replacement = cache.prompt_request();
+            prepare(&current, &replacement);
+            assert_eq!(stale.status(), PromptStatus::Revoked);
+            prompts.prepare(&stale, OTHER, 64, 4, PREFILL, |_| panic!());
+            assert_eq!(stale.report().unwrap().status, PromptStatus::Revoked);
+            assert!(current.restore(PREFIX, |bytes| bytes == b"test"));
+            assert_eq!(cache.stats().memory_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn failed_parent_restore_neither_publishes_nor_consumes_the_foreground_offer() {
+        let (cache, prompts) = fixture();
+        let parent = cache.prompt_request();
+        prepare(&prompts, &parent);
+        let next = parent.successor();
+        let (_, unrelated) = fixture();
+        assert_eq!(
+            unrelated.restore_parent(&next, PREFIX, 32, |_| panic!()),
+            Err(PromptStatus::Revoked)
+        );
+        assert_eq!(
+            prompts.restore_parent(&next, PREFIX, 32, |_| false),
+            Err(PromptStatus::Failed)
+        );
+        assert_eq!(next.restored(), 0);
+        assert_eq!(cache.stats().prompt.offered, 0);
+        assert!(prompts.restore(PREFIX, |bytes| bytes == b"test"));
     }
 }

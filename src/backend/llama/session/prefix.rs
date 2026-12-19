@@ -129,22 +129,45 @@ impl Session {
         cache.identity.update(self.execution);
         cache.identity.update(sha2::Sha256::digest(identity));
         let mut available = prompt.tokens.len() - 1;
-        if request.is_some() {
-            // The next user turn replaces the generation suffix. Compare tokens
-            // after rendering both ways because a merge can straddle that edge.
-            let history = self
-                .chat_template
-                .apply_with_options(messages.clone(), None, Some(self.enable_thinking), false)
-                .map_err(|_| PromptStatus::Ineligible)?;
-            let tokens = super::tokenize_chat_prompt(&self.bundle.model, &history)
-                .map_err(|_| PromptStatus::Ineligible)?;
-            available = prompt
-                .tokens
-                .iter()
-                .zip(&tokens)
-                .take(available)
-                .take_while(|(a, b)| a == b)
-                .count();
+        if let Some(request) = request {
+            let render = |input| {
+                let history = self
+                    .chat_template
+                    .apply_with_options(input, None, Some(self.enable_thinking), false)
+                    .map_err(|_| PromptStatus::Ineligible)?;
+                super::tokenize_chat_prompt(&self.bundle.model, &history)
+                    .map_err(|_| PromptStatus::Ineligible)
+            };
+            let history = render(messages.clone())?;
+            let common = |tokens: &[super::LlamaToken]| {
+                prompt
+                    .tokens
+                    .iter()
+                    .zip(tokens)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            };
+            available = available.min(common(&history));
+            if request.user_prefix.get().is_some() {
+                // Probe the open user edge without sending the probe to the model.
+                // The real turn independently hashes its actual rendered tokens.
+                let mut extended = messages.clone();
+                let Some(last) = extended.last_mut().filter(|m| m.role == "user") else {
+                    return Err(PromptStatus::Ineligible);
+                };
+                let super::MessageBody::Content {
+                    content: super::MessageContent::SingleText(text),
+                } = &mut last.body
+                else {
+                    return Err(PromptStatus::Ineligible);
+                };
+                text.push('x');
+                let more = render(extended)?;
+                if more == history {
+                    return Err(PromptStatus::Ineligible);
+                }
+                available = available.min(common(&more));
+            }
             if available < MIN {
                 return Err(PromptStatus::Ineligible);
             }
@@ -168,29 +191,42 @@ impl Session {
         let prepared = cache
             .prepared_tokens
             .filter(|&n| n <= available && n.is_multiple_of(prompt.limit));
-        for count in boundaries(boundary, prepared).take_while(|&n| request.is_none() && n >= MIN) {
-            let key = if count == boundary {
-                capture_key
-            } else {
-                key_at(count)
-            };
-            if cache.restore(key, |bytes| {
-                state.ctx_cell.with_dependent_mut(|_, ctx| {
-                    // SAFETY: only in-process full-state copies from an identical
-                    // execution configuration and token prefix can reach this call.
-                    let read = unsafe { ctx.set_state_data(bytes) };
-                    if read == bytes.len() && ctx.kv_cache_seq_pos_max(0) == count as i32 - 1 {
-                        true
-                    } else {
-                        ctx.clear_kv_cache();
-                        false
-                    }
-                })
-            }) {
+        let mut restore = |count, bytes: &[u8]| {
+            state.ctx_cell.with_dependent_mut(|_, ctx| {
+                // SAFETY: only in-process full-state copies from an identical
+                // execution configuration and token prefix can reach this call.
+                let read = unsafe { ctx.set_state_data(bytes) };
+                if read == bytes.len() && ctx.kv_cache_seq_pos_max(0) == count as i32 - 1 {
+                    true
+                } else {
+                    ctx.clear_kv_cache();
+                    false
+                }
+            })
+        };
+        if let Some(request) = request {
+            if request.extending() {
+                let count = prepared
+                    .filter(|&n| n < boundary)
+                    .ok_or(PromptStatus::Ineligible)?;
+                cache
+                    .restore_parent(request, key_at(count), count, |bytes| restore(count, bytes))?;
                 state.cur_pos = count as i32;
                 prompt.cursor = count;
-                *self.reuse.lock() = KvReuse::SharedPrompt(count);
-                return Ok(());
+            }
+        } else {
+            for count in boundaries(boundary, prepared).take_while(|&n| n >= MIN) {
+                let key = if count == boundary {
+                    capture_key
+                } else {
+                    key_at(count)
+                };
+                if cache.restore(key, |bytes| restore(count, bytes)) {
+                    state.cur_pos = count as i32;
+                    prompt.cursor = count;
+                    *self.reuse.lock() = KvReuse::SharedPrompt(count);
+                    return Ok(());
+                }
             }
         }
         prompt.capture = Some(Box::new(Capture {

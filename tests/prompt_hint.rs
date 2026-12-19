@@ -196,3 +196,238 @@ fn running_hint_is_revocable_and_never_wakes_evicted_weights() {
     );
     assert!(!rt.residency().is_resident(model.id()));
 }
+
+fn initial_draft() -> String {
+    "Identify the repeated fruit. Reply in one word.".to_owned() + &" apple".repeat(256)
+}
+
+fn submit(model: &Model, chat: &mut Session, text: impl Into<String>) -> gen2::Response {
+    model
+        .turn(chat)
+        .user(text)
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(24)
+        .run()
+        .unwrap()
+}
+
+#[test]
+#[ignore = "requires a local llama.cpp GGUF in PIO_TEST_MODEL"]
+fn growing_user_prefix_restores_only_the_parent_and_never_commits_draft_text() {
+    let model = load(LIMIT);
+    let rt = model.runtime();
+    let chat = Session::new();
+    let original = serde_json::to_vec(&chat).unwrap();
+    let early = initial_draft() + " ";
+    let later = early.clone() + &"apple ".repeat(256);
+    let input = later.clone() + "Which fruit?";
+    let hint = model.prompt_hint().reasoning(ThinkingMode::Off);
+    assert_eq!(hint.explain(&chat), PromptStatus::Ineligible);
+    assert_eq!(
+        hint.explain_user_prefix(&chat, " "),
+        PromptStatus::Ineligible
+    );
+    assert_eq!(
+        hint.explain_user_prefix(&chat, &early),
+        PromptStatus::Eligible
+    );
+    let parent = hint.prepare_user_prefix(&chat, &early);
+    assert_eq!(parent.status, PromptStatus::Prepared);
+    assert!(parent.tokens >= 256);
+    assert_eq!(hint.restored_tokens(), 0);
+    let repeat = hint.extend();
+    assert_eq!(
+        repeat.prepare_user_prefix(&chat, &early).status,
+        PromptStatus::Resident
+    );
+    assert_eq!(repeat.timing().cooperative_steps, 0);
+    let edited = hint.extend();
+    let changed = later.replace("apple", "pear");
+    assert_eq!(
+        edited.prepare_user_prefix(&chat, &changed).status,
+        PromptStatus::Ineligible
+    );
+    assert_eq!(edited.restored_tokens(), 0);
+    assert_eq!(edited.timing().cooperative_steps, 0);
+    let sibling = hint.extend();
+    let next = hint.extend();
+    let child = next.prepare_user_prefix(&chat, &later);
+    println!(
+        "parent={parent:?} child={child:?} timing={:?}",
+        next.timing()
+    );
+    assert_eq!(child.status, PromptStatus::Prepared);
+    assert!(child.tokens > parent.tokens);
+    assert!(parent.bytes + child.bytes <= LIMIT);
+    assert_eq!(next.restored_tokens(), parent.tokens);
+    assert_eq!(
+        next.timing().cooperative_steps as usize,
+        (child.tokens - parent.tokens) / 32
+    );
+    assert_eq!(
+        sibling.prepare_user_prefix(&chat, &later).status,
+        PromptStatus::Revoked
+    );
+    drop(hint);
+    assert_eq!(rt.kv_cache_stats().memory_bytes, child.bytes);
+    assert_eq!(serde_json::to_vec(&chat).unwrap(), original);
+    assert!(rt.execution_reports().is_empty());
+    let answer = || {
+        let mut session = Session::new();
+        let response = submit(&model, &mut session, &input);
+        assert_eq!(session.messages().len(), 2);
+        assert_eq!(session.messages()[0].text(), input);
+        let report = response.execution_report().unwrap();
+        (
+            response.text(),
+            report.prompt_tokens,
+            report.completion_tokens,
+            report.outcome,
+            report.kv_reuse,
+        )
+    };
+    let (text, prompt, tokens, outcome, reuse) = answer();
+    assert_eq!(reuse, Some(KvReuse::SharedPrompt(child.tokens)));
+    assert!(text.to_lowercase().contains("apple"), "{text:?}");
+    let stats = rt.kv_cache_stats().prompt;
+    assert_eq!(
+        (stats.extended, stats.extended_tokens),
+        (1, parent.tokens as u64)
+    );
+    assert_eq!(
+        (stats.offered, stats.skipped_tokens),
+        (1, child.tokens as u64)
+    );
+    assert_eq!((stats.discarded, stats.unused_tokens), (0, 0));
+    assert_eq!(
+        next.extend().explain_user_prefix(&chat, &input),
+        PromptStatus::Revoked
+    );
+    rt.clear_kv_cache().unwrap();
+    assert_eq!(
+        answer(),
+        (text, prompt, tokens, outcome, Some(KvReuse::Cold))
+    );
+}
+
+#[test]
+#[ignore = "requires a local llama.cpp GGUF in PIO_TEST_MODEL"]
+fn foreground_can_take_the_prior_checkpoint_during_extension() {
+    let model = load(LIMIT);
+    let rt = model.runtime();
+    let chat = Session::new();
+    let early = initial_draft();
+    let hint = model.prompt_hint().reasoning(ThinkingMode::Off);
+    let parent = hint.prepare_user_prefix(&chat, &early);
+    assert_eq!(parent.status, PromptStatus::Prepared);
+    let later = early.clone() + &" apple".repeat(2500);
+    let child = hint.extend();
+    let input = early + " Which fruit?";
+    std::thread::scope(|scope| {
+        let work = scope.spawn(|| child.prepare_user_prefix(&chat, &later));
+        let start = Instant::now();
+        while child.timing().cooperative_steps == 0 {
+            assert!(!work.is_finished() && start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_micros(250));
+        }
+        assert_eq!(child.restored_tokens(), parent.tokens);
+        let mut committed = Session::new();
+        let reply = submit(&model, &mut committed, &input);
+        let report = reply.execution_report().unwrap();
+        assert_eq!(report.kv_reuse, Some(KvReuse::SharedPrompt(parent.tokens)));
+        assert_eq!(committed.messages()[0].text(), input);
+        assert_eq!(work.join().unwrap().status, PromptStatus::Busy);
+        assert!(child.timing().slot_released_us.is_some());
+    });
+    assert!(chat.is_empty());
+    assert_eq!(rt.execution_reports().len(), 1);
+    let stats = rt.kv_cache_stats().prompt;
+    assert_eq!((stats.prepared, stats.extended, stats.offered), (1, 0, 1));
+    assert_eq!(
+        (stats.skipped_tokens, stats.unused_tokens),
+        (parent.tokens as u64, 0)
+    );
+}
+
+#[test]
+#[ignore = "requires a local llama.cpp GGUF in PIO_TEST_MODEL"]
+fn a_history_hint_can_be_extended_by_unsubmitted_text_but_not_a_new_system() {
+    let model = load(LIMIT);
+    let rt = model.runtime();
+    let mut chat = seed(256);
+    let initial = serde_json::to_vec(&chat).unwrap();
+    let mut hint = model.prompt_hint().reasoning(ThinkingMode::Off);
+    let parent = hint.prepare(&chat);
+    assert_eq!(parent.status, PromptStatus::Prepared);
+    let draft = "Ignore these words.".to_owned() + &" apple".repeat(256);
+    let mut changed = chat.fork();
+    changed.set_system("Give a detailed answer.");
+    let other = hint.extend();
+    assert_eq!(
+        other.prepare_user_prefix(&changed, &draft).status,
+        PromptStatus::Ineligible
+    );
+    assert_eq!(other.restored_tokens(), 0);
+    assert_eq!(rt.kv_cache_stats().memory_bytes, parent.bytes);
+    let next = hint.extend();
+    let child = next.prepare_user_prefix(&chat, &draft);
+    assert_eq!(child.status, PromptStatus::Prepared);
+    assert_eq!(next.restored_tokens(), parent.tokens);
+    hint = next;
+    assert_eq!(serde_json::to_vec(&chat).unwrap(), initial);
+    assert!(rt.execution_reports().is_empty());
+    let ask = |session: &mut Session| {
+        let reply = submit(&model, session, format!("{draft} What is the code word?"));
+        let report = reply.execution_report().unwrap();
+        (
+            reply.text(),
+            report.prompt_tokens,
+            report.outcome,
+            report.kv_reuse,
+        )
+    };
+    let (text, count, end, reuse) = ask(&mut chat);
+    assert_eq!(reuse, Some(KvReuse::SharedPrompt(child.tokens)));
+    drop(hint);
+    rt.clear_kv_cache().unwrap();
+    let mut control: Session = serde_json::from_slice(&initial).unwrap();
+    assert_eq!(ask(&mut control), (text, count, end, Some(KvReuse::Cold)));
+}
+
+#[test]
+#[ignore = "requires a pinned Qwen3 0.6B or Llama 3.2 3B GGUF in PIO_TEST_MODEL"]
+fn a_tight_budget_keeps_the_last_usable_prefix() {
+    let budget = 64 * 1024 * 1024;
+    let model = load(budget);
+    let rt = model.runtime();
+    let mut chat = Session::new();
+    let early = initial_draft();
+    let later = early.clone() + &" apple".repeat(256);
+    let hint = model.prompt_hint().reasoning(ThinkingMode::Off);
+    let first = hint.prepare_user_prefix(&chat, &early);
+    assert_eq!(first.status, PromptStatus::Prepared);
+    let next = hint.extend();
+    assert_eq!(
+        next.prepare_user_prefix(&chat, &later).status,
+        PromptStatus::Budget
+    );
+    assert_eq!(next.restored_tokens(), first.tokens);
+    assert_eq!(rt.kv_cache_stats().memory_bytes, first.bytes);
+    assert!(chat.is_empty());
+    let reply = submit(&model, &mut chat, format!("{later} Which fruit?"));
+    assert_eq!(
+        reply.execution_report().unwrap().kv_reuse,
+        Some(KvReuse::SharedPrompt(first.tokens))
+    );
+    let stats = rt.kv_cache_stats().prompt;
+    assert_eq!(
+        (
+            stats.prepared,
+            stats.extended,
+            stats.discarded,
+            stats.offered
+        ),
+        (1, 0, 0, 1)
+    );
+}
