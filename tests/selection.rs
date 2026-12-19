@@ -1369,6 +1369,9 @@ fn idle_recovery_preserves_exact_context_and_tracks_releases_across_a_race() {
             .contains(path.to_str().unwrap())
     );
     let trace = analysis.load.unwrap();
+    assert_eq!(trace.id, report.id);
+    assert_eq!(trace.commits, report.commits);
+    assert!(report.failure_code.is_none());
     assert_eq!(trace.attempts, report.attempts);
     assert_eq!(trace.commits.len(), 2);
     assert_eq!(
@@ -1393,4 +1396,55 @@ fn idle_recovery_preserves_exact_context_and_tracks_releases_across_a_race() {
     assert_eq!(rt.stats().evictions, 2);
     rt.evict(&second).unwrap();
     assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(0));
+}
+
+#[test]
+fn failed_load_diagnostics_exclude_paths_and_unknown_filters_without_history() {
+    use gen2::planning::{DegradationPolicy, LoadStatus};
+    let secret = "/Users/example/Private/customer.gguf";
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(dir.path());
+    let rt = Runtime::new().unwrap();
+    let req = rt.load_with(&path).quantization(secret);
+    let preview = req.explain().unwrap();
+    assert_eq!(preview.candidates[0].reasons, [Reason::Quantization]);
+    assert!(!format!("{preview:?}").contains(secret));
+    assert_eq!(
+        rt.load_with(&path)
+            .quantization("Q6_K")
+            .explain()
+            .unwrap()
+            .requirements
+            .quantization
+            .as_deref(),
+        Some("Q6_K")
+    );
+    let denied = req.load_with_policy(&Default::default());
+    assert_eq!(denied.version, 1);
+    assert_eq!(denied.attempts[0].status, LoadStatus::Denied);
+    assert!(denied.commits.is_empty());
+    assert!(denied.failure_code.is_some());
+    let expired = rt
+        .load_with(&path)
+        .load_with_policy(&DegradationPolicy::default().start_before(std::time::Instant::now()));
+    assert_eq!(expired.failure_code, Some("deadline_exceeded"));
+    assert!(expired.attempts.is_empty() && expired.commits.is_empty());
+    assert_ne!(denied.id, expired.id);
+    let stale = rt.load_with(&path).context(2048);
+    stale.plan().unwrap();
+    std::fs::write(&path, b"stale").unwrap();
+    let rejected = stale.load_with_policy(&Default::default());
+    assert_eq!(rejected.failure_code, Some("invalid_request"));
+    assert_eq!(rejected.attempts[0].status, LoadStatus::Failed);
+    assert!(rejected.commits.is_empty());
+    for report in [&denied, &expired, &rejected] {
+        let json = serde_json::to_string(report).unwrap();
+        for output in [json, report.to_string()] {
+            assert!(!output.contains(path.to_str().unwrap()));
+            assert!(!output.contains(secret));
+            assert!(output.contains(report.failure_code.unwrap()));
+            assert!(!output.contains("selected artifact changed"));
+        }
+    }
+    assert!(rt.models().is_empty());
 }

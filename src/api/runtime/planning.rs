@@ -370,13 +370,23 @@ impl Runtime {
             .map(|(&id, m)| (id, m.clone())))
     }
 
+    fn next_load_id(&self) -> crate::planning::LoadId {
+        crate::planning::LoadId(
+            self.inner
+                .next_load
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     pub fn load_plan(&self, plan: &LoadPlan) -> Result<Model> {
         let mut commits = Vec::new();
         let mut released = Vec::new();
-        let mut model = self.commit_plan(plan, 1, &mut commits, &mut released)?;
-        if let Some(history) = &self.inner.history {
-            model.handle_load_trace = Some(history.trace(
-                vec![LoadAttempt {
+        let recording = self.inner.history.as_ref().map(|_| &mut commits);
+        let mut model = self.commit_plan(plan, 1, recording, &mut released)?;
+        if self.inner.history.is_some() {
+            model.handle_load_trace = Some(Arc::new(crate::planning::LoadTrace {
+                id: self.next_load_id(),
+                attempts: vec![LoadAttempt {
                     attempt: 1,
                     action: plan.action,
                     released,
@@ -384,7 +394,7 @@ impl Runtime {
                     status: LoadStatus::Loaded,
                 }],
                 commits,
-            ));
+            }));
         }
         Ok(model)
     }
@@ -393,17 +403,13 @@ impl Runtime {
         &self,
         plan: &LoadPlan,
         attempt: u8,
-        commits: &mut Vec<crate::planning::LoadCommit>,
+        commits: Option<&mut Vec<crate::planning::LoadCommit>>,
         released: &mut Vec<IdleRelease>,
     ) -> Result<Model> {
-        let start = self
-            .inner
-            .history
-            .as_ref()
-            .map(|_| std::time::Instant::now());
+        let recording = commits.map(|sink| (sink, std::time::Instant::now()));
         let mut admission = None;
         let result = self.admit_plan(plan, &mut admission, released);
-        if let (Some(start), Some(admission)) = (start, admission) {
+        if let (Some((commits, start)), Some(admission)) = (recording, admission) {
             commits.push(crate::planning::LoadCommit {
                 attempt,
                 elapsed_us: start.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
@@ -548,7 +554,14 @@ impl Request {
         self.change(|r| r.kv_type = Some(t))
     }
     pub fn quantization(self, q: impl Into<String>) -> Self {
-        self.change(|r| r.quantization = Some(q.into()))
+        let label = q.into();
+        self.change(|r| {
+            r.quantization = Some(if crate::bundle::gguf::known_quantization(&label) {
+                label
+            } else {
+                "unknown".into()
+            })
+        })
     }
     pub fn speculation(self, s: Speculation) -> Self {
         self.change(|r| r.speculation = Some(s))

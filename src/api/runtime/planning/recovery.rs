@@ -1,4 +1,4 @@
-use super::{Error, Explanation, LoadPlan, Model, Request, Result, Speculation};
+use super::{Error, Explanation, LoadPlan, Model, Request, Result, Runtime, Speculation};
 use serde::Serialize;
 use std::{
     sync::{
@@ -94,61 +94,103 @@ pub struct LoadAttempt {
     pub released: Vec<super::IdleRelease>,
 }
 
+/// An explicit load report is available independently of execution history.
+/// Serialization omits the model and raw error in `result`.
+#[derive(Serialize)]
 pub struct LoadReport {
+    pub version: u8,
+    pub id: crate::planning::LoadId,
+    #[serde(skip)]
     pub result: Result<Model>,
+    pub failure_code: Option<&'static str>,
     pub attempts: Vec<LoadAttempt>,
+    pub commits: Vec<crate::planning::LoadCommit>,
+}
+
+#[derive(Default)]
+struct LoadLog {
+    attempts: Vec<LoadAttempt>,
+    commits: Vec<crate::planning::LoadCommit>,
+}
+
+impl LoadLog {
+    fn run(&mut self, runtime: &Runtime, plan: &LoadPlan) -> Result<Model> {
+        let attempt = self.attempts.len() as u8 + 1;
+        let mut released = Vec::new();
+        let result = runtime.commit_plan(plan, attempt, Some(&mut self.commits), &mut released);
+        self.attempts.push(LoadAttempt {
+            attempt,
+            action: plan.action,
+            released,
+            explanation: plan.explanation.clone(),
+            status: LoadStatus::classify(&result),
+        });
+        result
+    }
+}
+
+impl Runtime {
+    /// Commit only this frozen plan, including its approved idle releases.
+    /// No alternative is selected if the live checks fail.
+    pub fn load_plan_report(&self, plan: &LoadPlan) -> LoadReport {
+        self.report_load(|log| log.run(self, plan))
+    }
+
+    fn report_load(&self, run: impl FnOnce(&mut LoadLog) -> Result<Model>) -> LoadReport {
+        let id = self.next_load_id();
+        let mut log = LoadLog::default();
+        let mut result = run(&mut log);
+        let LoadLog { attempts, commits } = log;
+        if let Ok(model) = &mut result
+            && self.inner.history.is_some()
+        {
+            model.handle_load_trace = Some(Arc::new(crate::planning::LoadTrace {
+                id,
+                attempts: attempts.clone(),
+                commits: commits.clone(),
+            }));
+        }
+        let failure_code = result.as_ref().err().map(Error::diagnostic_code);
+        LoadReport {
+            version: 1,
+            id,
+            result,
+            failure_code,
+            attempts,
+            commits,
+        }
+    }
 }
 
 impl Request {
     /// Honors the frozen primary plan. Only an explicitly authorized alternative
     /// gets a fresh observation. No turn, tool, or conversation is replayed.
     pub fn load_with_policy(&self, policy: &DegradationPolicy) -> LoadReport {
-        let mut attempts = Vec::new();
-        let mut commits = Vec::new();
-        let mut result = self.recover_load(policy, &mut attempts, &mut commits);
-        if let (Ok(model), Some(history)) = (&mut result, &self.runtime.inner.history) {
-            model.handle_load_trace = Some(history.trace(attempts.clone(), commits));
-        }
-        LoadReport { result, attempts }
+        self.runtime
+            .report_load(|log| self.recover_load(policy, log))
     }
 
-    fn recover_load(
-        &self,
-        policy: &DegradationPolicy,
-        attempts: &mut Vec<LoadAttempt>,
-        commits: &mut Vec<crate::planning::LoadCommit>,
-    ) -> Result<Model> {
+    fn recover_load(&self, policy: &DegradationPolicy, log: &mut LoadLog) -> Result<Model> {
         policy.check()?;
-        let explanation = self.explain()?;
         let mut primary = match self.plan() {
             Ok(plan) => plan,
             Err(error) => {
-                attempts.push(LoadAttempt {
+                log.attempts.push(LoadAttempt {
                     attempt: 1,
                     action: None,
-                    explanation,
+                    explanation: self.explain()?,
                     status: LoadStatus::Denied,
                     released: Vec::new(),
                 });
                 if let Some(plan) = self.recovery_plan(policy)? {
-                    return self.retry(plan, attempts, commits);
+                    return log.run(&self.runtime, &plan);
                 }
                 return Err(error);
             }
         };
         primary.policy = policy.clone();
-        let mut released = Vec::new();
-        let result = self
-            .runtime
-            .commit_plan(&primary, 1, commits, &mut released);
+        let result = log.run(&self.runtime, &primary);
         let status = LoadStatus::classify(&result);
-        attempts.push(LoadAttempt {
-            attempt: 1,
-            action: None,
-            explanation,
-            status,
-            released,
-        });
         if !matches!(status, LoadStatus::Denied | LoadStatus::AllocationFailed) {
             return result;
         }
@@ -162,27 +204,9 @@ impl Request {
             };
             plan.action = Some(action);
             plan.policy = policy.clone();
-            return self.retry(plan, attempts, commits);
+            return log.run(&self.runtime, &plan);
         }
         result
-    }
-
-    fn retry(
-        &self,
-        plan: LoadPlan,
-        attempts: &mut Vec<LoadAttempt>,
-        commits: &mut Vec<crate::planning::LoadCommit>,
-    ) -> Result<Model> {
-        let mut released = Vec::new();
-        let next = self.runtime.commit_plan(&plan, 2, commits, &mut released);
-        attempts.push(LoadAttempt {
-            attempt: 2,
-            action: plan.action,
-            released,
-            explanation: plan.explanation,
-            status: LoadStatus::classify(&next),
-        });
-        next
     }
 
     /// Preview the first permitted recovery after an admission refusal.

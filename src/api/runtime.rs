@@ -103,6 +103,7 @@ pub(crate) struct RuntimeInner {
     models: Mutex<HashMap<ModelId, Arc<Loaded>>>,
     image_models: Mutex<HashMap<ModelId, Arc<crate::image::Entry>>>,
     next_id: AtomicU64,
+    next_load: AtomicU64,
     /// Serialises admission: one load, restore, or eviction decides at a
     /// time, so two turns racing to restore two models cannot both pass a
     /// check the other's weights then break.
@@ -1751,6 +1752,7 @@ impl RuntimeBuilder {
                 models: Mutex::new(HashMap::new()),
                 image_models: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(0),
+                next_load: AtomicU64::new(1),
                 admission: Mutex::new(()),
                 evictions: AtomicU64::new(0),
                 decision_reserved_mb: AtomicU64::new(0),

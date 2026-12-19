@@ -505,44 +505,51 @@ pub fn parse_gguf_metadata(path: &Path) -> Result<GgufMetadata, ExecError> {
     Ok(metadata)
 }
 
+const GGUF_QUANTIZATIONS: &[(u64, &str)] = &[
+    (0, "F32"),
+    (1, "F16"),
+    (2, "Q4_0"),
+    (3, "Q4_1"),
+    (7, "Q8_0"),
+    (8, "Q5_0"),
+    (9, "Q5_1"),
+    (10, "Q2_K"),
+    (11, "Q3_K_S"),
+    (12, "Q3_K_M"),
+    (13, "Q3_K_L"),
+    (14, "Q4_K_S"),
+    (15, "Q4_K_M"),
+    (16, "Q5_K_S"),
+    (17, "Q5_K_M"),
+    (18, "Q6_K"),
+    (19, "IQ2_XXS"),
+    (20, "IQ2_XS"),
+    (21, "IQ3_XXS"),
+    (22, "IQ1_S"),
+    (23, "IQ4_NL"),
+    (24, "IQ3_S"),
+    (25, "IQ3_M"),
+    (26, "IQ2_S"),
+    (27, "IQ2_M"),
+    (28, "IQ4_XS"),
+    (29, "IQ1_M"),
+    (30, "BF16"),
+    (31, "Q4_0_4_4"),
+    (32, "Q4_0_4_8"),
+    (33, "Q4_0_8_8"),
+    (34, "TQ1_0"),
+    (35, "TQ2_0"),
+];
+
+pub(crate) fn known_quantization(label: &str) -> bool {
+    GGUF_QUANTIZATIONS.iter().any(|&(_, name)| name == label)
+}
+
 /// Map GGUF `general.file_type` enum value to a human-readable quantization label.
 pub fn file_type_to_quantization_label(ft: u64) -> Option<&'static str> {
-    match ft {
-        0 => Some("F32"),
-        1 => Some("F16"),
-        2 => Some("Q4_0"),
-        3 => Some("Q4_1"),
-        7 => Some("Q8_0"),
-        8 => Some("Q5_0"),
-        9 => Some("Q5_1"),
-        10 => Some("Q2_K"),
-        11 => Some("Q3_K_S"),
-        12 => Some("Q3_K_M"),
-        13 => Some("Q3_K_L"),
-        14 => Some("Q4_K_S"),
-        15 => Some("Q4_K_M"),
-        16 => Some("Q5_K_S"),
-        17 => Some("Q5_K_M"),
-        18 => Some("Q6_K"),
-        19 => Some("IQ2_XXS"),
-        20 => Some("IQ2_XS"),
-        21 => Some("IQ3_XXS"),
-        22 => Some("IQ1_S"),
-        23 => Some("IQ4_NL"),
-        24 => Some("IQ3_S"),
-        25 => Some("IQ3_M"),
-        26 => Some("IQ2_S"),
-        27 => Some("IQ2_M"),
-        28 => Some("IQ4_XS"),
-        29 => Some("IQ1_M"),
-        30 => Some("BF16"),
-        31 => Some("Q4_0_4_4"),
-        32 => Some("Q4_0_4_8"),
-        33 => Some("Q4_0_8_8"),
-        34 => Some("TQ1_0"),
-        35 => Some("TQ2_0"),
-        _ => None,
-    }
+    GGUF_QUANTIZATIONS
+        .iter()
+        .find_map(|&(id, name)| (id == ft).then_some(name))
 }
 
 /// Approximate bits-per-weight for a given GGUF file_type, used for param estimation.

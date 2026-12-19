@@ -530,10 +530,21 @@ mod idle_recovery {
         );
         assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(300));
         let _pin = models[1].loaded().pin().unwrap();
+        let refused = rt.load_plan_report(&plan);
         assert!(matches!(
-            plan.load(),
+            refused.result,
             Err(crate::Error::ResourceLimit { .. })
         ));
+        assert_eq!(refused.failure_code, Some("resource_limit"));
+        assert!(refused.attempts[0].released.is_empty());
+        assert_eq!(
+            refused.commits[0].admission.snapshot.committed_mb,
+            Some(300)
+        );
+        assert_eq!(
+            refused.commits[0].admission.decision,
+            refused.commits[0].admission.snapshot.evaluate()
+        );
         assert!(scripts.iter().all(|s| s.count("unload_model") == 0));
         let fresh = req.recovery_plan(&policy).unwrap().unwrap();
         assert_eq!(
@@ -573,6 +584,18 @@ mod idle_recovery {
         let req = rt.load_with(&path).context(2048).memory_budget_mb(charge);
         let report = req.load_with_policy(&DegradationPolicy::new([Degradation::EvictIdle]));
         assert!(report.result.is_err());
+        assert_eq!(report.commits.len(), 1);
+        let commit = &report.commits[0];
+        assert_eq!(commit.attempt, 2);
+        assert_eq!(commit.admission.snapshot.committed_mb, Some(0));
+        assert_eq!(
+            commit.admission.decision,
+            crate::planning::Decision::Eligible
+        );
+        assert!(report.failure_code.is_some());
+        assert!(report.to_string().contains("Released model-"));
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains(path.to_str().unwrap()));
         assert_eq!(report.attempts.len(), 2);
         assert_eq!(report.attempts[0].status, LoadStatus::Denied);
         assert_eq!(report.attempts[1].status, LoadStatus::Failed);
@@ -690,6 +713,14 @@ mod idle_recovery {
         let report = worker.join().unwrap();
         assert_eq!(during, Some(200));
         assert!(matches!(report.result, Err(crate::Error::LoadCancelled)));
+        assert_eq!(report.failure_code, Some("load_cancelled"));
+        assert_eq!(report.commits.len(), 1);
+        assert_eq!(report.commits[0].attempt, 2);
+        assert_eq!(report.commits[0].admission.snapshot.committed_mb, Some(100));
+        assert_eq!(
+            report.commits[0].admission.decision,
+            report.commits[0].admission.snapshot.evaluate()
+        );
         let retry = &report.attempts[1];
         assert_eq!(retry.status, LoadStatus::Cancelled);
         assert_eq!(retry.explanation.candidates[0].idle_releases.len(), 2);

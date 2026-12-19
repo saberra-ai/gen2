@@ -89,10 +89,10 @@ impl fmt::Display for ExecutionReport {
     }
 }
 
-/// One successful planned load in this runtime, including resident hits.
+/// One planned load invocation in this runtime, including failures and resident hits.
 /// Each attempt is identified by this ID and its one-based attempt number.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize)]
-pub struct LoadId(u64);
+pub struct LoadId(pub(crate) u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
@@ -134,6 +134,60 @@ pub struct ExecutionAnalysis {
     pub draft: Option<super::DraftPlan>,
 }
 
+fn format_load(
+    f: &mut fmt::Formatter<'_>,
+    id: LoadId,
+    attempts: &[super::LoadAttempt],
+    commits: &[LoadCommit],
+) -> fmt::Result {
+    for attempt in attempts {
+        write!(
+            f,
+            "Load {}   Attempt {}   {:?}",
+            id.0, attempt.attempt, attempt.status
+        )?;
+        if let Some(action) = attempt.action {
+            write!(f, "   {action:?}")?;
+        }
+        writeln!(f)?;
+        for release in &attempt.released {
+            writeln!(
+                f,
+                "Released {} ({} MiB)",
+                release.model_id, release.charge_mb
+            )?;
+        }
+        writeln!(f, "Frozen preview")?;
+        write!(f, "{}", attempt.explanation)?;
+        if let Some(commit) = commits.iter().find(|c| c.attempt == attempt.attempt) {
+            let snapshot = &commit.admission.snapshot;
+            writeln!(
+                f,
+                "Commit {} µs   {:?}   Resident {}   Quota {} MiB",
+                commit.elapsed_us,
+                commit.admission.decision,
+                snapshot.already_resident,
+                snapshot.quota_mb
+            )?;
+            if let Some(mb) = snapshot.committed_mb {
+                writeln!(f, "Already committed {mb} MiB")?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+impl fmt::Display for super::LoadReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        format_load(f, self.id, &self.attempts, &self.commits)?;
+        if let Some(code) = self.failure_code {
+            writeln!(f, "Load {}   Failure {code}", self.id.0)?;
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Display for ExecutionAnalysis {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "{}", self.report)?;
@@ -141,40 +195,7 @@ impl fmt::Display for ExecutionAnalysis {
             writeln!(f, "Failure {code}")?;
         }
         if let Some(load) = &self.load {
-            for attempt in &load.attempts {
-                write!(
-                    f,
-                    "Load {}   Attempt {}   {:?}",
-                    load.id.0, attempt.attempt, attempt.status
-                )?;
-                if let Some(action) = attempt.action {
-                    write!(f, "   {action:?}")?;
-                }
-                writeln!(f)?;
-                for release in &attempt.released {
-                    writeln!(
-                        f,
-                        "Released {} ({} MiB)",
-                        release.model_id, release.charge_mb
-                    )?;
-                }
-                writeln!(f, "Frozen preview")?;
-                write!(f, "{}", attempt.explanation)?;
-                if let Some(commit) = load.commits.iter().find(|c| c.attempt == attempt.attempt) {
-                    let snapshot = &commit.admission.snapshot;
-                    writeln!(
-                        f,
-                        "Commit {} µs   {:?}   Resident {}   Quota {} MiB",
-                        commit.elapsed_us,
-                        commit.admission.decision,
-                        snapshot.already_resident,
-                        snapshot.quota_mb
-                    )?;
-                    if let Some(mb) = snapshot.committed_mb {
-                        writeln!(f, "Already committed {mb} MiB")?;
-                    }
-                }
-            }
+            format_load(f, load.id, &load.attempts, &load.commits)?;
         }
         if let Some(plan) = self.schedule {
             writeln!(
@@ -234,7 +255,6 @@ struct Entry {
 pub(crate) struct History {
     capacity: usize,
     next: AtomicU64,
-    next_load: AtomicU64,
     entries: Mutex<VecDeque<Entry>>,
 }
 
@@ -244,7 +264,6 @@ impl History {
             Arc::new(Self {
                 capacity,
                 next: AtomicU64::new(1),
-                next_load: AtomicU64::new(1),
                 entries: Mutex::default(),
             })
         })
@@ -261,18 +280,6 @@ impl History {
             .iter()
             .map(|e| e.report.clone())
             .collect()
-    }
-
-    pub(crate) fn trace(
-        &self,
-        attempts: Vec<super::LoadAttempt>,
-        commits: Vec<LoadCommit>,
-    ) -> Arc<LoadTrace> {
-        Arc::new(LoadTrace {
-            id: LoadId(self.next_load.fetch_add(1, Ordering::Relaxed)),
-            attempts,
-            commits,
-        })
     }
 
     fn lookup<T>(&self, id: RequestId, read: impl FnOnce(&Entry) -> T) -> Option<T> {

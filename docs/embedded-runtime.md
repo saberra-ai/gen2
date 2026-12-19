@@ -291,6 +291,35 @@ A fresh preview already considers every approved model. Recovery can follow a fa
 
 `context(n)` fixes the context. To allow a smaller window, use `context_window(preferred, full_prompt_tokens, reserved_output_tokens)` and include `Degradation::ReduceContext` in the policy. For example, `context_window(8192, 1536, 512).context_at_least(4096)` permits 4096 tokens after a memory refusal. Both counts must be positive. Supply safe upper bounds across all eligible tokenizers, including the template, tools, reasoning and control tokens. The planner cannot infer these from a load request. It never trims the conversation. Use `request.recovery_plan(&policy)` to inspect a smaller window after the initial preview refused admission. The preview makes no reservation.
 
+### Make room without changing the model
+
+Use `Degradation::EvictIdle` to let the planner unload **other idle local text and image models**. This is a runtime-wide permission. Omit it if the host wants to keep all idle weights resident. Order it before `ReduceContext` to prefer the original window. The first viable action gets the single retry.
+
+```rust
+use gen2::planning::{Degradation, DegradationPolicy};
+
+let policy = DegradationPolicy::new([Degradation::EvictIdle]);
+let request = runtime.load_with(&path).context(4096).memory_budget_mb(3072);
+if let Some(plan) = request.recovery_plan(&policy)? {
+    println!("{}", plan.explanation());
+    let report = runtime.load_plan_report(&plan);
+    println!("{report}");
+    let model = report.result?;
+}
+```
+
+This example handles an initial admission refusal. If the primary plan fits, `recovery_plan` returns `None`. To handle both the initial decision and a later admission race automatically, use `request.load_with_policy(&policy)`. That method computes a fresh alternative when it needs one. To commit only the recovery preview you inspected, pass that plan to `runtime.load_plan_report`.
+
+Eviction applies when the managed quota is the only failing check. Gen2 keeps the selected model and considers the least recently used idle models first. EXPLAIN shows the proposed `idle_releases` and the admission snapshot **after those projected releases**. Preview does not unload anything. A ledger charge cannot be used as a prediction of how much process memory the OS will release.
+
+At commit, Gen2 rechecks the files, budget, pressure and proposed models. It may release fewer models if space has become available. It cannot substitute a different victim or silently shrink the context. Each unload keeps its charge until teardown completes. Before another unload, Gen2 checks live admission and the original cancellation flag and start deadline. If cancellation or failure stops the operation, already completed unloads stay in effect. An evicted handle can restore on its next use if it fits.
+
+### Inspect a load that never reached generation
+
+`load_with_policy` and `load_plan_report` return a versioned `LoadReport` even with execution history disabled. Use `report.result` for the model or the original error. Print the report or serialize it with `serde_json::to_string(&report)` before moving the result. The display and JSON expose the failure code and exclude the raw error and model handle. Catalog IDs must still be safe to log. Unrecognized quantization filters appear as `unknown` and cannot match a candidate.
+
+Each report has a runtime-local load ID. Join `attempts` to `commits` by the one-based attempt number. An expired deadline can stop work before any attempt. Preview denials and failures before the final admission check have no commit. Each attempt records completed unloads in `released`, including partial cleanup during cancellation. A successful load with execution history enabled carries the same ID and measurements into `explain_analyze`. Reading either report performs no new work.
+
 ## Register an ordinary model and a draft pair
 
 Build with `llama-dflash2` to run an approved DFlash2 pair. Register the ordinary model separately so the planner can choose it under pressure, for an exact-context request or for a short response. An automatic catalog entry uses only its own draft. An explicit `load_with` retains the runtime’s configured draft unless the request sets `Speculation::Off`.
