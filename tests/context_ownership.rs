@@ -5,7 +5,7 @@ use gen2::{
     advanced::ownership::{self, Counts},
     model::ThinkingMode,
     output::FinishReason,
-    planning::{HostSignals, PrefillPolicy, Pressure, Thermal},
+    planning::{ContextPolicy, HostSignals, PrefillPolicy, Pressure, Thermal},
 };
 use std::time::{Duration, Instant};
 
@@ -95,6 +95,18 @@ fn check_ownership(cpu_only: bool) {
             assert_eq!(*response.finish_reason(), FinishReason::Length);
             assert!(response.execution_report().is_none());
         };
+        let preview = |enabled| {
+            Some(if reuse {
+                enabled
+            } else {
+                ContextPolicy::Disabled
+            })
+        };
+        assert_eq!(
+            request("apple").explain_schedule().context_policy,
+            preview(ContextPolicy::TryReuse)
+        );
+        assert_eq!(settled(&rt, 0, charge).created, baseline.created);
         let parked = u64::from(reuse);
         for word in ["apple", "blue", "green", "apple"] {
             check(word);
@@ -102,7 +114,16 @@ fn check_ownership(cpu_only: bool) {
         }
         let created = counts("llama_contexts").created - baseline.created;
         assert_eq!(created, if reuse { 1 } else { 4 });
-        let sampled = request("blue").temperature(0.1).run().unwrap();
+        let sampled = request("blue").temperature(0.1);
+        assert_eq!(
+            sampled.explain_schedule().context_policy,
+            preview(ContextPolicy::NonGreedy)
+        );
+        assert_eq!(
+            settled(&rt, parked, charge).created,
+            baseline.created + created
+        );
+        let sampled = sampled.run().unwrap();
         assert!(!sampled.text().is_empty());
         assert_eq!(
             settled(&rt, 0, charge).created,
@@ -205,6 +226,10 @@ fn check_ownership(cpu_only: bool) {
         settled(&rt, parked, charge);
         publish(&rt, None, Some(Pressure::Constrained));
         assert_eq!(rt.memory_snapshot().pressure, Pressure::Constrained);
+        assert_eq!(
+            request("blue").explain_schedule().context_policy,
+            preview(ContextPolicy::Host)
+        );
         settled(&rt, 0, charge);
         check("blue");
         settled(&rt, 0, charge);

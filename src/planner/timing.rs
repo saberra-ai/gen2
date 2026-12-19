@@ -158,6 +158,13 @@ impl Slot {
         self.clock.schedule.get().is_some_and(|plan| plan.one_shot)
     }
 
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) fn may_reuse_context(&self) -> bool {
+        self.clock.schedule.get().is_some_and(|plan| {
+            plan.one_shot && plan.context_policy == Some(super::ContextPolicy::TryReuse)
+        })
+    }
+
     pub(crate) fn wait_for(&mut self, reason: Option<YieldReason>, now: impl FnOnce() -> Instant) {
         if self.waiting.map(|(why, _)| why) == reason {
             return;
@@ -251,6 +258,29 @@ impl Drop for Slot {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn context_policy_requires_explicit_permission_even_without_history() {
+        use crate::planning::{ContextPolicy, HostState};
+        for policy in [
+            None,
+            Some(ContextPolicy::Host),
+            Some(ContextPolicy::TryReuse),
+        ] {
+            let clock = Arc::new(ControllerClock::default());
+            let mut plan = HostState::default().schedule();
+            plan.one_shot = true;
+            plan.context_policy = policy;
+            clock.schedule.set(plan).unwrap();
+            let slot = clock.acquire().unwrap();
+            assert!(!slot.observed());
+            assert_eq!(
+                slot.may_reuse_context(),
+                policy == Some(ContextPolicy::TryReuse)
+            );
+        }
+    }
 
     #[test]
     fn decode_publishes_once_at_release_only_for_observed_pulls() {

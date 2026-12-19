@@ -247,6 +247,9 @@ impl fmt::Display for ExecutionAnalysis {
             if plan.one_shot {
                 writeln!(f, "One-shot generation   Release session after turn")?;
             }
+            if let Some(policy) = plan.context_policy {
+                writeln!(f, "Context policy {policy:?}")?;
+            }
             if let Some(r) = plan.prefill_review {
                 writeln!(
                     f,

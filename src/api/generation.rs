@@ -158,6 +158,27 @@ impl<'m> Generation<'m> {
         self
     }
 
+    /// Preview the schedule for run or stream without staging input or dispatching.
+    /// A later structured request adds a schema and is planned at dispatch.
+    pub fn explain_schedule(&self) -> crate::planning::SchedulePlan {
+        self.options.schedule(
+            self.model,
+            crate::Priority::default(),
+            None,
+            self.model.loaded().requires_restore(),
+            true,
+            || {
+                (matches!(self.tool_choice, ToolChoice::None)
+                    || self.tools.as_ref().is_none_or(ToolSet::is_empty))
+                    && self
+                        .input
+                        .parts()
+                        .iter()
+                        .all(|part| matches!(part, super::input::InputPart::Text(_)))
+            },
+        )
+    }
+
     // ── Running ─────────────────────────────────────────────────────────────
 
     /// Run it and return the reply text.
@@ -283,6 +304,91 @@ mod tests {
     use crate::api::output::FinishReason;
     use crate::api::runtime::Runtime;
     use crate::test_support::{Gate, Script, Step};
+
+    #[test]
+    fn context_policy_preview_is_read_only_and_matches_dispatch() {
+        use crate::planning::{ContextPolicy, PrefillPolicy};
+        let runtime = Runtime::builder()
+            .execution_history(4)
+            .prefill_policy(PrefillPolicy::FirstText)
+            .reuse_one_shot_contexts(true)
+            .build()
+            .unwrap();
+        let script = Script::new().say(["ok"]);
+        let model = runtime.scripted_in(script.clone(), 0);
+        let generation = model.generate("hello").greedy();
+        let plan = generation.explain_schedule();
+        let expected = if cfg!(feature = "backend-llamacpp") {
+            ContextPolicy::TryReuse
+        } else {
+            ContextPolicy::Incompatible
+        };
+        assert_eq!(plan.context_policy, Some(expected));
+        assert_eq!(plan.prefill_policy, PrefillPolicy::FirstText);
+        assert_eq!(generation.explain_schedule(), plan);
+        assert!(runtime.execution_reports().is_empty());
+        assert!(script.seen().is_empty());
+        generation.run().unwrap();
+        let id = runtime.execution_reports()[0].request_id;
+        assert_eq!(serde_json::to_value(id).unwrap(), 1);
+        let analysis = runtime.explain_analyze(id).unwrap();
+        assert_eq!(analysis.schedule, Some(plan));
+        assert_eq!(
+            serde_json::to_value(&analysis).unwrap()["schedule"]["context_policy"],
+            format!("{expected:?}")
+        );
+        assert!(
+            analysis
+                .to_string()
+                .contains(&format!("Context policy {expected:?}"))
+        );
+        let conversation = model.turn(&mut Session::new()).greedy().explain_schedule();
+        assert!(
+            serde_json::to_value(conversation)
+                .unwrap()
+                .get("context_policy")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn context_policy_reports_why_reuse_is_declined() {
+        use crate::planning::{ContextPolicy::*, HostSignals};
+        let model = Runtime::scripted(Script::new());
+        let policy =
+            |generation: Generation<'_>| generation.explain_schedule().context_policy.unwrap();
+        assert_eq!(policy(model.generate("x").greedy()), Disabled);
+
+        let runtime = Runtime::builder()
+            .reuse_one_shot_contexts(true)
+            .build()
+            .unwrap();
+        let model = runtime.scripted_in(Script::new(), 0);
+        let text = || model.generate("x").greedy();
+        if !cfg!(feature = "backend-llamacpp") {
+            assert_eq!(policy(text()), Incompatible);
+            return;
+        }
+        assert_eq!(policy(text()), TryReuse);
+        assert_eq!(policy(text().temperature(0.7)), NonGreedy);
+        assert_eq!(policy(text().image("never-opened.png")), Incompatible);
+        assert_eq!(
+            policy(
+                model
+                    .generate(Input::new().audio_pcm(vec![0.; 320]))
+                    .greedy()
+            ),
+            Incompatible
+        );
+        assert_eq!(
+            policy(text().tools([ToolDefinition::new("weather")])),
+            Incompatible
+        );
+        let mut host = HostSignals::at(std::time::Instant::now());
+        host.power_saving = Some(true);
+        crate::api::runtime::host::publish_host_sample(&runtime, host);
+        assert_eq!(policy(text()), Host);
+    }
 
     #[test]
     fn one_shot_runs_over_a_throwaway_session_and_produces_a_response() {

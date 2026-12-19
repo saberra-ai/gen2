@@ -46,10 +46,10 @@ pub use prefill_calibration::{
 };
 mod schedule;
 pub use schedule::PrefillFallback;
+pub use schedule::{ContextPolicy, PrefillPolicy, PrefillStats, PriorityHandle, SchedulePlan};
 pub(crate) use schedule::{FIRST_TEXT_BATCH, PrefillRequest};
 #[cfg(feature = "backend-llamacpp")]
 pub(crate) use schedule::{PREFILL_TARGET_US, PROBE_TOKENS};
-pub use schedule::{PrefillPolicy, PrefillStats, PriorityHandle, SchedulePlan};
 mod resume;
 pub use resume::{ResumeChoice, ResumeCosts, ResumePlan};
 pub(crate) use resume::{ResumeRequest, Snapshot};

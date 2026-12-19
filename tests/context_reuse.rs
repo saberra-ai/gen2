@@ -146,3 +146,100 @@ fn paired_context_reuse() {
     let resumed = retained(&model, &mut session, false);
     writeln!(output, "{}", json!({"resumed":resumed})).unwrap();
 }
+
+#[test]
+#[ignore = "requires a pinned PIO_TEST_MODEL"]
+fn preview_never_claims_a_spare_or_overrides_a_host_veto() {
+    use gen2::planning::{ContextPolicy, HostSignals, Thermal};
+
+    let runtime = Runtime::builder()
+        .execution_history(8)
+        .max_active_sessions(1)
+        .resident_memory_budget_mb(4096)
+        .reuse_one_shot_contexts(true)
+        .build()
+        .unwrap();
+    let model = runtime
+        .load_with(env::var_os("PIO_TEST_MODEL").unwrap())
+        .context(4096)
+        .load()
+        .unwrap();
+    let request = |word: &str| {
+        model
+            .generate(prompt(word))
+            .reasoning(ThinkingMode::Off)
+            .greedy()
+            .max_tokens(4)
+    };
+    let publish = |thermal| {
+        let start = Instant::now();
+        loop {
+            let mut signal = HostSignals::at(Instant::now());
+            signal.thermal = thermal;
+            if runtime.update_host_signals(signal) {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 1);
+            std::thread::yield_now();
+        }
+    };
+    let run =
+        |generation: gen2::model::Generation<'_>, word: &str, policy: ContextPolicy, hit: bool| {
+            let preview = generation.explain_schedule();
+            assert!(preview.one_shot);
+            assert_eq!(preview.context_policy, Some(policy));
+            let response = generation.run().unwrap();
+            assert_eq!(response.text(), [word; 4].join(" "));
+            assert_eq!(runtime.stats().active_sessions, 0);
+            let report = response.execution_report().unwrap();
+            let analysis = runtime.explain_analyze(report.request_id).unwrap();
+            assert_eq!(analysis.schedule, Some(preview));
+            assert_eq!(report.kv_reuse, Some(KvReuse::Cold));
+            assert_eq!(report.outcome, Outcome::Length);
+            assert!(analysis.controller.slot_released_us.is_some());
+            assert!(
+                analysis
+                    .to_string()
+                    .contains(&format!("Context policy {policy:?}"))
+            );
+            let json = serde_json::to_value(&analysis).unwrap();
+            assert_eq!(json["schedule"]["context_policy"], json!(policy));
+            phase_us(&analysis.native, NativePhase::ContextCreate, !hit);
+            phase_us(&analysis.native, NativePhase::ContextReuse, hit);
+            phase_us(
+                &analysis.native,
+                NativePhase::ContextReset,
+                policy == ContextPolicy::TryReuse,
+            );
+            json!(report.request_id).as_u64().unwrap()
+        };
+
+    let first = run(request("apple"), "apple", ContextPolicy::TryReuse, false);
+    let second = request("green");
+    for _ in 0..4 {
+        assert_eq!(
+            second.explain_schedule().context_policy,
+            Some(ContextPolicy::TryReuse)
+        );
+    }
+    assert_eq!(runtime.execution_reports().len(), 1);
+    assert_eq!(
+        run(second, "green", ContextPolicy::TryReuse, true),
+        first + 1
+    );
+
+    let pending = request("blue");
+    assert_eq!(
+        pending.explain_schedule().context_policy,
+        Some(ContextPolicy::TryReuse)
+    );
+    publish(Some(Thermal::Fair));
+    run(pending, "blue", ContextPolicy::Host, false);
+    publish(None);
+    run(request("green"), "green", ContextPolicy::TryReuse, false);
+    runtime.evict(&model).unwrap();
+    let after_eviction = request("apple");
+    assert!(after_eviction.explain_schedule().one_shot);
+    assert_eq!(runtime.stats().estimated_resident_mb, 0);
+    assert_eq!(runtime.execution_reports().len(), 4);
+}

@@ -181,6 +181,32 @@ If the host withdraws prewarm permission, the worker returns `Error::Busy`. A re
 
 In [12 paired launches per model](../benches/results/embedded/grammar/README.md#first-checked-answer-after-load), Qwen’s median wait fell from 322 to 82 ms when preparation had completed. Counting preparation brought the median to 315 ms before model load costs. A short label can still require hundreds of milliseconds on a larger model.
 
+## Preview an independent generation
+
+Call `explain_schedule()` on the same request you intend to run or stream. It reads the current host state without loading weights, tokenizing input, reserving a request ID or consuming a spare. It works with execution history off.
+
+```rust
+let request = model.generate("Name a river in Egypt.").greedy().max_tokens(8);
+let preview = request.explain_schedule();
+eprintln!("Context policy {:?}", preview.context_policy);
+let answer = request.run()?;
+```
+
+| `context_policy` | What the planner decided |
+| --- | --- |
+| `Some(TryReuse)` | The controller may try a cleared allocation. A miss creates a context. |
+| `Some(Disabled)` | The runtime has left reuse off. |
+| `Some(Incompatible)` | The request or model cannot use the ordinary text path, or the build lacks llama.cpp. |
+| `Some(NonGreedy)` | The planner could not establish greedy sampling. |
+| `Some(Host)` | Current host conditions disallow prewarming. |
+| `None` | This is a turn on a reusable conversation. |
+
+The planner checks again at dispatch. A thermal warning can change `TryReuse` to `Host`. A later `structured` call supplies its schema at dispatch and gets its own decision. With execution history enabled, compare the preview with `analysis.schedule.context_policy`, then check the [native operations](#explain-a-completed-turn) to see what ran. A late host veto, cache conflict or backend limitation can still prevent reuse.
+
+For repeated independent prompts, opt in with `Runtime::builder().reuse_one_shot_contexts(true)`. Each llama.cpp controller can keep one [cleared native allocation](../benches/results/embedded/decode/README.md#reuse-a-cleared-context) after a successful greedy text request. This uses memory within the resident session allowance even while `active_sessions` is zero. The next compatible call gets a new sampler and prefills the entire input. Its KV status stays `Cold`. Keep using a `Session` for follow-up questions that can reuse actual conversation history.
+
+This option defaults to off. The first call pays for construction. The controller synchronizes and clears KV buffers before handing the allocation to another call. This can delay the next request after the caller has received its answer. Clearing KV provides no guarantee of secure erasure of all native working memory. A host veto on prewarming, observed memory pressure, model eviction or an incompatible session can discard the spare. Strict, speculative, tool, grammar and sampled requests bypass reuse. A cancelled or disconnected request cannot donate a spare while the controller sees cancellation or fails terminal delivery.
+
 ## Explain a completed turn
 
 Enable `execution_history(n)` with a positive capacity. Run the streaming example with `GEN2_EXPLAIN_ANALYZE=1` to print the analysis alongside the original report. Use `GEN2_EXPLAIN_ANALYZE=json` for a second JSON record. Save the turn ID before dispatch to investigate a refusal or a dropped stream.
@@ -203,10 +229,6 @@ After `controller.slot_released_us` is available, `analysis.decode` reports the 
 For ordinary llama.cpp text, `decode.first_sample` splits the first successful sampling step into two intervals. `sample_us` includes waiting for the prompt logits, applying any grammar and choosing a token. `advance_us` measures the native call that adds the chosen token to the context. An end token needs no advance. For a [capped one-shot reply](../benches/results/embedded/decode/README.md#one-shot-session-lifetime), the ordinary llama.cpp text path can also omit the final advance. If the cap is one, `advance_us` is absent. A turn on a reusable session still advances its context. Both intervals are already part of `decode.total_us`. A filter can hold text or release multiple events, so use the caller's first text delta for visible latency.
 
 Look for `analysis.schedule` with `one_shot` set to true. This identifies the session lifetime. To verify the optimization, compare native sampling and decode call counts on an ordinary length-limited text reply. The answer can arrive before final cleanup. Check `controller.slot_released_us` for the controller clock.
-
-For repeated independent prompts, opt in with `Runtime::builder().reuse_one_shot_contexts(true)`. Each llama.cpp controller can keep one [cleared native allocation](../benches/results/embedded/decode/README.md#reuse-a-cleared-context) after a successful greedy text request. This uses memory within the resident session allowance even while `active_sessions` is zero. The next compatible call gets a new sampler and prefills the entire input. Its KV status stays `Cold`. Keep using a `Session` for follow-up questions that can reuse actual conversation history.
-
-This option defaults to off. The first call pays for construction. The controller synchronizes and clears KV buffers before handing the allocation to another call. This can delay the next request after the caller has received its answer. Clearing KV provides no guarantee of secure erasure of all native working memory. A host veto on prewarming, observed memory pressure, model eviction or an incompatible session can discard the spare. Strict, speculative, tool, grammar and sampled requests bypass reuse. A cancelled or disconnected request cannot donate a spare while the controller sees cancellation or fails terminal delivery.
 
 For llama.cpp, `analysis.native` groups instrumented operations by `gen2::planning::NativePhase`. Each entry reports `calls`, `total_us` and `max_us`. The JSON and text formats use the same labels as the `gen2::llama::blocking` debug events. History works without a tracing subscriber. Empty maps are omitted from JSON. Read again after slot release for final counts when a stream ends early.
 

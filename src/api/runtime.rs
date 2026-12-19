@@ -963,6 +963,10 @@ impl Runtime {
             .copied()
     }
 
+    pub(super) fn reuse_one_shot_contexts(&self) -> bool {
+        self.inner.scheduler.reuse_one_shot_contexts
+    }
+
     pub(super) fn prefill_policy(&self) -> crate::planning::PrefillPolicy {
         self.inner.scheduler.prefill_policy
     }

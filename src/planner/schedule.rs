@@ -81,6 +81,22 @@ pub enum PrefillFallback {
     PromptShape,
 }
 
+/// Permission to try a cleared allocation for a fresh generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum ContextPolicy {
+    /// The runtime did not opt in.
+    Disabled,
+    /// The controller may reuse or retain a context if its live checks pass.
+    TryReuse,
+    /// Host signals prohibit retaining a spare.
+    Host,
+    /// Sampling is not known to be greedy.
+    NonGreedy,
+    /// The model or request is incompatible with cleared context reuse.
+    Incompatible,
+}
+
 /// Scheduling advice for the next safe boundary. The host observation is
 /// frozen in EXPLAIN and sampled again by the controller between steps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -89,6 +105,9 @@ pub struct SchedulePlan {
     pub host: HostState,
     /// Release the session when this invocation finishes.
     pub one_shot: bool,
+    /// One-shot permission at dispatch. Native timings record actual operations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_policy: Option<ContextPolicy>,
     pub prewarm_allowed: bool,
     pub background_allowed: bool,
     /// Advisory for adaptive prompt batches. Fixed and aligned batches keep
@@ -119,6 +138,7 @@ impl HostState {
         SchedulePlan {
             host: self,
             one_shot: false,
+            context_policy: None,
             prewarm_allowed,
             background_allowed,
             adaptive_prefill_limit: if prewarm_allowed {
@@ -139,6 +159,22 @@ impl HostState {
 }
 
 impl SchedulePlan {
+    pub(crate) fn for_generation(mut self, enabled: bool, eligible: bool, greedy: bool) -> Self {
+        self.one_shot = true;
+        self.context_policy = Some(if !enabled {
+            ContextPolicy::Disabled
+        } else if !eligible {
+            ContextPolicy::Incompatible
+        } else if !greedy {
+            ContextPolicy::NonGreedy
+        } else if !self.prewarm_allowed {
+            ContextPolicy::Host
+        } else {
+            ContextPolicy::TryReuse
+        });
+        self
+    }
+
     pub(crate) fn for_prefill(mut self, policy: PrefillPolicy, priority: Priority) -> Self {
         self.requested = policy;
         self.prefill_policy =

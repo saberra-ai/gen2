@@ -185,6 +185,50 @@ impl GenerationOptions {
         self
     }
 
+    pub(super) fn schedule(
+        &self,
+        model: &Model,
+        priority: crate::Priority,
+        request: Option<crate::planning::PrefillRequest>,
+        requires_restore: bool,
+        one_shot: bool,
+        ordinary_input: impl FnOnce() -> bool,
+    ) -> crate::planning::SchedulePlan {
+        use crate::planning::PrefillRequest;
+        let runtime = model.runtime();
+        let request = request.unwrap_or_else(|| PrefillRequest::Fixed(runtime.prefill_policy()));
+        let residency_generation = model.loaded().residency_generation();
+        let prefill = request != PrefillRequest::default()
+            && !matches!(request, PrefillRequest::Calibrated(r, _) if r.residency_generation != residency_generation)
+            && (matches!(request, PrefillRequest::Fixed(_))
+                || (!requires_restore && self.max_tokens.is_some_and(|n| n > 0)));
+        let enabled = one_shot && runtime.reuse_one_shot_contexts();
+        let candidate = enabled
+            && cfg!(feature = "backend-llamacpp")
+            && model.loaded().source.is_local()
+            && !model.loaded().draft_configured;
+        let (ordinary, greedy) = if (prefill || candidate) && ordinary_input() {
+            let mut spec = model.engine().default_gen_spec();
+            self.apply_to(&mut spec);
+            runtime.apply_generation_defaults(&mut spec);
+            let ordinary = spec.grammar.is_none()
+                && spec.output_mode == OutputMode::Text
+                && matches!(
+                    spec.speculative,
+                    None | Some(crate::backend::common::speculative::SpeculativeMode::Off)
+                );
+            (ordinary, spec.temperature == Some(0.0))
+        } else {
+            (false, false)
+        };
+        let mut plan = runtime.host_state().schedule();
+        plan.residency_generation = residency_generation;
+        if one_shot {
+            plan = plan.for_generation(enabled, candidate && ordinary, greedy);
+        }
+        plan.for_request(request, priority, prefill && ordinary, self.max_tokens)
+    }
+
     /// Lay these options over a backend spec. A field left `None` keeps
     /// whatever the spec had — the engine's configured default.
     pub(crate) fn apply_to(&self, spec: &mut GenSpec) {
@@ -383,11 +427,13 @@ impl<'a> Turn<'a> {
     }
 
     fn ordinary_text(&self, spec: &GenSpec) -> bool {
+        self.ordinary_input() && spec.grammar.is_none() && spec.output_mode == OutputMode::Text
+    }
+
+    fn ordinary_input(&self) -> bool {
         !self.require_full_context
             && self.grammar.is_none()
-            && spec.grammar.is_none()
             && self.resume_costs.is_none()
-            && spec.output_mode == OutputMode::Text
             && (matches!(self.tool_choice, ToolChoice::None)
                 || self
                     .tools_override
@@ -407,32 +453,14 @@ impl<'a> Turn<'a> {
         microphone: bool,
         requires_restore: bool,
     ) -> crate::planning::SchedulePlan {
-        use crate::planning::PrefillRequest;
-        let runtime = self.model.runtime();
-        let request = self
-            .prefill_request
-            .as_deref()
-            .copied()
-            .unwrap_or_else(|| PrefillRequest::Fixed(runtime.prefill_policy()));
-        let residency_generation = self.model.loaded().residency_generation();
-        let eligible = request != PrefillRequest::default()
-            && !matches!(request, PrefillRequest::Calibrated(r, _) if r.residency_generation != residency_generation)
-            && !microphone
-            && self.draft_policy.is_none()
-            && (matches!(request, PrefillRequest::Fixed(_))
-                || (!requires_restore && self.options.max_tokens.is_some_and(|n| n > 0)))
-            && {
-                let spec = self.generation_spec();
-                self.ordinary_text(&spec)
-                    && matches!(
-                        spec.speculative,
-                        None | Some(crate::backend::common::speculative::SpeculativeMode::Off)
-                    )
-            };
-        let mut plan = runtime.host_state().schedule();
-        plan.residency_generation = residency_generation;
-        plan.one_shot = self.one_shot;
-        plan.for_request(request, priority, eligible, self.options.max_tokens)
+        self.options.schedule(
+            self.model,
+            priority,
+            self.prefill_request.as_deref().copied(),
+            requires_restore,
+            self.one_shot,
+            || !microphone && self.draft_policy.is_none() && self.ordinary_input(),
+        )
     }
 
     fn plan_draft(

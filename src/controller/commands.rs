@@ -1175,7 +1175,7 @@ fn handle_chat_command(
                 let spare = state.spare_context.take();
                 if let Some(signals) = &state.reuse_signals
                     && let Some(slot) = slot.as_mut()
-                    && slot.one_shot()
+                    && slot.may_reuse_context()
                     && matches!(state.engine, crate::backend::Engine::LlamaCpp(_))
                     && cooperative
                     && pull_spec.temperature == Some(0.0)
