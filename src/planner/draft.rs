@@ -25,6 +25,8 @@ pub enum DraftReason {
     Unqualified,
     MissingEstimate,
     FirstVisibleTarget,
+    /// A retained drafted pull exceeded the caller's step budget.
+    DecodeStepLimit,
     Energy,
     Completion,
 }
@@ -181,6 +183,11 @@ impl DraftCosts {
             && r.drafted_first_visible_p95.is_none_or(|d| d > target)
         {
             (false, FirstVisibleTarget)
+        } else if let Some(r) = review
+            && let Some(limit) = r.decode_step_limit
+            && r.longest_drafted_pull.is_none_or(|elapsed| elapsed > limit)
+        {
+            (false, DecodeStepLimit)
         } else if review.is_none()
             && let Some(target) = self.first_visible_target
             && self.ordinary.first_visible.max(self.drafted.first_visible) > target

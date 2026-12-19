@@ -865,7 +865,28 @@ This comparison covers visible text with one token per delivery. Both arms must 
 
 Each window of 30 pairs must include accepted draft tokens. The same metric must improve by at least 10% in both windows, with the other no more than 5% worse. The metrics are p95 completion time and mean energy per task. Missing energy prevents promotion. Proposal and verification times already contribute to completion time.
 
-`calibrated_draft` snapshots the review for one turn. A missing qualification, different model or power mode, required reload, changed cap, or drafted p95 time to first text above the target keeps proposals off. The planner still checks ordinary completion cost, power preference and host pressure. The last call to `draft_trial`, `draft_costs` or `calibrated_draft` supplies the policy. Inspect `DraftPlan.review` for the evidence behind the choice and `explain_analyze` for the work the backend performed. The [resident comparison test](../tests/dflash2_public.rs) shows how to collect a pair and inspect its block counters.
+`calibrated_draft` snapshots the review for one turn. A missing qualification, different model or power mode, required reload, changed cap, or drafted p95 time to first text above the target keeps proposals off. The planner still checks ordinary completion cost, power preference and host pressure. The last draft policy set on the turn wins. Inspect `DraftPlan.review` for the evidence behind the choice and `explain_analyze` for the work the backend performed. The [resident comparison test](../tests/dflash2_public.rs) shows how to collect a pair and inspect its block counters.
+
+### Bound the observed cost of a draft step
+
+For a host that must return control frequently, use the longest recorded backend call as an additional condition. This example allows a 100 ms first-visible target and up to 16 ms for any measured decode step.
+
+```rust
+let turn = model.turn(&mut session).user(prompt).greedy().max_tokens(64)
+    .calibrated_draft_with_step_limit(
+        &profile,
+        Some(Duration::from_millis(100)),
+        Duration::from_millis(16),
+    );
+let plan = turn.explain_draft();
+let reply = turn.run()?;
+```
+
+The planner checks `review.longest_drafted_pull` against `review.decode_step_limit`. Equality is allowed. If an otherwise qualified draft exceeds the limit, `DraftReason::DecodeStepLimit` keeps that turn on ordinary decoding. The loaded draft remains charged. An earlier refusal such as host pressure still takes precedence.
+
+Each observation spans a complete backend call, including sampling and any verification or correction inside it. This can exceed the time inside a single draft block. The maximum rolls forward with the retained pairs. The turn freezes its evidence when configured. Calling `calibrated_draft` leaves the step check disabled.
+
+This is a historical check. It excludes prompt processing, scheduling waits and delivery to the caller. Either path may exceed the budget on new inputs. Measure actual cancellation under contention.
 
 ## Estimate reply length for planning
 

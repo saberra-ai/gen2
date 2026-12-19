@@ -20,6 +20,12 @@ pub struct DraftReview {
     pub pairs: usize,
     pub recommendation: Recommendation,
     pub work: DraftStats,
+    /// Longest full backend pull across the retained drafted turns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub longest_drafted_pull: Option<Duration>,
+    /// Per-turn admission limit for that observation, when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_step_limit: Option<Duration>,
     pub drafted_first_visible_p95: Option<Duration>,
     pub power_saving: Option<bool>,
 }
@@ -35,7 +41,7 @@ pub struct DraftCalibration {
     workload: Option<(u32, Option<KvReuse>)>,
     last: Option<RequestId>,
     table: Calibration,
-    work: VecDeque<DraftStats>,
+    work: VecDeque<(DraftStats, Duration)>,
 }
 
 fn invalid() -> Error {
@@ -176,7 +182,8 @@ impl DraftCalibration {
         if self.work.len() == HISTORY {
             self.work.pop_front();
         }
-        self.work.push_back(work);
+        self.work
+            .push_back((work, Duration::from_micros(decode.max_us)));
         self.last = Some(ordinary.max(drafted));
         Ok(())
     }
@@ -223,13 +230,13 @@ impl DraftCalibration {
                     .iter()
                     .skip(start)
                     .take(WINDOW)
-                    .all(|w| w.accepted == 0)
+                    .all(|(w, _)| w.accepted == 0)
             })
         {
             recommendation = Recommendation::KeepControl;
         }
         let mut work = DraftStats::default();
-        for w in &self.work {
+        for (w, _) in &self.work {
             work.blocks = work.blocks.saturating_add(w.blocks);
             work.proposed = work.proposed.saturating_add(w.proposed);
             work.verified = work.verified.saturating_add(w.verified);
@@ -243,6 +250,8 @@ impl DraftCalibration {
             pairs: self.work.len(),
             recommendation,
             work,
+            longest_drafted_pull: self.work.iter().map(|(_, duration)| *duration).max(),
+            decode_step_limit: None,
             drafted_first_visible_p95: self.table.first_visible_p95(self.key(true)),
             power_saving: self.power_saving,
         }

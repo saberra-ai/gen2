@@ -432,11 +432,33 @@ impl<'a> Turn<'a> {
     /// on the calibrated workload. The optional target applies to p95 time to
     /// first visible text. The last draft policy set on the turn wins.
     pub fn calibrated_draft(
-        mut self,
+        self,
         profile: &crate::planning::DraftCalibration,
         first_visible_target: Option<std::time::Duration>,
     ) -> Self {
-        let (costs, review) = profile.snapshot(self.model, first_visible_target);
+        self.with_draft_calibration(profile, first_visible_target, None)
+    }
+
+    /// Allow a calibrated draft only when every observed backend pull on the
+    /// drafted arm fit `max_step`. The limit excludes prefill and queueing.
+    /// It cannot interrupt a native call or guarantee future cancellation time.
+    pub fn calibrated_draft_with_step_limit(
+        self,
+        profile: &crate::planning::DraftCalibration,
+        first_visible_target: Option<std::time::Duration>,
+        max_step: std::time::Duration,
+    ) -> Self {
+        self.with_draft_calibration(profile, first_visible_target, Some(max_step))
+    }
+
+    fn with_draft_calibration(
+        mut self,
+        profile: &crate::planning::DraftCalibration,
+        first_visible_target: Option<std::time::Duration>,
+        decode_step_limit: Option<std::time::Duration>,
+    ) -> Self {
+        let (costs, mut review) = profile.snapshot(self.model, first_visible_target);
+        review.decode_step_limit = decode_step_limit;
         self.draft_policy = Some(DraftPolicy::Estimated {
             costs,
             review: Some(Box::new(review)),

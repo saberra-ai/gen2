@@ -1553,6 +1553,19 @@ impl Runtime {
         runtime.scripted_in(script, 0)
     }
 
+    #[cfg(test)]
+    pub(crate) fn scripted_pair(&self, script: crate::test_support::Script) -> Model {
+        let mut entry = Loaded::new(
+            Engine::scripted(script),
+            None,
+            ModelSourceKind::LocalFile,
+            None,
+            1,
+        );
+        entry.draft_configured = true;
+        self.register(entry)
+    }
+
     /// A scripted model in this runtime, `estimated_mb` on the ledger.
     #[cfg(test)]
     pub(crate) fn scripted_in(
@@ -2000,15 +2013,7 @@ mod tests {
             .build()
             .unwrap();
         let script = Script::new().say(["hello"]);
-        let mut entry = Loaded::new(
-            Engine::scripted(script.clone()),
-            None,
-            ModelSourceKind::LocalFile,
-            None,
-            1,
-        );
-        entry.draft_configured = true;
-        let model = rt.register(entry);
+        let model = rt.scripted_pair(script.clone());
         let timing = |first, per| Costs {
             first_visible: Duration::from_millis(first),
             per_token: Duration::from_millis(per),
@@ -2148,15 +2153,7 @@ mod tests {
         use std::time::Duration;
         let rt = Runtime::builder().execution_history(2).build().unwrap();
         let script = Script::new().say(["hello"; 32]);
-        let mut entry = Loaded::new(
-            Engine::scripted(script.clone()),
-            None,
-            ModelSourceKind::LocalFile,
-            None,
-            1,
-        );
-        entry.draft_configured = true;
-        let model = rt.register(entry);
+        let model = rt.scripted_pair(script.clone());
         let mut calibration = DraftCalibration::new(&model, 32).unwrap();
         let timing = |per| Costs {
             first_visible: Duration::from_millis(20),
@@ -2235,15 +2232,7 @@ mod tests {
             },
         };
         let rt = Runtime::builder().execution_history(4).build().unwrap();
-        let mut entry = Loaded::new(
-            Engine::scripted(Script::new().say(["hello"])),
-            None,
-            ModelSourceKind::LocalFile,
-            None,
-            1,
-        );
-        entry.draft_configured = true;
-        let model = rt.register(entry);
+        let model = rt.scripted_pair(Script::new().say(["hello"]));
         let draft = DraftCalibration::new(&model, 4).unwrap();
         let prefill = PrefillCalibration::new(&model).unwrap();
         let mut a = Session::new();
@@ -2301,15 +2290,7 @@ mod tests {
 
         let rt = Runtime::builder().execution_history(2).build().unwrap();
         let script = Script::new().say(["hello"]);
-        let mut entry = Loaded::new(
-            Engine::scripted(script.clone()),
-            None,
-            ModelSourceKind::LocalFile,
-            None,
-            1,
-        );
-        entry.draft_configured = true;
-        let model = rt.register(entry);
+        let model = rt.scripted_pair(script.clone());
         let calibration = DraftCalibration::new(&model, 4).unwrap();
         let mut session = Session::new();
         let turn = model

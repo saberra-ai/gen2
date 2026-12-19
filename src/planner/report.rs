@@ -296,6 +296,13 @@ impl fmt::Display for ExecutionAnalysis {
                     r.work.proposal_us,
                     r.work.verification_us
                 )?;
+                if let Some(limit) = r.decode_step_limit {
+                    write!(f, "Draft decode step limit {limit:?}")?;
+                    if let Some(longest) = r.longest_drafted_pull {
+                        write!(f, "   Longest observed pull {longest:?}")?;
+                    }
+                    writeln!(f)?;
+                }
             }
         }
         if let Some(plan) = self.draft.filter(|p| Some(*p) != self.draft_at_dispatch) {
@@ -814,6 +821,16 @@ mod resident_tests {
     use std::time::Duration;
 
     fn trial(model: &Model, decision: DraftPlan, accepted: Option<u64>, first: u64) -> RequestId {
+        trial_with_pull(model, decision, accepted, first, 30)
+    }
+
+    fn trial_with_pull(
+        model: &Model,
+        decision: DraftPlan,
+        accepted: Option<u64>,
+        first: u64,
+        pull_us: u64,
+    ) -> RequestId {
         let history = model.history().unwrap();
         let id = history.next();
         let plan = model.turn(&mut Session::new()).max_tokens(4).explain();
@@ -828,7 +845,7 @@ mod resident_tests {
             .unwrap();
         let mut slot = clock.clone().acquire().unwrap();
         let decode = slot.decode().unwrap();
-        decode.observe(30);
+        decode.observe(pull_us);
         decode.draft = accepted.map(|accepted| DraftStats {
             blocks: 1,
             proposed: 5,
@@ -858,6 +875,92 @@ mod resident_tests {
 
     fn arm(choice: Speculation) -> DraftPlan {
         DraftPlan::trial(choice, HostState::default(), Some(4), None)
+    }
+
+    #[test]
+    fn draft_step_limit_freezes_full_pulls_and_ages_out_the_slowest_pair() {
+        use crate::backend::common::speculative::SpeculativeMode;
+        let rt = Runtime::builder().execution_history(2).build().unwrap();
+        let script = Script::new().say(["ok"]);
+        let model = rt.scripted_pair(script.clone());
+        let mut profile = DraftCalibration::new(&model, 4).unwrap();
+        let add = |profile: &mut DraftCalibration, us| {
+            let left = trial_with_pull(&model, arm(Speculation::Off), None, 10, 60);
+            let right = trial_with_pull(&model, arm(Speculation::DFlash2), Some(2), 10, us);
+            profile
+                .record_pair(left, right, true, Some([100, 100]))
+                .unwrap();
+        };
+        let budget = Duration::from_micros(30);
+        assert!(profile.review().longest_drafted_pull.is_none());
+        add(&mut profile, 31);
+        for _ in 1..60 {
+            add(&mut profile, 30);
+        }
+        let mut session = Session::new();
+        let turn = model
+            .turn(&mut session)
+            .user("hi")
+            .greedy()
+            .max_tokens(4)
+            .calibrated_draft_with_step_limit(&profile, None, budget);
+        let preview = turn.explain_draft().unwrap();
+        let evidence = preview.review.unwrap();
+        assert_eq!(evidence.recommendation, Recommendation::Candidate);
+        assert_eq!(evidence.work.max_block_us, 20);
+        assert_eq!(
+            evidence.longest_drafted_pull,
+            Some(Duration::from_micros(31))
+        );
+        assert_eq!(evidence.decode_step_limit, Some(budget));
+        assert_eq!(
+            (preview.choice, preview.reason),
+            (Speculation::Off, DraftReason::DecodeStepLimit)
+        );
+        let id = turn.request_id().unwrap();
+        add(&mut profile, 30);
+        assert_eq!(profile.review().longest_drafted_pull, Some(budget));
+        turn.run().unwrap();
+        assert_eq!(
+            script.specs_seen().last().unwrap().speculative,
+            Some(SpeculativeMode::Off)
+        );
+        let report = rt.explain_analyze(id).unwrap();
+        assert_eq!(report.draft_at_dispatch, Some(preview));
+        assert_eq!(report.draft, Some(preview));
+        assert!(report.to_string().contains("Longest observed pull 31µs"));
+        let mut session = Session::new();
+        let eligible = model
+            .turn(&mut session)
+            .user("hi")
+            .greedy()
+            .max_tokens(4)
+            .calibrated_draft_with_step_limit(&profile, None, budget);
+        assert_eq!(
+            eligible.explain_draft().unwrap().choice,
+            Speculation::DFlash2
+        );
+        let disabled = eligible.calibrated_draft_with_step_limit(&profile, None, Duration::ZERO);
+        assert_eq!(
+            disabled.explain_draft().unwrap().reason,
+            DraftReason::DecodeStepLimit
+        );
+        let unlimited = disabled.calibrated_draft(&profile, None);
+        assert_eq!(
+            unlimited.explain_draft().unwrap().choice,
+            Speculation::DFlash2
+        );
+        assert_eq!(
+            unlimited
+                .explain_draft()
+                .unwrap()
+                .review
+                .unwrap()
+                .decode_step_limit,
+            None
+        );
+        profile.reset();
+        assert!(profile.review().longest_drafted_pull.is_none());
     }
 
     #[test]
