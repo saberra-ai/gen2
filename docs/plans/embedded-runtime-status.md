@@ -11,7 +11,7 @@ The [checked streaming tests](#checked-streaming-and-task-calibration) separate 
 | M0 | Frozen admission previews, [execution analysis and replay](#execution-analysis-and-replay), opt-in bounded history and [paired native pilots](../../benches/results/embedded/README.md). Both optimized follow-ups matched 20 out of 20 greedy retained and rebuilt replies. | Decode overhead was −0.84% on Qwen and −0.11% on Llama across 102 pairs each on a shared host. Repeat on idle devices before accepting overhead or tail latency. |
 | M1 | Capability preflight, full-context request schemas, raw grammars and [checked blocking and Tokio streams](#checked-streaming-and-task-calibration). Qwen, Llama and LFM2.5 retained partial JSON on interruption and enforced a fresh domain on retry. | Extend native coverage to more backends, model families and sustained failure workloads. Applications still authorize tool use. |
 | M2 | Local GGUF catalog, explicit loads, deterministic alternatives, quality floors, context and memory checks, runtime-bound plans and single-charge reuse. [Live scoring](../../benches/results/embedded/README.md#quality-fixture) covered all nine examples per model. Each missed one holdout. | Model quality on held-out tasks, trusted catalog distribution and additional backends. Host-supplied scores and costs are assertions. |
-| M3 | Bounded admission, start deadlines, [live priority changes and pressure-aware prefill](#host-pressure-and-live-priority), cooperative cancellation, [slow reader handling](#slow-stream-readers-at-5f522470) and an optional shared GPU permit. | [Randomized Metal cancellation](../../benches/results/embedded/latency/) improved during prefill. One Llama run missed 20 ms and Qwen decode regressed. Measure long-run fairness, foreground interference, host frame timing and platform support before promising limits. |
+| M3 | Bounded admission, start deadlines, [live priority changes and pressure-aware prefill](#host-pressure-and-live-priority), cooperative cancellation, [slow reader handling](#slow-stream-readers-at-5f522470) and an optional shared GPU permit. | [Randomized Metal cancellation](../../benches/results/embedded/latency/) improved during prefill. One Llama run missed 20 ms and Qwen decode regressed. With [two active prefills](../../benches/results/embedded/latency/README.md#foreground-latency-and-background-progress), visible foreground p95 was 1.34× idle on Llama and 1.32× on Qwen. Measure sustained fairness, host frame timing and platform support before promising limits. |
 | M4 | Scoped snapshots, miss reasons, verified token prefixes, [revocable disk prewarming](#revocable-snapshot-preparation), and [persistent histories](../../tests/session_store.rs). CPU Qwen and Llama disk restores matched live text and prefix lengths. Both refused edited assistant histories. Two concurrent forks reused 512 input tokens in total and matched cold greedy output under aligned prefill. A [two-hour restart](#resuming-after-process-exit) recovered 600 history records on Qwen and exercised two native conversations. | Production host traces, longer gaps, device-specific copy costs and broader native parity. |
 | M5 | Pressure samples with expiry, [reversible snapshot suspension](#reversible-snapshot-suspension), idle eviction, active model pins, checked reservations and [opt-in recovery with idle releases](#idle-release-and-load-outcomes). Qwen embeddings and BGE reranking shared one ledger and released both charges. A live race forced one authorized smaller model. A separate Qwen run recovered from a 16,384-token refusal with a 2,048-token window covering the declared input and output. The defaults refused. On [two native snapshots](../../benches/results/embedded/README.md#native-snapshot-compression), LZ4 saved 1.12% and 1.51% but increased median paired time. The measured policy declined it. Exact restoration and a cold budget fallback both matched retained replies. | Check more storage profiles, additional fault categories, every allocation and cleanup path, and [72-hour qualification](../../benches/soak/README.md). Two smoke cycles returned to zero owned charges. |
 | M6 | [Single-turn trials](#verified-single-turn-trials-at-bbda116c), bounded [verified profiles](#verified-calibration-profiles), [sampled memory limits](#sampled-memory-limits), explicit import and export, separate cancellations and failures, and opt-in two-window comparisons with ranking tests. | The [held-out launch](../../benches/results/embedded/README.md#check-a-frozen-forecast) yielded 7.23% and 9.10% median absolute percentage error for repeated decode only. [Unseen 16-token previews](../../benches/results/embedded/README.md#forecast-unseen-text-previews) had 8.30% and 3.07% median completion error. On [naturally stopped sentences](../../benches/results/embedded/README.md#forecast-short-replies-that-end-naturally), median completion errors ranged from 7.01% to 12.47% over two launches per model. Two [CPU energy runs](../../benches/results/embedded/energy/README.md) retained the static Qwen choice on checked extraction. Measure longer tasks, whole-device energy and additional devices. The [DFlash2 catalog tests](../../tests/draft_selection.rs) use synthetic headers and historical cost inputs. The required 27B pair has not been measured here. |
@@ -124,7 +124,33 @@ Two subsequent release runs with permit counters recorded these times on the sha
 
 The shared policy took longer in all six comparisons. Both runs matched greedy replies and ended with no holder or waiters. The independent group ran first each time. These measurements show host contention, with no evidence of a latency benefit or a GPU utilization limit.
 
-### Host pressure and live priority
+### Serving interactive turns during background traffic
+
+At `6068243f` the controller bounds consecutive background receives even when
+queued turns expire, lose their receivers or get cancelled. Previously, each
+arrival could replace one retired turn without ever reaching the eight-job
+threshold. In the [gated controller test](../../src/controller/tests/soak.rs),
+64 such arrivals were ready between two foreground pulls. All 64 terminal
+events preceded the second pull on the earlier controller. One preceded it
+after the correction in each of the three cases. This measures command order.
+The bound applies to batching arrivals, independent of native call duration.
+
+At `8a10c845` the controller spaces promotions of aged background work while
+foreground work is ready. [Paired Metal runs](../../benches/results/embedded/latency/README.md#foreground-latency-and-background-progress)
+met the interim 1.5× target on both tested models. Both peers completed
+additional prompt batches between foreground batches in all measured pairs.
+The first peer's time to observed progress at p95 increased by 56 ms on
+Llama and 61 ms on Qwen. Recheck this tradeoff for more peers and longer runs.
+
+The combined library, selected integration and example suites passed 1,568
+tests with 72 ignored. The default library passed 1,368 with 28 ignored.
+The library with defaults off and `backend-external-api,tokio,agent` passed
+1,425 with five ignored. Documentation tests passed 86 with four ignored.
+All-target Clippy passed for the combined and default builds. Counts overlap
+across configurations. The 11 Python checks include malformed progress,
+timing, trial order and release evidence.
+
+## Host pressure and live priority
 
 The [host pressure tests](../../tests/host_pressure.rs) ran on the shared M4 Pro with Metal offloading all 29 layers. See the [model identities](../../benches/results/embedded/latency/README.md) and [36 raw observations](../../benches/results/embedded/latency/host-pressure.jsonl). The debug build included the controller changes before the disconnect counter correction. Release used default features at `4f762a4b`. Both used llama.cpp `8642541b`. Compilation and other work on the same machine were uncontrolled. These are functional probes, with no causal comparison between builds.
 

@@ -218,6 +218,14 @@ let response = stream.finish()?;
 
 The local controller reads the latest value while queued and between compute steps. Multiple updates can coalesce. A newly submitted background turn can be refused if the host is already paused. The handle cannot restart a refused turn or change a later turn in the same session. The execution report keeps the priority at dispatch. Priority updates also work with execution history disabled.
 
+While foreground work stays ready, the local controller lets aged background
+turns share one promotion every 64 ms. The eligible turn served least
+recently gets the first opportunity. When no foreground work is ready,
+background turns can proceed immediately and reset the shared timer.
+Native calls, host pauses, full output buffers and device waits
+can delay service. See the [paired measurements](../benches/results/embedded/latency/README.md#foreground-latency-and-background-progress)
+for both foreground latency and background progress.
+
 Dropping an unfinished stream releases its local decoder at a scheduling boundary even while background work is paused. To retain a partial answer, cancel the turn explicitly and finish reading its stream.
 
 ### Slow stream readers

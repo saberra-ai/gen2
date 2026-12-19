@@ -1,6 +1,6 @@
-# Metal cancellation and history reuse
+# Metal cancellation, history reuse and scheduling
 
-These are exploratory release builds on a shared M4 Pro with 64 GB, macOS 26.3, Rust 1.98 and llama.cpp revision `8642541b`. The local GGUFs were [Qwen3 0.6B Q4_K_M](../qwen-preview.json) and [Llama 3.2 3B Instruct Q4_K_M](../llama-preview.json). The linked manifests identify the files. Processes ran at reduced priority. Other jobs, power state and thermals were uncontrolled. Each p95 uses the nearest rank after excluding trial zero.
+These are exploratory release builds on a shared M4 Pro with 64 GB, macOS 26.3, Rust 1.98 and llama.cpp revision `8642541b`. The local GGUFs were [Qwen3 0.6B Q4_K_M](../qwen-preview.json) and [Llama 3.2 3B Instruct Q4_K_M](../llama-preview.json). The linked manifests identify the files. The cancellation and history runs used reduced process priority. Other jobs, power state and thermals were uncontrolled. Each p95 uses the nearest rank after excluding trial zero.
 
 ## Cancellation
 
@@ -55,6 +55,44 @@ python3 -B benches/responsiveness.py "$out"/*.jsonl
 ## Host pressure
 
 The [host pressure matrix](host-pressure.jsonl) contains a separate functional probe in debug and release builds. Each build ran Qwen then Llama. Each model ran four pairs of new conversations and warm appends in normal, limited, limited, normal order. A final promotion case paused background work and brought it to the foreground. The checker verifies the order, token counts, overruns and observed clocks. It reports mean first visible time for each pair of observations. The promotion case stays separate. See [setup and results](../../../../docs/plans/embedded-runtime-status.md#host-pressure-and-live-priority) for the synthetic signal and test commands.
+
+## Foreground latency and background progress
+
+On this M4 Pro, two background prefills raised Llama's p95 time to first visible text to **1.68 times idle**. Sharing the 64 ms promotion interval brought that ratio to **1.34**. Both background requests still advanced during every measured foreground prefill. The first submitted peer took longer to make observable progress.
+
+All times are nearest-rank p95 in milliseconds. Each row covers 20 foreground pairs after one excluded warmup pair. The first condition alternates between pairs. The first two timing columns use the foreground caller's clock. Peer columns start at the same foreground submission and end when the caller observes another completed batch for that peer.
+
+| Model and recording | Idle | With peers | Ratio | First peer | Second peer | Yield to other turns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Qwen before](qwen-fairness-1.jsonl) | 298.37 | 416.97 | 1.40 | 105.24 | 85.40 | 136.67 |
+| [Qwen after](qwen-fairness-2.jsonl) | 282.60 | 372.51 | 1.32 | 166.71 | 86.64 | 68.58 |
+| [Llama before](llama-fairness-1.jsonl) | 1,383.04 | 2,328.86 | 1.68 | 119.12 | 168.74 | 955.01 |
+| [Llama after](llama-fairness-2.jsonl) | 1,366.93 | 1,826.31 | 1.34 | 174.94 | 99.11 | 472.93 |
+
+The foreground p95 with peers fell by 10.7% for Qwen and 21.6% for Llama. The first peer's p95 rose by 61.47 ms and 55.82 ms respectively. The scheduler favors the eligible peer least recently served. The first submitted peer can have received the latest batch before the foreground request arrived. Yield time covers the entire foreground turn through slot release. It overlaps the caller's clock and can include work after the first text.
+
+### What the probe checks
+
+The [live test](../../../../tests/fairness.rs) verifies the selected GGUF against [the pinned catalog](../../../fixtures/embedded/models.json). It uses one resident model, three active slots, a 2,048-token context, greedy text, reasoning off and fresh conversations. Two background jobs each receive 1,300 repeated words and a 128-token cap. Both must start prefill before the foreground caller starts timing. That caller submits a short instruction with 512 repeated words and a four-token cap. With templates the foreground prompt has 574 tokens for Qwen or 588 for Llama. The idle case submits the same foreground prompt without peers.
+
+The caller polls the controller counters at a requested interval of 100 µs. After observing the first foreground batch it records a baseline count for each peer. Each count must increase and another foreground batch must complete after each observation. These checks exclude earlier peer work, buffered events and progress only after foreground completion. The reported times are upper bounds on when the observed progress occurred. They include polling delay and exclude prior background admission. The caller reads the first visible text, finishes the foreground turn, cancels both peers and checks all three slot releases. Each pair must match on rendered prompt length and reply text. The archives retain a match flag and counters. Exact text comparison happens live.
+
+The earlier policy at `f866a1e7` let each eligible peer independently earn a promotion after 64 ms. The revised run used the controller changes committed in `8a10c845` on top of `f866a1e7`. While foreground work stays ready, starting a background step sets a 64 ms wait before the next promotion. An uncontended background step resets this shared timer. Each peer still needs 64 ms since its own last service. With no ready foreground work, peers can run immediately. This rule applies at scheduling boundaries. It cannot interrupt an in-flight native call or guarantee a wall-clock response.
+
+We requested no priority adjustment for the fairness runs. The baseline ran Qwen then Llama. The revised policy ran Llama then Qwen. Both used Metal, the release profile, default features plus validation, and the same native revision and hardware described above. One launch per configuration on a shared host cannot qualify a release. This workload exercises two local turns, with no peer transport, long-duration contention or frame rendering. The 1.5× comparison is an interim target. It does not measure warm first-token latency on a retained history.
+
+### Repeat the fairness run
+
+Use a fresh output file per launch and the corresponding local model. Change both variables for `llama-3.2-3b-instruct`. The replay tool checks paired order, model identity, timings, release and evidence of progress. Performance thresholds stay out of automated tests.
+
+```sh
+out=$(mktemp -d)
+GEN2_FAIRNESS_MODEL=qwen3-0.6b PIO_TEST_MODEL=/models/Qwen3-0.6B-Q4_K_M.gguf \
+  GEN2_FAIRNESS_OUTPUT="$out/fairness.jsonl" PIO_SCHEDULER_TRIALS=20 \
+  cargo test --release --locked --offline --features validation --test fairness \
+  -- --ignored --nocapture --test-threads=1
+python3 -B benches/responsiveness.py "$out/fairness.jsonl"
+```
 
 ## Verify the records
 
