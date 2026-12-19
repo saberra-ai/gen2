@@ -635,3 +635,67 @@ async fn unpolled_async_output_larger_than_both_buffers_remains_lossless() {
     .await
     .unwrap();
 }
+
+#[test]
+fn expired_background_jobs_cannot_starve_a_foreground_decode() {
+    use std::sync::{OnceLock, atomic::AtomicBool, mpsc::sync_channel};
+    use std::time::Instant;
+
+    const BURST: usize = 64;
+    let first = Gate::new();
+    let second = Gate::new();
+    let harness = Harness::loaded(Script::new().program([
+        Step::Hold(first.clone()),
+        Step::token("first"),
+        Step::Hold(second.clone()),
+        Step::token("second"),
+        Step::eos(),
+    ]));
+    let live = harness.start_chat("interactive");
+    assert!(first.wait_until_reached());
+    let receiver = Arc::new(OnceLock::new());
+    let (tx, rx) = sync_channel(BURST);
+    for i in 0..BURST {
+        harness.send(ControllerCmd::RunTurn {
+            priority: crate::Priority::Background,
+            start_before: Some(Instant::now()),
+            clock: None,
+            receiver: Arc::downgrade(&receiver),
+            chat_id: format!("expired-{i}"),
+            messages: vec![],
+            transcript: None,
+            gen_spec: Default::default(),
+            thinking: Default::default(),
+            tools: None,
+            tx: tx.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+    }
+    drop(tx);
+    first.open();
+    assert!(second.wait_until_reached());
+    let mut rejected: Vec<_> = rx.try_iter().collect();
+    let before_next_token = rejected.len();
+    second.open();
+    let events = live.collect();
+    assert_valid_trace(&events);
+    assert_eq!(crate::test_support::text_of(&events), "firstsecond");
+    while rejected.len() < BURST {
+        rejected.push(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert_eq!(rejected.len(), BURST);
+    assert!(
+        rejected
+            .iter()
+            .all(|e| matches!(e, ControllerEvent::Error {code,..} if code=="deadline_exceeded"))
+    );
+    assert_eq!(harness.script.count("start_session"), 1);
+    assert!(
+        before_next_token <= 8,
+        "{before_next_token} expired jobs ran before the next foreground pull"
+    );
+}
