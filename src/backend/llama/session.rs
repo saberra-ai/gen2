@@ -132,9 +132,19 @@ impl<'a> DepCtx<'a> {
                 .map_err(|e| ExecError::Other(e.into()));
             }
             let shape = ContextShape::from(&params);
+            // Native output capacity is fixed before the pull policy is known.
+            let rows = 1;
+            #[cfg(feature = "llama-prompt-lookup")]
+            let rows = if owner.supports_prompt_lookup() {
+                params
+                    .n_batch()
+                    .clamp(1, crate::backend::common::speculative::LOOKUP_ROWS as u32)
+            } else {
+                rows
+            };
             owner
                 .model
-                .new_context(backend, params.with_output_limits(1, 1))
+                .new_context(backend, params.with_output_limits(rows, rows))
                 .map(|ctx| Self::Plain {
                     ctx,
                     shape,
@@ -894,6 +904,19 @@ impl Session {
             .ok_or(ExecError::InvalidArg("session already consumed"))?;
         let state_slot = Arc::downgrade(&self.state);
 
+        #[cfg(feature = "llama-prompt-lookup")]
+        let lookup = capped_text
+            && matches!(
+                gen_spec.speculative,
+                Some(crate::backend::common::speculative::SpeculativeMode::Pld)
+            )
+            && matches!(gen_spec.max_tokens, Some(4..=4096))
+            && effective_settings.sampling.temperature == Some(0.0)
+            && self.settings.system.dflash2.is_none()
+            && self.initial_messages_dropped == 0
+            && self.enabled_tool_names.is_none()
+            && self.bundle.supports_prompt_lookup();
+
         let pre_events = self.build_media_events();
         let mut puller = TokenPuller::new_from_session(
             self.id,
@@ -908,6 +931,10 @@ impl Session {
             self.stopped.clone(),
             pre_events,
         );
+        #[cfg(feature = "llama-prompt-lookup")]
+        if lookup && let Some(prompt) = &self.text_prompt {
+            puller.prepare_prompt_lookup(&prompt.prefilled.lock());
+        }
         puller.set_request_context(self.request_context.clone());
         if let Some(tools) = &self.enabled_tool_names {
             puller.arm_enabled_tools(tools.clone());

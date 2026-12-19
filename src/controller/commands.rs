@@ -579,6 +579,13 @@ fn finish_model_load(state: &mut ControllerState, loaded_file_bytes: Option<u64>
     }
     state.engine.hooks().clear();
     state.caps = state.engine.backend_caps();
+    #[cfg(feature = "llama-prompt-lookup")]
+    {
+        let llama = matches!(state.engine, crate::backend::Engine::LlamaCpp(_));
+        #[cfg(test)]
+        let llama = llama || matches!(state.engine, crate::backend::Engine::Fake(_));
+        state.model.llama_backend.store(llama, Ordering::Release);
+    }
     state.loaded_model_file_bytes = loaded_file_bytes;
 }
 
@@ -1039,9 +1046,24 @@ fn attach_user_turn(
         chat.last_gen_spec = spec;
         chat.state = ChatRunState::CapturingMicrophone;
     } else {
+        #[cfg(not(feature = "llama-prompt-lookup"))]
+        let pull_spec = spec.clone();
+        #[cfg(feature = "llama-prompt-lookup")]
+        let pull_spec = {
+            use crate::planning::{PromptLookupPolicy, Slot};
+            let mut pull_spec = spec.clone();
+            if chat.slot.as_ref().is_some_and(Slot::may_lookup_prompt)
+                && PromptLookupPolicy::for_spec(&spec, spec.max_tokens, true)
+                    == PromptLookupPolicy::TryLookup
+            {
+                pull_spec.speculative =
+                    Some(crate::backend::common::speculative::SpeculativeMode::Pld);
+            }
+            pull_spec
+        };
         let mut puller = chat
             .session
-            .pull_cancellable(spec.clone(), chat.cancel.clone())?;
+            .pull_cancellable(pull_spec, chat.cancel.clone())?;
         if chat.one_shot() {
             puller.0.discard_after_turn();
         }
@@ -2000,6 +2022,18 @@ pub(super) fn tick_active_chats(
                 .any(|(other, c)| other != id && c.should_tick())
             && !queue.contended()
     });
+    #[cfg(feature = "llama-prompt-lookup")]
+    let lookup_allowed = selected.as_ref().and_then(|id| {
+        let chat = &state.chats[id];
+        (chat.state.is_generating() && chat.slot.as_ref()?.may_lookup_prompt()).then(|| {
+            plan.prewarm_allowed
+                && !state
+                    .chats
+                    .iter()
+                    .any(|(other, c)| other != id && c.state.is_in_flight())
+                && !queue.contended()
+        })
+    });
     let keys = selected.into_iter();
     let mut to_remove: Vec<String> = Vec::new();
 
@@ -2130,6 +2164,10 @@ pub(super) fn tick_active_chats(
                     ChatRunState::Generating { puller, .. } => puller,
                     _ => continue,
                 };
+                #[cfg(feature = "llama-prompt-lookup")]
+                if let Some(allowed) = lookup_allowed {
+                    puller.0.set_prompt_lookup_allowed(allowed);
+                }
                 pull_event(
                     puller,
                     chat.slot.as_mut().and_then(crate::planning::Slot::decode),
@@ -2456,6 +2494,60 @@ mod decode_tests {
     use super::*;
     use crate::backend::{TokenPuller, TokenPullerDyn};
     use crate::planning::{DecodeStats, DraftStats};
+
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[test]
+    fn prompt_lookup_yields_to_live_host_pressure_and_gpu_waiters() {
+        use crate::controller::{
+            compute::Client,
+            queue::{Queue, Scheduling},
+        };
+        use crate::planning::{ControllerClock, HostState, PromptLookupPolicy};
+        use std::{cell::RefCell, rc::Rc};
+
+        struct Probe {
+            allowed: Option<bool>,
+            pulls: Rc<RefCell<Vec<bool>>>,
+        }
+        impl TokenPullerDyn for Probe {
+            fn set_prompt_lookup_allowed(&mut self, allowed: bool) {
+                self.allowed = Some(allowed);
+            }
+            fn next_event(&mut self) -> Option<Result<TokenEvent, ExecError>> {
+                self.pulls.borrow_mut().push(self.allowed.take().unwrap());
+                Some(Ok(TokenEvent::Special("tick")))
+            }
+        }
+        let mut plan = HostState::default().schedule();
+        plan.one_shot = true;
+        plan.prompt_lookup = Some(PromptLookupPolicy::TryLookup);
+        let clock = Arc::new(ControllerClock::default());
+        clock.schedule.set(plan).unwrap();
+        let (mut state, _events) = scripted_foreground(16, Some(clock));
+        let chat = state.chats.get_mut("foreground").unwrap();
+        let ChatRunState::Generating { puller, .. } = &mut chat.state else {
+            panic!("expected immediate generation");
+        };
+        let pulls = Rc::new(RefCell::new(Vec::new()));
+        *puller = TokenPuller(Box::new(Probe {
+            allowed: None,
+            pulls: pulls.clone(),
+        }));
+        let queue = Queue::new(Scheduling::default().with_shared_gpu_permit(true));
+        let device = queue.policy.gpu.clone().unwrap();
+        let _permit = device.try_prepare_context().unwrap();
+        let mut waiter = Client::new(device);
+        let mut tick = |plan| tick_active_chats(&mut state, Duration::ZERO, plan, &queue);
+        tick(plan);
+        plan.prewarm_allowed = false;
+        tick(plan);
+        plan.prewarm_allowed = true;
+        assert!(waiter.try_acquire(crate::Priority::Foreground).is_none());
+        tick(plan);
+        waiter.withdraw();
+        tick(plan);
+        assert_eq!(*pulls.borrow(), [true, false, false, true]);
+    }
 
     struct Ordinary(bool);
 

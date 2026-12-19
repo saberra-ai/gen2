@@ -34,4 +34,24 @@ impl std::fmt::Debug for ModelBundle {
     }
 }
 
-impl ModelBundle {}
+#[cfg(feature = "llama-prompt-lookup")]
+impl ModelBundle {
+    pub(super) fn supports_prompt_lookup(&self) -> bool {
+        use crate::backend::common::speculative::LOOKUP_VOCAB_LIMIT;
+        let Some(arch @ ("llama" | "qwen3")) = self.meta.architecture.as_deref() else {
+            return false;
+        };
+        self.mtmd_ctx.is_none()
+            && (1..=LOOKUP_VOCAB_LIMIT as i32).contains(&self.model.n_vocab())
+            && !self.model.is_recurrent()
+            && !self.model.is_hybrid()
+            && match self
+                .model
+                .meta_val_str(&format!("{arch}.attention.sliding_window"))
+            {
+                Ok(value) => value == "0",
+                Err(llama_cpp_2::MetaValError::NegativeReturn(_)) => true,
+                Err(_) => false,
+            }
+    }
+}

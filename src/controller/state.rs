@@ -17,12 +17,19 @@ use super::metrics::ControllerMetrics;
 #[derive(Default)]
 pub(crate) struct ControllerResidency {
     pub(super) ready: AtomicBool,
+    #[cfg(feature = "llama-prompt-lookup")]
+    pub(super) llama_backend: AtomicBool,
     active_turns: AtomicU64,
     #[cfg(feature = "backend-llamacpp")]
     spare_generation_plus_one_or_zero: AtomicU64,
 }
 
 impl ControllerResidency {
+    #[cfg(feature = "llama-prompt-lookup")]
+    pub(crate) fn is_llama_backend(&self) -> bool {
+        self.llama_backend.load(Ordering::Acquire)
+    }
+
     #[cfg(feature = "backend-llamacpp")]
     pub(crate) fn spare_generation(&self) -> Option<u64> {
         self.spare_generation_plus_one_or_zero

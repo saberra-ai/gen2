@@ -311,6 +311,10 @@ impl CalibrationTrial {
         if a.controller.slot_released_us.is_none() {
             return Pending;
         }
+        #[cfg(feature = "llama-prompt-lookup")]
+        if a.schedule.is_some_and(|s| s.prompt_lookup.is_some()) {
+            return Skipped(TrialSkip::Unsupported);
+        }
         let Some(load) = &a.load else {
             return Skipped(TrialSkip::MissingHistory);
         };
@@ -548,6 +552,36 @@ mod tests {
             .snapshot
             .already_resident = true;
         assert_eq!(assess(&a), Skipped(TrialSkip::Residency));
+    }
+
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[test]
+    fn prompt_lookup_cannot_train_the_ordinary_generation_profile() {
+        for cap in [3, 4] {
+            let mut trial = ready();
+            let mut table = Calibration::new(4);
+            trial
+                .generate("go")
+                .unwrap()
+                .greedy()
+                .max_tokens(cap)
+                .prompt_lookup()
+                .run()
+                .unwrap();
+            trial
+                .model
+                .engine()
+                .controller()
+                .get_controller_runtime_snapshot()
+                .unwrap();
+            assert_eq!(
+                trial
+                    .record(&mut table, false, None, MemoryPeaks::default())
+                    .unwrap(),
+                TrialOutcome::Skipped(TrialSkip::Unsupported)
+            );
+            assert_eq!(trial.recorded_key(), None);
+        }
     }
 
     #[test]

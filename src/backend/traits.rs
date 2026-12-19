@@ -289,6 +289,11 @@ pub trait TokenPullerDyn {
     /// omit work needed only for a subsequent turn.
     fn discard_after_turn(&mut self) {}
 
+    /// Allow new proposals on this pull. Suppression still drains verified output.
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[doc(hidden)]
+    fn set_prompt_lookup_allowed(&mut self, _allowed: bool) {}
+
     /// Called only after successful terminal delivery on a disposable turn.
     #[cfg(feature = "backend-llamacpp")]
     #[doc(hidden)]

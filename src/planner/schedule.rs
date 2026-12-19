@@ -97,6 +97,70 @@ pub enum ContextPolicy {
     Incompatible,
 }
 
+/// Permission to try target-verified prompt lookup on a one-shot generation.
+#[cfg(feature = "llama-prompt-lookup")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum PromptLookupPolicy {
+    /// The backend may propose tokens when no other work is waiting.
+    TryLookup,
+    /// Host signals prohibit extra work.
+    Host,
+    /// The model or request is incompatible with prompt lookup.
+    Incompatible,
+    /// Sampling is not known to be greedy.
+    NonGreedy,
+    /// The request needs an explicit output cap of 4 through 4096 tokens.
+    OutputLimit,
+}
+
+#[cfg(feature = "llama-prompt-lookup")]
+impl PromptLookupPolicy {
+    pub(crate) fn for_spec(
+        spec: &crate::generation::GenSpec,
+        explicit_cap: Option<usize>,
+        prewarm_allowed: bool,
+    ) -> Self {
+        if spec.require_full_context
+            || spec.grammar.is_some()
+            || spec.output_mode != crate::generation::OutputMode::Text
+            || spec.speculative.is_some()
+        {
+            Self::Incompatible
+        } else if spec.temperature != Some(0.0) {
+            Self::NonGreedy
+        } else if !matches!(explicit_cap, Some(4..=4096)) {
+            Self::OutputLimit
+        } else if !prewarm_allowed {
+            Self::Host
+        } else {
+            Self::TryLookup
+        }
+    }
+}
+
+#[cfg(feature = "llama-prompt-lookup")]
+#[test]
+fn prompt_lookup_respects_explicit_speculation_modes() {
+    use crate::backend::common::speculative::SpeculativeMode;
+    for mode in [
+        SpeculativeMode::Off,
+        SpeculativeMode::Pld,
+        SpeculativeMode::Ngram,
+    ] {
+        let spec = crate::generation::GenSpec {
+            temperature: Some(0.0),
+            max_tokens: Some(4),
+            speculative: Some(mode),
+            ..Default::default()
+        };
+        assert_eq!(
+            PromptLookupPolicy::for_spec(&spec, spec.max_tokens, true),
+            PromptLookupPolicy::Incompatible
+        );
+    }
+}
+
 /// Scheduling advice for the next safe boundary. The host observation is
 /// frozen in EXPLAIN and sampled again by the controller between steps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -108,6 +172,11 @@ pub struct SchedulePlan {
     /// One-shot permission at dispatch. Native timings record actual operations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_policy: Option<ContextPolicy>,
+    /// Present only for an explicit lookup request. See [`super::DecodeStats::draft`]
+    /// for completed verification work.
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_lookup: Option<PromptLookupPolicy>,
     /// Advisory allocation snapshot for eligible one-shot requests. The spare
     /// can change before dispatch. See [`super::ExecutionAnalysis::generation_context`]
     /// for the observed outcome.
@@ -144,6 +213,8 @@ impl HostState {
             host: self,
             one_shot: false,
             context_policy: None,
+            #[cfg(feature = "llama-prompt-lookup")]
+            prompt_lookup: None,
             expected_context: None,
             prewarm_allowed,
             background_allowed,

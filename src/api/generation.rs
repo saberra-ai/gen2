@@ -130,6 +130,17 @@ impl<'m> Generation<'m> {
         self
     }
 
+    /// Ask llama.cpp to try target-verified prompt lookup for this generation.
+    /// Use greedy text with an explicit limit of 4 through 4096 tokens.
+    /// The controller can skip proposals under load or host pressure.
+    /// See [Self::explain_schedule] for eligibility. This opt-in excludes the
+    /// request from ordinary generation forecasts and calibration.
+    #[cfg(feature = "llama-prompt-lookup")]
+    pub fn prompt_lookup(mut self) -> Self {
+        self.options.prompt_lookup = true;
+        self
+    }
+
     /// Nucleus sampling threshold.
     pub fn top_p(mut self, p: f32) -> Self {
         self.options.top_p = Some(p);
@@ -162,6 +173,11 @@ impl<'m> Generation<'m> {
 
     /// Every common control at once, replacing what was set so far.
     pub fn options(mut self, options: GenerationOptions) -> Self {
+        #[cfg(feature = "llama-prompt-lookup")]
+        let options = GenerationOptions {
+            prompt_lookup: self.options.prompt_lookup,
+            ..options
+        };
         self.options = options;
         self
     }
@@ -358,6 +374,134 @@ mod tests {
     use crate::api::output::FinishReason;
     use crate::api::runtime::Runtime;
     use crate::test_support::{Gate, Script, Step};
+
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[test]
+    fn prompt_lookup_preview_matches_dispatch_with_and_without_history() {
+        use crate::backend::common::speculative::SpeculativeMode;
+        use crate::planning::{
+            ContextPolicy, DecodeStats, DraftStats, PrefillPolicy, PromptLookupPolicy,
+        };
+        for history in [0, 4] {
+            let runtime = Runtime::builder()
+                .execution_history(history)
+                .reuse_one_shot_contexts(history != 0)
+                .prefill_policy(PrefillPolicy::FirstText)
+                .build()
+                .unwrap();
+            let script = Script::new().say(["ok"]);
+            let model = runtime.scripted_in(script.clone(), 0);
+            let ordinary = model
+                .generate("go")
+                .greedy()
+                .max_tokens(4)
+                .explain_schedule();
+            assert!(
+                serde_json::to_value(ordinary)
+                    .unwrap()
+                    .get("prompt_lookup")
+                    .is_none()
+            );
+            let generation = model
+                .generate("go")
+                .prompt_lookup()
+                .options(GenerationOptions::new().greedy().max_tokens(4));
+            let preview = generation.explain_schedule();
+            assert_eq!(preview.prompt_lookup, Some(PromptLookupPolicy::TryLookup));
+            assert_eq!(preview.prefill_policy, PrefillPolicy::FirstText);
+            assert_eq!(
+                preview.context_policy,
+                Some(if history == 0 {
+                    ContextPolicy::Disabled
+                } else {
+                    ContextPolicy::TryReuse
+                })
+            );
+            assert_eq!(preview.expected_context, ordinary.expected_context);
+            assert!(script.seen().is_empty());
+            assert!(runtime.execution_reports().is_empty());
+            generation.stream().unwrap().finish().unwrap();
+            assert_eq!(
+                script.specs_seen()[0].speculative,
+                Some(SpeculativeMode::Pld)
+            );
+            if history == 0 {
+                assert!(runtime.execution_reports().is_empty());
+                continue;
+            }
+            let id = runtime.execution_reports()[0].request_id;
+            let mut analysis = runtime.explain_analyze(id).unwrap();
+            assert_eq!(analysis.schedule, Some(preview));
+            assert!(analysis.draft.is_none());
+            assert_eq!(
+                serde_json::to_value(&analysis).unwrap()["schedule"]["prompt_lookup"],
+                "TryLookup"
+            );
+            analysis.decode = Some(DecodeStats {
+                draft: Some(DraftStats {
+                    blocks: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let display = analysis.to_string();
+            assert!(display.contains("Prompt lookup policy TryLookup"));
+            assert!(display.contains("Prompt lookup 1 blocks"));
+            assert!(!display.contains("DFlash2"));
+        }
+    }
+
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[test]
+    fn prompt_lookup_declines_incompatible_requests_and_host_pressure() {
+        use crate::planning::{HostSignals, PromptLookupPolicy::*};
+        let mut settings = crate::engine::Settings::default();
+        settings.stopping.max_tokens = Some(16);
+        let runtime = Runtime::builder()
+            .settings(settings)
+            .execution_history(4)
+            .build()
+            .unwrap();
+        let script = Script::new().say(["ok"]);
+        let model = runtime.scripted_in(script.clone(), 0);
+        let text = || model.generate("go").greedy().prompt_lookup();
+        let policy = |g: Generation<'_>| g.explain_schedule().prompt_lookup.unwrap();
+        assert_eq!(policy(text()), OutputLimit);
+        for cap in [0, 1, 3, 4097] {
+            assert_eq!(policy(text().max_tokens(cap)), OutputLimit);
+        }
+        let capped = || text().max_tokens(4096);
+        assert_eq!(policy(capped()), TryLookup);
+        assert_eq!(policy(capped().temperature(0.4)), NonGreedy);
+        assert_eq!(policy(capped().image("never-opened.png")), Incompatible);
+        assert_eq!(
+            policy(capped().output_mode(crate::generation::OutputMode::Speech)),
+            Incompatible
+        );
+        assert_eq!(
+            policy(capped().tools([ToolDefinition::new("weather")])),
+            Incompatible
+        );
+        let (model, mut session, staged) = capped().prepare();
+        let structured = staged
+            .turn(model, &mut session)
+            .json_schema::<Invoice>()
+            .unwrap();
+        assert_eq!(
+            structured.explain_schedule().prompt_lookup,
+            Some(Incompatible)
+        );
+
+        let mut host = HostSignals::at(std::time::Instant::now());
+        host.power_saving = Some(true);
+        crate::api::runtime::host::publish_host_sample(&runtime, host);
+        let preview = capped().explain_schedule();
+        assert_eq!(preview.prompt_lookup, Some(Host));
+        capped().run().unwrap();
+        let id = runtime.execution_reports()[0].request_id;
+        assert_eq!(runtime.schedule_plan(id), Some(preview));
+        assert_eq!(script.specs_seen()[0].speculative, None);
+    }
 
     #[test]
     fn context_policy_preview_is_read_only_and_matches_dispatch() {

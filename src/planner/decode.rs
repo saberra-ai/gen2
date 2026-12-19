@@ -14,7 +14,7 @@ pub struct DecodeStats {
     /// First completed ordinary text sample, which need not yield visible text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_sample: Option<FirstSample>,
-    /// Work within the pulls, present only for completed DFlash2 blocks.
+    /// Work within the pulls for completed DFlash2 or prompt lookup blocks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<DraftStats>,
 }
@@ -30,7 +30,9 @@ pub struct FirstSample {
     pub advance_us: Option<u64>,
 }
 
-/// Aggregate work for completed DFlash2 blocks in one turn.
+/// Aggregate work for completed DFlash2 or prompt lookup blocks in one turn.
+/// Prompt lookup counts proposed tokens copied from the context and verified
+/// by the target model.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct DraftStats {

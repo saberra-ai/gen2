@@ -158,6 +158,13 @@ impl Slot {
         self.clock.schedule.get().is_some_and(|plan| plan.one_shot)
     }
 
+    #[cfg(feature = "llama-prompt-lookup")]
+    pub(crate) fn may_lookup_prompt(&self) -> bool {
+        self.clock.schedule.get().is_some_and(|plan| {
+            plan.one_shot && plan.prompt_lookup == Some(super::PromptLookupPolicy::TryLookup)
+        })
+    }
+
     #[cfg(feature = "backend-llamacpp")]
     pub(crate) fn may_reuse_context(&self) -> bool {
         self.clock.schedule.get().is_some_and(|plan| {

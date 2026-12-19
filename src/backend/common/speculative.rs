@@ -28,6 +28,9 @@
 
 use std::collections::HashMap;
 
+pub(crate) const LOOKUP_ROWS: usize = 5;
+pub(crate) const LOOKUP_VOCAB_LIMIT: usize = 262_144;
+
 /// Default cap on drafted tokens per step, honoured by every predictor.
 /// Larger drafts take longer to verify (wider batch) so increasing this
 /// only helps when accept rate is high. 4 is a conservative sweet spot
@@ -255,7 +258,7 @@ impl SpeculativePredictor for PromptLookupPredictor {
                 continue;
             }
             let needle_start = total - n;
-            let needle = &self.buf[needle_start..total].to_vec();
+            let needle = &self.buf[needle_start..total];
             if let Some(match_end) = self.find_match(needle, needle_start) {
                 let take = max.min(total.saturating_sub(match_end));
                 if take == 0 {

@@ -66,6 +66,10 @@ impl super::SchedulePlan {
         table: &Calibration,
         base: CalibrationKey,
     ) -> Option<ReplyForecast> {
+        #[cfg(feature = "llama-prompt-lookup")]
+        if self.prompt_lookup.is_some() {
+            return None;
+        }
         let context = self.expected_context?;
         if context == GenerationContext::Unobserved
             || (context == GenerationContext::Reused && !base.warm)
@@ -925,6 +929,15 @@ fn generation_forecast_requires_exact_context_and_environment() {
             .first_visible_p50,
         Duration::from_micros(20)
     );
+    #[cfg(feature = "llama-prompt-lookup")]
+    for policy in [
+        super::PromptLookupPolicy::TryLookup,
+        super::PromptLookupPolicy::OutputLimit,
+    ] {
+        let mut lookup = plan;
+        lookup.prompt_lookup = Some(policy);
+        assert_eq!(lookup.generation_forecast(&table, base), None);
+    }
     plan.expected_context = Some(Reused);
     assert_eq!(plan.generation_forecast(&table, base), None);
     fill(&mut table, base.for_generation(Reused), 30);

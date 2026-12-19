@@ -247,6 +247,10 @@ impl fmt::Display for ExecutionAnalysis {
             if plan.one_shot {
                 writeln!(f, "One-shot generation   Release session after turn")?;
             }
+            #[cfg(feature = "llama-prompt-lookup")]
+            if let Some(policy) = plan.prompt_lookup {
+                writeln!(f, "Prompt lookup policy {policy:?}")?;
+            }
             if let Some(policy) = plan.context_policy {
                 writeln!(f, "Context policy {policy:?}")?;
             }
@@ -344,9 +348,18 @@ impl fmt::Display for ExecutionAnalysis {
                 writeln!(f)?;
             }
             if let Some(draft) = stats.draft {
+                let method = "DFlash2";
+                #[cfg(feature = "llama-prompt-lookup")]
+                let method = if self.schedule.is_some_and(|plan| {
+                    plan.prompt_lookup == Some(super::PromptLookupPolicy::TryLookup)
+                }) {
+                    "Prompt lookup"
+                } else {
+                    method
+                };
                 writeln!(
                     f,
-                    "DFlash2 {} blocks   Proposed {}   Verified {}   Accepted {}   Proposal {} µs   Verification {} µs   Longest block {} µs",
+                    "{method} {} blocks   Proposed {}   Verified {}   Accepted {}   Proposal {} µs   Verification {} µs   Longest block {} µs",
                     draft.blocks,
                     draft.proposed,
                     draft.verified,

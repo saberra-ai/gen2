@@ -366,3 +366,83 @@ fn paired_grammar_candidates() {
     drop(guard);
     engine.end_session(session.id).unwrap();
 }
+
+#[cfg(feature = "llama-prompt-lookup")]
+#[test]
+#[ignore = "requires a greedy copy-capable PIO_TEST_MODEL"]
+fn lookup_drains_after_permission_is_withdrawn() {
+    use crate::backend::{TokenPullerDyn, common::speculative::SpeculativeMode};
+    use crate::generation::{GenSpec, TokenEvent};
+    let engine = Engine::new();
+    let mut settings = control_settings();
+    settings.sampling.penalty_last_n = Some(64);
+    engine.upload_settings(settings).unwrap();
+    engine
+        .load_model(LoadRequest {
+            model_path: std::env::var_os("PIO_TEST_MODEL").unwrap().into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let run = |mode, discard, allow| {
+        let sequence = ["apple"; 16].join(" ");
+        let prompt = format!("Repeat this sequence. Respond with only the sequence.\n{sequence}");
+        let session = engine
+            .start_session(SessionSpec {
+                messages: vec![Message::user(prompt)],
+                thinking: ThinkingMode::Off,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut puller = session
+            .pull(GenSpec {
+                max_tokens: Some(16),
+                speculative: mode,
+                penalty_freq: Some(0.01),
+                ..Default::default()
+            })
+            .unwrap();
+        if discard {
+            puller.discard_after_turn();
+        }
+        let mut ids = Vec::new();
+        let mut draft = None;
+        let mut first = None;
+        loop {
+            puller.set_prompt_lookup_allowed(allow && draft.is_none());
+            match puller
+                .next_measured(&mut draft, &mut first)
+                .unwrap()
+                .unwrap()
+            {
+                TokenEvent::Token(t) => {
+                    if ids.is_empty() {
+                        assert!(draft.is_none());
+                        assert!(first.unwrap().advance_us.is_some());
+                    }
+                    ids.push(t.id);
+                }
+                TokenEvent::Eos => break,
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        drop(puller);
+        if draft.is_some() {
+            assert!(session.state.lock().is_none());
+        }
+        engine.end_session(session.id).unwrap();
+        (ids, draft)
+    };
+    let (expected, stats) = run(None, true, true);
+    assert_eq!(stats, None);
+    for (discard, allow) in [(false, true), (true, false), (true, true)] {
+        let (ids, stats) = run(Some(SpeculativeMode::Pld), discard, allow);
+        assert_eq!(ids, expected);
+        if discard && allow {
+            let stats = stats.unwrap();
+            assert_eq!(stats.blocks, 1);
+            assert!(stats.accepted > 0);
+        } else {
+            assert_eq!(stats, None);
+        }
+    }
+}

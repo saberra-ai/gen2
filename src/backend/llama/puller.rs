@@ -22,29 +22,32 @@ use std::collections::VecDeque;
 use parking_lot::Mutex;
 use std::sync::{Arc, Weak};
 
-#[cfg(feature = "llama-dflash2")]
+#[cfg(any(feature = "llama-dflash2", feature = "llama-prompt-lookup"))]
 #[derive(Default)]
-struct DFlashDecode {
+struct DraftDecode {
+    #[cfg(feature = "llama-dflash2")]
     enabled: bool,
     queued: VecDeque<LlamaToken>,
     // Already sampled, but outside the verified KV prefix.
     correction: Option<LlamaToken>,
+    #[cfg(feature = "llama-dflash2")]
     anchor: Option<LlamaToken>,
     drafted: u32,
     accepted: u32,
+    #[cfg(feature = "llama-dflash2")]
     failed: bool,
 }
 
-#[cfg(feature = "llama-dflash2")]
+#[cfg(any(feature = "llama-dflash2", feature = "llama-prompt-lookup"))]
 #[derive(Debug, PartialEq)]
-enum DFlashNext {
+enum DraftNext {
     Verified(LlamaToken),
     Correction(LlamaToken),
     Sample,
 }
 
-#[cfg(feature = "llama-dflash2")]
-impl DFlashDecode {
+#[cfg(any(feature = "llama-dflash2", feature = "llama-prompt-lookup"))]
+impl DraftDecode {
     fn verify_token(&mut self, proposed: LlamaToken, sampled: LlamaToken, is_end: bool) -> bool {
         if sampled != proposed || is_end {
             self.correction = Some(sampled);
@@ -54,19 +57,19 @@ impl DFlashDecode {
         true
     }
 
-    fn next_action(&mut self) -> DFlashNext {
+    fn next_action(&mut self) -> DraftNext {
         if let Some(token) = self.queued.pop_front() {
-            DFlashNext::Verified(token)
+            DraftNext::Verified(token)
         } else if let Some(token) = self.correction.take() {
-            DFlashNext::Correction(token)
+            DraftNext::Correction(token)
         } else {
-            DFlashNext::Sample
+            DraftNext::Sample
         }
     }
 }
 
-#[cfg(feature = "llama-dflash2")]
-fn record_dflash_block(
+#[cfg(any(feature = "llama-dflash2", feature = "llama-prompt-lookup"))]
+fn record_draft_block(
     stats: &mut DraftStats,
     proposed: usize,
     verified: usize,
@@ -118,6 +121,8 @@ impl ReplyDecoder {
 
 mod grammar;
 pub(super) mod greedy;
+#[cfg(feature = "llama-prompt-lookup")]
+mod lookup;
 pub(super) use grammar::grammar_candidates;
 
 pub(crate) enum Sampler {
@@ -183,8 +188,10 @@ pub struct TokenPuller {
     first_token_us: Option<u64>,
     pre_events: VecDeque<TokenEvent>,
     done: bool,
-    #[cfg(feature = "llama-dflash2")]
-    dflash: DFlashDecode,
+    #[cfg(any(feature = "llama-dflash2", feature = "llama-prompt-lookup"))]
+    block: DraftDecode,
+    #[cfg(feature = "llama-prompt-lookup")]
+    lookup: Option<lookup::PromptLookup>,
 
     /// Cross-backend stop-pattern filter. Every emitted token funnels through
     /// here so the llama backend gets the same zero-garbage chat behaviour
@@ -249,8 +256,10 @@ impl TokenPuller {
             first_token_us: None,
             pre_events,
             done: false,
-            #[cfg(feature = "llama-dflash2")]
-            dflash: DFlashDecode::default(),
+            #[cfg(any(feature = "llama-dflash2", feature = "llama-prompt-lookup"))]
+            block: DraftDecode::default(),
+            #[cfg(feature = "llama-prompt-lookup")]
+            lookup: None,
             filter,
             restore_to: Default::default(),
             final_advance: FinalAdvance::Required,
@@ -301,21 +310,21 @@ impl TokenPuller {
             cache_budget: 0,
             evictions: 0,
             spec_drafted: {
-                #[cfg(feature = "llama-dflash2")]
+                #[cfg(any(feature = "llama-dflash2", feature = "llama-prompt-lookup"))]
                 {
-                    self.dflash.drafted
+                    self.block.drafted
                 }
-                #[cfg(not(feature = "llama-dflash2"))]
+                #[cfg(not(any(feature = "llama-dflash2", feature = "llama-prompt-lookup")))]
                 {
                     0
                 }
             },
             spec_accepted: {
-                #[cfg(feature = "llama-dflash2")]
+                #[cfg(any(feature = "llama-dflash2", feature = "llama-prompt-lookup"))]
                 {
-                    self.dflash.accepted
+                    self.block.accepted
                 }
-                #[cfg(not(feature = "llama-dflash2"))]
+                #[cfg(not(any(feature = "llama-dflash2", feature = "llama-prompt-lookup")))]
                 {
                     0
                 }
@@ -506,7 +515,7 @@ impl TokenPuller {
             });
         #[cfg(feature = "llama-dflash2")]
         if result.is_err() && self.bundle.draft.is_some() {
-            self.dflash.failed = true;
+            self.block.failed = true;
         }
         result?;
         self.generated.push(token);
@@ -565,13 +574,29 @@ impl TokenPuller {
                     }
                 })?;
         let drafted = proposed.len();
-        self.dflash.drafted = self.dflash.drafted.saturating_add(drafted as u32);
         if let Some(limit) = self.max_tokens {
             proposed.truncate(limit.saturating_sub(self.produced));
         }
+        self.verify_block(anchor, &proposed, drafted, timing)
+    }
+
+    #[cfg(any(feature = "llama-dflash2", feature = "llama-prompt-lookup"))]
+    fn verify_block(
+        &mut self,
+        anchor: LlamaToken,
+        proposed: &[LlamaToken],
+        drafted: usize,
+        timing: Option<(&mut Option<DraftStats>, u64)>,
+    ) -> Result<(), ExecError> {
+        use super::session::DepCtx;
+        self.block.drafted = self.block.drafted.saturating_add(drafted as u32);
         // Verification covers batch construction, target decode, sampling and rollback.
-        let verification = timing.map(|(stats, us)| (stats, us, Instant::now()));
-        self.batch = LlamaBatch::new(proposed.len() + 1, 1);
+        let verification = timing.map(|(stats, us)| (stats, us, std::time::Instant::now()));
+        #[cfg(feature = "llama-dflash2")]
+        if self.block.enabled {
+            self.batch = LlamaBatch::new(proposed.len() + 1, 1);
+        }
+        self.batch.clear();
         self.batch
             .add(anchor, self.cur_pos, &[0], true)
             .map_err(|e| ExecError::Other(e.into()))?;
@@ -589,9 +614,10 @@ impl TokenPuller {
         self.logits_i = 0;
         let mut accepted = 0usize;
         for token in proposed.iter().copied() {
+            ExecError::check_cancelled(&self.cancel)?;
             let verified = self.sample_one()?;
             if !self
-                .dflash
+                .block
                 .verify_token(token, verified, self.is_text_end(verified))
             {
                 break;
@@ -608,6 +634,11 @@ impl TokenPuller {
                     ctx.kv_cache_seq_rm(0, Some(keep as u32), None)
                         .map_err(|e| ExecError::Other(e.into()))?;
                 }
+                #[cfg(feature = "llama-prompt-lookup")]
+                if matches!(ctx, DepCtx::Plain { .. }) && ctx.kv_cache_seq_pos_max(0) != keep - 1 {
+                    return Err(ExecError::InvalidArg("prompt lookup KV position mismatch"));
+                }
+                #[cfg(feature = "llama-dflash2")]
                 if drafted > 0
                     && let DepCtx::DFlash2(spec) = ctx
                 {
@@ -619,11 +650,12 @@ impl TokenPuller {
                 }
                 Ok(())
             })?;
+        ExecError::check_cancelled(&self.cancel)?;
         self.cur_pos = keep;
-        self.dflash.accepted = self.dflash.accepted.saturating_add(accepted as u32);
+        self.block.accepted = self.block.accepted.saturating_add(accepted as u32);
         if let Some((stats, proposal_us, start)) = verification {
             let verification_us = start.elapsed().as_micros() as u64;
-            record_dflash_block(
+            record_draft_block(
                 stats.get_or_insert_default(),
                 drafted,
                 proposed.len(),
@@ -640,6 +672,10 @@ impl TokenPuller {
             return false;
         };
         extra_end == Some(token) || self.bundle.model.is_eog_token(token)
+    }
+
+    fn disable_session_restore(&mut self) {
+        self.restore_to = Weak::new();
     }
 
     fn can_skip_advance(&self) -> bool {
@@ -661,17 +697,17 @@ impl TokenPuller {
         first: Option<&mut Option<FirstSample>>,
     ) -> Result<LlamaToken, ExecError> {
         #[cfg(feature = "llama-dflash2")]
-        if self.dflash.enabled {
-            if let Some(anchor) = self.dflash.anchor.take()
+        if self.block.enabled {
+            if let Some(anchor) = self.block.anchor.take()
                 && let Err(e) = self.verify_dflash_block(anchor, _draft)
             {
-                self.dflash.failed = true;
+                self.block.failed = true;
                 return Err(e);
             }
-            let token = match self.dflash.next_action() {
-                DFlashNext::Verified(token) => return Ok(token),
-                DFlashNext::Correction(token) => token,
-                DFlashNext::Sample => {
+            let token = match self.block.next_action() {
+                DraftNext::Verified(token) => return Ok(token),
+                DraftNext::Correction(token) => token,
+                DraftNext::Sample => {
                     let ctx_size =
                         self.ctx_cell
                             .as_ref()
@@ -685,7 +721,7 @@ impl TokenPuller {
             };
             if !self.is_text_end(token) {
                 // Emit the anchor before running the next block, matching llama-server TTFT.
-                self.dflash.anchor = Some(token);
+                self.block.anchor = Some(token);
             }
             return Ok(token);
         }
@@ -698,10 +734,14 @@ impl TokenPuller {
         if !self.is_text_end(token) {
             if self.can_skip_advance() {
                 ExecError::check_cancelled(&self.cancel)?;
-                self.restore_to = Weak::new();
+                self.disable_session_restore();
             } else {
                 let start = measured.as_ref().map(|_| std::time::Instant::now());
                 self.decode_single(token)?;
+                #[cfg(feature = "llama-prompt-lookup")]
+                if let Some(lookup) = &mut self.lookup {
+                    lookup.observe(token);
+                }
                 advance_us = start.map(|s| s.elapsed().as_micros() as u64);
             }
         }
@@ -716,19 +756,19 @@ impl TokenPuller {
 
     #[cfg(feature = "llama-dflash2")]
     fn settle_dflash(&mut self) -> Result<(), ExecError> {
-        if self.dflash.failed {
+        if self.block.failed {
             return Err(ExecError::InvalidArg(
                 "DFlash2 decode failed; discard context",
             ));
         }
-        if !self.dflash.enabled {
+        if !self.block.enabled {
             return Ok(());
         }
-        if let Some(anchor) = self.dflash.anchor.take() {
+        if let Some(anchor) = self.block.anchor.take() {
             self.decode_single(anchor)?;
         }
-        if !self.dflash.queued.is_empty() {
-            let count = self.dflash.queued.len() as i32;
+        if !self.block.queued.is_empty() {
+            let count = self.block.queued.len() as i32;
             let keep = self.cur_pos - count;
             self.ctx_cell.as_mut().unwrap().with_dependent_mut(
                 |_, ctx| -> Result<(), ExecError> {
@@ -744,7 +784,7 @@ impl TokenPuller {
             )?;
             self.cur_pos = keep;
             self.logits_i -= count;
-            self.dflash.queued.clear();
+            self.block.queued.clear();
         }
         Ok(())
     }
@@ -753,7 +793,7 @@ impl TokenPuller {
 impl TokenPuller {
     #[cfg(feature = "llama-dflash2")]
     pub(crate) fn enable_dflash2(&mut self, enabled: bool) {
-        self.dflash.enabled = enabled;
+        self.block.enabled = enabled;
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_from_session(
@@ -798,8 +838,10 @@ impl TokenPuller {
             first_token_us: None,
             pre_events,
             done: false,
-            #[cfg(feature = "llama-dflash2")]
-            dflash: DFlashDecode::default(),
+            #[cfg(any(feature = "llama-dflash2", feature = "llama-prompt-lookup"))]
+            block: DraftDecode::default(),
+            #[cfg(feature = "llama-prompt-lookup")]
+            lookup: None,
             filter,
             restore_to,
             final_advance: if capped_text {
@@ -854,6 +896,11 @@ impl TokenPuller {
         mut draft: Option<&mut Option<DraftStats>>,
         mut first: Option<&mut Option<FirstSample>>,
     ) -> Option<Result<TokenEvent, ExecError>> {
+        #[cfg(feature = "llama-prompt-lookup")]
+        let lookup_allowed = self
+            .lookup
+            .as_mut()
+            .is_some_and(|lookup| std::mem::take(&mut lookup.allowed));
         // Outer loop handles stop-matcher hold-back: if a sampled token
         // ends up held (partial-match suffix), we sample again rather
         // than return `None` early. Same pattern as the MLX puller.
@@ -897,6 +944,15 @@ impl TokenPuller {
             // GrammarMatcher is present — see `sample_one`).
             let step = self.start_speech().and_then(|()| match self.reply_decoder {
                 ReplyDecoder::Speech => self.step_speech(),
+                #[cfg(feature = "llama-prompt-lookup")]
+                ReplyDecoder::Text { .. }
+                    if self.lookup.is_some()
+                        && self.produced > 0
+                        && self.final_advance == FinalAdvance::Discard =>
+                {
+                    self.next_lookup_token(draft.as_deref_mut(), lookup_allowed)
+                        .map(Some)
+                }
                 _ => self
                     .next_token(draft.as_deref_mut(), first.as_deref_mut())
                     .map(Some),
@@ -991,6 +1047,17 @@ impl crate::backend::traits::TokenPullerDyn for TokenPuller {
     fn discard_after_turn(&mut self) {
         if self.final_advance == FinalAdvance::Optional {
             self.final_advance = FinalAdvance::Discard;
+            #[cfg(feature = "llama-prompt-lookup")]
+            if self.lookup.is_some() {
+                self.disable_session_restore();
+            }
+        }
+    }
+
+    #[cfg(feature = "llama-prompt-lookup")]
+    fn set_prompt_lookup_allowed(&mut self, allowed: bool) {
+        if let Some(lookup) = &mut self.lookup {
+            lookup.allowed = allowed && self.final_advance == FinalAdvance::Discard;
         }
     }
 
@@ -998,7 +1065,7 @@ impl crate::backend::traits::TokenPullerDyn for TokenPuller {
         <Self as Iterator>::next(self)
     }
 
-    #[cfg(feature = "llama-dflash2")]
+    #[cfg(any(feature = "llama-dflash2", feature = "llama-prompt-lookup"))]
     fn next_observed(
         &mut self,
         draft: &mut Option<DraftStats>,
@@ -1015,12 +1082,12 @@ impl crate::backend::traits::TokenPullerDyn for TokenPuller {
     }
 }
 
-#[cfg(all(test, feature = "llama-dflash2"))]
+#[cfg(all(test, any(feature = "llama-dflash2", feature = "llama-prompt-lookup")))]
 #[test]
 fn dflash_counts_clipped_proposals_and_times_complete_blocks() {
     let mut stats = DraftStats::default();
-    record_dflash_block(&mut stats, 5, 5, 3, 4, 17);
-    record_dflash_block(&mut stats, 5, 2, 2, 8, 6);
+    record_draft_block(&mut stats, 5, 5, 3, 4, 17);
+    record_draft_block(&mut stats, 5, 2, 2, 8, 6);
     assert_eq!(stats.blocks, 2);
     assert_eq!(stats.proposed, 10);
     assert_eq!(stats.verified, 7);
@@ -1030,11 +1097,11 @@ fn dflash_counts_clipped_proposals_and_times_complete_blocks() {
     assert_eq!(stats.max_block_us, 21);
 }
 
-#[cfg(all(test, feature = "llama-dflash2"))]
+#[cfg(all(test, any(feature = "llama-dflash2", feature = "llama-prompt-lookup")))]
 #[test]
 fn dflash_emits_verified_prefix_then_correction_once() {
-    use DFlashNext::*;
-    let mut block = DFlashDecode::default();
+    use DraftNext::*;
+    let mut block = DraftDecode::default();
     assert!(block.verify_token(LlamaToken(1), LlamaToken(1), false));
     assert!(block.verify_token(LlamaToken(2), LlamaToken(2), false));
     assert!(!block.verify_token(LlamaToken(3), LlamaToken(4), false));
@@ -1044,22 +1111,22 @@ fn dflash_emits_verified_prefix_then_correction_once() {
     assert_eq!(block.next_action(), Sample);
 }
 
-#[cfg(all(test, feature = "llama-dflash2"))]
+#[cfg(all(test, any(feature = "llama-dflash2", feature = "llama-prompt-lookup")))]
 #[test]
 fn dflash_matching_eog_stays_out_of_verified_prefix() {
-    let mut block = DFlashDecode::default();
+    let mut block = DraftDecode::default();
     let eog = LlamaToken(9);
     assert!(!block.verify_token(eog, eog, true));
-    assert_eq!(block.next_action(), DFlashNext::Correction(eog));
-    assert_eq!(block.next_action(), DFlashNext::Sample);
+    assert_eq!(block.next_action(), DraftNext::Correction(eog));
+    assert_eq!(block.next_action(), DraftNext::Sample);
 }
 
-#[cfg(all(test, feature = "llama-dflash2"))]
+#[cfg(all(test, any(feature = "llama-dflash2", feature = "llama-prompt-lookup")))]
 #[test]
 fn dflash_full_match_samples_after_verified_prefix() {
-    let mut block = DFlashDecode::default();
+    let mut block = DraftDecode::default();
     let token = LlamaToken(1);
     assert!(block.verify_token(token, token, false));
-    assert_eq!(block.next_action(), DFlashNext::Verified(token));
-    assert_eq!(block.next_action(), DFlashNext::Sample);
+    assert_eq!(block.next_action(), DraftNext::Verified(token));
+    assert_eq!(block.next_action(), DraftNext::Sample);
 }

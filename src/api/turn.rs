@@ -121,6 +121,8 @@ pub struct GenerationOptions {
     pub reasoning: ThinkingMode,
     /// The requested reply format.
     pub output_mode: OutputMode,
+    #[cfg(feature = "llama-prompt-lookup")]
+    pub(super) prompt_lookup: bool,
 }
 
 impl GenerationOptions {
@@ -203,28 +205,45 @@ impl GenerationOptions {
             && (matches!(request, PrefillRequest::Fixed(_))
                 || (!requires_restore && self.max_tokens.is_some_and(|n| n > 0)));
         let enabled = one_shot && runtime.reuse_one_shot_contexts();
-        let candidate = enabled
+        #[cfg(feature = "llama-prompt-lookup")]
+        let lookup = one_shot && self.prompt_lookup;
+        #[cfg(not(feature = "llama-prompt-lookup"))]
+        let lookup = false;
+        let candidate = (enabled || lookup)
             && cfg!(feature = "backend-llamacpp")
             && model.loaded().source.is_local()
             && !model.loaded().draft_configured;
-        let (ordinary, greedy) = if (prefill || candidate) && ordinary_input() {
+        let spec = ((prefill || candidate) && ordinary_input()).then(|| {
             let mut spec = model.engine().default_gen_spec();
             self.apply_to(&mut spec);
             runtime.apply_generation_defaults(&mut spec);
-            let ordinary = spec.grammar.is_none()
+            spec
+        });
+        let ordinary = spec.as_ref().is_some_and(|spec| {
+            spec.grammar.is_none()
                 && spec.output_mode == OutputMode::Text
                 && matches!(
                     spec.speculative,
                     None | Some(crate::backend::common::speculative::SpeculativeMode::Off)
-                );
-            (ordinary, spec.temperature == Some(0.0))
-        } else {
-            (false, false)
-        };
+                )
+        });
         let mut plan = runtime.host_state().schedule();
         plan.residency_generation = residency_generation;
         if one_shot {
+            let greedy = spec.as_ref().is_some_and(|s| s.temperature == Some(0.0));
             plan = plan.for_generation(enabled, candidate && ordinary, greedy);
+            #[cfg(feature = "llama-prompt-lookup")]
+            if lookup {
+                use crate::planning::PromptLookupPolicy;
+                plan.prompt_lookup = Some(match spec {
+                    Some(spec)
+                        if candidate && model.engine().controller().model.is_llama_backend() =>
+                    {
+                        PromptLookupPolicy::for_spec(&spec, self.max_tokens, plan.prewarm_allowed)
+                    }
+                    _ => PromptLookupPolicy::Incompatible,
+                });
+            }
             #[cfg(feature = "backend-llamacpp")]
             if plan.context_policy == Some(crate::planning::ContextPolicy::TryReuse) {
                 use crate::planning::GenerationContext;
@@ -479,7 +498,13 @@ impl<'a> Turn<'a> {
             self.prefill_request.as_deref().copied(),
             requires_restore,
             self.one_shot,
-            || !microphone && self.draft_policy.is_none() && self.ordinary_input(),
+            || {
+                #[cfg(feature = "llama-prompt-lookup")]
+                if self.options.prompt_lookup && self.schema_prepared {
+                    return false;
+                }
+                !microphone && self.draft_policy.is_none() && self.ordinary_input()
+            },
         )
     }
 

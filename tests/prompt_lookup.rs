@@ -1,0 +1,405 @@
+#![cfg(feature = "llama-prompt-lookup")]
+
+use gen2::{
+    Event, Model, Runtime,
+    advanced::runtime::KvReuse,
+    model::ThinkingMode,
+    planning::{
+        Candidate, GenerationContext, NativePhase, Outcome, PrefillPolicy, PromptLookupPolicy, Task,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::{env, fs::File, time::Instant};
+
+const WORDS: [&str; 6] = ["apple", "blue", "green", "red", "white", "black"];
+const PASSAGE: &str = "The old bridge crosses the river just north of the market. At noon the last boat leaves for the island.";
+const PROMPTS: [&str; 3] = [
+    "Copy the passage below exactly. Return only the passage.",
+    "Copy the passage below, replacing north with south and noon with sunset. Return only the edited passage.",
+    "Write two sentences about a scientist watching the night sky. Avoid mentioning the instrument.",
+];
+
+fn repeat(word: &str, n: usize) -> String {
+    format!(
+        "Repeat this sequence. Respond with only the sequence.\n{}",
+        vec![word; n].join(" ")
+    )
+}
+
+fn input(index: usize) -> (String, usize) {
+    if let Some(word) = WORDS.get(index) {
+        (repeat(word, 16), 16)
+    } else {
+        let task = (index - WORDS.len()) % PROMPTS.len();
+        let prompt = PROMPTS[task];
+        (
+            if task == 2 {
+                prompt.to_owned()
+            } else {
+                format!("{prompt}\n{PASSAGE}")
+            },
+            32,
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Capture {
+    model: String,
+    sha256: String,
+    native: String,
+    device: String,
+    pairs: Vec<[Sample; 2]>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Sample {
+    lookup: bool,
+    text: String,
+    length: bool,
+    prompt: u32,
+    batches: Vec<usize>,
+    tokens: u32,
+    first_us: u64,
+    complete_us: u64,
+    settled_us: u64,
+    max_gap_us: u64,
+    samples: u64,
+    decodes: u64,
+    blocks: u64,
+    proposed: u64,
+    verified: u64,
+    accepted: u64,
+    proposal_us: u64,
+    verification_us: u64,
+    max_block_us: u64,
+}
+
+fn run(model: &Model, input: &str, cap: usize, lookup: bool) -> Sample {
+    let rt = model.runtime();
+    let request = model
+        .generate(input.to_owned())
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(cap);
+    let request = if lookup {
+        request.prompt_lookup()
+    } else {
+        request
+    };
+    let preview = request.explain_schedule();
+    assert_eq!(
+        preview.prompt_lookup,
+        lookup.then_some(PromptLookupPolicy::TryLookup)
+    );
+    assert_eq!(preview.expected_context, Some(GenerationContext::Reused));
+    let start = Instant::now();
+    let mut stream = request.stream().unwrap();
+    let mut first = None;
+    let mut last = None;
+    let mut max_gap_us = 0;
+    let mut text = String::new();
+    for event in stream.by_ref() {
+        if let Event::TextDelta(delta) = event.unwrap()
+            && !delta.is_empty()
+        {
+            let t = start.elapsed().as_micros() as u64;
+            first.get_or_insert(t);
+            if let Some(prev) = last.replace(t) {
+                max_gap_us = max_gap_us.max(t - prev);
+            }
+            text.push_str(&delta);
+        }
+    }
+    let response = stream.finish().unwrap();
+    let complete_us = start.elapsed().as_micros() as u64;
+    let active = rt.stats().active_sessions;
+    let settled_us = start.elapsed().as_micros() as u64;
+    assert_eq!(active, 0);
+    assert_eq!(text, response.text());
+    let report = response.execution_report().unwrap();
+    assert!(matches!(report.outcome, Outcome::Length | Outcome::Stop));
+    assert_eq!(report.kv_reuse, Some(KvReuse::Cold));
+    assert!(report.first_reasoning_us.is_none());
+    let analysis = rt.explain_analyze(report.request_id).unwrap();
+    assert_eq!(analysis.schedule, Some(preview));
+    assert_eq!(
+        analysis.generation_context(),
+        Some(GenerationContext::Reused)
+    );
+    assert!(analysis.controller.slot_released_us.is_some());
+    let prompt = report.prompt_tokens.unwrap();
+    let batches = analysis.prefill.unwrap().batch_tokens().to_vec();
+    let stats = analysis.decode.unwrap();
+    assert!(stats.first_sample.is_some());
+    let d = stats.draft.unwrap_or_default();
+    let execution = response.stats().execution();
+    assert_eq!(d.proposed, u64::from(execution.spec_drafted));
+    assert_eq!(d.accepted, u64::from(execution.spec_accepted));
+    let calls = |phase| analysis.native.get(&phase).map_or(0, |n| n.calls);
+    assert_eq!(calls(NativePhase::ContextReset), 1);
+    let row = Sample {
+        lookup,
+        text,
+        length: report.outcome == Outcome::Length,
+        prompt,
+        batches,
+        tokens: report.completion_tokens.unwrap(),
+        first_us: first.unwrap(),
+        complete_us,
+        settled_us,
+        max_gap_us,
+        samples: calls(NativePhase::Sampling),
+        decodes: calls(NativePhase::Decode),
+        blocks: d.blocks,
+        proposed: d.proposed,
+        verified: d.verified,
+        accepted: d.accepted,
+        proposal_us: d.proposal_us,
+        verification_us: d.verification_us,
+        max_block_us: d.max_block_us,
+    };
+    row.validate(cap, lookup);
+    row
+}
+
+impl Sample {
+    fn validate(&self, cap: usize, lookup: bool) {
+        assert_eq!(self.lookup, lookup);
+        assert_eq!(self.batches.iter().sum::<usize>(), self.prompt as usize);
+        assert!(!self.text.is_empty() && self.tokens > 0 && self.tokens as usize <= cap);
+        assert!(
+            self.first_us > 0
+                && self.first_us <= self.complete_us
+                && self.complete_us <= self.settled_us
+        );
+        assert!(self.accepted <= self.verified && self.verified <= self.proposed);
+        assert!(self.verified <= 4 * self.blocks && self.blocks <= self.verified);
+        assert!(self.decodes <= u64::from(self.tokens));
+        assert_eq!(
+            self.samples,
+            u64::from(self.tokens) + u64::from(!self.length)
+        );
+        if self.length {
+            assert_eq!(self.tokens as usize, cap);
+        }
+        if !lookup {
+            assert_eq!((self.blocks, self.proposed), (0, 0));
+            assert_eq!(
+                self.decodes,
+                u64::from(self.tokens) - u64::from(self.length)
+            );
+        }
+    }
+}
+
+const PAIRS: usize = WORDS.len() + 3 * PROMPTS.len();
+
+#[test]
+#[ignore = "requires a pinned Metal GGUF and fresh GEN2_LOOKUP_OUTPUT"]
+fn live_prompt_lookup() {
+    if cfg!(debug_assertions) {
+        panic!("use --release");
+    }
+    let model = env::var("GEN2_FIRST_TEXT_MODEL").unwrap();
+    let pins: serde_json::Value =
+        serde_json::from_str(include_str!("../benches/fixtures/embedded/models.json")).unwrap();
+    let sha256 = pins[&model]["sha256"].as_str().unwrap().to_owned();
+    let candidate = Candidate::verified_local(
+        &model,
+        env::var_os("PIO_TEST_MODEL").unwrap(),
+        hex::decode(&sha256).unwrap().try_into().unwrap(),
+    )
+    .unwrap();
+    let rt = Runtime::builder()
+        .catalog([candidate])
+        .execution_history(4)
+        .max_active_sessions(1)
+        .resident_memory_budget_mb(4096)
+        .include_meta(false)
+        .prefill_policy(PrefillPolicy::FirstText)
+        .reuse_one_shot_contexts(true)
+        .build()
+        .unwrap();
+    let loaded = rt
+        .auto()
+        .task(Task::Assistant)
+        .context(4096)
+        .load()
+        .unwrap();
+    let offload = loaded.info().offload.unwrap();
+    assert!(offload.layers > 0 && offload.backend.as_deref() == Some("MTL"));
+    let warm = repeat("yellow", 16);
+    loaded
+        .generate(warm.clone())
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(16)
+        .run()
+        .unwrap();
+    assert_eq!(rt.stats().active_sessions, 0);
+    run(&loaded, &warm, 16, false);
+    assert!(run(&loaded, &warm, 16, true).blocks > 0);
+    let pairs = (0..PAIRS)
+        .map(|i| {
+            let (prompt, cap) = input(i);
+            let pair = [i % 2 == 1, i % 2 == 0].map(|lookup| run(&loaded, &prompt, cap, lookup));
+            assert_eq!(pair[0].batches, pair[1].batches);
+            pair
+        })
+        .collect();
+    let run = Capture {
+        model,
+        sha256,
+        native: env!("GEN2_LLAMA_REVISION").into(),
+        device: format!("{offload:?}"),
+        pairs,
+    };
+    let file = File::create_new(env::var_os("GEN2_LOOKUP_OUTPUT").unwrap()).unwrap();
+    serde_json::to_writer(file, &run).unwrap();
+}
+
+#[test]
+#[ignore = "requires an eligible PIO_TEST_MODEL"]
+fn lookup_without_history() {
+    use gen2::{output::FinishReason, planning::HostSignals};
+    for cpu in [true, false] {
+        let rt = Runtime::builder()
+            .include_meta(false)
+            .execution_history(0)
+            .max_active_sessions(1)
+            .resident_memory_budget_mb(4096)
+            .reuse_one_shot_contexts(!cpu)
+            .build()
+            .unwrap();
+        let load = rt
+            .load_with(env::var_os("PIO_TEST_MODEL").unwrap())
+            .context(4096);
+        let model = if cpu { load.gpu_layers(0) } else { load }.load().unwrap();
+        let charge = rt.stats().estimated_resident_mb;
+        let request = |cap| {
+            model
+                .generate(repeat("blue", 16))
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(cap)
+                .prompt_lookup()
+        };
+        let check = |cap, expected| {
+            let reply = request(cap).run().unwrap();
+            assert!(reply.execution_report().is_none());
+            assert_eq!(reply.text(), vec!["blue"; cap].join(" "));
+            assert_eq!(reply.finish_reason(), &FinishReason::Length);
+            assert_eq!(
+                reply.stats().execution().spec_accepted > 0,
+                expected,
+                "cap {cap}, cpu {cpu}"
+            );
+            assert_eq!(rt.stats().active_sessions, 0);
+            assert_eq!(rt.stats().estimated_resident_mb, charge);
+        };
+        for cap in [3, 4, 5, 6, 7, 8, 9, 16] {
+            check(cap, cap >= 4);
+        }
+        for saving in [true, false] {
+            let start = Instant::now();
+            loop {
+                let mut signal = HostSignals::at(Instant::now());
+                signal.power_saving = Some(saving);
+                if rt.update_host_signals(signal) {
+                    break;
+                }
+                assert!(start.elapsed().as_secs() < 1);
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                request(16).explain_schedule().prompt_lookup,
+                Some(if saving {
+                    PromptLookupPolicy::Host
+                } else {
+                    PromptLookupPolicy::TryLookup
+                })
+            );
+            check(16, !saving);
+        }
+        for drain in [true, false] {
+            interrupt(&model, drain);
+            check(16, true);
+        }
+        assert!(rt.execution_reports().is_empty());
+        rt.evict(&model).unwrap();
+        assert_eq!(rt.stats().estimated_resident_mb, 0);
+    }
+}
+
+fn interrupt(model: &Model, drain: bool) {
+    use gen2::output::FinishReason;
+    let rt = model.runtime();
+    let mut stream = model
+        .generate(repeat("apple", 128))
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(128)
+        .prompt_lookup()
+        .stream()
+        .unwrap();
+    let mut output = String::new();
+    for event in stream.by_ref() {
+        if let Event::TextDelta(text) = event.unwrap() {
+            output.push_str(&text);
+            if output.split_whitespace().count() >= 5 {
+                break;
+            }
+        }
+    }
+    assert!(!output.is_empty());
+    if drain {
+        stream.canceller().cancel();
+        let partial = stream.finish().unwrap();
+        assert_eq!(partial.finish_reason(), &FinishReason::Cancelled);
+        assert!(partial.text().starts_with(&output));
+        assert!(["apple"; 128].join(" ").starts_with(&partial.text()));
+    } else {
+        drop(stream);
+    }
+    let start = Instant::now();
+    while rt.stats().active_sessions != 0 {
+        assert!(start.elapsed().as_secs() < 5);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+#[ignore = "requires an eligible PIO_TEST_MODEL"]
+fn lookup_stops_after_verified_text() {
+    let rt = Runtime::builder()
+        .include_meta(false)
+        .execution_history(4)
+        .max_active_sessions(1)
+        .resident_memory_budget_mb(4096)
+        .reuse_one_shot_contexts(true)
+        .build()
+        .unwrap();
+    let model = rt
+        .load_with(env::var_os("PIO_TEST_MODEL").unwrap())
+        .context(4096)
+        .load()
+        .unwrap();
+    interrupt(&model, true);
+    let id = rt.execution_reports()[0].request_id;
+    let analysis = rt.explain_analyze(id).unwrap();
+    assert_eq!(rt.execution_reports()[0].outcome, Outcome::Cancelled);
+    assert!(analysis.decode.unwrap().draft.unwrap().accepted > 0);
+    assert!(analysis.controller.slot_released_us.is_some());
+    assert_eq!(
+        model
+            .generate(repeat("blue", 16))
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(16)
+            .prompt_lookup()
+            .explain_schedule()
+            .expected_context,
+        Some(GenerationContext::Created)
+    );
+}

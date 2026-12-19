@@ -46,6 +46,8 @@ pub use prefill_calibration::{
 };
 mod schedule;
 pub use schedule::PrefillFallback;
+#[cfg(feature = "llama-prompt-lookup")]
+pub use schedule::PromptLookupPolicy;
 pub use schedule::{ContextPolicy, PrefillPolicy, PrefillStats, PriorityHandle, SchedulePlan};
 pub(crate) use schedule::{FIRST_TEXT_BATCH, PrefillRequest};
 #[cfg(feature = "backend-llamacpp")]

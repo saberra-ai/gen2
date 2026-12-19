@@ -256,6 +256,19 @@ pub(crate) fn inspect_header(
     plan_from_header(info, weights, false, settings, concurrent, budget_mb, true)
 }
 
+fn lookup_working_mb(info: &crate::api::fit::ModelInfo, concurrent: usize, paired: bool) -> u64 {
+    if cfg!(feature = "llama-prompt-lookup")
+        && !paired
+        && matches!(info.architecture.as_deref(), Some("llama" | "qwen3"))
+    {
+        use crate::backend::common::speculative::{LOOKUP_ROWS, LOOKUP_VOCAB_LIMIT};
+        let extra_logits = (LOOKUP_ROWS - 1) * LOOKUP_VOCAB_LIMIT * size_of::<f32>();
+        let host_and_device_mb = (2 * extra_logits).div_ceil(1 << 20) as u64;
+        return (host_and_device_mb + 1).saturating_mul(concurrent.max(1) as u64);
+    }
+    0
+}
+
 fn plan_from_header(
     info: &crate::api::fit::ModelInfo,
     weights: u64,
@@ -300,14 +313,15 @@ fn plan_from_header(
             Ok::<_, String>(plan)
         })
         .transpose()?;
-    let draft_mb = draft_plan.as_ref().map_or(0, |p| p.total_mb);
+    let lookup_mb = lookup_working_mb(info, concurrent, has_projector || draft_plan.is_some());
+    let extra_mb = lookup_mb.saturating_add(draft_plan.as_ref().map_or(0, |p| p.total_mb));
     let mut plan = if retain_denied {
         ModelMemoryPlan::candidate(
             info,
             weights,
             settings.system.ctx_size,
             concurrent,
-            budget_mb.saturating_sub(draft_mb),
+            budget_mb.saturating_sub(extra_mb),
             has_projector,
             settings.system.kv_cache_type.as_deref(),
         )
@@ -317,11 +331,13 @@ fn plan_from_header(
             weights,
             settings.system.ctx_size,
             concurrent,
-            budget_mb.saturating_sub(draft_mb),
+            budget_mb.saturating_sub(extra_mb),
             has_projector,
             settings.system.kv_cache_type.as_deref(),
         )?
     };
+    plan.working_mb = plan.working_mb.saturating_add(lookup_mb);
+    plan.total_mb = plan.total_mb.saturating_add(lookup_mb);
     if let Some(draft) = draft_plan {
         plan.weights_mb = plan.weights_mb.saturating_add(draft.weights_mb);
         plan.context_mb = plan.context_mb.saturating_add(draft.context_mb);
@@ -470,6 +486,37 @@ mod tests {
     }
 
     #[test]
+    fn lookup_reserves_extra_rows_only_for_unpaired_target_families() {
+        let mut info = planning_model();
+        let mut settings = crate::engine::Settings::default();
+        settings.system.ctx_size = Some(4096);
+        for arch in [Some("llama"), Some("qwen3"), Some("qwen35"), None] {
+            info.architecture = arch.map(String::from);
+            let extra = if cfg!(feature = "llama-prompt-lookup")
+                && matches!(arch, Some("llama" | "qwen3"))
+            {
+                18
+            } else {
+                0
+            };
+            assert_eq!(lookup_working_mb(&info, 2, true), 0);
+            let plan = |budget, preview| {
+                plan_from_header(&info, 2000, false, &settings, 2, budget, preview)
+            };
+            let exact = plan(u64::MAX, false).unwrap();
+            assert_eq!(exact.working_mb, 500 + extra);
+            let budget = exact.total_mb;
+            let admitted = plan(budget, false).unwrap();
+            assert_eq!(admitted.total_mb, budget);
+            assert_eq!(admitted.admission_budget_mb, budget);
+            assert!(plan(budget - 1, false).is_err());
+            let denied = plan(budget - 1, true).unwrap();
+            assert_eq!(denied.total_mb, budget);
+            assert_eq!(denied.admission_budget_mb, budget - 1);
+        }
+    }
+
+    #[test]
     fn q8_admission_pads_each_session_and_preserves_exact_context() {
         let info = planning_model();
         let mut settings = crate::engine::Settings::default();
@@ -479,10 +526,18 @@ mod tests {
         let plan = |sessions, budget| {
             plan_from_header(&info, 2000, false, &settings, sessions, budget, false)
         };
-        let exact = plan(2, 3078).unwrap();
+        let scratch = if cfg!(feature = "llama-prompt-lookup") {
+            9
+        } else {
+            0
+        };
+        let budget = 3078 + scratch * 2;
+        let exact = plan(2, budget).unwrap();
         assert_eq!((exact.context_tokens, exact.context_mb), (4097, 578));
-        assert!(plan(2, 3077).is_err());
-        assert_eq!(plan(1, 2789).unwrap().context_mb, 289);
+        assert_eq!(exact.working_mb, 500 + scratch * 2);
+        assert_eq!(exact.total_mb, budget);
+        assert!(plan(2, budget - 1).is_err());
+        assert_eq!(plan(1, 2789 + scratch).unwrap().context_mb, 289);
         assert_eq!(info.memory_needed(4096) - info.memory_needed(0), 512 << 20);
         assert_eq!(
             info.admission_kv_bytes(u32::MAX, Some("q8_0")),
