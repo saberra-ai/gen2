@@ -9,7 +9,7 @@ This is a development snapshot from the implementation branch based on `eddff569
 | M0 | Frozen admission previews, reports, opt-in bounded history and [paired native pilots](../../benches/results/embedded/README.md). Both optimized follow-ups matched 20 out of 20 greedy retained and rebuilt replies. | Decode overhead was −0.84% on Qwen and −0.11% on Llama across 102 pairs each on a shared host. Repeat on idle devices before accepting overhead or tail latency. |
 | M1 | Capability preflight, explicit full-context request schemas, raw grammars, checked terminal responses under the validation feature and tool checks. Qwen3 passed adversarial enum, empty-domain, strict Lark and validation cases. | Validate other model families, backends, structured streaming and sustained failure workloads. A syntactically valid tool proposal still needs application authorization. |
 | M2 | Local GGUF catalog, explicit loads, deterministic alternatives, quality floors, context and memory checks, runtime-bound plans and single-charge reuse. [Live scoring](../../benches/results/embedded/README.md#quality-fixture) covered all nine examples per model. Each missed one holdout. | Model quality on held-out tasks, trusted catalog distribution and additional backends. Host-supplied scores and costs are assertions. |
-| M3 | Bounded admission, start deadlines, foreground priority, cooperative native text prefill and optional shared GPU permit. | [Randomized Metal cancellation](../../benches/results/embedded/latency/) improved during prefill. One Llama run missed 20 ms and Qwen decode regressed. Measure long-run fairness, foreground interference, host frame timing and platform support before promising limits. |
+| M3 | Bounded admission, start deadlines, [live priority changes and pressure-aware prefill](#host-pressure-and-live-priority), cooperative cancellation and an optional shared GPU permit. | [Randomized Metal cancellation](../../benches/results/embedded/latency/) improved during prefill. One Llama run missed 20 ms and Qwen decode regressed. Measure long-run fairness, foreground interference, host frame timing and platform support before promising limits. |
 | M4 | Scoped snapshots, miss reasons, verified token prefixes, [revocable disk prewarming](#revocable-snapshot-preparation), and [persistent histories](../../tests/session_store.rs). CPU Qwen and Llama disk restores matched live text and prefix lengths. Both refused edited assistant histories. Two concurrent forks reused 512 input tokens in total and matched cold greedy output under aligned prefill. | Production host traces, [long-idle resumption](#resuming-after-process-exit), device-specific copy costs and broader native parity. |
 | M5 | Pressure samples with expiry, idle eviction, active model pins, checked reservations and opt-in load recovery. Qwen embeddings and BGE reranking shared one ledger and released both charges. A live race forced one authorized smaller model. A separate Qwen run recovered from a 16,384-token refusal with a 2,048-token window covering the declared input and output. The defaults refused. On [two native snapshots](../../benches/results/embedded/README.md#native-snapshot-compression), LZ4 saved 1.12% and 1.51% but increased median paired time. The measured policy declined it. Exact restoration and a cold budget fallback both matched retained replies. | Check more storage profiles, additional fault categories, every allocation and cleanup path, and [72-hour qualification](../../benches/soak/README.md). Two smoke cycles returned to zero owned charges. |
 | M6 | Bounded device profiles, explicit import and export, separate cancellations and failures, and opt-in two-window comparisons with ranking tests. | The [held-out launch](../../benches/results/embedded/README.md#check-a-frozen-forecast) yielded 7.23% and 9.10% median absolute percentage error for repeated decode only. [Unseen 16-token previews](../../benches/results/embedded/README.md#forecast-unseen-text-previews) had 8.30% and 3.07% median completion error. On [naturally stopped sentences](../../benches/results/embedded/README.md#forecast-short-replies-that-end-naturally), median completion errors ranged from 7.01% to 12.47% over two launches per model. Measure longer tasks, energy and additional devices. The DFlash2 crossover test uses historical cost inputs. The required 27B pair has not been measured here. |
@@ -119,6 +119,34 @@ Two subsequent release runs with permit counters recorded these times on the sha
 | 2 | 466, 483, 500 | 527, 509, 537 | 171 / 206 | 39.359 | 39.352 |
 
 The shared policy took longer in all six comparisons. Both runs matched greedy replies and ended with no holder or waiters. The independent group ran first each time. These measurements show host contention, with no evidence of a latency benefit or a GPU utilization limit.
+
+### Host pressure and live priority
+
+The [host pressure tests](../../tests/host_pressure.rs) ran on the shared M4 Pro with Metal offloading all 29 layers. See the [model identities](../../benches/results/embedded/latency/README.md) and [36 raw observations](../../benches/results/embedded/latency/host-pressure.jsonl). The debug build included the controller changes before the disconnect counter correction. Release used default features at `4f762a4b`. Both used llama.cpp `8642541b`. Compilation and other work on the same machine were uncontrolled. These are functional probes, with no causal comparison between builds.
+
+The first test sent a normal, serious, serious, normal sequence of synthetic thermal observations. Each turn pair started with a new conversation on loaded weights and continued with a verified warm append. Each cell for first visible text averages two observations in milliseconds. Each overrun count covers all cooperative calls in the corresponding four turns. The 16 ms target includes backend waits.
+
+| Build and model | Host advice | Steps over 16 ms | Longest step (ms) | New conversation (ms) | Append (ms) |
+| --- | --- | --- | --- | --- | --- |
+| Debug Qwen | Normal | 19/48 | 19.6 | 265.8 | 110.7 |
+| Debug Qwen | Up to 8 tokens | 3/162 | 23.5 | 476.6 | 181.2 |
+| Debug Llama | Normal | 161/164 | 49.1 | 1293.5 | 511.4 |
+| Debug Llama | Up to 8 tokens | 155/164 | 27.6 | 1096.7 | 425.9 |
+| Release Qwen | Normal | 9/38 | 16.7 | 195.9 | 85.0 |
+| Release Qwen | Up to 8 tokens | 0/162 | 6.6 | 292.0 | 129.3 |
+| Release Llama | Normal | 123/160 | 24.1 | 1077.3 | 437.2 |
+| Release Llama | Up to 8 tokens | 120/164 | 28.1 | 1098.8 | 438.9 |
+
+All limited steps obeyed the token ceiling. Greedy replies matched the normal controls. Qwen paid for more frequent scheduling opportunities with slower first text. Llama often exceeded 16 ms even at eight tokens. These samples cannot establish a frame deadline, GPU utilization ceiling or actual thermal improvement. The local backend rejects requirements for hard utilization and completion limits.
+
+In a separate test, a long background prompt stayed at two completed batches while two foreground turns ran. Promoting the original turn during the pause let it finish with the same reply as a fresh control. The old handle could not demote a subsequent turn. The four results are the rows with `paused_at`. Tests with a gated backend also covered priority changes during setup, GPU queue withdrawal and dropping a paused decoder when only one slot was available.
+
+To repeat the release probe, set `PIO_TEST_MODEL` separately for each GGUF and run the following command.
+
+```sh
+cargo test --locked --release --test host_pressure -- \
+  native_pressure_limits native_priority_updates --ignored --test-threads=1 --nocapture
+```
 
 ### Refusal and cancellation under contention
 
