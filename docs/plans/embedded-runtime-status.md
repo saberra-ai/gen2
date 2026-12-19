@@ -326,6 +326,8 @@ With a [growing input](../../benches/results/embedded/latency/README.md#preparin
 
 On both models the [live Metal tests](../../tests/prompt_hint.rs) gave a foreground turn the earlier checkpoint when it interrupted an extension. With a 64 MiB cache the update returned `Budget` and the earlier checkpoint still served the request. Changing the system instruction prevented inheritance. CPU runs with zero offloaded layers also matched the cold answer and token counts after extension. The separate [CPU fork test](../../tests/kv_cache.rs) matched a cold reply on both concurrent branches.
 
+A [timed hint](../embedded-runtime.md#decide-whether-a-hint-has-time-to-finish) can decline work before restoring a parent or evaluating prompt batches. In [two Metal runs](../../benches/results/embedded/latency/README.md#forecasting-the-time-left-for-input-preparation), each model declined an initial checkpoint and an extension with 50 ms of lead time after training. All four calls still spent 35–38 ms on the worker. The foreground turn reused the earlier checkpoint and matched the cold answer on each model. This tests repeated token lengths on a single device. It leaves mixed workloads, power cost and the full warm session target open.
+
 ## Revocable snapshot preparation
 
 [`Model::prewarm`](../embedded-runtime.md#prepare-a-saved-conversation-on-a-worker) can stage a saved disk snapshot on a worker before execution. Its preview reports host eligibility, cache space and the most recent successful read cost. Preparation uses the loaded artifact's identity, one speculative slot and spare space in the runtime's scoped KV budget. The next eligible turn validates the snapshot. Only the execution report can confirm token reuse.

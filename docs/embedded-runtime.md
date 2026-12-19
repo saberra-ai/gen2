@@ -449,6 +449,39 @@ Submit immediately if the user is ready. A foreground turn can interrupt the wor
 
 In the [growing message benchmark](../benches/results/embedded/latency/README.md#preparing-a-growing-input), extending an existing hint saved a median 94.7 ms of worker time on Qwen and 396.5 ms on Llama over restarting. The final checkpoint gave a similar wait after submission either way. If the input is already complete and the user is waiting, submit the turn directly.
 
+### Decide whether a hint has time to finish
+
+If an application can estimate when the input will be submitted, give the worker that deadline. Use the same private cache, authorization and spare slot as above. Keep submission independent of the worker.
+
+```rust
+use gen2::{Model, Session, model::ThinkingMode, planning::{PromptHint, PromptStatus}};
+use std::time::Instant;
+
+fn prepare_edit(
+    model: &Model,
+    chat: &Session,
+    text: &str,
+    submit_at: Instant,
+) -> Option<PromptHint> {
+    let hint = model.prompt_hint().reasoning(ThinkingMode::Off).ready_by(submit_at);
+    let report = hint.prepare_user_prefix(chat, text);
+    if let Some(plan) = hint.plan() {
+        eprintln!("plan {plan:?}, measured work in µs {:?}", hint.measured_work_us());
+    }
+    (report.status == PromptStatus::Prepared).then_some(hint)
+}
+```
+
+The deadline also works with `prepare` for known history. Set a new deadline on each `hint.extend().ready_by(next_submit_at)`. Keep the previous hint if an extension fails. Untimed calls neither consult nor train this forecast.
+
+The controller checks the clock between batches and before publication. A running native call can overrun the deadline. `DeadlineExceeded` means time ran out. An already expired request can return before dispatch. The optional plan appears only after setup, rendering and token checks. Its `Eligible` status still requires the final report to confirm publication.
+
+- `PredictedLate` skips the parent copy and prompt batches if both recent 30-attempt windows have a p95 more than 10% above the time left.
+- `PredictedBudget` skips that work when the largest measured checkpoint would exceed spare cache space. The parent stays charged. Gen2 checks actual bytes on publication.
+- `measured_work_us()` covers the time from the decision through the checkpoint copy for a successful publication with an unchanged host profile. It excludes work before the decision and final cleanup. See the [worker measurements](../benches/results/embedded/latency/README.md#forecasting-the-time-left-for-input-preparation).
+
+Gen2 keeps the last 60 admitted attempts for up to 32 combinations of resident model generation, execution settings and scope, host state, and exact parent and prefix lengths. An incomplete attempt occupies a slot and prevents predictions until both windows contain successful measurements. Repeated short deadlines can prevent the planner from ever learning a forecast. The clock checks still apply. Skipped work contributes no samples. Timing history is local to the cache, contains no prompt text, expires with its retention policy and resets on clear or suspension.
+
 ### Prepare a saved conversation on a worker
 
 When a host expects a conversation to reopen, it can stage an existing disk snapshot. Configure a private namespace with `KvCachePolicy::memory(...).with_disk(...)` and load the same model. Reopen the logical history first. The handle captures the session ID without borrowing the conversation.

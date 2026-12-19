@@ -551,6 +551,97 @@ def prompt_routes(rows):
     return result
 
 
+def prompt_deadlines(rows):
+    """Replay each forecast from prior publications, including the final vetoes."""
+    require(len(rows) == 92, "incomplete deadline run")
+    header, *trials, last = rows
+    pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
+    model = header["model"]
+    shapes = {"qwen3-0.6b": (288, 544, 579), "llama-3.2-3b-instruct": (320, 576, 593)}
+    budget = header["budget"]
+    offload = header["offload"]
+    require(model in shapes and header["sha256"] == pins[model]["sha256"] and header["debug"] is False
+            and re.fullmatch("[0-9a-f]{40}", header["native"]) and budget == 128 * 1024 * 1024
+            and offload["backend"] == "MTL" and offload["layers"] == offload["total"] == 29
+            and isinstance(offload.get("device"), str) and offload["device"].strip(),
+            "deadline provenance")
+    early, full, prompt = shapes[model]
+    expired = header["expired"]
+    require(expired["plan"] is None and expired["lead_us"] == expired["timing"]["cooperative_steps"] == 0
+            and expired["timing"]["started_us"] is None and expired["work_us"] is None
+            and expired["report"] == dict(status="DeadlineExceeded", tokens=0, bytes=0), "late admission")
+
+    def check(worker, count, parent, available, samples, status):
+        plan, timing, report = worker["plan"], worker["timing"], worker["report"]
+        lead = 10_000_000 if status == "Prepared" else 50_000
+        require(worker["lead_us"] == lead and 0 < plan["remaining_us"] <= lead
+                and plan["available_bytes"] == available and plan["prefix_tokens"] == count
+                and plan["parent_tokens"] == parent and report["status"] == status,
+                "deadline plan inputs")
+        history = samples[-60:]
+        times = [s["work_us"] for s in history]
+        qualified = len(history) == 60
+        tails = [p95(times[:30]), p95(times[30:])] if qualified else None
+        require(plan["observations"] == len(history) and plan["incomplete"] == 0
+                and plan["median_us"] == (median_low(times) if qualified else None)
+                and plan["p95_us"] == tails
+                and plan["checkpoint_bytes"] == (max(s["report"]["bytes"] for s in history) if qualified else None),
+                "forecast differs from prior observations")
+        veto = qualified and all(t * 10 > plan["remaining_us"] * 11 for t in tails)
+        require(plan["status"] == ("PredictedLate" if veto else "Eligible")
+                and veto == (status == "PredictedLate"), "wrong deadline decision")
+        elapsed = worker["elapsed_us"]
+        require(0 <= timing["started_us"] <= timing["slot_released_us"] <= elapsed
+                and timing["started_us"] <= lead - plan["remaining_us"] <= elapsed + 1,
+                "deadline clock order")
+        if status == "Prepared":
+            require(worker["restored"] == parent and report["tokens"] == count
+                    and 0 < report["bytes"] <= available and positive(worker["work_us"])
+                    and worker["work_us"] <= plan["remaining_us"]
+                    and lead - plan["remaining_us"] + worker["work_us"] <= elapsed + 1,
+                    "publication outside budget")
+            verify_worker(dict(result=report, timing=timing, us=elapsed), count, parent, available)
+        else:
+            require(worker["restored"] == report["tokens"] == report["bytes"] == 0
+                    and worker["work_us"] is None, "unsuccessful worker published")
+            steps = timing["cooperative_steps"]
+            if veto:
+                require(steps == timing["cooperative_prefill_us"] == 0, "veto ran work")
+            else:
+                require(0 < steps < count // 32 and elapsed >= lead, "not interrupted during prefill")
+
+    interrupted = header["interrupted"]
+    check(interrupted, full, 0, budget, [], "DeadlineExceeded")
+    base, update = [], []
+    for i, trial in enumerate(trials):
+        require(trial["trial"] == i, "deadline trial order")
+        check(trial["base"], early, 0, budget, base, "Prepared")
+        check(trial["update"], full, early, budget - trial["base"]["report"]["bytes"], update, "Prepared")
+        base.append(trial["base"])
+        update.append(trial["update"])
+    check(last["veto"], early, 0, budget, base, "PredictedLate")
+    check(last["base"], early, 0, budget, base, "Prepared")
+    check(last["update"], full, early, budget - last["base"]["report"]["bytes"], update, "PredictedLate")
+    check(last["after_clear"], early, 0, budget, [], "Prepared")
+    require(last["reuse"] == {"SharedPrompt": early} and last["correct"] is True
+            and last["matches_cold"] is True and last["tokens"] == 1 and last["outcome"] == "Stop"
+            and last["prompt"] == prompt, "deadline fallback")
+
+    def score(samples):
+        checks = samples[60:]
+        measured = [s["work_us"] for s in checks]
+        forecast = [s["plan"]["median_us"] for s in checks]
+        def error(predictions):
+            return median(100 * abs(pred - obs) / obs for pred, obs in zip(predictions, measured))
+        return dict(samples=len(checks), frozen_us=forecast[0], actual_median_us=median(measured),
+                    frozen_mdape=error([forecast[0]] * len(checks)), rolling_mdape=error(forecast),
+                    caller_median_us=median(s["elapsed_us"] for s in checks))
+
+    return dict(model=model, device=offload["device"], native=header["native"],
+                base=score(base), update=score(update), interrupted_us=interrupted["elapsed_us"],
+                veto_us=[last[k]["elapsed_us"] for k in ("veto", "update")])
+
+
 def growth_routes(launches):
     """Pool individual turns after checking each process and dropping its warmup."""
     require(launches and all(launches), "missing growing prompt trials")
@@ -821,6 +912,8 @@ def summarize(path):
         return summary
     if path.name == "host-pressure.jsonl":
         return dict(file=path.name, metrics=pressure(rows))
+    if "interrupted" in rows[0] and "expired" in rows[0]:
+        return dict(file=path.name, metrics=prompt_deadlines(rows))
     if "growth_routes" in rows[0]:
         return dict(file=path.name, **growth_routes([rows]))
     if "prompt_routes" in rows[0]:

@@ -89,6 +89,43 @@ class ResponsivenessTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "wrong policy"):
                     responsiveness.measured_prefill(rows)
 
+    def test_archived_deadline_runs_match_the_documented_device_and_revision(self):
+        for name, model in (("qwen", "qwen3-0.6b"), ("llama", "llama-3.2-3b-instruct")):
+            with self.subTest(model=model):
+                metrics = responsiveness.prompt_deadlines(records(f"{name}-lead-1.jsonl"))
+                self.assertEqual(metrics["model"], model)
+                self.assertEqual(metrics["device"], "Apple M4 Pro")
+                self.assertEqual(metrics["native"], "8642541b255bfb5dc39cd351a178be09013a55d6")
+
+    def test_deadline_replay_recomputes_both_windows_and_checks_actual_work(self):
+        rows = records("qwen-lead-1.jsonl")
+        result = responsiveness.prompt_deadlines(rows)
+        self.assertEqual(result["base"]["samples"], 30)
+        self.assertEqual(result["update"]["frozen_us"], 96083)
+        self.assertEqual(result["veto_us"], [36011, 37950])
+        last = rows[-1]
+        for obj, key, value, reason in (
+            (rows[0]["offload"], "device", " ", "provenance"),
+            (rows[0]["expired"]["timing"], "started_us", 1, "late admission"),
+            (rows[0]["interrupted"]["timing"], "cooperative_steps", 0, "interrupted"),
+            (rows[61]["update"]["plan"], "p95_us", [1, 1], "forecast"),
+            (rows[60]["base"]["plan"], "median_us", 10, "forecast"),
+            (last["after_clear"]["plan"], "observations", 1, "forecast"),
+            (last["update"]["plan"], "available_bytes", rows[0]["budget"], "plan inputs"),
+            (last["update"]["plan"], "status", "Eligible", "deadline decision"),
+            (last["veto"]["timing"], "cooperative_steps", 1, "veto ran work"),
+            (last["update"], "restored", 288, "unsuccessful"),
+            (last, "matches_cold", False, "deadline fallback"),
+        ):
+            with self.subTest(key=key):
+                old = obj[key]
+                obj[key] = value
+                try:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        responsiveness.prompt_deadlines(rows)
+                finally:
+                    obj[key] = old
+
     def test_growing_prompt_validates_both_workers_and_foreground(self):
         rows = records("llama-growing-1.jsonl")
         summary = responsiveness.growth_routes([rows])

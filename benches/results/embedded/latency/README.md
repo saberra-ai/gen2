@@ -462,6 +462,51 @@ for model in llama qwen; do
 done
 ```
 
+## Forecasting the time left for input preparation
+
+A worker can take a [publication deadline](../../../../docs/embedded-runtime.md#decide-whether-a-hint-has-time-to-finish). The planner estimates the work left after setup, rendering and token checks. Its clock runs from that decision through the checkpoint copy, including parent restore when applicable. The worker clock runs from the call through return, including setup and cleanup. Neither clock measures time to first text.
+
+On the shared 64 GB M4 Pro on AC power, each pinned model ran in its own release process, Qwen first. Both offloaded 29 of 29 layers to Metal. The runtime had two slots, a 128 MiB shared prompt cache, a 4096-token context and reasoning off. The executable SHA-256 was `4aa6d217ffeb7d4ae5bba155f12ef09c0e71eb6622aaf99014b0e94c85541a8d` with native revision `8642541b255bfb5dc39cd351a178be09013a55d6`.
+
+Each trial began with an empty conversation and a message containing 256 repetitions of a fruit name. The update added 256 more. Qwen saved 288 then 544 tokens, Llama 320 then 576. After 60 pairs, we checked 30 more. The base stayed identical. Each update replaced one word with “green” at a different position among the first 30 words of the added text. The lengths stayed fixed. Each worker had ten seconds to finish.
+
+The frozen forecast uses the lower median of the first 60 measurements for all 30 checks, computed offline. The rolling forecast uses each live decision from the previous 60 attempts. Each error column gives the median absolute percentage error against measured remaining work. These are repeated inputs on one device, with overlapping rolling windows.
+
+| Model and operation | Frozen forecast (ms) | Median work (ms) | Median worker call (ms) | Frozen error | Rolling error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Qwen](qwen-lead-1.jsonl) base | 99.143 | 99.035 | 135.875 | 0.43% | 0.40% |
+| Qwen update | 96.083 | 96.107 | 133.198 | 0.32% | 0.30% |
+| [Llama](llama-lead-1.jsonl) base | 404.360 | 409.976 | 448.086 | 1.37% | 1.23% |
+| Llama update | 333.821 | 336.981 | 373.883 | 0.97% | 1.36% |
+
+Before training, a zero-length deadline expired before dispatch. After warmup and cache clear, a 50 ms deadline on the longer input without a parent expired after two batches on Qwen and one on Llama. Those calls returned in 60.762 and 76.177 ms respectively and published nothing. This illustrates how a native batch can overrun a deadline.
+
+After training, each model declined a 50 ms base and a 50 ms extension before any parent copy or prompt batch. Only 13–16 ms remained at decision time. The worker calls took 36.011 and 37.950 ms on Qwen, 35.463 and 36.299 ms on Llama. The untrained test had a different prefix and parent length, so subtracting its elapsed time would give a misleading speedup. The foreground turn reused the parent after the rejected extension, answered correctly in one token and matched a cold greedy turn in text, usage and natural stop. Clearing the cache reset the forecast.
+
+This probe checks the time veto after 60 successful calls per operation with generous deadlines. It does not test decisions near the cutoff. Repeated timeouts alone cannot produce a forecast. A separate cache unit test checks the space veto. Energy savings, predictions across workloads and full response latency remain unmeasured here.
+
+### Repeat the deadline experiment
+
+Use the local GGUF files in the [fixture manifest](../../../fixtures/embedded/models.json). Set `QWEN` and `LLAMA` to the respective file paths. Run from the repository root on Metal.
+
+```sh
+out=$(mktemp -d)
+for model in qwen llama; do
+    id=qwen3-0.6b
+    path_to_model="$QWEN"
+    if [ "$model" = llama ]; then
+        id=llama-3.2-3b-instruct
+        path_to_model="$LLAMA"
+    fi
+    GEN2_FIRST_TEXT_MODEL="$id" PIO_TEST_MODEL="$path_to_model" \
+        GEN2_LEAD_OUTPUT="$out/$model-lead-1.jsonl" \
+        cargo test --offline --locked --release --features validation \
+        --test prompt_deadline -- --ignored --exact \
+        timed_worker_predicts_from_earlier_publications --nocapture --test-threads=1
+done
+python3 -B benches/responsiveness.py "$out"/*-lead-1.jsonl
+```
+
 ## Measured prefill
 
 The [planner](../../../../docs/embedded-runtime.md#choose-a-batch-size-from-measured-turns) compares `Responsive` with `FirstText` for one prompt length and retained-prefix length on a resident model. Both trial arms wait for the final Metal batch. The caller clocks start before turn construction with an empty session. The first ends at the first nonempty text delta. The second ends after the caller finishes the stream and observes controller release. Each arrow compares Responsive with FirstText. The [retained 2K history](#history-reuse) is a different workload.
