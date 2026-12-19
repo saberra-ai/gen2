@@ -145,6 +145,29 @@ pub struct MemoryPeaks {
 }
 
 impl MemoryPeaks {
+    /// Sample the runtime ledger and live process RSS (working set on Windows).
+    /// Start with a fresh accumulator per trial. No background polling occurs,
+    /// so transient spikes between samples can be missed. A missing live
+    /// process probe leaves that maximum unchanged. Ledger components are
+    /// read separately and can change during a concurrent sample.
+    pub fn sample(&mut self, runtime: &crate::Runtime) -> Result<()> {
+        let managed_bytes = runtime
+            .admission_ledger()?
+            .total_mb
+            .and_then(|mb| mb.checked_mul(1024 * 1024))
+            .ok_or_else(|| Error::InvalidRequest("managed memory sample overflow".into()))?;
+        self.include(Self {
+            managed_bytes: Some(managed_bytes),
+            process_bytes: crate::memory::runtime_memory::current_process_bytes(),
+        });
+        Ok(())
+    }
+
+    fn include(&mut self, other: Self) {
+        self.managed_bytes = self.managed_bytes.max(other.managed_bytes);
+        self.process_bytes = self.process_bytes.max(other.process_bytes);
+    }
+
     fn exceeds(self, limits: &super::LoadSnapshot) -> bool {
         const MIB: u64 = 1024 * 1024;
         self.managed_bytes
@@ -228,8 +251,7 @@ impl Calibration {
         let mut high = MemoryPeaks::default();
         for record in self.observations(key)? {
             if let Record::Scoped { peaks, .. } = record {
-                high.managed_bytes = high.managed_bytes.max(peaks.managed_bytes);
-                high.process_bytes = high.process_bytes.max(peaks.process_bytes);
+                high.include(*peaks);
             }
         }
         (high != MemoryPeaks::default()).then_some(high)

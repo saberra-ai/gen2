@@ -285,3 +285,25 @@ fn scoped_memory_follows_the_profile_window_and_legacy_peaks_remain_unscoped() {
         Calibration::new(1).export().unwrap()
     );
 }
+
+#[test]
+fn sampling_tracks_managed_high_water_across_reservation_release() {
+    let runtime = gen2::Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .build()
+        .unwrap();
+    let mut peaks = gen2::planning::MemoryPeaks::default();
+    peaks.sample(&runtime).unwrap();
+    assert_eq!(peaks.managed_bytes, Some(0));
+    let first = runtime.reserve_working_memory(1).unwrap();
+    let second = runtime.reserve_working_memory(2).unwrap();
+    assert!(runtime.reserve_working_memory(4096).is_err());
+    peaks.sample(&runtime).unwrap();
+    let high = peaks;
+    assert_eq!(high.managed_bytes, Some(3 * 1024 * 1024));
+    drop((first, second));
+    peaks.sample(&runtime).unwrap();
+    assert_eq!(runtime.admission_ledger().unwrap().total_mb, Some(0));
+    assert_eq!(peaks.managed_bytes, high.managed_bytes);
+    assert!(peaks.process_bytes >= high.process_bytes);
+}

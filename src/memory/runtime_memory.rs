@@ -121,34 +121,21 @@ fn detect_available_memory_mb() -> u64 {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn detect_process_memory_mb() -> u64 {
-    // Admission needs live RSS: ru_maxrss never falls after a model unloads.
-    // statm's resident count is in host pages (not necessarily 4 KiB).
-    if let Some(pages) = std::fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|text| text.split_whitespace().nth(1)?.parse::<u64>().ok())
-    {
-        // SAFETY: sysconf reads a process-independent system property.
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page_size > 0 {
-            return pages.saturating_mul(page_size as u64).div_ceil(1024 * 1024);
-        }
+pub(crate) fn current_process_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    // SAFETY: sysconf reads a process-independent system property.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return None;
     }
-    // A missing procfs keeps the previous conservative peak-RSS fallback.
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    if rc == 0 {
-        // Linux reports ru_maxrss in KiB.
-        (usage.ru_maxrss as u64) / 1024
-    } else {
-        0
-    }
+    pages.checked_mul(page_size as u64)
 }
 
 #[cfg(target_os = "macos")]
-fn detect_process_memory_mb() -> u64 {
+pub(crate) fn current_process_bytes() -> Option<u64> {
     // SAFETY: proc_pidinfo fills the correctly sized writable structure for
-    // our own PID. A short/error result is not inspected; it falls back below.
+    // our own PID. A short read leaves the live sample unavailable.
     let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
     let read = unsafe {
@@ -160,22 +147,33 @@ fn detect_process_memory_mb() -> u64 {
             size,
         )
     };
-    if read == size {
-        return info.pti_resident_size.div_ceil(1024 * 1024);
+    if read != size {
+        return None;
     }
-    // Preserve the conservative fallback if the live probe is unavailable.
+    Some(info.pti_resident_size)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn detect_process_memory_mb() -> u64 {
+    if let Some(bytes) = current_process_bytes() {
+        return bytes.div_ceil(1024 * 1024);
+    }
+    // Only admission falls back to the lifetime peak when live RSS is unavailable.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    if rc == 0 {
-        // macOS reports ru_maxrss in bytes.
+    if rc != 0 {
+        return 0;
+    }
+    if cfg!(target_os = "macos") {
         bytes_to_mb(usage.ru_maxrss as u64)
     } else {
-        0
+        // Linux and Android report KiB.
+        (usage.ru_maxrss as u64) / 1024
     }
 }
 
 #[cfg(target_os = "windows")]
-fn detect_process_memory_mb() -> u64 {
+pub(crate) fn current_process_bytes() -> Option<u64> {
     use windows_sys::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -190,11 +188,7 @@ fn detect_process_memory_mb() -> u64 {
             std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         )
     };
-    if ok != 0 {
-        bytes_to_mb(counters.WorkingSetSize as u64)
-    } else {
-        0
-    }
+    (ok != 0).then_some(counters.WorkingSetSize as u64)
 }
 
 #[cfg(not(any(
@@ -203,8 +197,13 @@ fn detect_process_memory_mb() -> u64 {
     target_os = "macos",
     target_os = "windows"
 )))]
+pub(crate) fn current_process_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 fn detect_process_memory_mb() -> u64 {
-    0
+    current_process_bytes().map_or(0, bytes_to_mb)
 }
 
 #[cfg(test)]

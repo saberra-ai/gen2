@@ -296,4 +296,22 @@ Use `Calibration::record_with_memory` for a successful task with known memory sc
 
 `compare` evaluates timing, energy and task outcomes. An opt-in `calibrate_pair` request also checks the recorded peaks against its current limits before ranking. Even one matching overrun can exclude either variant, including the only one that would otherwise fit. The managed total may equal the effective quota. The process footprint must stay below the process ceiling. EXPLAIN shows `MeasuredMemoryLimit` on each excluded candidate and `Recommendation::MemoryLimit` with the observations and limits. Gen2 still checks live admission separately. It never adds these absolute totals to a model’s charge.
 
+For a warm, ordinary text trial, create a fresh accumulator after loading the model. Call `sample` at the boundaries you care about. It reads the ledger and the process’s current resident bytes or Windows working set. The reads happen at different instants. The ledger also reads registries and reservations separately. Concurrent changes can produce a total that never existed at a single instant. Isolate trials when a precise comparison matters. A missing live process reading leaves that maximum unchanged. The sampler has no background thread and may miss spikes between calls.
+
+```rust
+use gen2::planning::{Measurement, MemoryPeaks};
+
+let mut peaks = MemoryPeaks::default();
+peaks.sample(&runtime)?;
+// Run the task here. Sample again at first delivery if streaming.
+peaks.sample(&runtime)?;
+match Measurement::visible_text(report, accepted, 0, 0, energy_microjoules) {
+    Some(Measurement::Success(cost)) => table.record_with_memory(profile, cost, peaks)?,
+    Some(outcome) => table.record(profile, outcome)?,
+    None => {} // This report needs a different timing model.
+}
+```
+
+`accepted` comes from the host’s task check. Use this conversion only when setup and validation add no time and each delivery represents one token. For cold loads or validation, record disjoint intervals in a `CostSample`. See the [runnable trial](../tests/latency_forecast.rs) for a complete example.
+
 The legacy `CostSample::peak_bytes` field has no defined scope and cannot reject a model. Exports use version 2 while scoped measurements are present. Tables with only legacy observations retain the version 1 format. Both formats can be imported. A request holds its original evidence until you reconfigure it or build another request.

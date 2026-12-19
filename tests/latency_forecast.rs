@@ -355,3 +355,69 @@ fn replay_frozen_reply_forecasts() {
         assert!((baseline - expected.3).abs() < 0.005);
     }
 }
+
+#[test]
+#[ignore = "requires PIO_TEST_MODEL and live process memory support"]
+fn native_sampled_memory_round_trip() {
+    use gen2::{Event, Runtime, Session, model::ThinkingMode, planning::MemoryPeaks};
+    let runtime = Runtime::builder().execution_history(1).build().unwrap();
+    let model = runtime
+        .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
+        .context(2048)
+        .load()
+        .unwrap();
+    let mut peaks = MemoryPeaks::default();
+    peaks.sample(&runtime).unwrap();
+    let loaded = peaks;
+    assert!(loaded.managed_bytes.unwrap() > 0);
+    assert!(loaded.process_bytes.unwrap() > 0);
+    let mut session = Session::new();
+    let mut stream = model
+        .turn(&mut session)
+        .user("Write a long, detailed story about a tower. Use at least 200 words.")
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(TOKENS as usize)
+        .stream()
+        .unwrap();
+    let mut first = None;
+    for event in &mut stream {
+        if let Event::TextDelta(text) = event.unwrap()
+            && !text.is_empty()
+            && first.is_none()
+        {
+            peaks.sample(&runtime).unwrap();
+            first = Some(peaks);
+        }
+    }
+    let response = stream.finish().unwrap();
+    peaks.sample(&runtime).unwrap();
+    let report = response.execution_report().unwrap();
+    assert_eq!(report.completion_tokens, Some(TOKENS));
+    let accepted = report.outcome == Outcome::Length && !response.text().is_empty();
+    let Some(Measurement::Success(cost)) = Measurement::visible_text(report, accepted, 0, 0, None)
+    else {
+        panic!("expected one visible delivery per token");
+    };
+    let key = CalibrationKey {
+        environment: [1; 32],
+        workload: [2; 32],
+        variant: [3; 32],
+        context_tokens: 2048,
+        output_tokens: TOKENS,
+        warm: true,
+        power_saving: false,
+    };
+    let mut table = Calibration::new(1);
+    table.record_with_memory(key, cost, peaks).unwrap();
+    let restored = Calibration::import(&table.export().unwrap(), 1).unwrap();
+    assert_eq!(restored.memory_peaks(key), Some(peaks));
+    assert_eq!(restored.estimate(key).unwrap().successes, 1);
+    println!(
+        "sampled_memory={}",
+        serde_json::json!({
+            "loaded": loaded, "through_first": first.unwrap(), "through_finish": peaks,
+            "offload": model.info().offload, "tokens": report.completion_tokens
+        })
+    );
+}
