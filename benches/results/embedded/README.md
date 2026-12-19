@@ -300,3 +300,10 @@ All 40 results passed schema validation. Four failed the application check. The 
 cargo test --locked --features validation --test calibration_matrix \
   validate_copy_against_the_same_ten_choices -- --ignored --nocapture --test-threads=1
 ```
+
+### Measure checked extraction with process energy
+
+Two [optimized CPU runs](energy/README.md) paired the same screened models on
+60 new bracketed phrases and ten unseen receipts per launch. The planner
+kept its static Qwen choice in both orders. Replay checks the measured
+energy, calibration decision and completion forecasts without loading a model.

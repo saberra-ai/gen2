@@ -396,21 +396,43 @@ fn replay_verified_profiles_before_opening_the_holdout() {
 }
 
 #[cfg(feature = "validation")]
+#[path = "calibration_matrix/energy.rs"]
+mod energy;
+
+#[cfg(feature = "validation")]
+#[path = "calibration_matrix/meter.rs"]
+mod meter;
+
+#[cfg(feature = "validation")]
+#[derive(Deserialize, gen2::schemars::JsonSchema)]
+struct Answer {
+    value: String,
+}
+
+#[cfg(feature = "validation")]
+fn choices(labels: &[&str]) -> gen2::RequestSchema<Answer> {
+    gen2::RequestSchema::<Answer>::new()
+        .unwrap()
+        .string_enum_at("/properties/value", labels.iter().copied())
+        .unwrap()
+}
+
+#[cfg(feature = "validation")]
+fn copy_prompt(expected: &str) -> String {
+    format!(
+        "Copy only the text between brackets. [{expected}] Return a JSON object with the field value."
+    )
+}
+
+#[cfg(feature = "validation")]
 #[test]
 #[ignore = "requires pinned Qwen and Llama models"]
 fn validate_copy_against_the_same_ten_choices() {
     use gen2::{RequestSchema, Session, model::RequestCapabilities as Caps};
 
-    #[derive(Deserialize, gen2::schemars::JsonSchema)]
-    struct Answer {
-        value: String,
-    }
     let (rt, candidates) = fixtures();
     let free = RequestSchema::<Answer>::new().unwrap();
-    let choices = free
-        .clone()
-        .string_enum_at("/properties/value", UNSEEN)
-        .unwrap();
+    let choices = choices(&UNSEEN);
     for (id, candidate) in IDS.into_iter().zip(candidates) {
         let model = rt
             .auto()
@@ -430,7 +452,7 @@ fn validate_copy_against_the_same_ten_choices() {
                 let mut session = Session::new();
                 let turn = model
                     .turn(&mut session)
-                    .user(format!("Copy only the text between brackets. [{expected}] Return a JSON object with the field value."))
+                    .user(copy_prompt(expected))
                     .reasoning(ThinkingMode::Off)
                     .greedy()
                     .max_tokens(64);
