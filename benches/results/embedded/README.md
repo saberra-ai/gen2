@@ -124,6 +124,44 @@ GEN2_FORECAST_OUTPUT="$(mktemp -d)/preview.json" cargo test --locked \
   --test latency_forecast -- live_preview_forecast --ignored --nocapture
 ```
 
+### Forecast short replies that end naturally
+
+The [reply test](../../../tests/latency_forecast.rs) at `2218ddcb` asks for
+one short sentence. It warms the resident model once, then uses 30
+completed replies to estimate length. It freezes the lower median token
+count, median first-text time and pooled time per remaining token interval.
+For each launch it makes **one forecast for all ten unseen prompts**.
+The control uses the same rates with the 64-token limit as the length.
+The test rejects clipped replies, hidden reasoning, tool calls, and delivery
+counts that differ from the token count. It saves no text.
+
+| Q4_K_M and launch | Estimated tokens | Observed range | Predicted finish | First text error | Finish error | Finish error using 64 tokens |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Qwen3 0.6B, 1](qwen-replies-1.json) | 18 | 14–33 | 131.82 ms | 2.82% | 12.47% | 144.70% |
+| [Qwen3 0.6B, 2](qwen-replies-2.json) | 18 | 14–33 | 119.77 ms | 1.66% | 9.37% | 131.55% |
+| [Llama 3.2 3B, 1](llama-replies-1.json) | 24 | 16–29 | 477.80 ms | 0.93% | 7.01% | 109.54% |
+| [Llama 3.2 3B, 2](llama-replies-2.json) | 24 | 16–29 | 466.36 ms | 1.07% | 11.94% | 115.19% |
+
+Errors are median absolute percentage errors. Each repeat used the same
+topics, greedy sampling and 2,048-token context in new sessions. Training
+used cheerful, descriptive and mysterious sentences. The test held out
+humorous sentences about ten other topics. Both launches ran in the default
+debug profile with Metal on the same shared M4 Pro as the preview test.
+The first overlapped consumer builds. The second ran after they ended.
+
+All 40 held-out replies stopped naturally. Repeated prompts do not increase
+the number of distinct test cases. Neither the sentence quality nor the
+energy cost was scored. No routing choice changed. The result measures
+forecast accuracy for this workload and gives no evidence of a speedup.
+
+Replay all six records using the test command above. To measure a new
+model, set `PIO_TEST_MODEL` and run the following command.
+
+```sh
+GEN2_REPLY_OUTPUT="$(mktemp -d)/replies.json" cargo test --locked \
+  --test latency_forecast -- live_reply_forecast --ignored --nocapture
+```
+
 ## Quality fixture
 
 Each task has two ranking examples and one held-out example. Each cell gives correct ranking answers out of two, then correct held-out answers out of one. The [fixture](../../fixtures/quality/v1.jsonl) uses greedy decoding, a 2048-token context, 128 output tokens and reasoning disabled. Both models completed all nine cases after the validator accepted nullable numeric annotations. Exact JSON comparisons distinguish omitted keys from nulls.

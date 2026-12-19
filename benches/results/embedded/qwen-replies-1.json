@@ -1,0 +1,306 @@
+{
+  "version": 2,
+  "limit": 64,
+  "tokens": 18,
+  "train": [
+    {
+      "tokens": 11,
+      "time": {
+        "visible_us": 55015,
+        "complete_us": 95584
+      }
+    },
+    {
+      "tokens": 21,
+      "time": {
+        "visible_us": 55066,
+        "complete_us": 128909
+      }
+    },
+    {
+      "tokens": 18,
+      "time": {
+        "visible_us": 56096,
+        "complete_us": 122002
+      }
+    },
+    {
+      "tokens": 13,
+      "time": {
+        "visible_us": 58747,
+        "complete_us": 105352
+      }
+    },
+    {
+      "tokens": 11,
+      "time": {
+        "visible_us": 59078,
+        "complete_us": 98924
+      }
+    },
+    {
+      "tokens": 20,
+      "time": {
+        "visible_us": 60511,
+        "complete_us": 135198
+      }
+    },
+    {
+      "tokens": 14,
+      "time": {
+        "visible_us": 64094,
+        "complete_us": 118304
+      }
+    },
+    {
+      "tokens": 11,
+      "time": {
+        "visible_us": 63110,
+        "complete_us": 105898
+      }
+    },
+    {
+      "tokens": 16,
+      "time": {
+        "visible_us": 56557,
+        "complete_us": 115282
+      }
+    },
+    {
+      "tokens": 13,
+      "time": {
+        "visible_us": 62114,
+        "complete_us": 111991
+      }
+    },
+    {
+      "tokens": 26,
+      "time": {
+        "visible_us": 65756,
+        "complete_us": 167876
+      }
+    },
+    {
+      "tokens": 23,
+      "time": {
+        "visible_us": 61383,
+        "complete_us": 156297
+      }
+    },
+    {
+      "tokens": 25,
+      "time": {
+        "visible_us": 63340,
+        "complete_us": 156916
+      }
+    },
+    {
+      "tokens": 19,
+      "time": {
+        "visible_us": 60860,
+        "complete_us": 134126
+      }
+    },
+    {
+      "tokens": 23,
+      "time": {
+        "visible_us": 62538,
+        "complete_us": 158835
+      }
+    },
+    {
+      "tokens": 20,
+      "time": {
+        "visible_us": 60415,
+        "complete_us": 137596
+      }
+    },
+    {
+      "tokens": 17,
+      "time": {
+        "visible_us": 59717,
+        "complete_us": 123880
+      }
+    },
+    {
+      "tokens": 18,
+      "time": {
+        "visible_us": 62975,
+        "complete_us": 132044
+      }
+    },
+    {
+      "tokens": 25,
+      "time": {
+        "visible_us": 63373,
+        "complete_us": 158216
+      }
+    },
+    {
+      "tokens": 17,
+      "time": {
+        "visible_us": 59661,
+        "complete_us": 126074
+      }
+    },
+    {
+      "tokens": 22,
+      "time": {
+        "visible_us": 62048,
+        "complete_us": 146067
+      }
+    },
+    {
+      "tokens": 16,
+      "time": {
+        "visible_us": 63647,
+        "complete_us": 127305
+      }
+    },
+    {
+      "tokens": 24,
+      "time": {
+        "visible_us": 63307,
+        "complete_us": 160757
+      }
+    },
+    {
+      "tokens": 14,
+      "time": {
+        "visible_us": 65299,
+        "complete_us": 121047
+      }
+    },
+    {
+      "tokens": 22,
+      "time": {
+        "visible_us": 67342,
+        "complete_us": 184143
+      }
+    },
+    {
+      "tokens": 27,
+      "time": {
+        "visible_us": 72002,
+        "complete_us": 184560
+      }
+    },
+    {
+      "tokens": 22,
+      "time": {
+        "visible_us": 61827,
+        "complete_us": 144696
+      }
+    },
+    {
+      "tokens": 19,
+      "time": {
+        "visible_us": 60983,
+        "complete_us": 133115
+      }
+    },
+    {
+      "tokens": 15,
+      "time": {
+        "visible_us": 61678,
+        "complete_us": 117482
+      }
+    },
+    {
+      "tokens": 16,
+      "time": {
+        "visible_us": 59522,
+        "complete_us": 118064
+      }
+    }
+  ],
+  "prediction": {
+    "visible_us": 61678,
+    "complete_us": 131820
+  },
+  "ceiling": {
+    "visible_us": 61678,
+    "complete_us": 321616
+  },
+  "test": [
+    {
+      "tokens": 15,
+      "time": {
+        "visible_us": 59923,
+        "complete_us": 115388
+      }
+    },
+    {
+      "tokens": 24,
+      "time": {
+        "visible_us": 59940,
+        "complete_us": 152961
+      }
+    },
+    {
+      "tokens": 20,
+      "time": {
+        "visible_us": 59501,
+        "complete_us": 133437
+      }
+    },
+    {
+      "tokens": 21,
+      "time": {
+        "visible_us": 58429,
+        "complete_us": 137637
+      }
+    },
+    {
+      "tokens": 18,
+      "time": {
+        "visible_us": 62221,
+        "complete_us": 129491
+      }
+    },
+    {
+      "tokens": 14,
+      "time": {
+        "visible_us": 58382,
+        "complete_us": 109514
+      }
+    },
+    {
+      "tokens": 21,
+      "time": {
+        "visible_us": 60761,
+        "complete_us": 140677
+      }
+    },
+    {
+      "tokens": 15,
+      "time": {
+        "visible_us": 62329,
+        "complete_us": 118627
+      }
+    },
+    {
+      "tokens": 33,
+      "time": {
+        "visible_us": 60027,
+        "complete_us": 183490
+      }
+    },
+    {
+      "tokens": 14,
+      "time": {
+        "visible_us": 60280,
+        "complete_us": 114243
+      }
+    }
+  ],
+  "artifact": "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
+  "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
+  "offload": {
+    "layers": 29,
+    "total": 29,
+    "backend": "MTL",
+    "device": "Apple M4 Pro"
+  },
+  "context": 2048
+}

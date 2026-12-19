@@ -308,3 +308,52 @@ fn variable_reply_length_is_estimated_without_using_the_limit_as_a_label() {
         }
     );
 }
+
+#[test]
+fn replay_frozen_reply_forecasts() {
+    #[derive(Deserialize)]
+    struct Run {
+        version: u32,
+        context: u32,
+        limit: u32,
+        train: Vec<Reply>,
+        test: [Reply; 10],
+        tokens: u32,
+        prediction: Latency,
+        ceiling: Latency,
+    }
+    for (record, expected) in [
+        (
+            include_str!("../benches/results/embedded/qwen-replies-1.json"),
+            (18, 2.82, 12.47, 144.70),
+        ),
+        (
+            include_str!("../benches/results/embedded/qwen-replies-2.json"),
+            (18, 1.66, 9.37, 131.55),
+        ),
+        (
+            include_str!("../benches/results/embedded/llama-replies-1.json"),
+            (24, 0.93, 7.01, 109.54),
+        ),
+        (
+            include_str!("../benches/results/embedded/llama-replies-2.json"),
+            (24, 1.07, 11.94, 115.19),
+        ),
+    ] {
+        let run: Run = serde_json::from_str(record).unwrap();
+        assert_eq!((run.version, run.context, run.limit), (2, 2048, LIMIT));
+        let (tokens, prediction, ceiling) = predict_replies(&run.train);
+        assert_eq!(
+            (tokens, prediction, ceiling),
+            (run.tokens, run.prediction, run.ceiling)
+        );
+        assert_eq!(tokens, expected.0);
+        assert!(run.test.iter().all(|r| (1..LIMIT).contains(&r.tokens)));
+        let times = run.test.map(|r| r.time);
+        let (visible, complete) = errors(prediction, &times);
+        let (_, baseline) = errors(ceiling, &times);
+        assert!((visible - expected.1).abs() < 0.005);
+        assert!((complete - expected.2).abs() < 0.005);
+        assert!((baseline - expected.3).abs() < 0.005);
+    }
+}
