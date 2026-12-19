@@ -17,6 +17,7 @@ use std::{
 
 const FOREGROUND: usize = 512;
 const BACKGROUND: usize = 1300;
+const DEVICE_BACKGROUND: usize = 7000;
 
 fn poll(start: Instant) {
     assert!(
@@ -48,7 +49,7 @@ fn released(rt: &Runtime, response: &Response) -> Value {
     assert_eq!(prefill.steps, controller.cooperative_steps);
     if report.outcome == Outcome::Cancelled {
         assert!(controller.cancel_to_release_us.is_some());
-        assert!(yields.other_turn_us > 0);
+        assert!(yields.other_turn_us > 0 || yields.gpu_permit_us > 0);
     }
     json!({
         "id":id, "outcome":report.outcome, "queue_us":report.queue_delay_us, "kv_reuse":report.kv_reuse,
@@ -58,16 +59,16 @@ fn released(rt: &Runtime, response: &Response) -> Value {
     })
 }
 
-fn measure(model: &Model, count: usize) -> (String, Value) {
+fn measure(model: &Model, peer_model: &Model, count: usize, words: usize) -> (String, Value) {
     let rt = model.runtime();
     let mut sessions = [Session::new(), Session::new()];
     let peers: Vec<_> = sessions
         .iter_mut()
         .take(count)
         .map(|s| {
-            model
+            peer_model
                 .turn(s)
-                .user(" orange".repeat(BACKGROUND))
+                .user(" orange".repeat(words))
                 .priority(Priority::Background)
                 .reasoning(ThinkingMode::Off)
                 .greedy()
@@ -169,7 +170,9 @@ fn foreground_and_peer_progress() {
         .as_str()
         .expect("model missing from embedded pins");
     let digest = hex::decode(hash).unwrap().try_into().unwrap();
+    let other = env::var("GEN2_FAIRNESS_PEER").ok();
     let rt = Runtime::builder()
+        .shared_gpu_permit(other.is_some())
         .execution_history(8)
         .max_active_sessions(3)
         .catalog([Candidate::verified_local(&name, path, digest).unwrap()])
@@ -181,10 +184,34 @@ fn foreground_and_peer_progress() {
         .context(2048)
         .load()
         .unwrap();
+    let peer = other.as_ref().map(|peer_name| {
+        let peer_path = env::var_os("PIO_TEST_SECOND_MODEL").unwrap();
+        let peer_hash = pins[peer_name]["sha256"].as_str().unwrap();
+        assert_ne!(peer_hash, hash);
+        let peer_digest = hex::decode(peer_hash).unwrap().try_into().unwrap();
+        let loaded = rt
+            .auto()
+            .candidates([Candidate::verified_local(peer_name, peer_path, peer_digest).unwrap()])
+            .task(Task::Assistant)
+            .context(8192)
+            .load()
+            .unwrap();
+        for handle in [&model, &loaded] {
+            assert!(handle.info().offload.is_some_and(|gpu| gpu.layers > 0));
+        }
+        assert_ne!(model.id(), loaded.id());
+        loaded
+    });
+    let (count, words) = if peer.is_some() {
+        (1, DEVICE_BACKGROUND)
+    } else {
+        (2, BACKGROUND)
+    };
     for trial in 0..=trials {
         let loaded_first = trial % 2 == 0;
-        let order = if loaded_first { [2, 0] } else { [0, 2] };
-        let [(a, first), (b, second)] = order.map(|n| measure(&model, n));
+        let order = if loaded_first { [count, 0] } else { [0, count] };
+        let [(a, first), (b, second)] =
+            order.map(|n| measure(&model, peer.as_ref().unwrap_or(&model), n, words));
         assert!(a == b && !a.trim().is_empty(), "foreground output changed");
         let (idle, loaded) = if loaded_first {
             (second, first)
@@ -195,13 +222,22 @@ fn foreground_and_peer_progress() {
             idle["foreground"]["prompt_tokens"],
             loaded["foreground"]["prompt_tokens"]
         );
-        let sample = json!({
+        let mut sample = json!({
             "trial":trial, "warmup":trial==0, "loaded_first":loaded_first,
             "model":name,"sha256":hash,"native":env!("GEN2_LLAMA_REVISION"),
             "offload":format!("{:?}", model.info().offload), "debug":cfg!(debug_assertions),
             "context":2048, "slots":3, "foreground_words":FOREGROUND,
-            "background_words":BACKGROUND, "output_match":a==b, "idle":idle, "loaded":loaded
+            "background_words":words, "output_match":a==b, "idle":idle, "loaded":loaded
         });
+        if let (Some(peer_name), Some(peer)) = (&other, &peer) {
+            let stats = rt.gpu_permit_stats().unwrap();
+            assert!(stats.contended_grants > 0);
+            sample["peer_model"] = json!({
+                "context":8192, "model":peer_name, "sha256":pins[peer_name]["sha256"],
+                "offload":format!("{:?}",peer.info().offload)
+            });
+            sample["permit"] = json!(stats);
+        }
         writeln!(output, "{sample}").unwrap();
     }
 }
