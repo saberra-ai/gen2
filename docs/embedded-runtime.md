@@ -270,6 +270,25 @@ A fresh preview already considers every approved model. Recovery can follow a fa
 
 `context(n)` fixes the context. To allow a smaller window, use `context_window(preferred, full_prompt_tokens, reserved_output_tokens)` and include `Degradation::ReduceContext` in the policy. For example, `context_window(8192, 1536, 512).context_at_least(4096)` permits 4096 tokens after a memory refusal. Both counts must be positive. Supply safe upper bounds across all eligible tokenizers, including the template, tools, reasoning and control tokens. The planner cannot infer these from a load request. It never trims the conversation. Use `request.recovery_plan(&policy)` to inspect a smaller window after the initial preview refused admission. The preview makes no reservation.
 
+## Register an ordinary model and a draft pair
+
+Build with `llama-dflash2` to run an approved DFlash2 pair. Register the ordinary model separately so the planner can choose it under pressure, for an exact-context request or for a short response. An automatic catalog entry uses only its own draft. An explicit `load_with` retains the runtime’s configured draft unless the request sets `Speculation::Off`.
+
+```rust
+use gen2::planning::Candidate;
+
+let ordinary = Candidate::verified_local("ordinary", &target, target_sha256)?;
+let pair = Candidate::verified_local("paired", &target, target_sha256)?
+    .verified_dflash2(&draft, 5, draft_sha256)?;
+let request = runtime.auto()
+    .candidates([ordinary.costs(ordinary_costs), pair.costs(pair_costs)])
+    .context(2048)
+    .expected_output_tokens(estimated_length);
+let decision = request.explain()?;
+```
+
+Use trusted SHA-256 values for both files. Keep the files immutable after registration. A verified digest establishes file identity. Qualify compatibility, task quality and timing separately. Include setup in the first-visible cost once. The draft consumes memory for weights, contexts and working buffers whenever loaded, even if a later turn skips speculative pulls.
+
 ## Estimate reply length for planning
 
 For ordinary text where each delivery contains one token, `Calibration::expected_visible_tokens` returns the lower median length after at least 30 successful observations for the exact profile. A failed or cancelled observation cannot supply a length. Keep separate profiles for distinct tasks, devices, model variants and power settings. Hidden reasoning, multi-token deliveries and tools require separate measurements.

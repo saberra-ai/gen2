@@ -531,11 +531,11 @@ impl TokenPuller {
     fn next_token(&mut self) -> Result<LlamaToken, ExecError> {
         #[cfg(feature = "llama-dflash2")]
         if self.dflash.enabled {
-            if let Some(anchor) = self.dflash.anchor.take() {
-                if let Err(e) = self.verify_dflash_block(anchor) {
-                    self.dflash.failed = true;
-                    return Err(e);
-                }
+            if let Some(anchor) = self.dflash.anchor.take()
+                && let Err(e) = self.verify_dflash_block(anchor)
+            {
+                self.dflash.failed = true;
+                return Err(e);
             }
             if let Some(token) = self.dflash.queued.pop_front() {
                 return Ok(token);

@@ -46,6 +46,17 @@ impl Artifact {
         })
     }
 
+    fn verify(&self, sha256: [u8; 32]) -> Result<()> {
+        let digest = crate::planning::artifact_digest(&self.path)
+            .map_err(|_| Error::Load("cannot read approved artifact".into()))?;
+        if digest != sha256 || !self.current() {
+            return Err(Error::InvalidRequest(
+                "approved artifact changed or SHA-256 does not match".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn current(&self) -> bool {
         Self::read(&self.path).as_ref() == Some(self)
     }
@@ -90,14 +101,8 @@ impl Candidate {
             .approved
             .as_ref()
             .ok_or_else(|| Error::InvalidRequest("approved artifact is unavailable".into()))?;
-        let digest = crate::planning::artifact_digest(&artifact.path)
-            .map_err(|_| Error::Load("cannot read approved artifact".into()))?;
-        if digest != sha256 || !artifact.current() {
-            return Err(Error::InvalidRequest(
-                "approved artifact changed or SHA-256 does not match".into(),
-            ));
-        }
-        candidate.digest = Some(digest);
+        artifact.verify(sha256)?;
+        candidate.digest = Some(sha256);
         Ok(candidate)
     }
 
@@ -129,6 +134,28 @@ impl Candidate {
         self.draft = Some((Artifact::read(path.as_ref()), width));
         self
     }
+
+    /// Bind a digest-verified draft to a target registered with `verified_local`
+    /// or `verified_hub`. Both files must stay in trusted immutable storage.
+    /// Artifact identity alone does not establish pair quality or compatibility.
+    pub fn verified_dflash2(
+        mut self,
+        path: impl AsRef<Path>,
+        width: usize,
+        sha256: [u8; 32],
+    ) -> Result<Self> {
+        if self.digest.is_none() {
+            return Err(Error::InvalidRequest(
+                "verify the target before pairing a verified draft".into(),
+            ));
+        }
+        let draft = Artifact::read(path.as_ref())
+            .ok_or_else(|| Error::InvalidRequest("approved draft is unavailable".into()))?;
+        draft.verify(sha256)?;
+        self.draft = Some((Some(draft), width));
+        Ok(self)
+    }
+
     pub fn costs(mut self, costs: Costs) -> Self {
         self.costs = Some(costs);
         self
@@ -678,21 +705,20 @@ impl Request {
         {
             return Err(Reason::Capability);
         }
+        // Runtime settings describe an explicit load. Each automatic variant
+        // must name its own draft, even when the target happens to match.
+        if !self.pinned || req.speculation == Some(Speculation::Off) {
+            system.dflash2 = None;
+        }
         if let Some((file, width)) = &c.draft {
             if req.speculation == Some(Speculation::Off) {
                 return Err(Reason::IncompatibleDraft);
             }
             let draft = file.as_ref().ok_or(Reason::MissingArtifact)?;
-            if !draft.current() {
-                return Err(Reason::StaleEvidence);
-            }
             system.dflash2 = Some(crate::engine::DFlash2Config {
                 model_path: draft.path.clone(),
                 max_tokens: *width,
             });
-        }
-        if req.speculation == Some(Speculation::Off) {
-            system.dflash2 = None;
         }
         let draft = if let Some(d) = system.dflash2.as_mut() {
             a.speculation = Speculation::DFlash2;
@@ -709,6 +735,11 @@ impl Request {
                 return Err(Reason::IncompatibleDraft);
             }
             let file = Artifact::read(&d.model_path).ok_or(Reason::MissingArtifact)?;
+            if let Some((approved, _)) = &c.draft
+                && approved.as_ref() != Some(&file)
+            {
+                return Err(Reason::StaleEvidence);
+            }
             d.model_path = file.path.clone();
             Some(file)
         } else {

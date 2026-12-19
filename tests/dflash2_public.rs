@@ -192,7 +192,7 @@ mod live {
             .unwrap();
         let cancel = stream.canceller();
         let mut deltas = 0;
-        while let Some(event) = stream.next() {
+        for event in stream.by_ref() {
             if let Event::TextDelta(_) = event.unwrap() {
                 deltas += 1;
                 if deltas == 4 {
