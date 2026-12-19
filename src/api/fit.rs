@@ -109,6 +109,17 @@ impl ModelInfo {
         }
     }
 
+    /// Native single-sequence contexts are padded to 256 cells in llama-context.cpp.
+    /// Keep the public, settings-independent fit estimates in F16.
+    pub(crate) fn admission_kv_bytes(&self, context: u32, cache_type: Option<&str>) -> u64 {
+        let per_token = match cache_type {
+            Some("q8_0") => crate::bundle::gguf::q8_0_kv_bytes_per_token(&self.metadata)
+                .unwrap_or_else(|| self.kv_per_token()),
+            _ => self.kv_per_token(),
+        };
+        per_token.saturating_mul(u64::from(context).next_multiple_of(256))
+    }
+
     /// The largest context this machine can give the model, for one
     /// conversation at a time.
     pub fn max_context(&self, hw: &HardwareProfile) -> u32 {

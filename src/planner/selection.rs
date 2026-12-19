@@ -299,6 +299,12 @@ impl fmt::Display for Explanation {
                 "{}  llama.cpp  {:?}  {:?}  {:?}",
                 a.id, a.quantization, a.speculation, a.reasons
             )?;
+            if let Some(layers) = a.gpu_layers {
+                writeln!(f, "GPU layers  {layers}")?;
+            }
+            if let Some(kv) = a.kv_type {
+                writeln!(f, "KV storage  {kv:?}")?;
+            }
             if let Some(snapshot) = a.snapshot_release {
                 writeln!(f, "Would suspend snapshots ({} MiB)", snapshot.charge_mb)?;
             }

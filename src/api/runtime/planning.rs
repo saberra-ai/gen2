@@ -88,6 +88,8 @@ pub struct Candidate {
     header: Arc<OnceLock<crate::api::fit::ModelInfo>>,
     digest: Option<[u8; 32]>,
     draft: Option<DraftArtifact>,
+    gpu_layers: Option<u32>,
+    kv_type: Option<KvType>,
     scores: BTreeMap<Task, u8>,
     costs: Option<Costs>,
 }
@@ -101,6 +103,8 @@ impl Candidate {
             header: Arc::default(),
             digest: None,
             draft: None,
+            gpu_layers: None,
+            kv_type: None,
             scores: BTreeMap::new(),
             costs: None,
         }
@@ -138,6 +142,19 @@ impl Candidate {
             ));
         }
         Self::verified_local(id, cached.model, sha256)
+    }
+
+    /// Bind this variant to an exact number of GPU layers. Zero selects CPU.
+    /// A conflicting load request excludes the variant instead of relabeling it.
+    pub fn gpu_layers(mut self, layers: u32) -> Self {
+        self.gpu_layers = Some(layers);
+        self
+    }
+
+    /// Bind the variant's quality and cost evidence to one target KV format.
+    pub fn kv_type(mut self, kind: KvType) -> Self {
+        self.kv_type = Some(kind);
+        self
     }
 
     /// Host qualification score for this task on a scale of 0 to 100.
@@ -195,7 +212,7 @@ pub(super) struct Binding {
     required: Caps,
     context: u32,
     gpu: Option<u32>,
-    kv: Option<String>,
+    kv: Option<KvType>,
     charge: u64,
 }
 
@@ -672,6 +689,17 @@ impl Request {
         &self,
         reclaim: Option<(Degradation, &Explanation)>,
     ) -> Result<Observation> {
+        self.evaluate_on(
+            reclaim,
+            &crate::hardware::HardwareProfile::cached().gpu_backend,
+        )
+    }
+
+    fn evaluate_on(
+        &self,
+        reclaim: Option<(Degradation, &Explanation)>,
+        backend: &crate::hardware::GpuBackend,
+    ) -> Result<Observation> {
         let mut catalog: Vec<_> = self.candidates.iter().collect();
         catalog.sort_by_key(|c| &c.id);
         if catalog.len() > 256
@@ -708,6 +736,14 @@ impl Request {
         let ledger = self.runtime.admission_ledger()?;
         let mut candidates = Vec::new();
         let mut selections = BTreeMap::new();
+        let gpu = req.gpu_layers.or(inner.settings.system.gpu_layers);
+        let kv = req
+            .kv_type
+            .or(match inner.settings.system.kv_cache_type.as_deref() {
+                Some("q8_0") => Some(KvType::Q8),
+                Some("f16") => Some(KvType::F16),
+                _ => None,
+            });
         for candidate in catalog {
             let mut a = Alternative {
                 id: candidate.id.clone(),
@@ -716,8 +752,8 @@ impl Request {
                 costs: candidate.costs,
                 validation: Duration::ZERO,
                 quantization: None,
-                gpu_layers: req.gpu_layers.or(inner.settings.system.gpu_layers),
-                kv_type: req.kv_type,
+                gpu_layers: candidate.gpu_layers.or(gpu),
+                kv_type: candidate.kv_type.or(kv),
                 speculation: Speculation::Off,
                 admission: None,
                 resident: false,
@@ -728,6 +764,19 @@ impl Request {
                 idle_releases: Vec::new(),
                 snapshot_release: None,
             };
+            if (gpu.is_some() && a.gpu_layers != gpu)
+                || (a.gpu_layers.is_some_and(|layers| layers > 0)
+                    && *backend == crate::hardware::GpuBackend::Cpu)
+            {
+                a.reasons.push(Reason::GpuLayers);
+            }
+            if kv.is_some() && a.kv_type != kv {
+                a.reasons.push(Reason::KvType);
+            }
+            if !a.reasons.is_empty() {
+                candidates.push(a);
+                continue;
+            }
             let context = reclaim.and_then(|(_, prior)| {
                 let old = prior.candidates.iter().find(|v| v.id == a.id)?;
                 Some(old.admission.as_ref()?.snapshot.memory.context_tokens)
@@ -814,6 +863,16 @@ impl Request {
             cache.get_or_init(|| header)
         };
         a.quantization = info.quantization.clone();
+        if a.kv_type == Some(KvType::Q8)
+            && crate::bundle::gguf::incompatible_q8_width(&info.metadata)
+        {
+            return Err(Reason::KvType);
+        }
+        if let (Some(layers), Some(blocks)) = (a.gpu_layers, info.metadata.block_count)
+            && u64::from(layers) > blocks.saturating_add(1)
+        {
+            return Err(Reason::GpuLayers);
+        }
         let req = &self.requirements;
         let inner = &self.runtime.inner;
         let mut settings = self.variant_settings(a);
@@ -917,7 +976,7 @@ impl Request {
                         && b.draft == draft
                         && b.draft_width == a.draft_width
                         && b.gpu == a.gpu_layers
-                        && b.kv == settings.system.kv_cache_type
+                        && b.kv == a.kv_type
                 })
                 .map(|b| b.context)
                 .filter(|&n| n == 2048 || n == 4096.min(info.train_context.unwrap_or(4096)))
@@ -940,7 +999,7 @@ impl Request {
             required,
             context: memory.context_tokens,
             gpu: a.gpu_layers,
-            kv: settings.system.kv_cache_type.clone(),
+            kv: a.kv_type,
             charge: memory.total_mb,
         };
         let mut snapshot = LoadSnapshot::capture(memory, ledger, governor);

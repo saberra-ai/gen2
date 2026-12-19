@@ -62,6 +62,34 @@ Only the built-in llama.cpp text route is eligible for automatic selection. Host
 
 For GGUF, `model.capabilities().tools` means the template mentions tools. A turn with `ToolChoice::Auto` checks `RequestCapabilities::TOOL_DECLARATIONS` when tools are offered. The model can reply with text. Request `RequestCapabilities::NATIVE_TOOLS` when the application needs a tool round trip. The planner and loaded-model check also look for `tool_calls` in the template. This excludes declaration-only templates such as the tested LFM2.5 1.2B file. It can exclude custom templates with different field names. A template match alone cannot guarantee the model will emit a parseable call. Verify your task with the chosen model and validate each proposal.
 
+### Offer multiple ways to run one model
+
+Register a separate variant for each combination you have qualified. This example uses a model with 28 blocks and an output layer. Supply the two scores from your own assistant evaluation.
+
+```rust
+use gen2::planning::{Candidate, KvType, Task};
+use std::path::Path;
+
+fn variants(path: &Path, digest: [u8; 32], cpu_score: u8, gpu_score: u8)
+    -> gen2::Result<[Candidate; 2]>
+{
+    Ok([
+        Candidate::verified_local("cpu", path, digest)?
+            .gpu_layers(0).kv_type(KvType::F16)
+            .quality(Task::Assistant, cpu_score),
+        Candidate::verified_local("gpu", path, digest)?
+            .gpu_layers(29).kv_type(KvType::Q8)
+            .quality(Task::Assistant, gpu_score),
+    ])
+}
+```
+
+Pass the array to `Runtime::builder().catalog(...)` once at startup. Each registration verifies the file. Use `auto().task(Task::Assistant).min_quality(90)` to enforce a floor, then inspect `explain()`. For a latency target, supply measured costs or [calibrate the variants](#bind-a-comparison-to-approved-files). A score alone says nothing about speed.
+
+Zero GPU layers selects CPU. A positive count pins the exact offload. A CPU-only hardware profile excludes positive counts. The profile reflects compiled backend support, so load still verifies the actual device and layer count. A request pin filters conflicting declarations before scoring. Undeclared settings inherit the request or runtime defaults. The planner keeps separate residency and calibration identities for different configurations. Budget for both if you keep both loaded.
+
+Q8 changes the target's key and value cache. The planner rounds context up to the native 256-token allocation and charges Q8 on recognized, block-aligned Llama, Qwen2 and Qwen3 layouts. On these dense architectures, a known key or value head width that is not divisible by 32 excludes Q8. Unqualified layouts retain the F16 estimate pending native checks. Draft memory is separate. Explicitly disabling flash attention excludes Q8 because native quantized values require it. The default lets llama.cpp choose attention automatically.
+
 ## Stream a checked result
 
 Enable the `validation` feature. The [offline example](../examples/validated_stream.rs) plans an extraction, restricts the result to three order references and checks the selected reference against the message. It writes provisional text and diagnostics to stderr. Only the accepted reference reaches stdout.
@@ -245,6 +273,12 @@ On llama.cpp Metal, a lone foreground text turn can process up to 64 prompt toke
 CPU, fixed and aligned batches keep their existing sizing. The planner excludes grammar, active tools, media, microphone, full-context requirements and explicit draft or resume planning. Bigger batches may affect numerical results. This policy does not change the decode algorithm.
 
 Check `turn.explain_schedule().prefill_policy` for the preview. The recorded schedule captures dispatch advice. After slot release, compare `runtime.prefill_stats(id)` counters `first_text_requests`, `steps` and `max_adaptive_tokens` to distinguish requests from actual batch sizes. See the [paired measurements](../benches/results/embedded/latency/README.md#time-to-first-text) for the cancellation cost.
+
+### Measure warm inference before tuning
+
+Keep a model loaded and use the same session for successive turns. Check `kv_reuse` in the execution report. Measure from submission to first visible text, then separately to the completed answer. In the [2,048-token history test](../benches/results/embedded/latency/README.md#attention-and-warm-inference), reusing state brought Llama first text from 5.88 seconds to 112 ms at p95 with automatic attention. The remaining 42 tokens already fit in one prompt batch. Increasing the batch limit cannot reduce that count of batches.
+
+For a hard response deadline, measure the full output at the required length. The [decode benchmark](../benches/results/embedded/decode/README.md) uses a separate prompt and measures 16 and 64 tokens. Use a smaller approved variant only if it meets your task's quality floor. Where the application already knows the input, [prepare the prefix](#prepare-a-known-prompt-before-a-request) and include abandoned work in the cost.
 
 ### Choose a batch size from measured turns
 

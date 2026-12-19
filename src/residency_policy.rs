@@ -79,6 +79,7 @@ impl ModelMemoryPlan {
         context: u32,
         concurrent: usize,
         vision: bool,
+        cache_type: Option<&str>,
     ) -> Self {
         let mib = 1024 * 1024;
         let fixed = info.memory_needed(0);
@@ -92,8 +93,7 @@ impl ModelMemoryPlan {
             .max(500)
             .saturating_add(if vision { 1024 } else { 0 });
         let context_mb = info
-            .memory_needed(context)
-            .saturating_sub(fixed)
+            .admission_kv_bytes(context, cache_type)
             .saturating_mul(concurrent.max(1) as u64)
             .div_ceil(mib);
         Self {
@@ -117,8 +117,11 @@ impl ModelMemoryPlan {
         concurrent: usize,
         budget_mb: u64,
         vision: bool,
+        cache_type: Option<&str>,
     ) -> Result<Self, String> {
-        let plan = Self::candidate(info, weights_mb, requested, concurrent, budget_mb, vision);
+        let plan = Self::candidate(
+            info, weights_mb, requested, concurrent, budget_mb, vision, cache_type,
+        );
         if plan.total_mb <= budget_mb {
             Ok(plan)
         } else {
@@ -140,11 +143,13 @@ impl ModelMemoryPlan {
         concurrent: usize,
         budget_mb: u64,
         vision: bool,
+        cache_type: Option<&str>,
     ) -> Self {
         let initial = requested.unwrap_or(4096.min(info.train_context.unwrap_or(4096)));
         let mut context = initial;
         loop {
-            let mut plan = Self::estimate(info, weights_mb, context, concurrent, vision);
+            let mut plan =
+                Self::estimate(info, weights_mb, context, concurrent, vision, cache_type);
             plan.context_reduced = context < initial;
             plan.admission_budget_mb = budget_mb;
             if plan.total_mb <= budget_mb || requested.is_some() || context <= 2048 {
@@ -260,6 +265,11 @@ fn plan_from_header(
     budget_mb: u64,
     retain_denied: bool,
 ) -> Result<ModelMemoryPlan, String> {
+    if settings.system.kv_cache_type.as_deref() == Some("q8_0")
+        && crate::bundle::gguf::incompatible_q8_width(&info.metadata)
+    {
+        return Err("q8_0 requires key and value head widths divisible by 32".into());
+    }
     // Draft weights are shared, but every session owns a second context and
     // target-feature buffers. Reserve these before selecting the target plan.
     // This is conservative sizing, not an RSS bound (as with the target plan).
@@ -279,6 +289,7 @@ fn plan_from_header(
                 settings.system.ctx_size.unwrap_or(4096),
                 concurrent,
                 false,
+                None, // The draft uses native F16 defaults even for a Q8_0 target.
             );
             // Feature extraction and selector buffers also belong to each context.
             plan.working_mb = plan.working_mb.saturating_mul(concurrent.max(1) as u64);
@@ -298,6 +309,7 @@ fn plan_from_header(
             concurrent,
             budget_mb.saturating_sub(draft_mb),
             has_projector,
+            settings.system.kv_cache_type.as_deref(),
         )
     } else {
         ModelMemoryPlan::select(
@@ -307,6 +319,7 @@ fn plan_from_header(
             concurrent,
             budget_mb.saturating_sub(draft_mb),
             has_projector,
+            settings.system.kv_cache_type.as_deref(),
         )?
     };
     if let Some(draft) = draft_plan {
@@ -446,6 +459,7 @@ mod tests {
             supports_tools: false,
             references_tool_calls: false,
             metadata: crate::types::ModelMetadata {
+                architecture: Some("llama".into()),
                 block_count: Some(32),
                 head_count_kv: Some(8),
                 embedding_length: Some(4096),
@@ -453,6 +467,48 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn q8_admission_pads_each_session_and_preserves_exact_context() {
+        let info = planning_model();
+        let mut settings = crate::engine::Settings::default();
+        settings.system.ctx_size = Some(4097);
+        settings.system.kv_cache_type = Some("q8_0".into());
+        // 4352 cells × 32 layers × 8 heads × (4 K + 4 V) blocks × 34 bytes.
+        let plan = |sessions, budget| {
+            plan_from_header(&info, 2000, false, &settings, sessions, budget, false)
+        };
+        let exact = plan(2, 3078).unwrap();
+        assert_eq!((exact.context_tokens, exact.context_mb), (4097, 578));
+        assert!(plan(2, 3077).is_err());
+        assert_eq!(plan(1, 2789).unwrap().context_mb, 289);
+        assert_eq!(info.memory_needed(4096) - info.memory_needed(0), 512 << 20);
+        assert_eq!(
+            info.admission_kv_bytes(u32::MAX, Some("q8_0")),
+            69632_u64 << 32
+        );
+    }
+
+    #[test]
+    fn q8_requires_verified_dense_block_geometry() {
+        let mut info = planning_model();
+        let cost = |info: &crate::api::fit::ModelInfo| info.admission_kv_bytes(256, Some("q8_0"));
+        info.metadata.key_length = Some(64);
+        assert_eq!(cost(&info), 256 * 32 * 8 * (2 + 4) * 34);
+        info.metadata.key_length = Some(48);
+        assert_eq!(cost(&info), info.admission_kv_bytes(256, None));
+        info.metadata.key_length = None;
+        info.metadata.head_count_kv_per_layer = Some(vec![8; 32]);
+        assert_eq!(cost(&info), 32 << 20);
+        info.metadata.head_count_kv_per_layer = None;
+        info.metadata.architecture = Some("lfm2".into());
+        assert_eq!(cost(&info), 32 << 20);
+        info.metadata.architecture = Some("llama".into());
+        info.metadata.block_count = Some(u64::MAX);
+        assert_eq!(cost(&info), u64::MAX);
+        info.metadata.block_count = None;
+        assert_eq!(cost(&info), 32 << 20);
     }
 
     #[test]
@@ -511,17 +567,17 @@ mod tests {
         info.metadata.head_count_kv = Some(8);
         info.metadata.key_length = Some(128);
         info.metadata.value_length = Some(128);
-        let plan = ModelMemoryPlan::select(&info, 2000, Some(2048), 2, 4000, false).unwrap();
+        let plan = ModelMemoryPlan::select(&info, 2000, Some(2048), 2, 4000, false, None).unwrap();
         assert_eq!(plan.context_mb, 448);
         assert_eq!(plan.working_mb, 500);
         assert_eq!(plan.total_mb, 2948);
-        assert!(ModelMemoryPlan::select(&info, 2000, Some(2048), 2, 2947, false).is_err());
+        assert!(ModelMemoryPlan::select(&info, 2000, Some(2048), 2, 2947, false, None).is_err());
     }
 
     #[test]
     fn admission_counts_context_working_memory_and_concurrency() {
         let info = planning_model();
-        let plan = ModelMemoryPlan::select(&info, 2000, Some(4096), 1, 4000, false).unwrap();
+        let plan = ModelMemoryPlan::select(&info, 2000, Some(4096), 1, 4000, false, None).unwrap();
         assert_eq!(
             (
                 plan.weights_mb,
@@ -531,30 +587,32 @@ mod tests {
             ),
             (2000, 512, 500, 3012)
         );
-        let more = ModelMemoryPlan::select(&info, 2000, Some(4096), 2, 4000, false).unwrap();
+        let more = ModelMemoryPlan::select(&info, 2000, Some(4096), 2, 4000, false, None).unwrap();
         assert_eq!(more.total_mb, 3524);
-        assert!(ModelMemoryPlan::select(&info, 2000, None, 3, 3000, false).is_err());
+        assert!(ModelMemoryPlan::select(&info, 2000, None, 3, 3000, false, None).is_err());
     }
 
     #[test]
     fn only_automatic_context_can_shrink_and_too_large_still_fails() {
         let info = planning_model();
-        let plan = ModelMemoryPlan::select(&info, 2000, None, 1, 2800, false).unwrap();
+        let plan = ModelMemoryPlan::select(&info, 2000, None, 1, 2800, false, None).unwrap();
         assert_eq!(plan.context_tokens, 2048);
         assert!(plan.context_reduced);
-        assert!(ModelMemoryPlan::select(&info, 2000, Some(4096), 1, 2800, false).is_err());
-        assert!(ModelMemoryPlan::select(&info, 2000, None, 1, 2200, false).is_err());
-        assert!(ModelMemoryPlan::select(&info, 2000, None, 1, 0, false).is_err());
+        assert!(ModelMemoryPlan::select(&info, 2000, Some(4096), 1, 2800, false, None).is_err());
+        assert!(ModelMemoryPlan::select(&info, 2000, None, 1, 2200, false, None).is_err());
+        assert!(ModelMemoryPlan::select(&info, 2000, None, 1, 0, false, None).is_err());
     }
 
     #[test]
     fn vision_buffers_are_reserved_before_admission() {
         let info = planning_model();
-        let text = ModelMemoryPlan::select(&info, 2500, Some(4096), 1, 5000, false).unwrap();
-        let vision = ModelMemoryPlan::select(&info, 2500, Some(4096), 1, 5000, true).unwrap();
+        let text = ModelMemoryPlan::select(&info, 2500, Some(4096), 1, 5000, false, None).unwrap();
+        let vision = ModelMemoryPlan::select(&info, 2500, Some(4096), 1, 5000, true, None).unwrap();
         assert_eq!(vision.working_mb, text.working_mb + 1024);
         assert_eq!(vision.total_mb, text.total_mb + 1024);
-        assert!(ModelMemoryPlan::select(&info, 2500, Some(4096), 1, text.total_mb, true).is_err());
+        assert!(
+            ModelMemoryPlan::select(&info, 2500, Some(4096), 1, text.total_mb, true, None).is_err()
+        );
     }
 
     #[test]

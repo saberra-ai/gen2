@@ -80,6 +80,74 @@ fn keys_follow_verified_bytes_and_settings_across_catalog_aliases() {
     assert!(rt.models().is_empty());
 }
 
+fn train_pair(table: &mut Calibration, baseline: &gen2::planning::Request) {
+    for (id, us) in [("a", 100), ("b", 50)] {
+        let key = baseline.calibration_key(SCOPE, id).unwrap();
+        for _ in 0..60 {
+            table
+                .record(
+                    key,
+                    Measurement::Success(CostSample {
+                        first_visible_us: us,
+                        remaining_decode_us: us * 7,
+                        decode_intervals: 7,
+                        queue_us: 0,
+                        setup_us: 0,
+                        validation_us: 0,
+                        peak_bytes: 0,
+                        energy_microjoules: Some(10),
+                    }),
+                )
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn verified_promotion_is_specific_to_offload_and_kv_on_the_same_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let (path, digest) = artifact(folder.path(), 4096);
+    let rt = Runtime::new().unwrap();
+    let variant = |id, layers, kv| {
+        Candidate::verified_local(id, &path, digest)
+            .unwrap()
+            .gpu_layers(layers)
+            .kv_type(kv)
+            .quality(Task::Assistant, 90)
+    };
+    let request = |layers, kv| {
+        rt.auto()
+            .candidates([variant("a", 0, KvType::F16), variant("b", layers, kv)])
+            .context(2048)
+            .task(Task::Assistant)
+            .min_quality(85)
+            .expected_output_tokens(8)
+    };
+    let mut table = Calibration::new(4);
+    use gen2::advanced::runtime::{GpuBackend, HardwareProfile};
+    let layers = if HardwareProfile::cached().gpu_backend == GpuBackend::Cpu {
+        0
+    } else {
+        12
+    };
+    let baseline = request(layers, KvType::Q8);
+    assert_eq!(baseline.explain().unwrap().selected(), Some("a"));
+    train_pair(&mut table, &baseline);
+    let mut cases = vec![(layers, KvType::Q8, "b")];
+    if layers > 0 {
+        cases.extend([(12, KvType::F16, "a"), (11, KvType::Q8, "a")]);
+    }
+    for (layers, kv, winner) in cases {
+        let preview = request(layers, kv)
+            .calibrate_verified_pair(&table, SCOPE, "a", "b")
+            .unwrap()
+            .explain()
+            .unwrap();
+        assert_eq!(preview.selected(), Some(winner));
+        assert_eq!(preview.calibration.unwrap().applied, winner == "b");
+    }
+}
+
 #[test]
 fn replacing_a_verified_variant_with_the_same_name_cannot_reuse_its_promotion() {
     let dirs = [
@@ -109,26 +177,7 @@ fn replacing_a_verified_variant_with_the_same_name_cannot_reuse_its_promotion() 
     let mut table = Calibration::new(4);
     let baseline = request(&b);
     assert_eq!(baseline.explain().unwrap().selected(), Some("a"));
-    for (id, us) in [("a", 100), ("b", 50)] {
-        let key = baseline.calibration_key(SCOPE, id).unwrap();
-        for _ in 0..60 {
-            table
-                .record(
-                    key,
-                    Measurement::Success(CostSample {
-                        first_visible_us: us,
-                        remaining_decode_us: us * 7,
-                        decode_intervals: 7,
-                        queue_us: 0,
-                        setup_us: 0,
-                        validation_us: 0,
-                        peak_bytes: 0,
-                        energy_microjoules: Some(10),
-                    }),
-                )
-                .unwrap();
-        }
-    }
+    train_pair(&mut table, &baseline);
     let explain = |model| {
         request(model)
             .calibrate_verified_pair(&table, SCOPE, "a", "b")

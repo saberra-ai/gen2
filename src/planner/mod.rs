@@ -77,6 +77,10 @@ pub enum Reason {
     MissingArtifact,
     InvalidArtifact,
     InvalidSettings,
+    /// The host, catalog or model cannot honor the requested offload.
+    GpuLayers,
+    /// The KV format conflicts with the catalog or known attention head widths.
+    KvType,
     UnsupportedBackend,
     MissingEvidence,
     BelowQualityFloor,

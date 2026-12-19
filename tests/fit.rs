@@ -536,3 +536,42 @@ fn a_window_sized_for_several_conversations_fits_all_of_them() {
         }
     }
 }
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+fn misaligned_cache_width_excludes_q8_before_ranking() {
+    use gen2::planning::{Candidate, KvType, Reason, Task};
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = gen2::Runtime::new().unwrap();
+    for field in [
+        "attention.key_length",
+        "attention.value_length",
+        "embedding_length",
+    ] {
+        let mut dims = arch_dims("llama");
+        if field == "embedding_length" {
+            dims.iter_mut().find(|(k, _)| k.ends_with(field)).unwrap().1 = 48 * 32;
+        } else {
+            dims.push((format!("llama.{field}"), 48));
+        }
+        let path = write_gguf(dir.path(), field, 4096, Some("llama"), &dims);
+        let plan = runtime
+            .auto()
+            .task(Task::Assistant)
+            .candidates([
+                Candidate::local("q8", &path)
+                    .kv_type(KvType::Q8)
+                    .quality(Task::Assistant, 98),
+                Candidate::local("f16", &path)
+                    .kv_type(KvType::F16)
+                    .quality(Task::Assistant, 91),
+            ])
+            .explain()
+            .unwrap();
+        assert_eq!(plan.selected(), Some("f16"), "{field}");
+        let q8 = plan.candidates.iter().find(|v| v.id == "q8").unwrap();
+        assert_eq!(q8.reasons, [Reason::KvType]);
+        assert!(q8.admission.is_none());
+        assert!(runtime.load_with(&path).kv_type(KvType::Q8).plan().is_err());
+    }
+}

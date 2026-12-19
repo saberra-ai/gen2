@@ -286,6 +286,7 @@ pub fn parse_gguf_metadata(path: &Path) -> Result<GgufMetadata, ExecError> {
     // general.architecture may appear after its dimensions. Keep only a bounded
     // set of short dimension keys, then bind them to that exact architecture.
     let mut explicit_widths: Vec<(String, u64)> = Vec::new();
+    let mut layouts = std::collections::BTreeMap::<String, GgufMetadata>::new();
 
     for _ in 0..kv_count {
         let key = read_len_prefixed_string(&mut reader).map_err(ExecError::io)?;
@@ -403,27 +404,23 @@ pub fn parse_gguf_metadata(path: &Path) -> Result<GgufMetadata, ExecError> {
                             )
                         })?;
                     explicit_widths.push((key, value));
-                } else if key_str.ends_with(".context_length") {
-                    if let Some(value) =
-                        read_value_as_u64(&mut reader, value_type).map_err(ExecError::io)?
-                    {
-                        metadata.context_length = Some(value);
+                } else if let Some((arch, field)) = key_str.split_once('.')
+                    && matches!(
+                        field,
+                        "context_length"
+                            | "block_count"
+                            | "embedding_length"
+                            | "attention.head_count"
+                            | "attention.head_count_kv"
+                    )
+                {
+                    if arch.len() > 256 || (layouts.len() >= 16 && !layouts.contains_key(arch)) {
+                        return Err(ExecError::InvalidModelFile(
+                            "Too many or oversized GGUF architecture names".into(),
+                        ));
                     }
-                } else if key_str.ends_with(".embedding_length") {
-                    if let Some(value) =
-                        read_value_as_u64(&mut reader, value_type).map_err(ExecError::io)?
-                    {
-                        metadata.embedding_length = Some(value);
-                    }
-                } else if key_str.ends_with(".block_count") {
-                    if let Some(value) =
-                        read_value_as_u64(&mut reader, value_type).map_err(ExecError::io)?
-                    {
-                        metadata.block_count = Some(value);
-                    }
-                } else if key_str.ends_with(".attention.head_count_kv") {
-                    // Must check before .head_count to avoid partial suffix match
-                    if value_type == GGUF_TYPE_ARRAY {
+                    let layout = layouts.entry(arch.to_owned()).or_default();
+                    if field == "attention.head_count_kv" && value_type == GGUF_TYPE_ARRAY {
                         let kind = reader.read_u32::<LittleEndian>().map_err(ExecError::io)?;
                         let count = reader.read_u64::<LittleEndian>().map_err(ExecError::io)?;
                         if count == 0 || count > 4096 {
@@ -440,17 +437,18 @@ pub fn parse_gguf_metadata(path: &Path) -> Result<GgufMetadata, ExecError> {
                                 None => valid = false,
                             }
                         }
-                        metadata.head_count_kv_per_layer = valid.then_some(values);
+                        layout.head_count_kv_per_layer = valid.then_some(values);
                     } else if let Some(value) =
                         read_value_as_u64(&mut reader, value_type).map_err(ExecError::io)?
                     {
-                        metadata.head_count_kv = Some(value);
-                    }
-                } else if key_str.ends_with(".attention.head_count") {
-                    if let Some(value) =
-                        read_value_as_u64(&mut reader, value_type).map_err(ExecError::io)?
-                    {
-                        metadata.head_count = Some(value);
+                        match field {
+                            "context_length" => layout.context_length = Some(value),
+                            "embedding_length" => layout.embedding_length = Some(value),
+                            "block_count" => layout.block_count = Some(value),
+                            "attention.head_count" => layout.head_count = Some(value),
+                            "attention.head_count_kv" => layout.head_count_kv = Some(value),
+                            _ => unreachable!(),
+                        }
                     }
                 } else if key_str.ends_with(".vocab_size") {
                     if let Some(value) =
@@ -481,6 +479,22 @@ pub fn parse_gguf_metadata(path: &Path) -> Result<GgufMetadata, ExecError> {
                 }
             }
         }
+    }
+
+    // A projector or a second architecture may supply the same suffixes.
+    // Preserve standalone header inspection when only one layout is present.
+    let layout = match metadata.architecture.as_deref() {
+        Some(arch) => layouts.remove(arch),
+        None if layouts.len() == 1 => layouts.into_values().next(),
+        None => None,
+    };
+    if let Some(layout) = layout {
+        metadata.context_length = layout.context_length;
+        metadata.embedding_length = layout.embedding_length;
+        metadata.block_count = layout.block_count;
+        metadata.head_count = layout.head_count;
+        metadata.head_count_kv = layout.head_count_kv;
+        metadata.head_count_kv_per_layer = layout.head_count_kv_per_layer;
     }
 
     if !explicit_widths.is_empty() {
@@ -697,6 +711,69 @@ pub(crate) fn kv_bytes_with_widths(layers: u64, kv_heads: u64, key: u64, value: 
         .saturating_mul(kv_heads)
         .saturating_mul(key.saturating_add(value))
         .saturating_mul(2)
+}
+
+// llama-model.cpp defaults K and V independently. Only infer widths for
+// dense architectures whose native layout follows those defaults.
+fn dense_head_widths(metadata: &ModelMetadata) -> [Option<u64>; 2] {
+    if !matches!(
+        metadata.architecture.as_deref(),
+        Some("llama" | "qwen2" | "qwen3")
+    ) {
+        return [None, None];
+    }
+    let inferred =
+        metadata
+            .embedding_length
+            .zip(metadata.head_count)
+            .and_then(|(embedding, heads)| {
+                (heads != 0 && embedding != 0 && embedding.is_multiple_of(heads))
+                    .then(|| embedding / heads)
+            });
+    [
+        metadata.key_length.or(inferred),
+        metadata.value_length.or(inferred),
+    ]
+}
+
+pub(crate) fn incompatible_q8_width(metadata: &ModelMetadata) -> bool {
+    dense_head_widths(metadata)
+        .into_iter()
+        .flatten()
+        .any(|width| !width.is_multiple_of(32))
+}
+
+/// Dense K and V tensors in llama-kv-cache.cpp. Only qualify scalar layouts
+/// with the standard llama-model.cpp head-width defaults. Recurrent layers,
+/// MLA, and windowed variants need their own allocation rules.
+pub(crate) fn q8_0_kv_bytes_per_token(metadata: &ModelMetadata) -> Option<u64> {
+    // Per-layer counts affect allocation, not the native head width check.
+    if metadata.head_count_kv_per_layer.is_some()
+        || metadata.key_length_swa.is_some()
+        || metadata.value_length_swa.is_some()
+    {
+        return None;
+    }
+    let [key, value] = dense_head_widths(metadata);
+    let heads = metadata.head_count?;
+    let kv_heads = metadata.head_count_kv?;
+    let embedding = metadata.embedding_length?;
+    if heads == 0 || kv_heads == 0 || !heads.is_multiple_of(kv_heads) || embedding == 0 {
+        return None;
+    }
+    // ggml-common.h: block_q8_0 contains one fp16 scale and 32 int8 values.
+    // llama-context.cpp checks block divisibility per head, independently.
+    let row = |width: u64| {
+        (width > 0 && width.is_multiple_of(32))
+            .then_some(width / 32)?
+            .checked_mul(34)
+    };
+    let key = row(key?)?;
+    let value = row(value?)?;
+    let layers = metadata.block_count.filter(|n| *n > 0)?;
+    key.checked_add(value)?
+        .checked_mul(kv_heads)?
+        .checked_mul(layers)
 }
 
 pub(crate) fn model_kv_bytes_per_token(metadata: &ModelMetadata) -> Option<u64> {
@@ -1767,6 +1844,33 @@ mod tests {
     }
 
     #[test]
+    fn q8_target_keeps_f16_draft_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dense.gguf");
+        let mut header = with_arch(GgufBuilder::header(3, 0, 5));
+        for (key, value) in [
+            ("llama.block_count", 32),
+            ("llama.embedding_length", 4096),
+            ("llama.attention.head_count", 32),
+            ("llama.attention.head_count_kv", 8),
+        ] {
+            header = header.key(key).u32(GGUF_TYPE_UINT32).u32(value);
+        }
+        fs::write(&path, header.bytes).unwrap();
+        let mut settings = crate::engine::Settings::default();
+        settings.system.ctx_size = Some(4096);
+        settings.system.kv_cache_type = Some("q8_0".into());
+        settings.system.dflash2 = Some(crate::engine::DFlash2Config {
+            model_path: path.clone(),
+            max_tokens: 8,
+        });
+        let plan = crate::residency_policy::inspect_gguf_plan(&path, &settings, 2, u64::MAX)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.context_mb, 2 * (272 + 512));
+    }
+
+    #[test]
     fn explicit_qwen_key_value_widths_survive_header_and_charge_full_kv() {
         let raw = GgufBuilder::header(3, 0, 7)
             .key("general.architecture")
@@ -1794,6 +1898,7 @@ mod tests {
             .unwrap();
         let metadata = build_model_metadata(&raw, Some(396_705_472)).unwrap();
         assert_eq!(model_kv_bytes_per_token(&metadata), Some(114_688));
+        assert_eq!(q8_0_kv_bytes_per_token(&metadata), Some(60_928));
         assert_eq!(
             estimate_ram_bytes(&metadata, 396_705_472, 512),
             396_705_472 + 56 * 1024 * 1024 + 500 * 1024 * 1024
@@ -1881,6 +1986,38 @@ mod tests {
     }
 
     #[test]
+    fn only_the_target_architecture_can_set_cache_geometry() {
+        let mut header = GgufBuilder::header(3, 0, 10);
+        for (key, value) in [
+            ("llama.context_length", 8192),
+            ("llama.block_count", 32),
+            ("llama.embedding_length", 4096),
+            ("llama.attention.head_count", 32),
+            ("llama.attention.head_count_kv", 8),
+            ("other.context_length", 16),
+            ("other.block_count", 1),
+            ("other.embedding_length", 32),
+        ] {
+            header = header.key(key).u32(GGUF_TYPE_UINT32).u32(value);
+        }
+        let raw = header
+            .key("other.attention.head_count_kv")
+            .u32(GGUF_TYPE_ARRAY)
+            .u32(GGUF_TYPE_UINT32)
+            .u64(1)
+            .u32(0)
+            .key("general.architecture")
+            .u32(GGUF_TYPE_STRING)
+            .string(b"llama")
+            .parse()
+            .unwrap();
+        assert_eq!(raw.context_length, Some(8192));
+        let meta = build_model_metadata(&raw, Some(1)).unwrap();
+        assert_eq!(model_kv_bytes_per_token(&meta), Some(131072));
+        assert_eq!(q8_0_kv_bytes_per_token(&meta), Some(69632));
+    }
+
+    #[test]
     fn width_keys_bind_to_architecture_even_when_it_appears_later() {
         let raw = GgufBuilder::header(3, 0, 3)
             .key("wrong.attention.key_length")
@@ -1938,6 +2075,32 @@ mod tests {
             .u32(1)
             .parse();
         assert!(truncated.is_err());
+    }
+
+    #[test]
+    fn dense_per_layer_kv_counts_do_not_hide_incompatible_head_widths() {
+        for (width, incompatible) in [(48, true), (64, false)] {
+            let mut header = with_arch(GgufBuilder::header(3, 0, 5));
+            for (key, value) in [
+                ("llama.block_count", 2),
+                ("llama.embedding_length", width * 32),
+                ("llama.attention.head_count", 32),
+            ] {
+                header = header.key(key).u32(GGUF_TYPE_UINT32).u32(value);
+            }
+            let raw = header
+                .key("llama.attention.head_count_kv")
+                .u32(GGUF_TYPE_ARRAY)
+                .u32(GGUF_TYPE_UINT32)
+                .u64(2)
+                .u32(8)
+                .u32(8)
+                .parse()
+                .unwrap();
+            let metadata = build_model_metadata(&raw, Some(4096)).unwrap();
+            assert_eq!(incompatible_q8_width(&metadata), incompatible);
+            assert_eq!(q8_0_kv_bytes_per_token(&metadata), None);
+        }
     }
 
     #[test]

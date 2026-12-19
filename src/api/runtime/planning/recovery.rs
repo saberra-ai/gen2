@@ -341,18 +341,38 @@ impl Request {
         {
             next.candidates.retain(|c| c.id != veto.id);
         }
+        let ordinary = |c: &super::Candidate| {
+            c.approved.as_ref() == Some(&binding.model)
+                && c.draft.is_none()
+                && c.kv_type.is_none_or(|kv| Some(kv) == binding.kv)
+        };
         match action {
             Degradation::Cpu if binding.gpu.is_none() => {
                 next.candidates
                     .retain(|c| Some(c.id.as_str()) == primary.explanation.selected());
                 next.requirements.gpu_layers = Some(0);
             }
+            Degradation::Cpu
+                if self.requirements.gpu_layers.is_none()
+                    && self.runtime.inner.settings.system.gpu_layers.is_none()
+                    && binding.gpu != Some(0)
+                    && binding.draft.is_none() =>
+            {
+                // A GPU-specific score cannot be used for a CPU retry.
+                next.candidates
+                    .retain(|c| ordinary(c) && c.gpu_layers == Some(0));
+                next.requirements.gpu_layers = Some(0);
+                next.requirements.kv_type = binding.kv;
+            }
             Degradation::DisableSpeculation
                 if binding.draft.is_some() && next.requirements.speculation.is_none() =>
             {
-                next.candidates
-                    .retain(|c| c.approved.as_ref() == Some(&binding.model) && c.draft.is_none());
+                next.candidates.retain(|c| {
+                    ordinary(c) && c.gpu_layers.is_none_or(|gpu| Some(gpu) == binding.gpu)
+                });
                 next.requirements.speculation = Some(Speculation::Off);
+                next.requirements.gpu_layers = binding.gpu;
+                next.requirements.kv_type = binding.kv;
             }
             Degradation::SmallerModel if !self.pinned => {
                 next.candidates
@@ -405,6 +425,59 @@ mod tests {
         );
         loaded.binding = Some(binding);
         rt.register(loaded)
+    }
+
+    #[test]
+    fn cpu_retry_of_a_fixed_gpu_variant_needs_its_own_approved_entry() {
+        use crate::planning::{Candidate, KvType, Task};
+        let dir = tempfile::tempdir().unwrap();
+        let path = hybrid_header(dir.path());
+        let rt = Runtime::builder()
+            .resident_memory_budget_mb(4096)
+            .build()
+            .unwrap();
+        let variant = |id, layers, kv, score| {
+            Candidate::local(id, &path)
+                .gpu_layers(layers)
+                .kv_type(kv)
+                .quality(Task::Assistant, score)
+        };
+        let request = |score| {
+            rt.auto().task(Task::Assistant).min_quality(85).candidates([
+                variant("gpu", 12, KvType::Q8, 99),
+                variant("cpu-other", 0, KvType::F16, 95),
+                variant("cpu", 0, KvType::Q8, score),
+            ])
+        };
+        use crate::hardware::{GpuBackend, HardwareProfile};
+        let cpu = request(89)
+            .evaluate_on(None, &GpuBackend::Cpu)
+            .unwrap()
+            .explanation;
+        assert_eq!(cpu.selected(), Some("cpu-other"));
+        let gpu = cpu.candidates.iter().find(|v| v.id == "gpu").unwrap();
+        assert_eq!(gpu.reasons, [crate::planning::Reason::GpuLayers]);
+        assert!(gpu.admission.is_none());
+        let forced = request(89)
+            .gpu_layers(12)
+            .evaluate_on(None, &GpuBackend::Cpu)
+            .unwrap();
+        assert!(forced.selected.is_none());
+        if HardwareProfile::cached().gpu_backend == GpuBackend::Cpu {
+            assert_eq!(request(89).explain().unwrap().selected(), Some("cpu-other"));
+            return;
+        }
+        let retry = |request: Request| {
+            let primary = request.plan().unwrap();
+            assert_eq!(primary.explanation().selected(), Some("gpu"));
+            request.alternative(Degradation::Cpu, &primary).unwrap()
+        };
+        assert_eq!(
+            retry(request(89)).unwrap().explanation().selected(),
+            Some("cpu")
+        );
+        assert!(retry(request(84)).is_none());
+        assert!(retry(request(89).gpu_layers(12)).is_none());
     }
 
     #[test]
