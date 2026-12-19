@@ -15,6 +15,13 @@ const REVISION: &str = "unknown";
 
 const PROMPT: &str = "Write a complete Python implementation of a thread-safe LRU cache with get, put, eviction, capacity validation and unit tests. Explain the design briefly, then provide the full code.";
 
+fn check_activity(paired: bool, proposed: u32, accepted: u32) -> Result<(), &'static str> {
+    if (proposed > 0) != paired || accepted > proposed {
+        return Err("speculative activity disagrees with the requested configuration");
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     let target = args.get(1).ok_or("target GGUF required")?;
@@ -26,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("observe") if args.len() == 6 => true,
         _ => return Err("expected optional 'observe' after output_tokens".into()),
     };
-    if trials == 0 || limit < 2 {
+    if trials == 0 || trials > i32::MAX as usize || !(2..=u32::MAX as usize).contains(&limit) {
         return Err("trials >= 1 and output_tokens >= 2 required".into());
     }
     let mut settings = Settings::default();
@@ -84,7 +91,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let reply = stream.finish()?;
         let wall = start.elapsed().as_secs_f64();
         let stats = reply.stats.execution();
+        check_activity(draft != "-", stats.spec_drafted, stats.spec_accepted)?;
         let first = first.ok_or("no visible output")?;
+        if last <= first {
+            return Err("need at least two distinct visible delivery times".into());
+        }
         let n = reply.usage.completion_tokens;
         if n != limit as u32 || reply.reasoning().is_some_and(|s| !s.is_empty()) {
             return Err("unexpected token count or thinking channel".into());
@@ -115,11 +126,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("missing pulls or inconsistent completion count".into());
             }
             match decode.draft {
-                None if stats.spec_drafted == 0 && stats.spec_accepted == 0 => {}
+                None if draft == "-" => {}
                 Some(d)
                     if draft != "-"
                         && d.blocks > 0
-                        && d.proposed > 0
+                        && d.verified > 0
                         && d.proposed == u64::from(stats.spec_drafted)
                         && d.accepted == u64::from(stats.spec_accepted)
                         && d.accepted <= d.verified
@@ -139,4 +150,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("BENCH_JSON {row}");
     }
     Ok(())
+}
+
+#[test]
+fn speculative_trial_requires_real_proposals_even_if_none_are_accepted() {
+    assert!(check_activity(true, 0, 0).is_err());
+    assert!(check_activity(true, 5, 0).is_ok());
+    assert!(check_activity(true, 5, 6).is_err());
+    assert!(check_activity(false, 5, 0).is_err());
+    assert!(check_activity(false, 0, 0).is_ok());
 }

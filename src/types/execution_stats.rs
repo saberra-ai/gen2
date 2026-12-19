@@ -19,7 +19,8 @@ pub struct ExecutionStats {
     /// Number of engine-level KV cache evictions in this session.
     #[serde(default)]
     pub evictions: u32,
-    /// Total draft tokens submitted to speculative decode (MLX backend only).
+    /// Total tokens proposed by the draft. DFlash2 counts proposals before
+    /// clipping the last block to the remaining output budget.
     #[serde(default)]
     pub spec_drafted: u32,
     /// Total draft tokens accepted by the target model.

@@ -1,0 +1,185 @@
+"""Run or replay paired Gen2 history and draft comparisons on a fixed text workload."""
+import argparse
+import hashlib
+import json
+import re
+from math import ceil, isfinite
+from pathlib import Path
+from statistics import median
+import subprocess
+
+PAIRS = 6
+TRIALS = 3
+LENGTHS = (16, 64)
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(path):
+    value = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1 << 20), b""):
+            value.update(block)
+    return value.hexdigest()
+
+
+def launch(binary, model, draft, tokens, observed):
+    args = [binary, model, draft or "-", str(TRIALS), str(tokens)]
+    if observed:
+        args.append("observe")
+    result = subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE)
+    load, *trials = [json.loads(line.removeprefix("BENCH_JSON ")) for line in
+                     result.stdout.splitlines() if line.startswith("BENCH_JSON ")]
+    require(load["phase"] == "load" and load["model"] == str(model)
+            and load["draft_model"] == str(draft or "-") and load["observed"] is observed,
+            "unexpected load")
+    for trial in trials:
+        text = trial.pop("output_text")
+        require(text.strip(), "empty reply")
+        trial["sha256"] = hashlib.sha256(text.encode()).hexdigest()
+        gaps = trial.pop("chunk_intervals_ms")
+        require(gaps and all(g >= 0 for g in gaps), "missing delivery intervals")
+        trial["events"] = len(gaps) + 1
+        trial["gap_max_ms"] = max(gaps)
+        trial["span_ms"] = sum(gaps)
+    return dict(observed=observed, paired=draft is not None, trials=trials,
+                **{k: load[k] for k in ("revision", "debug", "offload", "load_s")})
+
+
+def schedule():
+    for pair in range(PAIRS):
+        step = 1 if pair % 2 == 0 else -1
+        for tokens in LENGTHS[::step]:
+            yield pair, tokens, ["control", "candidate"][::step]
+
+
+def run(output, binary, model, draft):
+    info = dict(binary=digest(binary), target=digest(model), draft=digest(draft) if draft else None)
+    with output.open("x") as file:
+        for pair, length, order in schedule():
+            print(pair, length, order, flush=True)
+            arms = {}
+            for side in order:
+                arms[side] = launch(binary, model, draft if side == "candidate" else None,
+                                    length, bool(draft) or side == "candidate")
+            row = dict(**info, pair=pair, length=length, order=order, **arms)
+            file.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
+            file.flush()
+
+
+def check_step(row, length, observed, paired):
+    n = row["generated_tokens"]
+    require(n == length and row["prompt_tokens"] > 0 and not row["thinking_requested"]
+            and not row["thinking_actual"] and re.fullmatch("[a-f0-9]{64}", row["sha256"]),
+            "unexpected workload")
+    wall, first, span = row["wall_s"] * 1000, row["ttft_visible_ms"], row["span_ms"]
+    require(0 < first < first + span <= wall + 1e-6 and isfinite(wall)
+            and row["events"] == n and 0 < row["gap_max_ms"] <= span, "invalid clock")
+    require(abs(row["decode_tps"] * span / 1000 - (n - 1)) < 1e-6
+            and abs(row["end_to_end_tps"] * wall / 1000 - n) < 1e-6, "invalid throughput")
+    counts = row["timings"]
+    if not paired:
+        require(counts == {"draft_n": 0, "draft_n_accepted": 0}, "unexpected speculation")
+    if not observed:
+        require("decode" not in row, "unexpected history")
+        return
+    require(row["kv_reuse"] == "Cold" and row["outcome"] == "Length"
+            and row["longest_text_gap_us"] is not None, "unexpected completion")
+    waits = row["yields"]
+    require(all(type(waits[k]) is int and waits[k] >= 0
+                for k in ("consumer_us", "gpu_permit_us", "host_us", "other_turn_us")),
+            "invalid scheduling waits")
+    work = row["decode"]
+    require(work["pulls"] >= row["events"] and 0 <= work["first_us"] <= work["max_us"]
+            and 0 < work["max_us"] <= work["total_us"], "invalid pull clock")
+    if not paired:
+        require("draft" not in work, "unexpected blocks")
+        return
+    d = work.get("draft")
+    require(d and d["blocks"] > 0 and d["proposed"] == counts["draft_n"]
+            and d["accepted"] == counts["draft_n_accepted"]
+            and 0 <= d["accepted"] <= d["verified"] <= d["proposed"]
+            and d["verified"] > 0, "missing or inconsistent draft activity")
+    block_us = d["proposal_us"] + d["verification_us"]
+    require(d["proposal_us"] > 0 and d["verification_us"] > 0
+            and 0 < d["max_block_us"] <= min(block_us, work["max_us"])
+            and block_us <= work["total_us"], "invalid block clock")
+
+
+def summarize(rows):
+    expected = list(schedule())
+    require(len(rows) == len(expected), "incomplete matrix")
+    start = rows[0]
+    reference = start["control"]
+    require(re.fullmatch("[a-f0-9]{40}", reference["revision"])
+            and all(re.fullmatch("[a-f0-9]{64}", start[key]) for key in ("target", "binary"))
+            and (start["draft"] is None or re.fullmatch("[a-f0-9]{64}", start["draft"])),
+            "missing provenance")
+    groups = {n: {"control": [], "candidate": []} for n in LENGTHS}
+    for row, (pair, length, order) in zip(rows, expected):
+        require((row["pair"], row["length"], row["order"]) == (pair, length, order),
+                "wrong launch order")
+        require(all(row[k] == start[k] for k in ("binary", "target", "draft")), "mixed binaries or weights")
+        for side in order:
+            arm = row[side]
+            paired = bool(start["draft"]) and side == "candidate"
+            observed = bool(start["draft"]) or side == "candidate"
+            require(arm["debug"] is False and arm["revision"] == reference["revision"]
+                    and arm["offload"] == reference["offload"] and arm["observed"] is observed
+                    and arm["paired"] is paired and arm["load_s"] > 0, "incompatible launch")
+            require(len(arm["trials"]) == TRIALS + 2, "missing trial")
+            for index, sample in enumerate(arm["trials"]):
+                phase = ["first_request", "warmup_short", "short"][min(2, index)]
+                require(sample["trial"] == index - 2 and sample["phase"] == phase, "wrong trial")
+                check_step(sample, length, observed, paired)
+                if index >= 2:
+                    groups[length][side].append(sample)
+        for a, b in zip(row["control"]["trials"], row["candidate"]["trials"]):
+            require(a["sha256"] == b["sha256"] and a["prompt_tokens"] == b["prompt_tokens"],
+                    "different greedy replies or prompts")
+    return {n: {k: metrics(v) for k, v in groups[n].items()} for n in LENGTHS}
+
+
+def metrics(samples):
+    def spread(values):
+        values = sorted(values)
+        return dict(median=median(values), p95=values[ceil(len(values) * .95) - 1],
+                    low=values[0], high=values[-1])
+
+    results = dict(trials=len(samples), first_ms=spread(s["ttft_visible_ms"] for s in samples),
+                   delivery_tps=spread(s["decode_tps"] for s in samples),
+                   total_ms=spread(1000 * s["wall_s"] for s in samples),
+                   longest_gap_ms=spread(s["gap_max_ms"] for s in samples))
+    if "decode" in samples[0]:
+        results["turns_with_waits"] = sum(any(s["yields"].values()) for s in samples)
+        results["pulls"] = spread(s["decode"]["pulls"] for s in samples)
+        results["active_ms"] = spread(s["decode"]["total_us"] / 1000 for s in samples)
+        results["active_percent"] = spread(s["decode"]["total_us"] / (s["wall_s"] * 10000)
+                                            for s in samples)
+        drafts = [s["decode"]["draft"] for s in samples if "draft" in s["decode"]]
+        if drafts:
+            results["draft"] = {k: sum(d[k] for d in drafts) for k in
+                                ("blocks", "proposed", "verified", "accepted", "proposal_us", "verification_us")}
+            results["draft"]["max_block_us"] = max(d["max_block_us"] for d in drafts)
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("file", type=Path, help="existing JSONL for replay or new JSONL with --run")
+    parser.add_argument("--run", type=Path, help="path to the release dflash2_bench executable")
+    parser.add_argument("--model", type=Path)
+    parser.add_argument("--draft", type=Path, help="compare both paths with history enabled")
+    args = parser.parse_args()
+    if bool(args.run) != bool(args.model) or (args.draft and not args.run):
+        parser.error("use --run and --model together, optionally with --draft")
+    if args.run:
+        run(args.file, args.run, args.model, args.draft)
+    print(json.dumps(summarize([json.loads(line) for line in args.file.read_text().splitlines()])))
+
+
+if __name__ == "__main__":
+    main()

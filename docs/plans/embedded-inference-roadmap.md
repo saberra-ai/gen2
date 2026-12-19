@@ -489,7 +489,7 @@ Exclude draft-loaded bundles at planning time for strict requests. The current s
 
 At turn start, allow automatic drafting only for qualified greedy text without a grammar, strict context, or incompatible cache requirement. Respect explicit speculative settings. Compare expected completion time and first-visible latency with ordinary decoding. Use observed proposal acceptance, verified block time, and draft overhead. Keep the ordinary path available for short replies and constrained memory.
 
-Run `tests/dflash2_public.rs` plus paired `examples/dflash2_bench.rs` runs with and without the draft. Hold the output length, template, and target constant. Reject a candidate that changes the qualified output, overspends memory, or fails the visible latency target when the control meets it.
+Run `tests/dflash2_public.rs` plus [paired benchmark runs](../../benches/results/embedded/decode/README.md#reproduce) of `examples/dflash2_bench.rs` with and without the draft. Hold the output length, template, and target constant. Reject a candidate that changes the qualified output, overspends memory, or fails the visible latency target when the control meets it.
 
 ### 6.3 Promote only after replay and live comparison
 
