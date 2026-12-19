@@ -353,13 +353,43 @@ The reservation still covers up to 64 output tokens. The forecast changes how Ge
 
 [The embedded benchmark](../benches/results/embedded/README.md) records paired attempts. [The synthetic scorecard](../benches/fixtures/quality/v1.jsonl) separates qualification from held-out tasks. Run `python3 benches/quality.py run.json --baseline previous-score.json` to require review of changed answers. Each run supplies a `variant` with `sha256`, `template_sha256`, `quantization`, `backend`, `reasoning`, and `native_revision`. Supply one `answers` entry per case ID with a status and the completed value. Valid statuses are `completed`, `refused`, `invalid`, `cancelled` and `failed`. A completed null tool proposal means the model correctly abstained when no action was warranted.
 
-`planning::Calibration` keeps bounded observations in memory. Hosts choose whether to persist the exported table. Compare only matched profiles on held-out inputs. A recommendation requires two windows of 30 successful observations with measured energy. In both windows, the same metric must improve by at least 10% and the other can increase by at most 5%. Gen2 compares p95 completion time and total energy over equal numbers of successful tasks. The displayed mean energy rounds up to whole microjoules. By default recommendations remain advisory. To apply matched estimates for a single request, call `calibrate_pair(&table, ("control", control_key), ("trial", trial_key))` last. The host supplies current fingerprints, task, quality floor and expected output length. The planner checks the fixed winner, two eligible variants, context, output length, residency, power mode and comparison result. EXPLAIN reports the decision and evidence counts. Changing the request drops the comparison. There are no hidden generations.
+`planning::Calibration` keeps bounded observations in memory. Hosts choose whether to persist the exported table. Compare only matched profiles on held-out inputs. A recommendation requires two windows of 30 successful observations with measured energy. In both windows, the same metric must improve by at least 10% and the other can increase by at most 5%. Gen2 compares p95 completion time and total energy over equal numbers of successful tasks. The displayed mean energy rounds up to whole microjoules. By default recommendations remain advisory.
+
+### Bind a comparison to approved files
+
+Register both models with `Candidate::verified_local` or `verified_hub`. Use `verified_dflash2` for each paired draft. Give both candidates task scores from a separate qualification set. Use the same scope for collection and comparison.
+
+```rust
+use gen2::planning::{CalibrationScope, Task};
+
+let scope = CalibrationScope {
+    device: "M4 Pro, macOS 26.3, driver A, application build 42",
+    workload: "short replies v3, fresh sessions, greedy, thinking off",
+};
+let request = runtime.auto()
+    .task(Task::Assistant)
+    .min_quality(85)
+    .context(2048)
+    .expected_output_tokens(24);
+
+let control = request.calibration_key(scope, "control")?;
+let trial = request.calibration_key(scope, "trial")?;
+let recommendation = table.compare(control, trial);
+let planned = request.calibrate_verified_pair(&table, scope, "control", "trial")?;
+let decision = planned.explain()?;
+```
+
+`calibration_key` uses the EXPLAIN snapshot. Gen2 includes the native revision, target and draft digests, draft width, placement, KV and batch settings, concurrency, context, residency, expected length, power mode and runtime sampling defaults. Catalog aliases with identical bytes and settings can share evidence. A replacement file under the same ID gets a different profile. An unverified file, missing task or length, empty scope label or conflicting host power signal returns an error.
+
+The host supplies non-sensitive labels for information outside the plan. Update them for changes to the OS, driver, application and runtime builds, system prompt version, cache regime, workload, per-turn overrides and validation. Use a fresh request for each observation. Check the actual load commit and turn before recording a sample. If admission races with eviction or another load, discard a sample whose residency differs from the preview. Count setup once for the invocation that incurred it. Later turns on the same handle share its load trace.
+
+`compare` gives advice. Call `calibrate_verified_pair` last to opt into ranking with matched evidence. The planner checks the static winner, two eligible variants, quality floor, context, length, residency and power. EXPLAIN shows the comparison and evidence counts. Changing the request drops the comparison. Neither call generates text. Hosts that manage their own fingerprints can still call `calibrate_pair` directly.
 
 ### Keep measured memory within the request budget
 
 Use `Calibration::record_with_memory` for a successful task with known memory scope. Keep failures and cancellations in the same window using `record`. The table retains the highest managed charge and highest process footprint independently over each profile’s last 60 observations. Include the host workload and process baseline in the profile fingerprint. A busy host can raise either value.
 
-`compare` evaluates timing, energy and task outcomes. An opt-in `calibrate_pair` request also checks the recorded peaks against its current limits before ranking. Even one matching overrun can exclude either variant, including the only one that would otherwise fit. The managed total may equal the effective quota. The process footprint must stay below the process ceiling. EXPLAIN shows `MeasuredMemoryLimit` on each excluded candidate and `Recommendation::MemoryLimit` with the observations and limits. Gen2 still checks live admission separately. It never adds these absolute totals to a model’s charge.
+`compare` evaluates timing, energy and task outcomes. An opt-in comparison also checks the recorded peaks against its current limits before ranking. Even one matching overrun can exclude either variant, including the only one that would otherwise fit. The managed total may equal the effective quota. The process footprint must stay below the process ceiling. EXPLAIN shows `MeasuredMemoryLimit` on each excluded candidate and `Recommendation::MemoryLimit` with the observations and limits. Gen2 still checks live admission separately. It never adds these absolute totals to a model’s charge.
 
 For a warm, ordinary text trial, create a fresh accumulator after loading the model. Call `sample` at the boundaries you care about. It reads the ledger and the process’s current resident bytes or Windows working set. The reads happen at different instants. The ledger also reads registries and reservations separately. Concurrent changes can produce a total that never existed at a single instant. Isolate trials when a precise comparison matters. A missing live process reading leaves that maximum unchanged. The sampler has no background thread and may miss spikes between calls.
 
