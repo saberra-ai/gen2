@@ -11,6 +11,23 @@ def records(name):
 
 
 class ResponsivenessTests(unittest.TestCase):
+    def test_label_replay_checks_answers_independently_of_schema_acceptance(self):
+        rows = records("qwen-labels-2.jsonl")
+        self.assertEqual(responsiveness.checked_labels(rows)["correct"], 60)
+        row = rows[3]
+        row["selected"] = 2
+        with self.assertRaisesRegex(ValueError, "verdict"):
+            responsiveness.checked_labels(rows)
+        row["verified"] = False
+        self.assertEqual(responsiveness.checked_labels(rows)["correct"], 59)
+        row["grammar_setup_us"] = row["task_us"] + 1
+        with self.assertRaisesRegex(ValueError, "timing"):
+            responsiveness.checked_labels(rows)
+        rows = records("llama-labels-1.jsonl")
+        rows[4]["validation"]["outcome"] = "Rejected"
+        with self.assertRaisesRegex(ValueError, "checked stop"):
+            responsiveness.checked_labels(rows)
+
     def test_planned_replay_separates_answer_quality_and_cancellation(self):
         rows = records("qwen-plan-1.jsonl")
         report = responsiveness.measured_prefill(rows)["holdout"]

@@ -105,6 +105,8 @@ Cancellation followed by `finish` preserves the partial response in `ValidationE
 
 With execution history enabled, `runtime.explain_analyze(id)` shows the generation outcome and a separate `validation` field. A normal stop can still fail a required tool check. Reading a finished generation before validation shows `Pending`. Dropping the stream without finishing or a generation error leaves `Skipped`. Read the analysis again after finishing to see `Accepted` or `Rejected(reason)`. Later host rules and manual response checks leave this record unchanged. It contains no schema, argument values or text.
 
+For repeated classification, keep the model loaded and pass the allowed labels for each request. The first constrained turn builds a parser factory for the loaded vocabulary. Later turns reuse the factory and get fresh parsers, even when their allowed labels differ. Eviction drops the model’s reference. A schema can prevent a value outside the list, but a valid choice can still be wrong. The [checked label benchmark](../benches/results/embedded/latency/README.md#checked-labels) checks both the returned value and the time until the caller can use it.
+
 ## Explain a completed turn
 
 Enable `execution_history(n)` with a positive capacity. Run the streaming example with `GEN2_EXPLAIN_ANALYZE=1` to print the analysis alongside the original report. Use `GEN2_EXPLAIN_ANALYZE=json` for a second JSON record. Save the turn ID before dispatch to investigate a refusal or a dropped stream.

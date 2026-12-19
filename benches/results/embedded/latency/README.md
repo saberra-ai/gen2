@@ -373,3 +373,35 @@ GEN2_PREFILL_HOLDOUT=1 GEN2_FIRST_TEXT_MODEL=qwen3-0.6b GEN2_PREFILL_OUTPUT=plan
     --test prefill_calibration -- --ignored --test-threads=1
 python3 -B benches/responsiveness.py plan.jsonl
 ```
+
+### Checked labels
+
+For a small, known output domain, the application can [supply the choices](../../../../docs/embedded-runtime.md#stream-a-checked-result). The [test](../../../../tests/checked_labels.rs) uses the color prompt above with 128 repetitions of green, blue or red. It checks the parsed JSON string against the expected color independently of schema validation. Every answer stopped naturally after three tokens. All 480 scored answers were correct.
+
+The [grammar owner](../../../../src/backend/common/grammar.rs) already retained a tokenizer for each loaded vocabulary. The control rebuilt llguidance’s parser factory and its vocabulary slices for every request. The change retains that factory with the vocabulary. Each call still builds a fresh parser from the current schema. The first request after a load still pays for preparation. The first optimized grammar setup took 244–256 ms on Qwen and 215–216 ms on Llama, rounded to whole milliseconds.
+
+We ran two builds in order A, B, B, A on each model. A rebuilt the factory. B reused it. The first two rounds ran Qwen then Llama. The last two reversed model order. Each process loaded one model, warmed each of the three labels once and ran 20 more rounds in fixed order. Every request used a fresh session, greedy sampling, reasoning off, a 32-token cap and a 4,096-token context. The grammar route kept responsive scheduling. Model loading, input string construction and schema declaration precede the task clock. It starts before turn construction and ends when the caller receives the validated answer.
+
+| Model | Builds and raw data | Median setup | Median task | Task p95 | Correct under 100 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen | A [1](qwen-labels-1.jsonl), [4](qwen-labels-4.jsonl) | 180.121 ms | 262.5 ms | 269.9 ms | 0/120 |
+| Qwen | B [2](qwen-labels-2.jsonl), [3](qwen-labels-3.jsonl) | 0.170 ms | 81.0 ms | 85.9 ms | 119/120 |
+| Llama | A [1](llama-labels-1.jsonl), [4](llama-labels-4.jsonl) | 164.173 ms | 451.1 ms | 471.8 ms | 0/120 |
+| Llama | B [2](llama-labels-2.jsonl), [3](llama-labels-3.jsonl) | 0.171 ms | 290.3 ms | 314.5 ms | 0/120 |
+
+The two Qwen B launches had task p95 of 86.0 and 84.4 ms, versus 270.6 and 266.0 ms for A. Llama B had 321.2 and 309.4 ms, versus 471.9 and 466.1 ms for A. Qwen’s slowest B answer took 108.8 ms. Llama’s fastest took 279.4 ms.
+
+The native `grammar_setup` trace covers matcher construction. The backend’s own median first-token clock went from 37.3 to 38.0 ms on Qwen and 217.8 to 225.6 ms on Llama. The large saving came from setup outside that clock. These results measure repeated classification on one Mac. They do not predict free-form generation, a cold start or the retained-history target.
+
+The release binaries had SHA-256 `dad975803d0cacf4f4bd8cdbd4868726c6787f487f8ca2d2efd76b7cef45260f` (A) and `a4eb7bedca8314e7646a13a7be64c4831e1099f20f0839a854d147138825ecc9` (B). The matching sources are `3902e817` (A) and `886983c9` (B). Both included the same harness and controller change. Only B included the factory change. Host load averages before launches ranged from 6.01 to 7.67 over one minute.
+
+In [separate process samples](label-rss.json), the largest observed resident sizes for A and B were 2,012.1 and 1,980.7 MiB on Qwen and 3,583.6 and 3,547.9 MiB on Llama. Each pair records the number of complete output rows and `ps -o rss=` in KiB. We waited 100 ms between polls, with one process per build and model during other test work. This can miss spikes and cannot isolate the factory’s retained bytes. The [ownership checks](../../../../tests/request_schema.rs) verify that eviction releases the prepared vocabulary and that the next constrained request rebuilds it.
+
+Set `PIO_TEST_MODEL` and `GEN2_FIRST_TEXT_MODEL` as above. Replay each file separately. To pool by build, concatenate the two launches’ measured rows after dropping each file’s three warmups. Compute quantiles on individual requests.
+
+```sh
+GEN2_FIRST_TEXT_MODEL=qwen3-0.6b GEN2_LABEL_OUTPUT=labels.jsonl \
+  cargo test --release --offline --locked --features validation \
+    --test checked_labels -- --ignored --test-threads=1
+python3 -B benches/responsiveness.py labels.jsonl
+```

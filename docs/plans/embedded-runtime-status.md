@@ -21,7 +21,9 @@ The [checked streaming tests](#checked-streaming-and-task-calibration) separate 
 
 The [per-turn API](../embedded-runtime.md#choose-a-batch-size-from-measured-turns) compares responsive and larger Metal batches on one resident model and workload. Explicit evaluation uses the existing two-window latency and energy check. A 20 ms step budget selected larger batches on Qwen and kept responsive sizing on Llama in the [repeat](../../benches/results/embedded/latency/README.md#measured-prefill). Both prefill and draft evidence expire on weight reload. Pressure, contention or an unexpected prompt shape can still stop larger batches at a boundary.
 
-These results cover one-token answers with a fresh conversation on a shared M4 Pro. The process meter leaves whole-device energy open. The [default cancellation run](../../benches/results/embedded/latency/README.md#responsive-cancellation-on-the-same-build) missed the 20 ms prefill target on Llama. Warm 2K histories, sustained contention, new prompt families and device qualification remain separate gates.
+On a [second prompt](../../benches/results/embedded/latency/README.md#planned-turns-on-a-second-prompt), the planner admitted larger batches in one of six launches. All 34 Qwen answers in that launch completed through release under 100 ms. Neither of its other two launches did. Across launches, Qwen p95 rose from 180.4 to 187.0 ms. Llama missed the one-word instruction on every turn. The [checked label test](../../benches/results/embedded/latency/README.md#checked-labels) measures the same task with an explicit output domain and a model-owned grammar factory.
+
+These results cover fresh conversations on a shared M4 Pro. The process meter leaves whole-device energy open. The [default cancellation run](../../benches/results/embedded/latency/README.md#responsive-cancellation-on-the-same-build) missed the 20 ms prefill target on Llama. Warm 2K histories, sustained contention, new prompt families and device qualification remain separate gates.
 
 ## Measurements and limits
 

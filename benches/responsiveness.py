@@ -580,9 +580,47 @@ def measured_prefill(rows):
     return dict(recommendation=choice, **metrics)
 
 
+def checked_labels(rows):
+    """Replay each label against its known answer, independently of schema acceptance."""
+    require(len(rows) == 63, "expected one warmup and 20 measured triples")
+    first = rows[0]
+    pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
+    require(first["sha256"] == pins[first["model"]]["sha256"] and first["debug"] is False
+            and first["offload"]["backend"] == "MTL" and positive(first["offload"]["layers"])
+            and re.fullmatch("[0-9a-f]{40}", first["native"]), "expected pinned Metal release")
+    for i, row in enumerate(rows):
+        require(all(row[k] == first[k] for k in ("model", "sha256", "native", "debug", "offload")),
+                "mixed label runs")
+        require((row["sample"], row["case"]) == divmod(i, 3) and row["warmup"] is (i < 3),
+                "bad label order")
+        selected = row["selected"]
+        require(type(selected) is int and 0 <= selected < 3 and row["verified"] is (selected == i % 3),
+                "incorrect label verdict")
+        r, v, controller = row["report"], row["validation"], row["controller"]
+        plan = r["plan"]
+        require(r["request_id"] == i+1 and plan["grammar"] and plan["full_context"]
+                and plan["active_messages"] == 0 and plan["max_tokens"] == 32
+                and row["policy"] == "Responsive" and r["outcome"] == "Stop"
+                and v["kind"] == "Json" and v["outcome"] == "Accepted", "expected checked stop")
+        require(positive(r["prompt_tokens"]) and 0 < r["completion_tokens"] <= 32
+                and positive(controller["slot_released_us"])
+                and 0 < row["grammar_setup_us"] <= r["first_visible_us"] <= r["elapsed_us"]
+                <= row["task_us"] <= row["release_us"], "invalid label timing")
+    samples = rows[3:]
+    times = {}
+    for key in ("grammar_setup_us", "task_us", "release_us"):
+        values = [s[key] for s in samples]
+        times[key] = dict(p50=median(values), p95=p95(values))
+    return dict(correct=sum(s["verified"] for s in samples),
+                correct_under_100ms=sum(s["verified"] and s["task_us"] < 100_000 for s in samples),
+                first_setup_us=first["grammar_setup_us"], **times)
+
+
 def summarize(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     require(rows, "empty file")
+    if "selected" in rows[0] and "validation" in rows[0]:
+        return dict(file=path.name, trials=60, metrics=checked_labels(rows))
     if "responsive" in rows[0] and "first_text" in rows[0]:
         summary = dict(file=path.name, trials=60, metrics=measured_prefill(rows))
         if "holdout" in summary["metrics"]:
