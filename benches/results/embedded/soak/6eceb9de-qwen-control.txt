@@ -1,0 +1,4 @@
+
+thread 'main' (19373459) panicked at examples/embedded_soak.rs:94:13:
+capped did not settle, active sessions 2, {"controllers": Counts { created: 1, released: 0 }, "llama_contexts": Counts { created: 3, released: 1 }, "llama_models": Counts { created: 1, released: 0 }, "llama_pullers": Counts { created: 3, released: 3 }, "llama_sessions": Counts { created: 3, released: 1 }, "model_handles": Counts { created: 1, released: 0 }, "reservations": Counts { created: 1, released: 0 }, "runtimes": Counts { created: 1, released: 0 }, "streams": Counts { created: 3, released: 3 }, "utility_workers": Counts { created: 1, released: 0 }}
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

@@ -1,0 +1,76 @@
+{
+  "command": "vmmap -summary -pages",
+  "page_bytes": 16384,
+  "runs": [
+    {
+      "run_id": "a34931d9-e53f-4245-a5d8-34f52f0ba9d4",
+      "measurements": [
+        {
+          "checkpoint": "baseline",
+          "soak_rss_kib": 166464,
+          "sampled_rss_kib": 166448,
+          "vmmap_pages": {
+            "MALLOC_LARGE (empty)": {
+              "resident": 1776,
+              "dirty": 1776
+            },
+            "MALLOC_SMALL (empty)": {
+              "resident": 1590,
+              "dirty": 220
+            }
+          }
+        },
+        {
+          "checkpoint": "final",
+          "soak_rss_kib": 218432,
+          "sampled_rss_kib": 218432,
+          "vmmap_pages": {
+            "MALLOC_LARGE (empty)": {
+              "resident": 4240,
+              "dirty": 4240
+            },
+            "MALLOC_SMALL (empty)": {
+              "resident": 2324,
+              "dirty": 954
+            }
+          }
+        }
+      ]
+    },
+    {
+      "run_id": "fb1a6815-9acc-48b0-aec4-d47d444cc53c",
+      "measurements": [
+        {
+          "checkpoint": "baseline",
+          "soak_rss_kib": 167696,
+          "sampled_rss_kib": 167680,
+          "vmmap_pages": {
+            "MALLOC_LARGE (empty)": {
+              "resident": 1776,
+              "dirty": 1776
+            },
+            "MALLOC_SMALL (empty)": {
+              "resident": 1670,
+              "dirty": 136
+            }
+          }
+        },
+        {
+          "checkpoint": "final",
+          "soak_rss_kib": 220704,
+          "sampled_rss_kib": 220704,
+          "vmmap_pages": {
+            "MALLOC_LARGE (empty)": {
+              "resident": 4240,
+              "dirty": 4240
+            },
+            "MALLOC_SMALL (empty)": {
+              "resident": 2495,
+              "dirty": 961
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

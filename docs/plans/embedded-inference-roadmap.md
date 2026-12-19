@@ -391,7 +391,7 @@ Add an opt-in per-runtime cache policy with separate memory and disk limits, an 
 
 Extend `src/kv/store.rs`, `codec.rs`, and `types.rs`. Version the format. Validate size before allocation, write atomically, and charge temporary copies to working memory. Enforce limits on failed writes and deletes. On corruption or incompatibility, discard the candidate and use cold prefill. Preserve existing explicit strict snapshot-load errors.
 
-Distinguish [independent generations](../../benches/results/embedded/decode/README.md#one-shot-session-lifetime) from reusable conversations in the schedule. Release temporary sessions on completion, cancellation and timeout. Check that repeated independent calls with a free slot preserve a live conversation. Verify native call counts and exact capped output on both paths. Measure through slot release as well as caller return.
+Distinguish [independent generations](../../benches/results/embedded/decode/README.md#one-shot-session-lifetime) from reusable conversations in the schedule. Release temporary sessions on completion, cancellation and timeout. Check that repeated independent calls with a free slot preserve a live conversation. Before forcing eviction, [check native owner counts](../../benches/soak/README.md#check-temporary-requests-before-eviction) after a capped response, explicit cancellation and reader disconnect. Verify warm reuse on the next turn. Check native call counts and exact capped output on both paths. Measure through slot release as well as caller return.
 
 ### 4.2 Make forks and reconstructed sessions cheaper
 
