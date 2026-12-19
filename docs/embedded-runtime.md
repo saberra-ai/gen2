@@ -488,6 +488,30 @@ For strict JSON, call `Measurement::validated_json(&analysis, task_accepted, set
 
 The helper records host or structural rejection as failure and cancellation separately. It returns no success sample for an unfinished check, a tool proposal, reasoning events or unequal text-event and completion-token counts. This timing model assumes one token per delivery. Equal totals alone cannot verify that assumption. For backends that split or batch tokens, measure delivery timing directly. The timing covers Gen2’s checks. Measure application rules, idle time before calling `finish` and async worker scheduling separately if they affect the time to a usable answer.
 
+### Record a verified trial
+
+Use `request.calibration_trial(scope)` when you want one clean observation from a real turn. Enable execution history and register a digest-verified local model. Give the request a task and expected output length. The planner checks eligibility and commits the selected load. It starts no background generation. The trial owns the handle and issues one turn through `trial.turn(&mut session)?`. It accepts only the report for that turn in its own runtime.
+
+Try the [invoice example](../examples/validated_stream.rs) with the SHA-256 digest from your approved model manifest. The second argument enables trial collection. With just the path, the example still reports turn timing. The 13-token expectation comes from one Qwen fixture. Set your own expectation from prior observations.
+
+```sh
+cargo run --offline --locked --features validation --example validated_stream -- \
+  "$PIO_TEST_MODEL" "$APPROVED_SHA256"
+```
+
+Use a new request for each trial. After consuming the response, call `trial.record(&mut table, accepted, energy_microjoules, peaks)?`. Pass the application's verdict even when JSON validation succeeded. Supply `None` for unmeasured energy and `MemoryPeaks::default()` for unmeasured memory. The example keeps its table in memory for this invocation only.
+
+| Result | What to do |
+| --- | --- |
+| `Recorded(Measurement::Success(cost))` | Look up `table.estimate(trial.key())`. Setup includes the committed load and any measured schema preparation. The sample counts validation once. |
+| `Recorded(Measurement::Failed)` or `Recorded(Measurement::Cancelled)` | The dispatched outcome counts toward reliability. It contributes no latency or energy observation. |
+| `Pending` | Retain the trial and poll again with the same inputs after controller teardown or validation. |
+| `Skipped(reason)` | The table is unchanged. Inspect the reason and use a fresh trial. |
+
+Recording or skipping closes the trial. A pre-dispatch cancellation, missing history or disabled table cannot add an observation. A successful turn with a changed host observation, different residency, a restore or a measured scheduling wait cannot train this profile. For example, `TrialSkip::Consumer` identifies a full output queue. Subtracting such a wait from total time would still leave the first-token and decode split uncertain.
+
+Use this path for ordinary visible text and checked JSON with one token per delivery. Raw grammars, speculative pairs and tool proposals require other measurements. Label overrides, cache use and workload in the scope. A slow reader can still affect wall time without filling the queue. Host comparisons at planning, dispatch and recording cannot detect every transient change. For intentionally contended workloads, keep a separate profile and use the explicit measurement helpers above.
+
 ### Bind a comparison to approved files
 
 Register both models with `Candidate::verified_local` or `verified_hub`. Use `verified_dflash2` for each paired draft. Give both candidates task scores from a separate qualification set. Use the same scope for collection and comparison.
