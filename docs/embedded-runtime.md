@@ -92,7 +92,9 @@ Use non-sensitive catalog IDs. Analyses include these IDs, estimates and any ver
 
 ### Release snapshot memory under pressure
 
-`update_host_signals` publishes a reading without waiting for native cleanup. Call `runtime.trim_idle()?` from a worker after reporting pressure. The runtime uses the higher of host and governor pressure.
+`update_host_signals` publishes a reading without waiting for native cleanup. While the host schedule defers background work, Gen2 skips optional scoped snapshot saves and shared prompt captures. Check `runtime.kv_cache_stats().skipped_saves` to see how often this happened. An in-progress capture can finish copying. Gen2 rechecks the schedule before retaining the result. A disk write already underway can finish. Existing entries remain available until trim.
+
+When the schedule defers prewarming, text and image preloads that need to reload weights return `Error::Busy`. A resident model can still be used subject to normal admission. Call `runtime.trim_idle()?` from a worker after reporting pressure. The runtime uses the higher of host and governor pressure.
 
 | Pressure at trim | Effect |
 | --- | --- |

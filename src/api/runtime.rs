@@ -176,6 +176,11 @@ impl Drop for DecisionReservation {
     }
 }
 
+enum RestoreReason {
+    Preload,
+    OnDemand,
+}
+
 /// One model the runtime has loaded.
 pub(crate) struct Loaded {
     pub(crate) session_cache: Option<crate::kv::Cache>,
@@ -610,6 +615,9 @@ impl Runtime {
             .lock()
             .map_err(|_| Error::Load("admission lock poisoned".into()))?;
         if !model.is_resident() {
+            if !self.host_state().schedule().prewarm_allowed {
+                return Err(Error::Busy);
+            }
             self.make_room(model.entry.plan.total_mb, Some(model.id));
             self.require_image_admission(model.entry.plan.total_mb)?;
             model.entry.restore()?;
@@ -1224,10 +1232,7 @@ impl Runtime {
     /// room, as a turn would.
     pub fn preload(&self, model: &Model) -> Result<()> {
         let loaded = self.own(model)?;
-        if !loaded.is_resident() && !self.host_state().schedule().prewarm_allowed {
-            return Err(Error::Busy);
-        }
-        self.restore(model.id(), loaded)?;
+        self.restore_for(model.id(), loaded, RestoreReason::Preload)?;
         loaded.touch();
         Ok(())
     }
@@ -1304,6 +1309,10 @@ impl Runtime {
     /// least recently used other model first when the budget needs it.
     /// The lazy half of api_spec.md §4.2; every turn passes through here.
     pub(crate) fn restore(&self, id: ModelId, loaded: &Arc<Loaded>) -> Result<()> {
+        self.restore_for(id, loaded, RestoreReason::OnDemand)
+    }
+
+    fn restore_for(&self, id: ModelId, loaded: &Arc<Loaded>, reason: RestoreReason) -> Result<()> {
         if !loaded.source.is_local() {
             return Ok(());
         }
@@ -1318,12 +1327,21 @@ impl Runtime {
             .admission
             .lock()
             .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        self.restore_locked(id, loaded)
+        self.restore_locked(id, loaded, reason)
     }
 
-    fn restore_locked(&self, id: ModelId, loaded: &Arc<Loaded>) -> Result<()> {
+    fn restore_locked(
+        &self,
+        id: ModelId,
+        loaded: &Arc<Loaded>,
+        reason: RestoreReason,
+    ) -> Result<()> {
         if loaded.is_resident() && loaded.engine.is_model_loaded() {
             return Ok(());
+        }
+        if matches!(reason, RestoreReason::Preload) && !self.host_state().schedule().prewarm_allowed
+        {
+            return Err(Error::Busy);
         }
         // Either evicted here, or unloaded below the facade (the
         // controller's idle unload, say). Same restore.
@@ -1737,7 +1755,8 @@ impl RuntimeBuilder {
 
     /// Build it. Starts nothing: backends start when a model is loaded.
     pub fn build(self) -> Result<Runtime> {
-        let kv_cache = crate::kv::Cache::new(self.kv_cache)?;
+        let kv_cache =
+            crate::kv::Cache::for_runtime(self.kv_cache, self.scheduler.signals.clone())?;
         let reserved = kv_cache.reserved_mb();
         let runtime = Runtime {
             inner: Arc::new(RuntimeInner {

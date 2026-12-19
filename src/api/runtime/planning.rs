@@ -488,7 +488,7 @@ impl Runtime {
         }
         plan.policy.check()?;
         if let Some((id, loaded)) = existing {
-            self.restore_locked(id, &loaded)?;
+            self.restore_locked(id, &loaded, super::RestoreReason::OnDemand)?;
             key.verify_capabilities(&loaded.engine)?;
             loaded.touch();
             return Ok(Model::new(self.inner.clone(), id, loaded));

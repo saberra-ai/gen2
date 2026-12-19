@@ -173,6 +173,7 @@ pub struct KvCacheStats {
     pub shared_prompts: u64,
     pub tokens_skipped: u64,
     pub saves: u64,
+    pub skipped_saves: u64,
     pub bytes_saved: u64,
     pub compressed_bytes_saved: u64,
     /// Latest compression decision on a disk save, even if the write later failed.

@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use super::store::Directory;
 use super::types::CacheMode;
 use super::{KvCachePolicy, KvCacheStats, KvMiss, KvReuse, codec, store};
+use crate::api::runtime::host::Signals;
 
 #[cfg(test)]
 mod interruptions;
@@ -39,6 +40,7 @@ pub(crate) struct Cache {
 
 #[derive(Default)]
 struct State {
+    signals: Arc<Signals>,
     policy: Option<KvCachePolicy>,
     stats: KvCacheStats,
     entries: VecDeque<(Key, Instant, Bytes)>,
@@ -64,6 +66,14 @@ impl KvCachePolicy {
 }
 
 impl State {
+    fn can_save(&mut self) -> bool {
+        if self.signals.schedule().background_allowed {
+            return true;
+        }
+        self.stats.skipped_saves = self.stats.skipped_saves.saturating_add(1);
+        false
+    }
+
     fn active(&self) -> Option<&KvCachePolicy> {
         self.policy
             .as_ref()
@@ -213,7 +223,7 @@ impl PromptCache {
         write: impl FnOnce(&mut [u8]) -> usize,
     ) {
         let mut state = self.cache.state.lock();
-        if state.generation != self.generation || size == 0 {
+        if state.generation != self.generation || size == 0 || !state.can_save() {
             return;
         }
         let policy = state.policy.clone().unwrap();
@@ -236,7 +246,7 @@ impl PromptCache {
         let elapsed = start.elapsed();
         state.stats.copy_time += elapsed;
         // One save and a comparable restore must beat the observed prefill.
-        if written != size || elapsed.saturating_mul(2) >= prefill {
+        if written != size || elapsed.saturating_mul(2) >= prefill || !state.can_save() {
             return;
         }
         state.stats.memory_bytes += size as u64;
@@ -263,7 +273,15 @@ impl Cache {
         })
     }
 
-    pub(crate) fn new(policy: Option<KvCachePolicy>) -> crate::Result<Self> {
+    #[cfg(test)]
+    fn new(policy: Option<KvCachePolicy>) -> crate::Result<Self> {
+        Self::for_runtime(policy, Arc::default())
+    }
+
+    pub(crate) fn for_runtime(
+        policy: Option<KvCachePolicy>,
+        signals: Arc<Signals>,
+    ) -> crate::Result<Self> {
         if let Some(p) = &policy
             && p.mode == CacheMode::Enabled
             && (p.namespace.is_empty()
@@ -280,6 +298,7 @@ impl Cache {
         Ok(Self {
             state: Arc::new(Mutex::new(State {
                 policy,
+                signals,
                 ..Default::default()
             })),
             ..Default::default()
@@ -466,7 +485,7 @@ impl Cache {
         let Some(policy) = state.active().cloned() else {
             return;
         };
-        if state.generation != generation {
+        if state.generation != generation || !state.can_save() {
             return;
         }
         let key = Self::key(&policy, model, id);
@@ -489,6 +508,9 @@ impl Cache {
             return;
         };
         state.stats.copy_time += start.elapsed();
+        if !state.can_save() {
+            return;
+        }
         let size = bytes.len() as u64;
         if size > peak {
             state.miss(KvMiss::Budget);
@@ -509,6 +531,10 @@ impl Cache {
             });
             #[cfg(feature = "snapshot-compression")]
             let stored = packed.as_deref().unwrap_or(stored);
+            #[cfg(feature = "snapshot-compression")]
+            if policy.compression.is_some() && !state.can_save() {
+                return;
+            }
             let stored_size = stored.len() as u64;
             if let Some(space) = limit.checked_sub(stored_size) {
                 let write = || -> anyhow::Result<u64> {

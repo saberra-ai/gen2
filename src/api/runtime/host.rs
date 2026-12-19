@@ -223,6 +223,71 @@ impl Runtime {
 mod tests {
     use super::*;
     #[test]
+    fn pressure_blocks_preload_after_controller_idle_unload() {
+        let rt = Runtime::new().unwrap();
+        let model = rt.scripted_in(crate::test_support::Script::new(), 512);
+        let mut sample = HostSignals::at(Instant::now());
+        sample.pressure = Some(Pressure::Constrained);
+        publish_host_sample(&rt, sample);
+        rt.preload(&model).unwrap();
+        model.loaded().engine.unload_model().unwrap();
+        assert!(matches!(rt.preload(&model), Err(Error::Busy)));
+        assert!(!model.loaded().engine.is_model_loaded());
+        rt.restore(model.id(), model.loaded()).unwrap();
+        assert!(model.loaded().engine.is_model_loaded());
+    }
+
+    #[test]
+    fn pressure_blocks_snapshot_writes_before_worker_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Runtime::builder()
+            .kv_cache(
+                crate::kv::KvCachePolicy::memory("scope", 1 << 20)
+                    .with_shared_prompts()
+                    .with_disk(dir.path(), 1 << 20),
+            )
+            .build()
+            .unwrap();
+        let cache = rt.inner.kv_cache.for_model();
+        let generation = cache.generation().unwrap();
+        let model = [1; 32];
+        let then = Instant::now() - RECOVERY_DELAY - Duration::from_secs(1);
+        let mut sample = HostSignals::at(then);
+        sample.pressure = Some(Pressure::Constrained);
+        cache.save(model, "a", generation, 64, |_| {
+            assert!(rt.inner.scheduler.signals.update(sample, then));
+            Some(bytes::Bytes::from_static(b"discard me"))
+        });
+        assert_eq!(rt.kv_cache_stats().saves, 0);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        cache.save(model, "b", generation, 64, |_| {
+            panic!("copied under pressure")
+        });
+        #[cfg(feature = "backend-llamacpp")]
+        cache
+            .prompts(model)
+            .unwrap()
+            .capture([3; 32], 64, Duration::from_secs(1), |_| {
+                panic!("copied shared prompt")
+            });
+        let stats = rt.kv_cache_stats();
+        assert_eq!(stats.memory_bytes, 0);
+        assert_eq!(stats.misses, 0);
+        assert_eq!(
+            stats.skipped_saves,
+            2 + u64::from(cfg!(feature = "backend-llamacpp"))
+        );
+        assert!(stats.enabled && !stats.suspended);
+        sample.pressure = Some(Pressure::Normal);
+        sample.observed_at = Instant::now();
+        assert!(rt.update_host_signals(sample));
+        cache.save(model, "a", generation, 64, |_| {
+            Some(bytes::Bytes::from_static(b"keep me"))
+        });
+        assert_eq!(rt.kv_cache_stats().saves, 1);
+    }
+
+    #[test]
     fn pressure_trim_preserves_idle_models_until_severe_and_never_evicts_to_resume() {
         let rt = Runtime::builder()
             .kv_cache(crate::kv::KvCachePolicy::memory("scope", 8 << 20))

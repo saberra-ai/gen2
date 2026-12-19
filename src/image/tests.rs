@@ -337,6 +337,26 @@ fn native_failure_releases_busy_but_keeps_the_context_charged() {
 }
 
 #[test]
+fn pressure_blocks_image_preload_before_worker_trim() {
+    use crate::planning::{HostSignals, Pressure};
+    let runtime = Runtime::new().unwrap();
+    let model = runtime
+        .scripted_image_in(plan(100), factory(&Arc::new(State::default())))
+        .unwrap();
+    let mut sample = HostSignals::at(Instant::now());
+    sample.pressure = Some(Pressure::Constrained);
+    crate::api::runtime::host::publish_host_sample(&runtime, sample);
+    runtime.preload_image_model(&model).unwrap();
+    runtime.evict_image_model(&model).unwrap();
+    assert!(matches!(
+        runtime.preload_image_model(&model),
+        Err(crate::Error::Busy)
+    ));
+    assert!(!model.is_resident());
+    assert_eq!(runtime.admission_ledger().unwrap().total_mb, Some(0));
+}
+
+#[test]
 fn foreign_runtime_cannot_evict_or_preload_an_image_handle() {
     let runtime = Runtime::new().unwrap();
     let other = Runtime::new().unwrap();
