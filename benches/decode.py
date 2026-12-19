@@ -138,6 +138,14 @@ def check_step(row, length, observed, paired):
                     and clock["calls"] > 0
                     and 0 <= clock["max_us"] <= clock["total_us"] <= clock["calls"] * clock["max_us"],
                     "invalid native clock")
+        submitted = {phase: clock["submitted_tokens"] for phase, clock in phases.items()
+                     if "submitted_tokens" in clock}
+        if submitted:
+            require(submitted.keys() == {"prefill", "decode"}
+                    and all(type(count) is int and count > 0 for count in submitted.values())
+                    and submitted["prefill"] == row["prompt_tokens"]
+                    and submitted["decode"] == phases["decode"]["calls"] + work.get("draft", {}).get("verified", 0),
+                    "invalid submitted token counts")
         require(phases["sampling"]["total_us"] + phases["decode"]["total_us"] <= work["total_us"],
                 "native clocks exceed pull time")
         if not paired:

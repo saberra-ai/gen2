@@ -138,6 +138,12 @@ fn run(model: &Model, input: &str, cap: usize, lookup: bool) -> Sample {
     assert_eq!(d.accepted, u64::from(execution.spec_accepted));
     let calls = |phase| analysis.native.get(&phase).map_or(0, |n| n.calls);
     assert_eq!(calls(NativePhase::ContextReset), 1);
+    assert_eq!(
+        analysis.native[&NativePhase::Prefill].submitted_tokens,
+        Some(u64::from(prompt))
+    );
+    let decode = analysis.native[&NativePhase::Decode];
+    assert_eq!(decode.submitted_tokens, Some(decode.calls + d.verified));
     let row = Sample {
         lookup,
         text,

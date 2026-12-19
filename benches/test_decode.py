@@ -134,6 +134,14 @@ class DecodeTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
                 altered = phases | {"sampling": phases["sampling"] | change}
                 decode.check_step(sample | {"native": altered}, 16, True, False)
+        counted = phases | {"prefill": phases["prefill"] | {"submitted_tokens": sample["prompt_tokens"]},
+                            "decode": phases["decode"] | {"submitted_tokens": 16}}
+        decode.check_step(sample | {"native": counted}, 16, True, False)
+        for phase, value in (("sampling", 16), ("decode", 15), ("prefill", True),
+                             ("prefill", sample["prompt_tokens"] - 1)):
+            altered = counted | {phase: counted[phase] | {"submitted_tokens": value}}
+            with self.assertRaisesRegex(ValueError, "submitted token"):
+                decode.check_step(sample | {"native": altered}, 16, True, False)
         skipped = phases | {"decode": dict(calls=15, total_us=150, max_us=10)}
         decode.check_step(sample | {"one_shot": True, "native": skipped}, 16, True, False)
         for changes in ({"one_shot": True}, {"native": skipped}, {"one_shot": 1}):

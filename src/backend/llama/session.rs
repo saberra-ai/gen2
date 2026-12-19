@@ -163,7 +163,15 @@ impl<'a> DepCtx<'a> {
         phase: NativePhase,
     ) -> Result<(), ExecError> {
         ExecError::check_cancelled(cancel)?;
-        let result = super::timed(phase, || self.deref_mut().decode(batch));
+        let result = super::timed_submission(phase, |timing| {
+            let submitted = if timing && matches!(phase, NativePhase::Prefill | NativePhase::Decode)
+            {
+                u64::try_from(batch.n_tokens()).ok()
+            } else {
+                None
+            };
+            (self.deref_mut().decode(batch), submitted)
+        });
         ExecError::check_cancelled(cancel)?;
         result.map_err(|e| ExecError::Other(e.into()))?;
         #[cfg(feature = "llama-dflash2")]

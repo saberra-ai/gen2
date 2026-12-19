@@ -30,15 +30,22 @@ pub(crate) use session::{DecodeState, SessionCtxCell};
 pub use session::{Session, SpareContext};
 
 fn timed<T>(phase: crate::planning::NativePhase, work: impl FnOnce() -> T) -> T {
+    timed_submission(phase, |_| (work(), None))
+}
+
+fn timed_submission<T>(
+    phase: crate::planning::NativePhase,
+    work: impl FnOnce(bool) -> (T, Option<u64>),
+) -> T {
     use crate::planning::NativeRecorder;
     let debug = tracing::enabled!(target: "gen2::llama::blocking", tracing::Level::DEBUG);
     if !debug && !NativeRecorder::active() {
-        return work();
+        return work(false).0;
     }
     let start = std::time::Instant::now();
-    let result = work();
+    let (result, submitted_tokens) = work(true);
     let elapsed_us = start.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
-    NativeRecorder::observe(phase, elapsed_us);
+    NativeRecorder::observe(phase, elapsed_us, submitted_tokens);
     if debug {
         tracing::debug!(target: "gen2::llama::blocking", phase = phase.as_str(), elapsed_us);
     }

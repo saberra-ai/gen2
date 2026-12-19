@@ -68,6 +68,10 @@ pub struct NativeTiming {
     pub calls: u64,
     pub total_us: u64,
     pub max_us: u64,
+    /// Input positions submitted to the target during prefill or decode, including
+    /// verification proposals and failed submissions. Absent when unmeasured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submitted_tokens: Option<u64>,
 }
 
 /// Only observed phases have entries. The timings are part of enclosing
@@ -76,7 +80,7 @@ pub type NativeTimings = BTreeMap<NativePhase, NativeTiming>;
 
 pub(super) fn display(f: &mut fmt::Formatter<'_>, timings: &NativeTimings) -> fmt::Result {
     for (phase, entry) in timings {
-        writeln!(
+        write!(
             f,
             "Native {}   Calls {}   Total {} µs   Longest {} µs",
             phase.as_str(),
@@ -84,6 +88,10 @@ pub(super) fn display(f: &mut fmt::Formatter<'_>, timings: &NativeTimings) -> fm
             entry.total_us,
             entry.max_us
         )?;
+        if let Some(tokens) = entry.submitted_tokens {
+            write!(f, "   Submitted {tokens} tokens")?;
+        }
+        writeln!(f)?;
     }
     Ok(())
 }
@@ -129,7 +137,7 @@ impl NativeRecorder {
     }
 
     #[cfg(any(test, feature = "backend-llamacpp"))]
-    pub(crate) fn observe(phase: NativePhase, us: u64) {
+    pub(crate) fn observe(phase: NativePhase, us: u64, submitted_tokens: Option<u64>) {
         CURRENT.with_borrow(|active| {
             if let Some(recorder) = active {
                 let mut timings = recorder.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -137,6 +145,10 @@ impl NativeRecorder {
                 row.calls = row.calls.saturating_add(1);
                 row.total_us = row.total_us.saturating_add(us);
                 row.max_us = row.max_us.max(us);
+                if let Some(tokens) = submitted_tokens {
+                    let total = row.submitted_tokens.get_or_insert(0);
+                    *total = total.saturating_add(tokens);
+                }
             }
         })
     }
@@ -164,18 +176,18 @@ mod tests {
         assert!(slot(false).0.native_scope().is_none());
         {
             let _scope = a.native_scope().unwrap();
-            NativeRecorder::observe(ContextCreate, 7);
+            NativeRecorder::observe(ContextCreate, 7, None);
         }
-        for (s, us) in [(&a, 3), (&b, 0), (&a, 9), (&b, 2)] {
+        for (s, us, tokens) in [(&a, 3, 1), (&b, 0, 4), (&a, 9, 8), (&b, 2, 1)] {
             let _scope = s.native_scope().unwrap();
-            NativeRecorder::observe(Decode, us);
+            NativeRecorder::observe(Decode, us, Some(tokens));
         }
         assert!(!NativeRecorder::active());
         assert_eq!(
             serde_json::to_value(first.snapshot()).unwrap(),
             serde_json::json!({
                 "context_create":{"calls":1,"total_us":7,"max_us":7},
-                "decode":{"calls":2,"total_us":12,"max_us":9}
+                "decode":{"calls":2,"total_us":12,"max_us":9,"submitted_tokens":9}
             })
         );
         assert_eq!(
@@ -183,7 +195,8 @@ mod tests {
             NativeTiming {
                 calls: 2,
                 total_us: 2,
-                max_us: 2
+                max_us: 2,
+                submitted_tokens: Some(5),
             }
         );
     }
@@ -198,15 +211,17 @@ mod tests {
             .unwrap();
         let failed = std::panic::catch_unwind(|| {
             let _nested = inner.enter();
-            NativeRecorder::observe(Prefill, 8);
+            NativeRecorder::observe(Prefill, 8, Some(512));
             panic!("native failure");
         });
         assert!(failed.is_err());
-        NativeRecorder::observe(Decode, u64::MAX);
-        NativeRecorder::observe(Decode, 1);
+        NativeRecorder::observe(Decode, u64::MAX, Some(u64::MAX));
+        NativeRecorder::observe(Decode, 1, Some(1));
         assert_eq!(outer.snapshot().len(), 1);
         assert_eq!(outer.snapshot()[&Decode].total_us, u64::MAX);
+        assert_eq!(outer.snapshot()[&Decode].submitted_tokens, Some(u64::MAX));
         assert_eq!(inner.snapshot().len(), 1);
+        assert_eq!(inner.snapshot()[&Prefill].submitted_tokens, Some(512));
         assert_eq!(inner.snapshot()[&Prefill].calls, 1);
     }
 }
