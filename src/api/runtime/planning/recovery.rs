@@ -408,6 +408,32 @@ mod tests {
     }
 
     #[test]
+    fn planned_handle_keeps_allocation_errors_on_preload_and_lazy_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = hybrid_header(dir.path());
+        let rt = Runtime::builder()
+            .max_active_sessions(1)
+            .resident_memory_budget_mb(8192)
+            .build()
+            .unwrap();
+        let plan = rt.load_with(&path).context(2048).plan().unwrap();
+        let script = Script::new();
+        let model = scripted_model(&rt, &plan, script.clone());
+        rt.evict(&model).unwrap();
+        let script = script.failing_load(|| ExecError::OutOfMemory("buffer".into()));
+        let preload = rt.preload(&model);
+        let turn = model.generate("Hello").max_tokens(1).run();
+        assert_eq!(script.count("reload_model"), 2);
+        assert_eq!(script.count("start_session"), 0);
+        assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(0));
+        assert!(
+            matches!(preload, Err(Error::BackendCapacity)),
+            "{preload:?}"
+        );
+        assert!(matches!(turn, Err(Error::BackendCapacity)), "{turn:?}");
+    }
+
+    #[test]
     fn planned_restore_retries_only_typed_capacity_failure() {
         for (allocation, cancel) in [(false, false), (true, false), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
