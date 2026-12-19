@@ -420,9 +420,117 @@ def prompt_routes(rows):
     return result
 
 
+def measured_prefill(rows):
+    """Replay one warmup, two qualification windows and the live decisions."""
+    require(len(rows) == 62, "expected 60 measured pairs and final checks")
+    first, checks = rows[0], rows[-1]
+    pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
+    require(first["sha256"] == pins[first["model"]]["sha256"] and metal(first["offload"])
+            and first["debug"] is False and re.fullmatch("[0-9a-f]{40}", first["native"]),
+            "expected pinned release Metal build")
+    prompt = first["responsive"]["prompt"]
+
+    def verify(s, policy, total, skipped=0, measured=True):
+        require(s["policy"] == policy and s["prompt"] == total and s["tokens"] == 1
+                and s["outcome"] == "Stop" and s["reuse"] == ({"WarmAppend": skipped} if skipped else "Cold"),
+                "wrong policy, prompt or reply")
+        meter = s["reading"]
+        require(0 < s["first_us"] <= s["caller_us"] <= meter["elapsed_us"]
+                and 0 < s["managed_mb"] <= 4096 and 0 < meter["lifetime_peak_bytes"] < 4096 << 20
+                and positive(meter["energy_nj"]), "invalid time, memory or energy")
+        stats = s["stats"]
+        remaining = total - skipped
+        if measured:
+            require(stats.get("fallback") is None, "unexpected live veto")
+            adaptive_steps(stats, 0)
+            require(s["dispatch_fallback"] is None and stats["steps"] == stats["measured_steps"]
+                    and stats["measured_tokens"] == remaining, "incomplete synchronized prefill")
+            if policy == "FirstText":
+                require(stats["max_adaptive_tokens"] == 64
+                        and stats["first_text_requests"] == stats["steps"] == ceil(remaining / 64),
+                        "missing larger batches")
+            else:
+                require(stats["first_text_requests"] == 0, "unexpected larger batches")
+        else:
+            require(stats["steps"] > 0 and stats["first_text_requests"] == stats["measured_steps"]
+                    == stats["measured_tokens"] == 0, "expected responsive fallback")
+
+    maximum = 0
+    for i, row in enumerate(rows[:-1]):
+        require(row["trial"] == i and row["equal"] is True and all(row[k] == first[k]
+                for k in ("model", "native", "sha256", "offload", "debug")), "mixed prefill pairs")
+        a, b = row["responsive"], row["first_text"]
+        require(a["id"] == 2*i + 1 + i%2 and b["id"] == 2*i + 2 - i%2, "trial ordering")
+        verify(a, "Responsive", prompt)
+        verify(b, "FirstText", prompt)
+        if i:
+            maximum = max(maximum, b["stats"]["max_step_us"])
+        review = row["review"]
+        require(review["pairs"] == i and review["max_step_us"] == maximum
+                and review["retained_tokens"] == 0 and review["power_saving"] is None
+                and review["prompt_tokens"] == (prompt if i else 0) and review["output_cap"] == (4 if i else None),
+                "invalid review")
+        if i < 60:
+            require(review["recommendation"] == row["shadow"] == "InsufficientEvidence", "early promotion")
+
+    arms = ("responsive", "first_text")
+    metrics = {}
+    latency = energy = True
+    for lo in (1, 31):
+        ta, tb = (p95([row[k]["first_us"] for row in rows[lo:lo+30]]) for k in arms)
+        ea, eb = (sum((row[k]["reading"]["energy_nj"] + 500) // 1000
+                      for row in rows[lo:lo+30]) for k in arms)
+        latency &= tb * 100 <= ta * 90 and eb * 100 <= ea * 105
+        energy &= eb * 100 <= ea * 90 and tb * 100 <= ta * 105
+    choice = "Candidate" if latency or energy else "KeepControl"
+    require(review["recommendation"] == choice and rows[-2]["shadow"] == "UnmeasuredEnergy",
+            "wrong prefill recommendation")
+    for arm in arms:
+        samples = [r[arm] for r in rows[1:-1]]
+        times = [s["caller_us"] for s in samples]
+        released = [s["reading"]["elapsed_us"] for s in samples]
+        metrics[arm] = dict(caller_p50_us=median(times), caller_p95_us=p95(times),
+                            release_p95_us=p95(released),
+                            under_100ms=sum(t < 100_000 for t in released),
+                            first_p95_us=p95([s["first_us"] for s in samples]),
+                            process_mj=mean(s["reading"]["energy_nj"] for s in samples) / 1e6,
+                            max_step_us=max(s["stats"]["max_step_us"] for s in samples),
+                            steps_median=median(s["stats"]["steps"] for s in samples))
+    apply = choice == "Candidate" and maximum <= 250_000
+    verify(checks["matched"], "FirstText" if apply else "Responsive", prompt, measured=apply)
+    verify(checks["edited"], "FirstText" if apply else "Responsive", prompt+1, measured=False)
+    verify(checks["zero_budget"], "Responsive", prompt, measured=False)
+    require(checks["zero_budget"]["dispatch_fallback"] ==
+            ("StepBudget" if choice == "Candidate" else "Unqualified"), "expected budget veto")
+    if apply:
+        require(checks["edited"]["stats"].get("fallback") == "PromptShape", "expected live veto")
+    if "interactive" in checks:
+        interactive = checks["interactive"]
+        fast = choice == "Candidate" and maximum <= 20_000
+        if fast and interactive["stats"].get("fallback") == "StepBudget":
+            stats = interactive["stats"]
+            require(interactive["policy"] == "FirstText" and stats["max_step_us"] > 20_000
+                    and 0 < stats["first_text_requests"] == stats["measured_steps"] < stats["steps"],
+                    "bad live overrun")
+        else:
+            verify(interactive, "FirstText" if fast else "Responsive", prompt, measured=fast)
+        if not fast:
+            require(interactive["dispatch_fallback"] == checks["zero_budget"]["dispatch_fallback"],
+                    "expected interactive fallback")
+        metrics["interactive"] = interactive["policy"]
+    warm = checks["warm_responsive"]
+    skipped = warm["reuse"]["WarmAppend"]
+    require(0 < skipped < warm["prompt"], "expected warm prefix")
+    for key, policy in zip(arms, ("Responsive", "FirstText")):
+        verify(checks["warm_" + key], policy, warm["prompt"], skipped)
+    return dict(recommendation=choice, **metrics)
+
+
 def summarize(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     require(rows, "empty file")
+    if "responsive" in rows[0] and "first_text" in rows[0]:
+        return dict(file=path.name, trials=60, metrics=measured_prefill(rows))
     if path.name == "host-pressure.jsonl":
         return dict(file=path.name, metrics=pressure(rows))
     if "prompt_routes" in rows[0]:

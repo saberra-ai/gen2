@@ -296,3 +296,46 @@ python3 -B benches/responsiveness.py qwen-prompt-routes.jsonl
 cargo test --release --locked --offline --features validation \
   --test prompt_hint -- --ignored --test-threads=1
 ```
+
+## Measured prefill
+
+The [planner](../../../../docs/embedded-runtime.md#choose-a-batch-size-from-measured-turns) compares `Responsive` with `FirstText` for one prompt length and retained-prefix length on a resident model. Both trial arms wait for the final Metal batch. The caller clocks start before turn construction with an empty session. The first ends at the first nonempty text delta. The second ends after the caller finishes the stream and observes controller release. Each arrow compares Responsive with FirstText. The [retained 2K history](#history-reuse) is a different workload.
+
+The [test](../../../../tests/prefill_calibration.rs) asked for a repeated fruit in one word. It used 128 repetitions, greedy decoding, reasoning off, a four-token cap, 4,096 context tokens and a 4,096 MiB managed budget. Each row includes 60 fresh pairs after one warmup. The starting arm alternated. Each measured answer had to stop naturally, identify the fruit, and match the other arm exactly. One run used Qwen then Llama. We repeated in reverse order with an extra check at 20 ms. Both models used 29 of 29 layers on Metal.
+
+| Model and run | Prompt tokens | Median steps | Median first text (ms) | p95 first text (ms) | p95 through slot release (ms) | Mean process energy (mJ) | Longest FirstText step (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Qwen 1](qwen-prefill.jsonl) | 190 | 6 → 3 | 103.5 → 80.9 | 112.1 → 84.5 | 115.0 → 87.7 | 166.2 → 148.1 | 19.1 |
+| [Qwen 2](qwen-prefill-repeat.jsonl) | 190 | 6 → 3 | 103.1 → 80.2 | 111.5 → 83.6 | 114.5 → 86.8 | 169.5 → 151.3 | 18.5 |
+| [Llama 1](llama-prefill.jsonl) | 204 | 26 → 4 | 507.3 → 339.6 | 619.4 → 416.6 | 633.9 → 431.1 | 173.1 → 129.4 | 173.0 |
+| [Llama 2](llama-prefill-repeat.jsonl) | 204 | 24 → 4 | 479.0 → 255.5 | 498.7 → 285.6 | 508.8 → 296.4 | 239.1 → 150.4 | 80.3 |
+
+The planner evaluates p95 first text from the report and mean energy per turn in separate windows of 30 pairs. The latency clock starts at dispatch. Process energy covers turn creation through slot release. We used [the macOS process meter](../../../../tests/calibration_matrix/meter.rs) to exercise the decision. This reading cannot establish GPU or whole-device energy savings. A second profile received the same records without energy and declined promotion.
+
+**Qwen completed 119 of 120 FirstText trials in under 100 ms**, including stream completion and controller release. Responsive completed four within that time. Llama had no sub-100 ms replies in either arm. Each answer contained just one token. This fixture tests a short decision with a known answer.
+
+All 240 scored pairs matched. With a 250 ms step budget, all four profiles selected FirstText for the matching prompt. A one-token addition triggered a live fallback before the first large batch. A zero budget vetoed it at dispatch. On the repeats, a 20 ms budget admitted Qwen (18.5 ms observed maximum) and retained Responsive for Llama (80.3 ms). These are individual dispatch checks after the trials.
+
+The probe checked two additional appends per launch. Both modes had to reuse the same prefix and process exactly the remaining tokens. These checks do not establish a latency distribution for warm appends. The measured step maximum is historical. A different live batch can take longer, and the controller can switch back only at a boundary.
+
+The first release test binary at `dd1173c5` had SHA-256 `e592347d5e173b890ee103447f59ad95e081be73e5725d1266942256a0e3fdd5`. The repeat at `cf9257a5` used `99b7106961fe991c737a7fc2e85029e2d3df7040d7796cab83ae6fe7e3b48828`. Both used the pinned native revision and shared host listed above. Host load and thermals were uncontrolled. These repeated prompts have no held-out task accuracy or device coverage.
+
+Set `PIO_TEST_MODEL` to the matching local GGUF and use a fresh output path. For Llama set `GEN2_FIRST_TEXT_MODEL` to `llama-3.2-3b-instruct`. Replay checks the recorded model, clocks, usage, energy, rolling decisions and actual batch counts.
+
+```sh
+GEN2_FIRST_TEXT_MODEL=qwen3-0.6b GEN2_PREFILL_OUTPUT=trial.jsonl \
+  cargo test --release --offline --locked --features llama-dflash2 \
+    --test prefill_calibration -- --ignored --test-threads=1
+python3 -B benches/responsiveness.py trial.jsonl
+```
+
+### Responsive cancellation on the same build
+
+On a separate run with the default policy and no profile, we repeated the [randomized cancellation protocol](#cancellation) at `cf9257a5`. The release test binary had SHA-256 `6809553abe50c9733c0fd73759bd9729af23328997df741e60e77d6e4d59b7a2`. Each cell gives p95 milliseconds across 30 measured cancellations after warmup. The last column reports the longest native interval in prefill trials.
+
+| Model | Prefill release | Prefill terminal | Decode release | Decode terminal | Longest prefill call |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Qwen](qwen-cancel-cf9257a5.jsonl) | 15.527 | 15.551 | 3.842 | 3.856 | 15.480 |
+| [Llama](llama-cancel-cf9257a5.jsonl) | 23.120 | 23.142 | 9.994 | 10.017 | 22.775 |
+
+Llama missed the 20 ms release target during prefill. Its longest cleanup took 22.775 ms and its longest synchronization took 22.132 ms. The trial budget controls the choice of larger batches. It cannot guarantee a cancellation bound even on the fallback path.

@@ -244,6 +244,39 @@ CPU, fixed and aligned batches keep their existing sizing. The planner excludes 
 
 Check `turn.explain_schedule().prefill_policy` for the preview. The recorded schedule captures dispatch advice. After slot release, compare `runtime.prefill_stats(id)` counters `first_text_requests`, `steps` and `max_adaptive_tokens` to distinguish requests from actual batch sizes. See the [paired measurements](../benches/results/embedded/latency/README.md#time-to-first-text) for the cancellation cost.
 
+### Choose a batch size from measured turns
+
+A 64-token batch can shorten the wait for text and delay cancellation. With a measured profile, the planner can decline that tradeoff on a slow device. This option applies to ordinary foreground llama.cpp Metal text. Keep the default scheduling policy for other workloads.
+
+1. Enable execution history with room for both reports. Create `PrefillCalibration::new(&model)?` after loading the model. Keep one profile per task, input shape, power mode and sampling configuration.
+2. On a separate evaluation workload, run matched turns with `prefill_trial(PrefillPolicy::Responsive)` and `prefill_trial(PrefillPolicy::FirstText)`. Alternate which runs first. Use identical initial histories, input and explicit output caps. Both arms synchronize Metal through the last prompt batch. Wait for each controller slot to be released.
+3. Call `profile.record_pair(responsive_id, first_text_id, accepted, energy)?` before the reports expire. Check output quality, equivalence and memory use in the host. Pass `false` if either trial fails those checks. This clears previous observations. For energy, supply `Some([responsive_uj, first_text_uj])` for the two complete turns, or `None` for observation only.
+4. After evaluation, pass the profile and the longest batch delay the app can tolerate. The caller remains responsible for matching task and sampling settings. Gen2 stores counts and timings without the prompt.
+
+```rust
+use gen2::{Model, Session, model::ThinkingMode, planning::PrefillCalibration};
+use std::time::Duration;
+
+fn identify(model: &Model, session: &mut Session, profile: &PrefillCalibration,
+            prompt: &str) -> gen2::Result<String> {
+    let turn = model.turn(session)
+        .user(prompt)
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(4)
+        .calibrated_prefill(profile, Duration::from_millis(20));
+    let plan = turn.explain_schedule();
+    eprintln!("{:?}", plan.prefill_fallback);
+    Ok(turn.run()?.text())
+}
+```
+
+Gen2 checks two consecutive windows of 30 valid pairs. In each window the same metric must improve by at least 10%, with the other at most 5% worse. The metrics are p95 time to first text and mean energy per successful turn. The longest measured candidate batch must fit the supplied budget. A different load, power mode or output cap can veto the recommendation. Create a new profile after a reload.
+
+At each boundary the controller checks the actual prefix depth and remaining tokens, contention and pressure. An unexpected shape or a measured overrun makes subsequent batches responsive for the rest of that turn. A running native call can still exceed the budget. Fixed and aligned batches keep their existing behavior. A prompt with 64 or fewer new tokens cannot qualify a profile.
+
+Inspect the dispatch decision in `runtime.schedule_plan(id)`. After slot release, `runtime.prefill_stats(id)` reports synchronized steps, measured tokens and the first live fallback. The [Metal probe](../tests/prefill_calibration.rs) shows both arms, warm appends and missing energy. See the [measurements](../benches/results/embedded/latency/README.md#measured-prefill) for hardware and limits.
+
 ### Change the priority of one turn
 
 Take a handle before starting work. A host can clone it for another thread and update it without waiting on the model.

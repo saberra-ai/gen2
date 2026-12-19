@@ -11,6 +11,43 @@ def records(name):
 
 
 class ResponsivenessTests(unittest.TestCase):
+    def test_prefill_needs_two_measured_windows_and_exact_live_batch_counts(self):
+        rows = records("qwen-prefill.jsonl")
+        self.assertEqual(responsiveness.measured_prefill(rows)["recommendation"], "Candidate")
+        with self.assertRaisesRegex(ValueError, "60 measured"):
+            responsiveness.measured_prefill(rows[:-1])
+        trial = rows[6]
+        for obj, key, value, reason in (
+            (trial, "equal", False, "mixed prefill"),
+            (trial["responsive"], "id", 999, "ordering"),
+            (trial["responsive"]["reading"], "energy_nj", 0, "energy"),
+            (trial["first_text"]["stats"], "measured_tokens", 9, "synchronized"),
+            (trial["review"], "recommendation", "Candidate", "early promotion"),
+            (rows[-2]["review"], "recommendation", "KeepControl", "wrong prefill recommendation"),
+            (rows[-2], "shadow", "Candidate", "wrong prefill recommendation"),
+            (rows[-1]["edited"]["stats"], "fallback", None, "live veto"),
+            (rows[-1]["zero_budget"], "dispatch_fallback", None, "budget veto"),
+        ):
+            with self.subTest(key=key):
+                old = obj[key]
+                obj[key] = value
+                try:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        responsiveness.measured_prefill(rows)
+                finally:
+                    obj[key] = old
+
+    def test_prefill_budget_selects_different_policies_for_the_two_repeat_runs(self):
+        for model, policy, quick in (("llama", "Responsive", 0), ("qwen", "FirstText", 60)):
+            with self.subTest(model=model):
+                rows = records(model + "-prefill-repeat.jsonl")
+                report = responsiveness.measured_prefill(rows)
+                self.assertEqual(report["interactive"], policy)
+                self.assertEqual(report["first_text"]["under_100ms"], quick)
+                rows[-1]["interactive"]["policy"] = "unknown"
+                with self.assertRaisesRegex(ValueError, "wrong policy"):
+                    responsiveness.measured_prefill(rows)
+
     def test_prepared_prompt_compares_fresh_shared_ready_and_withdrawn(self):
         rows = records("qwen-prompt-routes.jsonl")
         result = responsiveness.prompt_routes(rows)
