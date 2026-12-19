@@ -519,9 +519,19 @@ impl DecodeState {
 /// else an empty entry. Called lazily once per loaded model bundle; temporary
 /// token-byte vectors are discarded after preparing its immutable token trie.
 fn grammar_vocab_from_model(model: &LlamaModel) -> GrammarVocab {
+    read_grammar_vocab(model, || true).expect("unconditional vocabulary read")
+}
+
+pub(super) fn read_grammar_vocab(
+    model: &LlamaModel,
+    allowed: impl Fn() -> bool,
+) -> crate::Result<GrammarVocab> {
     let n_vocab = model.n_vocab();
     let mut words: Vec<Vec<u8>> = Vec::with_capacity(n_vocab.max(0) as usize);
     for i in 0..n_vocab {
+        if i % 2048 == 0 && !allowed() {
+            return Err(crate::Error::Busy);
+        }
         let token = LlamaToken(i);
         let normal = model
             .token_to_piece_bytes(token, 32, false, None)
@@ -542,11 +552,11 @@ fn grammar_vocab_from_model(model: &LlamaModel) -> GrammarVocab {
             words.push(marked);
         }
     }
-    GrammarVocab {
+    Ok(GrammarVocab {
         words,
         eos: model.token_eos().0 as u32,
         bos: Some(model.token_bos().0 as u32),
-    }
+    })
 }
 
 /// Tokenize a chat-template-rendered prompt for the llama.cpp backend.

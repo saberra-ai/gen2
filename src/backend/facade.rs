@@ -799,6 +799,18 @@ impl Engine {
         self.as_backend().and_then(|b| b.context_window())
     }
 
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) fn grammar_preparation(
+        &self,
+    ) -> crate::Result<super::llama::engine::GrammarPreparation> {
+        match self {
+            Self::LlamaCpp(engine) => engine.grammar_preparation(),
+            _ => Err(crate::Error::Unsupported(
+                "grammar vocabulary preparation".into(),
+            )),
+        }
+    }
+
     /// Prepared grammar ownership for the active logical backend engine.
     pub fn grammar_ownership(&self) -> Option<crate::model::GrammarOwnership> {
         self.as_backend().and_then(|b| b.grammar_ownership())

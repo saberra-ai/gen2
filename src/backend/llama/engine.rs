@@ -36,6 +36,19 @@ pub(crate) fn get_backend() -> Result<Arc<LlamaBackend>, ExecError> {
         .map(Arc::clone)
 }
 
+/// A controller reply must never keep an evicted model alive.
+pub struct GrammarPreparation(Weak<ModelBundle>);
+
+impl GrammarPreparation {
+    pub(crate) fn run(self, allowed: impl Fn() -> bool) -> crate::Result<bool> {
+        let bundle = self.0.upgrade().ok_or(crate::Error::ModelNotLoaded)?;
+        bundle.grammar.prewarm(
+            || super::session::read_grammar_vocab(&bundle.model, &allowed),
+            &allowed,
+        )
+    }
+}
+
 pub struct Engine {
     bundle: ArcSwapOption<ModelBundle>,
     grammar_tracker: Arc<crate::backend::common::grammar::GrammarOwnershipTracker>,
@@ -230,6 +243,14 @@ impl Engine {
     }
 
     // 6) utils
+    pub(crate) fn grammar_preparation(&self) -> crate::Result<GrammarPreparation> {
+        let bundle = self
+            .bundle
+            .load_full()
+            .ok_or(crate::Error::ModelNotLoaded)?;
+        Ok(GrammarPreparation(Arc::downgrade(&bundle)))
+    }
+
     pub fn is_model_loaded(&self) -> bool {
         self.bundle.load_full().is_some()
     }

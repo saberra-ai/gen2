@@ -113,6 +113,9 @@ pub mod wire {
 /// Reached through [`legacy::Engine::controller`](crate::legacy::Engine)
 /// today; nothing on the new surface hands one out.
 pub mod controller {
+    #[doc(hidden)]
+    #[cfg(feature = "backend-llamacpp")]
+    pub use crate::backend::llama::engine::GrammarPreparation;
     pub use crate::controller::{
         ActiveChatSnapshot, CompletionReason, ControllerCmd, ControllerConfig, ControllerEvent,
         ControllerHandle, ControllerMetricsSnapshot, ControllerObservabilitySnapshot,

@@ -139,6 +139,31 @@ impl GrammarOwner {
     ) -> Result<GrammarMatcher> {
         self.matcher(|| vocab_from_hf(tokenizer), spec)
     }
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) fn prewarm(
+        &self,
+        vocab: impl FnOnce() -> crate::Result<GrammarVocab>,
+        allowed: impl Fn() -> bool,
+    ) -> crate::Result<bool> {
+        let mut cached = self.vocabulary.try_lock().ok_or(crate::Error::Busy)?;
+        if cached.is_some() {
+            return Ok(false);
+        }
+        let words = vocab()?;
+        if !allowed() {
+            return Err(crate::Error::Busy);
+        }
+        let prepared = PreparedVocabulary::build(&words, self.tracker.clone()).map_err(|e| {
+            crate::Error::Load(format!("grammar vocabulary preparation failed: {e}"))
+        })?;
+        // The factory build itself is indivisible. A revoked hint cannot publish it.
+        if !allowed() {
+            return Err(crate::Error::Busy);
+        }
+        *cached = Some(prepared);
+        Ok(true)
+    }
+
     pub(crate) fn matcher(
         &self,
         vocab: impl FnOnce() -> GrammarVocab,
@@ -412,6 +437,61 @@ mod tests {
 
     fn token(c: char) -> usize {
         c as usize
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn revoked_grammar_preparation_releases_the_factory_and_can_retry() {
+        let tracker = Arc::new(GrammarOwnershipTracker::default());
+        let owner = GrammarOwner::new(tracker.clone());
+        let allowed = || tracker.snapshot().vocabulary_builds == 0;
+        assert!(matches!(
+            owner.prewarm(|| Ok(byte_vocab()), allowed),
+            Err(crate::Error::Busy)
+        ));
+        let counts = tracker.snapshot();
+        assert_eq!(
+            (
+                counts.vocabulary_builds,
+                counts.vocabulary_releases,
+                counts.live_vocabularies
+            ),
+            (1, 1, 0)
+        );
+        assert!(owner.prewarm(|| Ok(byte_vocab()), || true).unwrap());
+        assert!(
+            !owner
+                .prewarm(|| panic!("cache hit read the vocabulary"), || true)
+                .unwrap()
+        );
+        assert_eq!(tracker.snapshot().active_matchers, 0);
+        let matcher = owner
+            .matcher(
+                || panic!("read cached vocabulary"),
+                GrammarSpec::Regex("abc".into()),
+            )
+            .unwrap();
+        assert_eq!(tracker.snapshot().vocabulary_builds, 2);
+        drop(owner);
+        assert_eq!(tracker.snapshot().live_vocabularies, 1);
+        drop(matcher);
+        assert_eq!(tracker.snapshot().live_vocabularies, 0);
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn competing_grammar_preparation_never_waits_for_the_first_build() {
+        let tracker = Arc::new(GrammarOwnershipTracker::default());
+        let owner = GrammarOwner::new(tracker.clone());
+        let read = || {
+            assert!(matches!(
+                owner.prewarm(|| panic!("duplicate read"), || true),
+                Err(crate::Error::Busy)
+            ));
+            Ok(byte_vocab())
+        };
+        assert!(owner.prewarm(read, || true).unwrap());
+        assert_eq!(tracker.snapshot().vocabulary_builds, 1);
     }
 
     #[test]

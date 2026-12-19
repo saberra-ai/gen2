@@ -767,6 +767,10 @@ The [native control](../../src/backend/llama/session/control.rs) originally repe
 
 For sparse constraints the llama.cpp backend now builds candidates in vocabulary order for the allowed tokens and the initial token-zero position. It retains the native sampler and its accepted-token history. Broad masks, mismatched row widths, non-greedy requests and unsupported penalties keep the full candidate list. The [native comparison](../../benches/results/embedded/grammar/README.md) measures caller time through checked JSON and separates backend calls after the first pull. These tests use three short labels and three identifiers per model. They do not qualify unconstrained generation or energy use.
 
+### First structured answer
+
+[`Model::prepare_grammar`](../embedded-runtime.md#prepare-the-vocabulary-before-the-first-structured-request) gives an idle worker a way to build the vocabulary before a request arrives. The [first-answer comparison](../../benches/results/embedded/grammar/README.md#first-checked-answer-after-load) covered 24 fresh processes. Across 12 paired launches on each model, median time after submission fell from 322 to 82 ms for Qwen and from 486 to 279 ms for Llama. All labels and disjoint follow-ups passed. Counting preparation removes most of the apparent saving. Concurrent foreground stalls during a factory build, process energy and peak memory remain unqualified.
+
 ## DFlash2 selection
 
 The [resident profile](../embedded-runtime.md#qualify-a-fixed-length-workload-on-a-resident-pair) collects paired turns on one loaded model. The application verifies task success, output equivalence and memory use and supplies energy readings. Gen2 checks the recorded decisions, controller release, output length, cache status and draft work. A request that needs a reload is ineligible even when the runtime still accounts for the weights. This profile covers fixed-length greedy text with one visible token per event.

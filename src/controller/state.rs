@@ -34,6 +34,11 @@ impl ControllerResidency {
         self.active_turns.fetch_sub(1, Ordering::Release);
     }
 
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) fn sole_pin(&self) -> bool {
+        self.active_turns.load(Ordering::Acquire) == 1
+    }
+
     pub(crate) fn idle(&self) -> bool {
         self.active_turns.load(Ordering::Acquire) == 0
     }

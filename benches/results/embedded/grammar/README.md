@@ -100,3 +100,48 @@ For the fixed-row comparison, run this command separately on each of the two pin
 PIO_TEST_MODEL="$QWEN" cargo test --locked --offline --release --features validation \
     --lib paired_grammar_candidates -- --ignored --nocapture --test-threads=1
 ```
+
+## First checked answer after load
+
+[Preparing the vocabulary](../../../../docs/embedded-runtime.md#prepare-the-vocabulary-before-the-first-structured-request) before the user asks a question moved about 200–230 ms of work outside the request. On Qwen, all 12 prepared answers finished within 100 ms after submission. No Llama answers met that threshold. Both models still paid the construction cost once per load.
+
+| Model and path | Preparation ms | First answer ms, median (range) | Preparation through answer ms, median (range) | Within 100 ms after submission |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3 0.6B, on demand | 0 | 321.7 (311.0–334.1) | 321.7 (311.0–334.2) | 0/12 |
+| Qwen3 0.6B, prepared | 233.2 | 82.0 (79.8–95.4) | 315.1 (311.8–345.6) | 12/12 |
+| Llama 3.2 3B, on demand | 0 | 485.5 (475.1–511.5) | 485.5 (475.1–511.5) | 0/12 |
+| Llama 3.2 3B, prepared | 203.6 | 279.2 (270.9–287.0) | 484.3 (473.9–498.7) | 0/12 |
+
+The preparation column reports the median synchronous call. First answer starts immediately before turn construction and ends at the typed, validated JSON response. The combined clock includes preparation and session creation. The medians summarize each clock independently. All three exclude weight loading. Median load time ranged from 137 to 142 ms across Qwen arms and from 260 to 270 ms across Llama arms. Median grammar setup inside the turn fell from 233.8 to 0.199 ms on Qwen and from 204.2 to 0.184 ms on Llama. The experiment measures a shift in when the work runs. It establishes no gain in sustained token throughput.
+
+The [collector and replay](../../../../tests/grammar_preparation.rs) used a shared 64 GiB M4 Pro on AC with Metal offloading all 29 layers. Each of 24 fresh processes ran two independent runtimes on one [pinned Q4_K_M model](../../../fixtures/embedded/models.json). Each arm loaded the model once before its primary answer. The first arm alternated by pair. We repeated each of three color prompts four times per model, twice per starting order. Two pilot processes were excluded. The [records](preparation.jsonl) contain model and executable digests, the native revision, timing in microseconds, validated values and release counts.
+
+Each prompt repeated a color 128 times. Both arms used greedy sampling, thinking off, a 4,096-token context, an output ceiling of 32 and the same three-choice JSON schema. The 48 primary answers all stopped after three tokens, matched their targets and agreed byte for byte within each pair. Each model then answered with `silver` under a disjoint one-choice schema. All 48 evictions left zero live vocabularies and matchers. After both arms, reloading the second handle allowed a power-saving refusal and a successful retry. This setup exercises first use after a load, with no overlapping foreground request. It excludes power consumption, arbitrary schemas and cold file-cache qualification.
+
+### Repeat the first-answer check
+
+Replay the archived pairs without model files.
+
+```sh
+cargo test --offline --locked --features validation --test grammar_preparation \
+  replay_first_checked_answers -- --exact --nocapture
+```
+
+For live measurements on Metal, set `PIO_TEST_MODEL` to the pinned Qwen GGUF and `PIO_TEST_SECOND_MODEL` to the pinned Llama GGUF. Run from the repository root. Each invocation starts a new test process. The collector refuses an existing output file.
+
+```sh
+set -eu
+output=$(mktemp -d)
+for pair in $(seq 0 11); do
+  for model in qwen3-0.6b llama-3.2-3b-instruct; do
+    path_to_model=$PIO_TEST_MODEL
+    if [ "$model" = llama-3.2-3b-instruct ]; then
+      path_to_model=$PIO_TEST_SECOND_MODEL
+    fi
+    GEN2_FIRST_TEXT_MODEL="$model" GEN2_PREP_PAIR="$pair" \
+      GEN2_PREP_OUTPUT="$output/$model-$pair.json" PIO_TEST_MODEL="$path_to_model" \
+      cargo test --release --offline --locked --features validation \
+      --test grammar_preparation first_checked_answer -- --ignored --exact --test-threads=1
+  done
+done
+```

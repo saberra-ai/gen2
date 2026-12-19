@@ -291,6 +291,11 @@ pub enum ControllerCmd {
     GetCapabilities {
         resp: Sender<crate::engine::Capabilities>,
     },
+    #[cfg(feature = "backend-llamacpp")]
+    #[doc(hidden)]
+    GetGrammarPreparation {
+        resp: Sender<crate::Result<crate::backend::llama::engine::GrammarPreparation>>,
+    },
     GetRequestCapabilities {
         resp: Sender<Option<crate::model::RequestCapabilities>>,
     },

@@ -811,6 +811,11 @@ fn handle_status_command(state: &mut ControllerState, cmd: ControllerCmd) -> Con
             let _ = resp.send(state.engine.is_model_loaded());
             ControlFlow::Continue
         }
+        #[cfg(feature = "backend-llamacpp")]
+        ControllerCmd::GetGrammarPreparation { resp } => {
+            let _ = resp.send(state.engine.grammar_preparation());
+            ControlFlow::Continue
+        }
         ControllerCmd::GetRequestCapabilities { resp } => {
             let caps = state.engine.is_model_loaded().then(|| {
                 *state
@@ -1605,6 +1610,8 @@ pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> C
         | ControllerCmd::ApplySettings { .. }
         | ControllerCmd::LoadEmbedder { .. }
         | ControllerCmd::LoadReranker { .. } => handle_model_command(state, cmd),
+        #[cfg(feature = "backend-llamacpp")]
+        ControllerCmd::GetGrammarPreparation { .. } => handle_status_command(state, cmd),
         ControllerCmd::IsModelLoaded { .. }
         | ControllerCmd::GetRequestCapabilities { .. }
         | ControllerCmd::GetCapabilities { .. }

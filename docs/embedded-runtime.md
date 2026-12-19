@@ -155,7 +155,27 @@ Cancellation followed by `finish` preserves the partial response in `ValidationE
 
 With execution history enabled, `runtime.explain_analyze(id)` shows the generation outcome and a separate `validation` field. A normal stop can still fail a required tool check. Reading a finished generation before validation shows `Pending`. Dropping the stream without finishing or a generation error leaves `Skipped`. Read the analysis again after finishing to see `Accepted` or `Rejected(reason)`. Later host rules and manual response checks leave this record unchanged. It contains no schema, argument values or text.
 
-For repeated classification, keep the model loaded and pass the allowed labels for each request. The first constrained turn builds a parser factory for the loaded vocabulary. Later turns reuse the factory and get fresh parsers, even when their allowed labels differ. Eviction drops the model’s reference. A schema can prevent a value outside the list, but a valid choice can still be wrong. The [checked label benchmark](../benches/results/embedded/latency/README.md#checked-labels) checks both the returned value and the time until the caller can use it.
+For repeated classification, keep the model loaded and pass the allowed labels for each request. By default the first constrained turn builds a parser factory for the loaded vocabulary. Later turns reuse the factory and get fresh parsers, even when their allowed labels differ. Eviction drops the model’s reference. A schema can prevent a value outside the list, but a valid choice can still be wrong. The [checked label benchmark](../benches/results/embedded/latency/README.md#checked-labels) checks both the returned value and the time until the caller can use it.
+
+### Prepare the vocabulary before the first structured request
+
+When the app knows it will request JSON or a grammar, it can prepare the resident llama.cpp model on an idle worker. The schema and prompt can arrive later.
+
+```rust
+fn prepare_if_idle(model: &gen2::Model) -> gen2::Result<()> {
+    match model.prepare_grammar() {
+        Ok(_) | Err(gen2::Error::Busy | gen2::Error::ModelNotLoaded
+            | gen2::Error::Unsupported(_)) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+```
+
+The call is synchronous. It returns `Ok(true)` after building the vocabulary and `Ok(false)` on a cache hit. Gen2 checks for active work and consults the planner’s prewarm policy. A deferred hint can be skipped. The normal request still prepares anything missing. The hint never restores evicted weights, starts a session, creates a matcher or generates text. It does hold a residency pin until the worker returns.
+
+Gen2 checks host signals while reading tokens and around the parser factory build. The build itself runs to completion. A concurrent constrained request can wait on the same vocabulary, and a revoked build may have to run again. Run preparation early. Each request still gets its own grammar, context checks and validator. Eviction releases the cache. Use a distinct calibration workload label for a prepared vocabulary when comparing first requests. Weight residency alone does not identify that state.
+
+In [12 paired launches per model](../benches/results/embedded/grammar/README.md#first-checked-answer-after-load), Qwen’s median wait fell from 322 to 82 ms when preparation had completed. Counting preparation brought the median to 315 ms before model load costs. A short label can still require hundreds of milliseconds on a larger model.
 
 ## Explain a completed turn
 

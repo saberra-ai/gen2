@@ -118,6 +118,39 @@ impl Model {
             .map_err(|_| super::Error::ControllerGone)
     }
 
+    /// Prepare the shared grammar vocabulary of a resident llama.cpp model.
+    /// Call on a worker before the first structured request. Returns true on
+    /// construction and false on a cache hit. No schema, matcher or turn is created.
+    ///
+    /// Returns [crate::Error::Busy] when background work is deferred or the model
+    /// is in use. Eviction drops the vocabulary. This call never loads weights.
+    pub fn prepare_grammar(&self) -> crate::Result<bool> {
+        #[cfg(not(feature = "backend-llamacpp"))]
+        {
+            Err(crate::Error::Unsupported(
+                "grammar vocabulary preparation".into(),
+            ))
+        }
+        #[cfg(feature = "backend-llamacpp")]
+        {
+            let runtime = self.runtime();
+            let allowed = || runtime.host_state().schedule().prewarm_allowed;
+            let controller = self.engine().controller();
+            let _pin = self.loaded.pin()?;
+            if !allowed() || !controller.model.sole_pin() {
+                return Err(crate::Error::Busy);
+            }
+            let (resp, rx) = std::sync::mpsc::channel();
+            controller
+                .send_checked(crate::controller::ControllerCmd::GetGrammarPreparation { resp })?;
+            let preparation = rx.recv().map_err(|_| crate::Error::ControllerGone)??;
+            if !controller.model.sole_pin() || !allowed() {
+                return Err(crate::Error::Busy);
+            }
+            preparation.run(allowed)
+        }
+    }
+
     /// What this model can be asked to do.
     pub fn capabilities(&self) -> ModelCapabilities {
         let engine = self.engine();
@@ -342,6 +375,32 @@ mod tests {
     fn unsupported_grammar_ownership_is_unavailable_rather_than_zero() {
         let model = Runtime::scripted(crate::test_support::Script::default());
         assert_eq!(model.grammar_ownership().unwrap(), None);
+        assert!(matches!(
+            model.prepare_grammar(),
+            Err(crate::Error::Unsupported(_))
+        ));
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn grammar_preparation_yields_to_active_work_and_host_policy() {
+        use crate::planning::{HostSignals, Pressure, Thermal};
+        let model = Runtime::scripted(crate::test_support::Script::default());
+        let pin = model.loaded.pin().unwrap();
+        assert!(matches!(model.prepare_grammar(), Err(crate::Error::Busy)));
+        drop(pin);
+        for i in 0..4 {
+            let mut hints = HostSignals::at(std::time::Instant::now());
+            match i {
+                0 => hints.power_saving = Some(true),
+                1 => hints.thermal = Some(Thermal::Fair),
+                2 => hints.paused = true,
+                _ => hints.pressure = Some(Pressure::Constrained),
+            }
+            assert!(model.runtime().update_host_signals(hints));
+            assert!(matches!(model.prepare_grammar(), Err(crate::Error::Busy)));
+            assert!(model.engine().controller().model.idle());
+        }
     }
 
     #[test]
