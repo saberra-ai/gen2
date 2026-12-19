@@ -392,6 +392,76 @@ cargo test --release --locked --offline --features validation \
   --test prompt_hint -- --ignored --test-threads=1
 ```
 
+## Preparing a growing input
+
+An app can prepare the start of a long message and [extend the checkpoint](../../../../docs/embedded-runtime.md#prepare-text-while-the-input-grows) while the user adds text. We tested how soon an update is ready and how long the user waits if both preparation steps finish before submission.
+
+Extension finished sooner than replacement in all 204 paired updates. With a completed update, both methods delivered similar foreground latency. Without lead time, the median serial estimates for both methods exceeded the cold completion time on both models.
+
+The [probe](../../../../tests/prompt_latency.rs) started each route with the same serialized empty conversation, a resident model, two context slots and an empty 128 MiB shared prompt cache. An instruction asked for a fruit in one word. The first draft included 256 repetitions of the fruit, the second included 512, and the final message added the question. The input was one user message. Only the final submission ran generation.
+
+- **Cold** used the shared cache with no prepared checkpoint.
+- **Early** prepared the first draft only.
+- **Extend** restored the first checkpoint, processed eight more 32-token batches and published the new checkpoint.
+- **Replace** revoked the first hint, then prepared the second draft from the beginning.
+
+### Worker time
+
+The update clock runs from the decision to extend or replace until the worker returns. It includes revocation for replacement. All times are in milliseconds. Each paired saving subtracts the update time for extension from that for replacement in the same trial. The final column gives p95 to first text **after submission** for extension in each launch.
+
+| Model and launches | Extend p50 / p95 | Replace p50 / p95 | Paired saving p50 | Faster updates | First text p95 by launch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen [1](qwen-growing-1.jsonl), [2](qwen-growing-2.jsonl), [3](qwen-growing-3.jsonl) | 134.4 / 141.2 | 230.0 / 238.9 | 94.7 | 102/102 | 60.3, 62.6, 65.4 |
+| Llama [1](llama-growing-1.jsonl), [2](llama-growing-2.jsonl), [3](llama-growing-3.jsonl) | 367.8 / 402.2 | 767.5 / 851.5 | 396.5 | 102/102 | 96.6, 90.2, 92.7 |
+
+### What the caller waited for
+
+The clock starts before turn construction and ends at the first nonempty text delta or at stream completion. Counts under 100 ms are out of 102 per route. Worker time is the median sum of both preparation calls where applicable. The serial estimate adds each trial's worker time and completion time before taking the median. It illustrates the cost if the application waits for preparation instead of overlapping it with input. The last column estimates the maximum simultaneous prepared checkpoint payload from the published sizes. It excludes native contexts, allocator overhead and unrelated cache entries. A cold turn can also save an ordinary checkpoint.
+
+| Route | First p50 | First p95 | First <100 ms | Complete p95 | Complete <100 ms | Worker p50 | Serial complete p50 | Prepared MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen cold | 243.1 | 252.1 | 0 | 285.4 | 0 | 0.0 | 274.5 | 0.0 |
+| Qwen early | 147.2 | 150.6 | 0 | 182.5 | 0 | 135.5 | 314.4 | 31.5 |
+| Qwen extend | 58.3 | 62.6 | 102 | 95.4 | 102 | 269.9 | 359.6 | 91.0 |
+| Qwen replace | 58.0 | 63.5 | 102 | 95.0 | 102 | 365.6 | 455.1 | 59.5 |
+| Llama cold | 809.5 | 896.1 | 0 | 908.0 | 0 | 0.0 | 819.6 | 0.0 |
+| Llama early | 411.9 | 445.7 | 0 | 456.2 | 0 | 437.9 | 859.7 | 35.0 |
+| Llama extend | 86.3 | 93.1 | 102 | 104.2 | 80 | 804.9 | 901.9 | 98.0 |
+| Llama replace | 86.2 | 95.8 | 101 | 106.6 | 78 | 1205.3 | 1303.7 | 63.0 |
+
+Qwen reused 288 or 544 tokens of a 579-token rendered prompt. Llama reused 320 or 576 of 593. Extension and replacement offered the same final prefix. Replacement discarded 288 or 320 tokens of early work per trial. Extension kept both buffers charged until publication. It required more spare memory.
+
+All 816 measured replies were correct, stopped naturally after one token and matched across routes on text and token counts. We rotated the starting route and reversed the order every four trials. We excluded the first group in each process and pooled individual turns across three processes per model. Greedy sampling, reasoning off, a 64-token output limit and a 4,096-token context were fixed. No real typing, edit frequency, energy savings or production hit rate was measured. This is a new conversation with time to prepare, separate from the [retained 2K history](#time-inside-the-first-token).
+
+### Repeat the growing input experiment
+
+We ran Llama then Qwen three times on an M4 Pro on AC power, with all 29 layers on Metal. The one-minute host load at the start and end of launches ranged from 1.16–4.03. No thermal warnings were recorded at those checks. All launches used release executable SHA-256 `7c09b7d430a76aa365bfdda20ec66ec3a1d6cf5ba2e50d89542a4438c3bbf73b` and native revision `8642541b255bfb5dc39cd351a178be09013a55d6`. The release build included the worker and cache changes. Later tests and replay code do not affect the timed executable.
+
+Set `LLAMA_GGUF` and `QWEN_GGUF` to the [pinned files](../../../fixtures/embedded/models.json). Use a new output directory.
+
+```sh
+set -eu
+out=$(mktemp -d)
+for run in 1 2 3; do
+    for model in llama qwen; do
+        if [ "$model" = llama ]; then
+            path=$LLAMA_GGUF
+            id=llama-3.2-3b-instruct
+        else
+            path=$QWEN_GGUF
+            id=qwen3-0.6b
+        fi
+        PIO_TEST_MODEL="$path" GEN2_FIRST_TEXT_MODEL="$id" PIO_SCHEDULER_TRIALS=34 \
+          GEN2_GROWTH_OUTPUT="$out/$model-growing-$run.jsonl" \
+          cargo test --release --locked --offline --features validation \
+            --test prompt_latency growing_prompt_latency -- --ignored --exact --test-threads=1
+    done
+done
+for model in llama qwen; do
+    python3 -B benches/responsiveness.py --growth-series "$out/$model"-growing-*.jsonl
+done
+```
+
 ## Measured prefill
 
 The [planner](../../../../docs/embedded-runtime.md#choose-a-batch-size-from-measured-turns) compares `Responsive` with `FirstText` for one prompt length and retained-prefix length on a resident model. Both trial arms wait for the final Metal batch. The caller clocks start before turn construction with an empty session. The first ends at the first nonempty text delta. The second ends after the caller finishes the stream and observes controller release. Each arrow compares Responsive with FirstText. The [retained 2K history](#history-reuse) is a different workload.

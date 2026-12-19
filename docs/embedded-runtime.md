@@ -412,6 +412,43 @@ The controller renders the history with and without the assistant generation suf
 
 Measure time from hint creation to completed preparation, the interval until the real request, and time from request to first text. Count abandoned predictions too. Only use hints when work can finish in spare time. See [measured lead time and unused work](../benches/results/embedded/latency/README.md#preparing-a-known-prompt).
 
+### Prepare text while the input grows
+
+An editor can prepare a long, stable part of the next user message on a worker. Pass only text the app is authorized to process before submission. Use a private shared-prompt cache and a spare session slot as above. Keep the hint alive through the real turn. The app still submits the entire message.
+
+```rust
+use gen2::{Model, Session, model::ThinkingMode, planning::{PromptHint, PromptStatus}};
+
+fn first_draft(model: &Model, chat: &Session, text: &str) -> Option<PromptHint> {
+    let hint = model.prompt_hint().reasoning(ThinkingMode::Off);
+    let result = hint.prepare_user_prefix(chat, text);
+    (result.status == PromptStatus::Prepared).then_some(hint)
+}
+
+fn longer_draft(hint: &mut PromptHint, chat: &Session, text: &str) -> PromptStatus {
+    let next = hint.extend();
+    let result = next.prepare_user_prefix(chat, text);
+    if result.status == PromptStatus::Prepared {
+        *hint = next;
+    }
+    result.status
+}
+```
+
+Pass the full known text on each update. An empty conversation is fine. Use `explain_user_prefix` to check eligibility before scheduling the worker. Tokenization, available slots and final checkpoint size are checked during preparation. A small edit may leave the last whole batch unchanged and return `Resident`. Coalesce edits before starting more work.
+
+The worker renders the message with an additional character to find a candidate boundary before the template closes the user message. Only tokens from the original input enter the native context. An extension must match the saved token prefix, execution configuration and owner, then advance by at least one whole batch. An edit inside that prefix cannot reuse the checkpoint. Revoke an obsolete hint and start a fresh one when appropriate. Neither step appends messages or generates a reply.
+
+The original hint stays usable while the worker extends it. Both checkpoint buffers must fit in the cache during publication. A rejected update leaves the prior hint available unless it expired, was revoked or was consumed. A successful update replaces it. An old sibling cannot replace the new checkpoint. Revoking the previous hint after publication leaves the new one intact.
+
+Submit immediately if the user is ready. A foreground turn can interrupt the worker and use the prior checkpoint when its actual tokens match. A retained live conversation can already take a faster exact continuation path. Check the real turn's `KvReuse` report for what happened.
+
+- `hint.restored_tokens()` counts parent tokens restored by this worker, even if the update subsequently failed.
+- `runtime.kv_cache_stats().prompt.extended` and `extended_tokens` count published extensions and their inherited tokens. Subtract `extended_tokens` from `prepared_tokens` to count the newly processed tokens in published checkpoints. This excludes failed attempts.
+- `skipped_tokens` counts tokens reused by foreground turns. An unused hint that was revoked contributes to `discarded` and `unused_tokens`.
+
+In the [growing message benchmark](../benches/results/embedded/latency/README.md#preparing-a-growing-input), extending an existing hint saved a median 94.7 ms of worker time on Qwen and 396.5 ms on Llama over restarting. The final checkpoint gave a similar wait after submission either way. If the input is already complete and the user is waiting, submit the turn directly.
+
 ### Prepare a saved conversation on a worker
 
 When a host expects a conversation to reopen, it can stage an existing disk snapshot. Configure a private namespace with `KvCachePolicy::memory(...).with_disk(...)` and load the same model. Reopen the logical history first. The handle captures the session ID without borrowing the conversation.

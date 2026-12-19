@@ -468,20 +468,17 @@ def first_text(rows):
     return result
 
 
-def prompt_routes(rows):
-    """Replay rotating cold, ready and withdrawn routes for one pinned GGUF."""
+def prompt_comparisons(rows, field, names):
     require(len(rows) >= 21, "need at least 20 measured prompt comparisons")
     first = rows[0]
     pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
     require(first["model"] in pins and first["sha256"] == pins[first["model"]]["sha256"]
             and metal(first["offload"]) and first["debug"] is False and first["native"]
             and first["budget"] == 128 * 1024 * 1024 and first["limit"] == 64, "prompt provenance")
-    names = ["ordinary", "shared", "ready", "withdrawn"]
-    groups = {name: [] for name in names}
     for trial, row in enumerate(rows):
         require(row["trial"] == trial and all(row[k] == first[k] for k in
                 ("model", "sha256", "offload", "debug", "native", "budget", "limit")), "mixed prompt runs")
-        arms = row["prompt_routes"]
+        arms = row[field]
         i = trial % 4
         order = names[i:] + names[:i]
         if trial // 4 % 2:
@@ -492,24 +489,37 @@ def prompt_routes(rows):
         require(positive(arms[0]["prompt"]) and positive(arms[0]["tokens"])
                 and arms[0]["tokens"] < first["limit"] and arms[0]["outcome"] == "Stop"
                 and all(a["correct"] is True for a in arms), "expected a correct natural stop")
-        for name, sample in zip(order, arms):
-            require(positive(sample["first_us"]) and sample["first_us"] <= sample["total_us"],
-                    "visible prompt clock")
+        for sample in arms:
+            require(positive(sample["first_us"]) and positive(sample["total_us"])
+                    and sample["first_us"] <= sample["total_us"], "visible prompt clock")
+        yield trial, {a["route"]: a for a in arms}
+
+
+def verify_worker(worker, count, restored, budget):
+    result, timing = worker["result"], worker["timing"]
+    require(result["status"] == "Prepared" and positive(result["bytes"])
+            and result["bytes"] <= budget and result["tokens"] == count, "prompt publication")
+    require(positive(timing["cooperative_steps"]) and timing["cooperative_steps"] * 32 == count - restored > 0
+            and timing["cancel_to_release_us"] is None and positive(timing["cooperative_prefill_us"])
+            and 0 <= timing["started_us"] <= timing["slot_released_us"] <= worker["us"]
+            and timing["cooperative_prefill_us"] <= timing["slot_released_us"], "prompt preparation clock")
+
+
+def prompt_routes(rows):
+    """Replay rotating cold, ready and withdrawn routes for one pinned GGUF."""
+    names = ["ordinary", "shared", "ready", "withdrawn"]
+    groups = {name: [] for name in names}
+    for trial, arms in prompt_comparisons(rows, "prompt_routes", names):
+        for name, sample in arms.items():
             prep = sample["prepare"]
             ready, discarded = name == "ready", name == "withdrawn"
             n = 0
             if name in ("ordinary", "shared"):
                 require(prep is None, "ordinary preparation")
             else:
-                result, timing = prep["result"], prep["timing"]
-                n = result["tokens"]
-                require(result["status"] == "Prepared" and 704 <= n < sample["prompt"]
-                        and 0 < result["bytes"] <= row["budget"], "prompt publication")
-                require(timing["cooperative_steps"] * 32 == n and timing["cancel_to_release_us"] is None
-                        and positive(timing["cooperative_prefill_us"])
-                        and 0 <= timing["started_us"] <= timing["slot_released_us"] <= prep["us"]
-                        and timing["cooperative_prefill_us"] <= timing["slot_released_us"],
-                        "prompt preparation clock")
+                n = prep["result"]["tokens"]
+                require(704 <= n < sample["prompt"], "prompt publication")
+                verify_worker(prep, n, 0, rows[0]["budget"])
             require(sample["reuse"] == ({"SharedPrompt": n} if ready else "Cold")
                     and sample["offered"] == int(ready) and sample["discarded"] == int(discarded)
                     and sample["skipped"] == (n if ready else 0)
@@ -539,6 +549,68 @@ def prompt_routes(rows):
     result["completion_wins"] = sum(a["total_us"] < b["total_us"]
                                     for a, b in zip(groups["ready"], groups["ordinary"]))
     return result
+
+
+def growth_routes(launches):
+    """Pool individual turns after checking each process and dropping its warmup."""
+    require(launches and all(launches), "missing growing prompt trials")
+    first = launches[0][0]
+    require(re.fullmatch("[0-9a-f]{40}", first["native"]), "unknown native revision")
+    shapes = {"qwen3-0.6b": (288, 544, 579), "llama-3.2-3b-instruct": (320, 576, 593)}
+    require(first["model"] in shapes, "unknown growing prompt")
+    parent, full, prompt = shapes[first["model"]]
+    routes = {"cold": [], "early": [parent], "extend": [parent, full], "replace": [parent, full]}
+    groups = {name: [] for name in routes}
+    seen = set()
+    for rows in launches:
+        require(all(rows[0][key] == first[key] for key in ("model", "sha256", "native", "offload")),
+                "mixed growing profiles")
+        for trial, arms in prompt_comparisons(rows, "growth_routes", list(routes)):
+            clocks = tuple(arms[k]["first_us"] for k in routes)
+            require(clocks not in seen, "duplicate growing trial")
+            seen.add(clocks)
+            for name, sample in arms.items():
+                counts = routes[name]
+                workers = sample["workers"]
+                require(sample["prompt"] == prompt and sample["tokens"] == 1
+                        and len(workers) == len(counts), "growing prompt shape")
+                for step, (worker, count) in enumerate(zip(workers, counts)):
+                    restored = parent if step and name == "extend" else 0
+                    require(type(worker["restored"]) is int and worker["restored"] == restored,
+                            "wrong worker restore")
+                    verify_worker(worker, count, restored, first["budget"])
+                sizes = [w["result"]["bytes"] for w in workers]
+                charged = sum(sizes) if name == "extend" else max(sizes, default=0)
+                require(charged <= first["budget"], "overlapping checkpoints exceed budget")
+                n = counts[-1] if counts else 0
+                require(sample["extended"] == int(name == "extend")
+                        and sample["extended_tokens"] == (parent if name == "extend" else 0)
+                        and sample["discarded"] == int(name == "replace")
+                        and sample["unused"] == (parent if name == "replace" else 0)
+                        and sample["reuse"] == ({"SharedPrompt": n} if n else "Cold")
+                        and sample["offered"] == int(bool(n)) and sample["skipped"] == n,
+                        "growing prompt accounting")
+                if trial:
+                    groups[name].append((sample, charged))
+    result = {}
+    for name, group in groups.items():
+        firsts = [s["first_us"] for s, _ in group]
+        totals = [s["total_us"] for s, _ in group]
+        work = [sum(w["us"] for w in s["workers"]) for s, _ in group]
+        stats = dict(first_median_us=median(firsts), first_p95_us=p95(firsts),
+                     total_median_us=median(totals), total_p95_us=p95(totals),
+                     first_under_100ms=sum(t < 100_000 for t in firsts),
+                     total_under_100ms=sum(t < 100_000 for t in totals),
+                     work_median_us=median(work), checkpoint_bytes=max(n for _, n in group),
+                     serial_total_median_us=median(t + w for t, w in zip(totals, work)))
+        if name in ("replace", "extend"):
+            updates = [s["workers"][1]["us"] for s, _ in group]
+            stats.update(update_median_us=median(updates), update_p95_us=p95(updates))
+        result[name] = stats
+    savings = [r["workers"][1]["us"] - e["workers"][1]["us"]
+               for (e, _), (r, _) in zip(groups["extend"], groups["replace"])]
+    return dict(results=result, trials=len(savings), update_wins=sum(t > 0 for t in savings),
+                paired_update_saving_us=median(savings))
 
 
 def prefill_holdout(rows, fast, reason, verify):
@@ -749,6 +821,8 @@ def summarize(path):
         return summary
     if path.name == "host-pressure.jsonl":
         return dict(file=path.name, metrics=pressure(rows))
+    if "growth_routes" in rows[0]:
+        return dict(file=path.name, **growth_routes([rows]))
     if "prompt_routes" in rows[0]:
         return dict(file=path.name, trials=len(rows) - 1, metrics=prompt_routes(rows))
     if "fast_first" in rows[0]:
@@ -769,10 +843,18 @@ def summarize(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("records", nargs="+", type=Path)
-    parser.add_argument("--warm-series", action="store_true",
+    series = parser.add_mutually_exclusive_group()
+    series.add_argument("--growth-series", action="store_true",
+                        help="pool at least 100 growing user prefix trials from three or more launches")
+    series.add_argument("--warm-series", action="store_true",
                         help="pool three or more matched first-sample launches of one model")
     args = parser.parse_args()
-    if args.warm_series:
+    if args.growth_series:
+        launches = [[json.loads(line) for line in path.read_text().splitlines()] for path in args.records]
+        require(len(launches) >= 3 and sum(len(rows) - 1 for rows in launches) >= 100,
+                "need three launches and 100 growing prompt comparisons")
+        print(json.dumps(growth_routes(launches)))
+    elif args.warm_series:
         print(json.dumps(history_series(args.records)))
     else:
         for path in args.records:

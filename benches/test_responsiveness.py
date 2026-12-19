@@ -89,6 +89,40 @@ class ResponsivenessTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "wrong policy"):
                     responsiveness.measured_prefill(rows)
 
+    def test_growing_prompt_validates_both_workers_and_foreground(self):
+        rows = records("llama-growing-1.jsonl")
+        summary = responsiveness.growth_routes([rows])
+        self.assertEqual(summary["trials"], 34)
+        self.assertEqual(summary["results"]["extend"]["first_p95_us"], 96588)
+        self.assertEqual(summary["results"]["extend"]["checkpoint_bytes"], 36704705 + 66067905)
+        self.assertEqual(summary["paired_update_saving_us"], 416740)
+        self.assertEqual(summary["update_wins"], 34)
+        with self.assertRaisesRegex(ValueError, "duplicate growing"):
+            responsiveness.growth_routes([rows, rows])
+        with self.assertRaisesRegex(ValueError, "mixed growing"):
+            responsiveness.growth_routes([rows, records("qwen-growing-1.jsonl")])
+        samples = {s["route"]: s for s in rows[1]["growth_routes"]}
+        update = samples["extend"]["workers"][1]
+        for obj, key, value, reason in (
+            (samples["extend"], "extended_tokens", 0, "accounting"),
+            (samples["replace"], "unused", 0, "accounting"),
+            (samples["early"], "reuse", "Cold", "accounting"),
+            (samples["cold"], "correct", False, "correct natural stop"),
+            (update, "restored", 0, "worker restore"),
+            (update["result"], "tokens", 575, "publication"),
+            (update["result"], "bytes", rows[1]["budget"], "overlapping"),
+            (update["timing"], "cooperative_steps", 18, "preparation clock"),
+            (update, "us", 10, "preparation clock"),
+        ):
+            with self.subTest(key=key):
+                old = obj[key]
+                obj[key] = value
+                try:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        responsiveness.growth_routes([rows])
+                finally:
+                    obj[key] = old
+
     def test_prepared_prompt_compares_fresh_shared_ready_and_withdrawn(self):
         rows = records("qwen-prompt-routes.jsonl")
         result = responsiveness.prompt_routes(rows)
