@@ -40,6 +40,21 @@ class Qualification(unittest.TestCase):
             self.assertEqual(run(rows)["status"], "smoke")
             self.assertIs(run(rows)["owners_checked"], audited)
 
+    def test_rss_summary_distinguishes_idle_samples_and_teardown(self):
+        rows = self.fixture()
+        rows[0].update(rss_kib=550, peak_rss_kib=900)
+        rows[1]["rss_kib"] = 510
+        rows[2]["rss_kib"] = 505
+        result = run(rows)
+        self.assertEqual(result["idle_min_rss_kib"], 505)
+        self.assertEqual(result["idle_max_rss_kib"], 510)
+        self.assertEqual(result["teardown_rss_delta_kib"], -50)
+        self.assertEqual(result["peak_rss_kib"], 900)
+        rows[-1].update(rss_kib=600, peak_rss_kib=950)
+        self.assertEqual(run(rows)["peak_rss_kib"], 950)
+        self.assertEqual(run(rows)["teardown_rss_delta_kib"], 50)
+        self.assertIsNone(run(self.fixture(False))["teardown_rss_delta_kib"])
+
     def test_missing_cycles_or_bad_counters_stop_the_run(self):
         for key, bad in (("cycle", 4), ("cancelled", 1), ("idle_mb", 1),
                          ("peak_charge_mb", 121), ("elapsed_ms", 600001),

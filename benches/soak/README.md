@@ -52,6 +52,12 @@ hourly idle minima for RSS, descriptors, or threads.
 The last rule flags a trend for investigation. A smoke run cannot meet
 the 72-hour threshold.
 
+The summary reports the minimum and maximum RSS across timed idle
+checkpoints. The signed `teardown_rss_delta_kib` compares the process
+after runtime shutdown with its warmed baseline. It is null when the
+probe did not record a baseline. The peak includes warmup and teardown.
+Check the order of individual samples in the log before inferring a trend.
+
 The ledger records predicted managed charges at checkpoints. RSS includes
 process overhead and omits some device allocations. Review the teardown
 and trends separately. Balanced Rust owners cannot rule out

@@ -253,6 +253,17 @@ for record in benches/results/embedded/soak/*.jsonl; do
 done
 ```
 
+### Recheck after scheduler changes at cb300f02
+
+Two more debug processes used the same host, models, budget and instrumentation with a 20-second minimum. Every tracked owner balanced after shutdown. Both processes returned to eight descriptors. Qwen went from seven threads to five, and Llama from five to five.
+
+| Model | Timed cycles | Active time | Peak managed charge | Idle RSS range (KiB) | Teardown RSS minus warm baseline (KiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Qwen3](../../benches/results/embedded/soak/cb300f02-qwen.jsonl) | 23 | 20.622 s | 2229 MiB | 173776–185760 | +16304 |
+| [Llama 3.2](../../benches/results/embedded/soak/cb300f02-llama.jsonl) | 11 | 21.885 s | 3771 MiB | 174112–179264 | +6416 |
+
+A [longer Qwen run](../../benches/results/embedded/soak/cb300f02-qwen-120s.jsonl) completed 136 timed cycles in 120.702 seconds. Over the last 95 checkpoints, starting 40 seconds into the run, idle RSS stayed between 180336 and 180640 KiB. All 25 checkpoints from 100 seconds onward measured 180640 KiB. Teardown RSS was 17936 KiB above the warmed baseline. All tracked owners balanced, descriptors returned to eight and threads fell from six to five. These observations cover two minutes on one host. They cannot establish the cause of retained memory or rule out slower leaks.
+
 ## Tool checks at 042421a7
 
 Before the fix, six of 35 live tests failed when LFM2.5 1.2B Q4_K_M was the tool fixture. One answer contained a literal `<|tool_call_start|>` command that the tool handler never received. The planner chose that same GGUF over Qwen for a native-tool requirement. Its template lists the available tools but omits the assistant's prior calls. The [planner and loaded model](../embedded-runtime.md) now check for references to both declarations and call history. The broad compatibility summary still reports tools for that file. This filter can exclude custom templates and cannot prove correct dispatch.

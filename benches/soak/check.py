@@ -52,6 +52,8 @@ class Audit:
         self.baseline = None
         self.max_charge = 0
         self.max_rss = 0
+        self.idle_min = None
+        self.idle_max = 0
         self.windows = deque(maxlen=4)
         self.window = 0
         self.floor = None
@@ -82,6 +84,9 @@ class Audit:
         reconcile(self.last, row)
         self.max_charge = max(self.max_charge, row["peak_charge_mb"])
         self.max_rss = max(self.max_rss, row["peak_rss_kib"])
+        rss = row["rss_kib"]
+        self.idle_min = rss if self.idle_min is None else min(self.idle_min, rss)
+        self.idle_max = max(self.idle_max, rss)
         hour = row["elapsed_ms"] // 3_600_000
         if hour != self.window:
             self.windows.append(self.floor)
@@ -108,9 +113,16 @@ class Audit:
             raise ValueError("investigate four increasing hourly idle minima")
         if require_72h and self.last["elapsed_ms"] < RELEASE_MS:
             raise ValueError("less than 72 hours of continuous activity")
+        peak = max(self.max_rss, teardown["peak_rss_kib"])
+        delta = None
+        if self.baseline:
+            peak = max(peak, self.baseline["peak_rss_kib"])
+            delta = teardown["rss_kib"] - self.baseline["rss_kib"]
         return dict(status="72h_observed" if require_72h else "smoke",
                     owners_checked=tracked, cycles=self.last["cycle"], elapsed_ms=self.last["elapsed_ms"],
-                    peak_charge_mb=self.max_charge, peak_rss_kib=self.max_rss)
+                    peak_charge_mb=self.max_charge, peak_rss_kib=peak,
+                    idle_min_rss_kib=self.idle_min, idle_max_rss_kib=self.idle_max,
+                    teardown_rss_delta_kib=delta)
 
 
 def check(lines, require_72h):
