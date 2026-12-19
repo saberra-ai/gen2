@@ -379,6 +379,25 @@ The [load report checks](../../tests/selection.rs) cover failed selection, expir
 
 The [C11 and C++17 consumers](../../bindings/gen2-ffi/tests/consumer.c) read load refusals and retried missing files with both the external-only and llama.cpp libraries. With Qwen they also tested severe pressure and stable successful reports across turns, including cancellation. The C ABI still uses one installed model per conversation and no automatic degradation.
 
+### Regression results for load reports
+
+The runtime and tests matched `e408f48d` during the regression run. The bindings at `51995dd2` ran separately. These Rust configurations overlap.
+
+| Configuration | Passed | Ignored |
+| --- | ---: | ---: |
+| Default library | 1,350 | 28 |
+| Rust documentation | 78 | 4 |
+| Selected default interfaces | 46 | 15 |
+| Combined library and selected interfaces | 1,535 | 59 |
+| External API, Tokio and agents without defaults | 1,573 | 20 |
+| External-only KV with compression | 59 | 0 |
+| Native inference with local fixtures | 36 | 0 |
+| Selected DFlash2, calibration and selection tests | 32 | 18 |
+
+The combined build enabled snapshot compression, Tokio, validation, the external API and resource auditing. Strict Clippy passed with defaults, resource auditing, auditing plus compression and the four selected DFlash2 test targets. The six live Saluki and DFlash2 tests still need the paired models. Two offline consumers kept their lockfiles and reproduced their original Qwen replies. This run reused the existing package controls.
+
+The [instrumented Qwen smoke test](../../benches/soak/README.md) ran two cycles per configuration. Managed idle charges returned to zero after each cycle. All tracked owners balanced at teardown, and open descriptors and threads returned to their warmed counts. Teardown RSS remained 8,480 KiB above baseline with default loading and 8,080 KiB above baseline with history enabled. The latter verified six turn analyses and used a fixed 2,048-token context. The different context settings preclude comparing history overhead. The short runs leave long-term growth unresolved.
+
 ## Verified calibration profiles
 
 At `2311646d` the [profile checks](../../tests/verified_calibration.rs) tied held-out comparisons to verified GGUFs and planner settings. Replacing a challenger under its existing catalog ID dropped a synthetic promotion. Changing a verified draft or its width produced a separate profile. A plain draft override removed verification. Unknown comparison IDs no longer enter diagnostics through the manual API.
