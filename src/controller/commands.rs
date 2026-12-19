@@ -1721,7 +1721,8 @@ pub(super) fn tick_active_chats(
     state: &mut ControllerState,
     tick_busy: Duration,
     plan: crate::planning::SchedulePlan,
-) {
+) -> Option<Instant> {
+    let mut foreground_completion = None;
     let generation_timeout = state.generation_timeout();
     let due = state
         .last_maintenance
@@ -1928,6 +1929,9 @@ pub(super) fn tick_active_chats(
                 }
                 Ok(Some(Ok(TokenEvent::Eos))) => {
                     emit(ControllerEvent::Eos);
+                    if !receiver_dead && matches!(chat.workload, WorkloadKind::PrimaryChat) {
+                        foreground_completion = Some(Instant::now());
+                    }
                     chat.state = ChatRunState::Completed(CompletionReason::Eos);
                 }
                 Ok(Some(Ok(TokenEvent::Stopped))) => {
@@ -2006,6 +2010,7 @@ pub(super) fn tick_active_chats(
     if !tick_busy.is_zero() && !state.chats.is_empty() {
         std::thread::sleep(tick_busy);
     }
+    foreground_completion
 }
 
 #[cfg(test)]

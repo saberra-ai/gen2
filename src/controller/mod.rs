@@ -1457,7 +1457,7 @@ fn run_loop_with_engine(
                     // A new command and a permit release both unpark us.
                     // Drain commands first, since unpark tokens coalesce.
                     if drained {
-                        thread::park_timeout(idle_wait());
+                        thread::park_timeout(client.wait_timeout(idle_wait()));
                     }
                     continue;
                 }
@@ -1487,7 +1487,10 @@ fn run_loop_with_engine(
             refresh_active_turns(&mut state);
             plan = policy.signals.schedule();
         }
-        commands::tick_active_chats(&mut state, Duration::ZERO, plan);
+        let completion = commands::tick_active_chats(&mut state, Duration::ZERO, plan);
+        if let Some(permit) = &mut permit {
+            permit.foreground_completion = completion;
+        }
         if state.idle_unloaded_llm.is_some() {
             ready.store(false, Release);
         }

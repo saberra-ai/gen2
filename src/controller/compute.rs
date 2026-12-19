@@ -3,7 +3,9 @@ use crate::planning::GpuPermitStats;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const HOST_HANDOFF: Duration = Duration::from_micros(64);
 
 #[derive(Default, Debug)]
 pub(super) struct Device(Mutex<State>);
@@ -19,6 +21,7 @@ struct Waiter {
     thread: Thread,
     priority: Priority,
     since: Instant,
+    resume_at: Option<Instant>,
 }
 
 impl Device {
@@ -55,6 +58,7 @@ pub(super) struct Client {
     device: Arc<Device>,
     thread: Thread,
     waiting: bool,
+    retry_at: Option<Instant>,
 }
 
 impl Client {
@@ -63,6 +67,7 @@ impl Client {
             device,
             thread: thread::current(),
             waiting: false,
+            retry_at: None,
         }
     }
 
@@ -73,6 +78,7 @@ impl Client {
     fn acquire_at(&mut self, priority: Priority, now: impl FnOnce() -> Instant) -> Option<Permit> {
         let mut state = self.device.0.lock().unwrap();
         let started = now();
+        self.retry_at = None;
         let mut waited_since = None;
         if state.stats.busy || !state.waiters.is_empty() {
             let index = if self.waiting {
@@ -84,6 +90,7 @@ impl Client {
                     thread: self.thread.clone(),
                     priority,
                     since: started,
+                    resume_at: None,
                 });
                 state.waiters.len() - 1
             };
@@ -91,6 +98,16 @@ impl Client {
                 self.waiting = true;
                 state.stats.peak_waiters = state.stats.peak_waiters.max(state.waiters.len());
                 state.wake_next();
+                return None;
+            }
+            if priority == Priority::Background
+                && let Some(deadline) = state.waiters[index].resume_at
+                && started < deadline
+            {
+                self.waiting = true;
+                self.retry_at = Some(deadline);
+                drop(state);
+                tracing::debug!(target: "gen2::scheduler", remaining_us = deadline.duration_since(started).as_micros() as u64, "background waiting for host after foreground EOS");
                 return None;
             }
             let waiter = state.waiters.remove(index).unwrap();
@@ -112,6 +129,13 @@ impl Client {
             device: self.device.clone(),
             wait_us,
             started,
+            foreground_completion: None,
+        })
+    }
+
+    pub fn wait_timeout(&self, idle: Duration) -> Duration {
+        self.retry_at.map_or(idle, |deadline| {
+            idle.min(deadline.saturating_duration_since(Instant::now()))
         })
     }
 
@@ -149,18 +173,28 @@ pub(super) struct Permit {
     device: Arc<Device>,
     wait_us: u64,
     started: Instant,
+    pub foreground_completion: Option<Instant>,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut state = self.device.0.lock().unwrap();
         let duration_us = self.started.elapsed().as_micros() as u64;
+        if let Some(completion) = self.foreground_completion {
+            for waiter in &mut state.waiters {
+                if waiter.priority == Priority::Background {
+                    waiter.resume_at.get_or_insert(
+                        (completion + HOST_HANDOFF).min(waiter.since + BACKGROUND_AGE),
+                    );
+                }
+            }
+        }
         state.stats.busy = false;
         state.stats.held_us = state.stats.held_us.saturating_add(duration_us);
         state.stats.max_held_us = state.stats.max_held_us.max(duration_us);
         state.wake_next();
         drop(state);
-        tracing::debug!(target: "gen2::scheduler", permit_wait_us = self.wait_us, permit_duration_us = duration_us, "compute permit released");
+        tracing::debug!(target: "gen2::scheduler", foreground_eos = self.foreground_completion.is_some(), permit_wait_us = self.wait_us, permit_duration_us = duration_us, "compute permit released");
     }
 }
 
@@ -205,11 +239,90 @@ fn repeated_permit_polls_count_one_wait_and_separate_abandonment_from_service() 
 mod tests {
     use super::Priority::{Background, Foreground};
     use super::*;
-    use std::time::Duration;
 
     fn client_with_distinct_thread_id(device: &Arc<Device>) -> Client {
         let device = device.clone();
         thread::spawn(move || Client::new(device)).join().unwrap()
+    }
+
+    #[test]
+    fn foreground_completion_defers_queued_background_once_and_allows_primary() {
+        let device = Arc::new(Device::default());
+        let mut owner = Client::new(device.clone());
+        let mut peer = client_with_distinct_thread_id(&device);
+        let start = Instant::now();
+        let mut active = owner.acquire_at(Foreground, || start).unwrap();
+        assert!(peer.acquire_at(Background, || start).is_none());
+        active.foreground_completion = Some(start);
+        drop(active);
+        let midway = start + HOST_HANDOFF / 2;
+        assert!(peer.acquire_at(Background, || midway).is_none());
+        assert!(!device.stats().busy);
+        let mut next = owner.acquire_at(Foreground, || midway).unwrap();
+        next.foreground_completion = Some(midway);
+        drop(next);
+        let served = peer
+            .acquire_at(Background, || start + HOST_HANDOFF)
+            .unwrap();
+        drop(served);
+        assert_eq!(device.stats().contended_grants, 1);
+    }
+
+    #[test]
+    fn completion_keeps_the_original_background_age_limit() {
+        let device = Arc::new(Device::default());
+        let mut owner = Client::new(device.clone());
+        let mut peer = client_with_distinct_thread_id(&device);
+        let start = Instant::now();
+        let mut active = owner.acquire_at(Foreground, || start).unwrap();
+        assert!(peer.acquire_at(Background, || start).is_none());
+        let aged = start + BACKGROUND_AGE;
+        active.foreground_completion = Some(aged - HOST_HANDOFF / 2);
+        drop(active);
+        assert!(owner.acquire_at(Foreground, || aged).is_none());
+        assert!(peer.acquire_at(Background, || aged).is_some());
+    }
+
+    #[test]
+    fn host_handoff_only_delays_existing_background_waiters() {
+        let device = Arc::new(Device::default());
+        let mut owner = Client::new(device.clone());
+        let mut peer = client_with_distinct_thread_id(&device);
+        let now = Instant::now();
+        let mut active = owner.acquire_at(Foreground, || now).unwrap();
+        active.foreground_completion = Some(now);
+        drop(active);
+        drop(peer.acquire_at(Background, || now).unwrap());
+
+        let mut active = owner.acquire_at(Foreground, || now).unwrap();
+        assert!(peer.acquire_at(Background, || now).is_none());
+        active.foreground_completion = Some(now);
+        drop(active);
+        assert!(peer.acquire_at(Background, || now).is_none());
+        assert!(peer.wait_timeout(Duration::from_secs(1)) <= HOST_HANDOFF);
+        drop(peer.acquire_at(Foreground, || now).unwrap());
+        assert_eq!(
+            peer.wait_timeout(Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn withdrawing_during_handoff_leaves_no_reservation() {
+        let device = Arc::new(Device::default());
+        let mut owner = Client::new(device.clone());
+        let mut peer = client_with_distinct_thread_id(&device);
+        let now = Instant::now();
+        let mut active = owner.acquire_at(Foreground, || now).unwrap();
+        assert!(peer.acquire_at(Background, || now).is_none());
+        active.foreground_completion = Some(now);
+        drop(active);
+        assert!(peer.acquire_at(Background, || now).is_none());
+        peer.withdraw();
+        let stats = device.stats();
+        assert!(!stats.busy);
+        assert_eq!((stats.withdrawals, stats.waiters, stats.grants), (1, 0, 1));
+        assert!(peer.acquire_at(Background, || now).is_some());
     }
 
     #[test]
