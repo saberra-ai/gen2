@@ -62,7 +62,9 @@ public final class TextActivity extends Activity {
             worker.post(() -> start(text));
         });
         cancel.setOnClickListener(v -> worker.post(() -> {
-            if (handle != 0) Native.cancel(handle);
+            if (handle == 0) return;
+            try { Native.cancel(handle); }
+            catch (IllegalStateException e) { release(e.getMessage()); }
         }));
     }
 
@@ -129,11 +131,14 @@ public final class TextActivity extends Activity {
 
     private void release(String reason) {
         worker.removeCallbacks(poll);
-        if (handle != 0) {
-            Native.close(handle);
-            handle = 0;
+        long closing = handle;
+        handle = 0;
+        if (closing != 0) {
+            try { Native.close(closing); }
+            catch (IllegalStateException e) { reason += " " + e.getMessage(); }
         }
-        runOnUiThread(() -> { details.setText(reason); send.setEnabled(true); });
+        String message = reason;
+        runOnUiThread(() -> { details.setText(message); send.setEnabled(true); });
     }
 
     @Override public void onResume() {
