@@ -477,7 +477,7 @@ Use an application check when scoring outcomes. In the [paired trial](../benches
 
 For strict JSON, call `Measurement::validated_json(&analysis, task_accepted, setup_us, peak_bytes, energy_microjoules)`. It adds schema preparation to the supplied setup and records terminal validation separately. Include only setup outside the turn and preparation. Pass zero for a turn-only sample with a resident model. Use a separate workload scope for each schema, cache state and relevant configuration.
 
-The helper records host or structural rejection as failure and cancellation separately. It returns no success sample for an unfinished check, tool proposal, hidden reasoning or batched text delivery. The timing covers Gen2’s checks. Measure application rules, idle time before calling `finish` and async worker scheduling separately if they affect the time to a usable answer.
+The helper records host or structural rejection as failure and cancellation separately. It returns no success sample for an unfinished check, a tool proposal, reasoning events or unequal text-event and completion-token counts. This timing model assumes one token per delivery. Equal totals alone cannot verify that assumption. For backends that split or batch tokens, measure delivery timing directly. The timing covers Gen2’s checks. Measure application rules, idle time before calling `finish` and async worker scheduling separately if they affect the time to a usable answer.
 
 ### Bind a comparison to approved files
 

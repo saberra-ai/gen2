@@ -2,14 +2,14 @@
 
 This is a development snapshot from the implementation branch based on `eddff569`. The [roadmap](embedded-inference-roadmap.md) defines release criteria. A working example or a passing fixture establishes only the behavior exercised. No Gen2 1.0 performance or platform claim is qualified yet.
 
-The [pressure checks](#reversible-snapshot-suspension) cover scoped cache admission and live cancellation. The [catalog checks](#catalog-selection-across-hosts) cover the C, Swift, Java and Python catalog interfaces. [Recovery checks](#idle-release-and-load-outcomes) cover opt-in eviction and load reports. The [calibration checks](#verified-calibration-profiles) cover verified model selection. The [previous regression run](#regression-results-for-the-analysis-changes) covers execution analysis, load recovery and the mobile clients. The [five-minute Llama run](#five-minute-llama-run-at-5a86cbd0) is the longest instrumented cycle test recorded here.
+The [checked streaming tests](#checked-streaming-and-task-calibration) separate structural validation from task accuracy. The [pressure checks](#reversible-snapshot-suspension) cover scoped cache admission and live cancellation. The [catalog checks](#catalog-selection-across-hosts) cover the C, Swift, Java and Python catalog interfaces. [Recovery checks](#idle-release-and-load-outcomes) cover opt-in eviction and load reports. The [calibration checks](#verified-calibration-profiles) cover verified model selection. The [previous regression run](#regression-results-for-the-analysis-changes) covers execution analysis, load recovery and the mobile clients. The [five-minute Llama run](#five-minute-llama-run-at-5a86cbd0) is the longest instrumented cycle test recorded here.
 
 ## What works in the local checkout
 
 | Area | Implementation and evidence | Outstanding verification or work |
 | --- | --- | --- |
 | M0 | Frozen admission previews, [execution analysis and replay](#execution-analysis-and-replay), opt-in bounded history and [paired native pilots](../../benches/results/embedded/README.md). Both optimized follow-ups matched 20 out of 20 greedy retained and rebuilt replies. | Decode overhead was −0.84% on Qwen and −0.11% on Llama across 102 pairs each on a shared host. Repeat on idle devices before accepting overhead or tail latency. |
-| M1 | Capability preflight, explicit full-context request schemas, raw grammars, checked terminal responses under the validation feature and tool checks. Qwen3 passed adversarial enum, empty-domain, strict Lark and validation cases. | Validate other model families, backends, structured streaming and sustained failure workloads. A syntactically valid tool proposal still needs application authorization. |
+| M1 | Capability preflight, full-context request schemas, raw grammars and [checked blocking and Tokio streams](#checked-streaming-and-task-calibration). Qwen, Llama and LFM2.5 retained partial JSON on interruption and enforced a fresh domain on retry. | Extend native coverage to more backends, model families and sustained failure workloads. Applications still authorize tool use. |
 | M2 | Local GGUF catalog, explicit loads, deterministic alternatives, quality floors, context and memory checks, runtime-bound plans and single-charge reuse. [Live scoring](../../benches/results/embedded/README.md#quality-fixture) covered all nine examples per model. Each missed one holdout. | Model quality on held-out tasks, trusted catalog distribution and additional backends. Host-supplied scores and costs are assertions. |
 | M3 | Bounded admission, start deadlines, [live priority changes and pressure-aware prefill](#host-pressure-and-live-priority), cooperative cancellation and an optional shared GPU permit. | [Randomized Metal cancellation](../../benches/results/embedded/latency/) improved during prefill. One Llama run missed 20 ms and Qwen decode regressed. Measure long-run fairness, foreground interference, host frame timing and platform support before promising limits. |
 | M4 | Scoped snapshots, miss reasons, verified token prefixes, [revocable disk prewarming](#revocable-snapshot-preparation), and [persistent histories](../../tests/session_store.rs). CPU Qwen and Llama disk restores matched live text and prefix lengths. Both refused edited assistant histories. Two concurrent forks reused 512 input tokens in total and matched cold greedy output under aligned prefill. A [two-hour restart](#resuming-after-process-exit) recovered 600 history records on Qwen and exercised two native conversations. | Production host traces, longer gaps, device-specific copy costs and broader native parity. |
@@ -364,6 +364,35 @@ At the same revision, nine gated or deterministic tests ran 20 times with two te
 The [forecast replay](../../tests/latency_forecast.rs) at `f553b345` uses the public estimator with 30 matched successful observations. All four archived natural-reply forecasts reproduced their original lengths and completion estimates. The lower medians were 18 tokens on Qwen and 24 on Llama with a ceiling of 64. This estimator assumes one visible token per delivery. A separate [calibration test](../../tests/calibration.rs) checks the two energy thresholds with exact window totals. Rounding before comparison had accepted 3,152 µJ against 3,001 µJ, just above the allowed 5% increase. The energy inputs are synthetic.
 
 The selected combined suite at `f553b345` passed 1,517 cases with 54 ignored. The external API, Tokio and agent configuration with default features disabled passed 1,566 with 19 ignored, including the previously failed host publication case. Strict all-target Clippy passed with resource auditing. Two independently locked consumers matched the expected Qwen reply. The controller regression at `910c3f91` also passed all 36 live inference cases, 1,338 default library cases with 28 ignored, 78 doctests with four ignored and 42 interface cases with 11 ignored. The suites overlap. The archived workload checker verified all 11 latency files and reproduced the eight pressure rows above.
+
+## Checked streaming and task calibration
+
+At `9d0a7970` the optional `validation` feature binds a JSON schema or the effective tool choice before dispatch. [Prepared streams](../embedded-runtime.md#stream-a-checked-result) expose provisional events and withhold the raw `Finished` event. Consuming `finish` checks the assembled response once. Ordinary streams keep their existing events. The [example](../../examples/validated_stream.rs) introduced in `1f7600d6` returned `B-219` with Qwen, Llama and LFM2.5 and printed only the accepted value to stdout.
+
+With execution history enabled, an analysis can show `Pending` between generation and validation. Read it again after finishing to see the outcome. A previous snapshot stays unchanged. Dropping an unchecked stream or encountering a generation error leaves the check `Skipped`. The report omits content and records preparation and check time separately. The host decides whether the result solves the task and whether to execute a proposed tool.
+
+The [interruption test](../../tests/request_schema.rs) at `fb6e535c` ran on CPU with a 2,048-token context. It covered Qwen3 0.6B, Llama 3.2 3B Instruct and LFM2.5 1.2B Instruct, each in Q4_K_M. The two-token cutoff and cancellation after the first text fragment each preserved partial text and the original finish reason. Gen2 rejected both interruptions. After the host removed the rejected replies, all three models returned the newly constrained value. On Qwen, the [Tokio tool test](../../tests/live_inference.rs) validated one weather proposal for Paris without executing it. [Local mock tests](../../tests/validated.rs) cover missing calls, cancellation and dropping a stream after draining it.
+
+The [copy fixture](../../tests/calibration_matrix.rs) repeated the [ten-phrase comparison](../../benches/results/embedded/README.md#check-a-structured-answer-on-the-same-phrases) with a 64-token cap, greedy sampling and reasoning disabled. All 40 responses passed structural checks. With an unrestricted string field, Llama copied 10 of 10 correctly and Qwen copied 6 of 10. When the schema listed all ten phrases, both models copied 10 of 10 correctly. The repeat run on this host reproduced those counts.
+
+`Measurement::validated_json` produced 36 successful timing samples and four failures using the host verdict. The cost includes synchronous preparation and Gen2’s terminal check. The helper checks that text-event and completion-token totals match and rejects reasoning or tool events. One token per delivery is a modeling assumption. Matching totals cannot establish the boundaries of each token. Time spent waiting for the caller, running host rules and scheduling the async check needs separate measurement. This run supplied no memory peak or energy observations and promoted no policy.
+
+At `fb6e535c`, the combined library and integration selection passed 1,549 tests with 64 ignored. A separate serial run of `live_inference` passed all 40 cases with no skips. All three models passed all eight request-schema tests, strict capability preflight and the ordinary no-draft check. The schema runs share three model-independent tests. Counts from different runs overlap. The Gemma 270M grammar ownership check and pinned phone admission check remain unverified here. The desktop LFM2.5 file (SHA-256 `856aeee6d85ac684b1db8dee48795b44fc06731ecda03aee36ece682413a9b9a`) is 730,895,584 bytes. The [phone fixture](../../tests/local_admission.rs) requires 730,895,168 bytes and a different digest.
+
+Set the [two pinned model paths](#repeat-the-checks) and point `GEN2_TEST_LFM2` at the desktop LFM2.5 file. The copy test compares only Qwen and Llama and verifies both hashes. Keep Qwen in `PIO_TEST_MODEL` for the weather tool test.
+
+```sh
+features=tokio,validation,backend-external-api,snapshot-compression,resource-audit
+for model in "$PIO_TEST_MODEL" "$PIO_TEST_SECOND_MODEL" "$GEN2_TEST_LFM2"; do
+  PIO_TEST_MODEL="$model" cargo test --locked --offline --features "$features" \
+    --test request_schema --test request_capabilities --test dflash2_public \
+    -- --include-ignored --test-threads=1
+done
+cargo test --locked --offline --features "$features" --test live_inference \
+  prepared_tool_stream -- --ignored --test-threads=1
+cargo test --locked --offline --features "$features" --test calibration_matrix \
+  validate_copy -- --ignored --nocapture --test-threads=1
+```
 
 ## Reversible snapshot suspension
 
