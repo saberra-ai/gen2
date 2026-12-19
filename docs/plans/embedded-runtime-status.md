@@ -2,6 +2,8 @@
 
 This is a development snapshot from the implementation branch based on `eddff569`. The [roadmap](embedded-inference-roadmap.md) defines release criteria. A working example or a passing fixture establishes only the behavior exercised. No Gen2 1.0 performance or platform claim is qualified yet.
 
+The [latest regression checks](#regression-checks-at-f040bfb1) cover draft selection, live pressure changes and the updated mobile builds. The [five-minute Llama run](#five-minute-llama-run-at-5a86cbd0) is the longest instrumented cycle test recorded here.
+
 ## What works in the local checkout
 
 | Area | Implementation and evidence | Outstanding verification or work |
@@ -384,6 +386,26 @@ With `llama-dflash2` enabled, the historical timing inputs selected the ordinary
 The [resident pair policy](../embedded-runtime.md#choose-whether-to-draft-on-a-loaded-pair) also has a scripted backend check. The same model kept its ledger charge through a short call, a longer call and a call where pressure rose after preview. The backend received proposals disabled, allowed and disabled respectively. A second test held the shared GPU permit while host pressure increased. The queued request switched to ordinary pulls when the controller received the permit. The tests also cover an inherited four-token cap, an explicit override and a suppressed tool set. Separate ordinary Qwen and Llama runs retained `NoPair` and reported zero drafted tokens. The live switch test compares 64-token greedy replies with pulls disabled, enabled and disabled again on a single pair. It has only compiled here.
 
 Run `cargo test --locked --features llama-dflash2 --test dflash2_public --test draft_selection --test selection`. The ignored Saluki tests require the actual pair for output parity, acceptance, cancellation and recovery. The crossover and admission tests cannot establish those properties.
+
+## Regression checks at f040bfb1
+
+These runs overlap. Counts include only tests that executed in the listed configuration. The combined suite enabled snapshot compression, Tokio, validation, the external API and resource auditing. The external-only suite enabled Tokio and agent support with defaults disabled.
+
+| Configuration | Passed | Ignored |
+| --- | ---: | ---: |
+| Default library | 1,341 | 28 |
+| Rust documentation | 78 | 4 |
+| Selected default interfaces | 44 | 13 |
+| Combined library and selected interfaces | 1,524 | 57 |
+| External-only suite | 1,571 | 20 |
+| External-only KV tests with compression | 59 | 0 |
+| Native inference with local fixtures | 36 | 0 |
+
+Strict all-target Clippy passed with defaults, with resource auditing and with both auditing and compression. The two-row benchmark table passed the 90-day check. The seeded and independently resolved offline consumers matched their previous Qwen replies with unchanged lockfile hashes. A separate feature-enabled run of the DFlash2 and selection tests passed 26 cases and skipped 15. The three scripted drafting checks passed in 60 consecutive processes after the tests began waiting for a nonblocking host signal to be accepted.
+
+A clean checkout compiled all three staged packages during `cargo publish --dry-run --locked`. Cargo stopped before each upload. Two offline packaging runs reproduced the [three archive SHA-256 digests](../../tools/package/archives-f040bfb1.json). Cargo warned about yanked lockfile entries for serde, serde_core and serde_derive 1.0.229 and pin-project-lite 0.2.17. The unseeded consumer uses a separate dependency resolution. Public registry installation remains unverified.
+
+The SwiftUI arm64 device executable measured 46,637,848 bytes after stripping. The unsigned arm64 Android APK measured 47,323,509 bytes and passed alignment and ABI checks. Both builds used the same targets and SDKs as the [earlier builds](#mobile-text-hosts) and exclude the weights. The installed Swift app passed its offline Qwen smoke in a fresh iPhone 16 simulator on iOS 26.5. These runs do not exercise a physical phone.
 
 ## Repeat the checks
 

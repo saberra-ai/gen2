@@ -1,0 +1,18 @@
+{
+  "head": "f040bfb1441b34158cbd744212f55fd6aaae037c",
+  "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
+  "archives": {
+    "gen2-llama-cpp-sys-2": {
+      "version": "0.1.156-gen2.1",
+      "sha256": "77ffa5613e17dac8f377958bb4c45f910d95ae8d92abd9aabf8af0e4b1b13429"
+    },
+    "gen2-llama-cpp-2": {
+      "version": "0.1.156-gen2.1",
+      "sha256": "48e0f88713524cfec8eea79b93d06ac97600d1a4fa29f26b6d17b9622785a795"
+    },
+    "gen2": {
+      "version": "0.1.0",
+      "sha256": "1e7e03905db78651ee3e61a35a17c443957f0239285c27e338e83a7f322d49ef"
+    }
+  }
+}
