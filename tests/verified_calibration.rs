@@ -301,3 +301,342 @@ fn collection_rejects_unknown_scope_and_conflicting_power_state() {
             .power_saving
     );
 }
+
+#[test]
+fn trials_refuse_missing_history_or_unverified_artifacts_before_load() {
+    let folder = tempfile::tempdir().unwrap();
+    let (path, digest) = artifact(folder.path(), 4096);
+    for (history, candidate) in [
+        (
+            0,
+            Candidate::verified_local("checked", &path, digest).unwrap(),
+        ),
+        (4, Candidate::local("unchecked", &path)),
+    ] {
+        let rt = Runtime::builder()
+            .execution_history(history)
+            .catalog([candidate])
+            .build()
+            .unwrap();
+        let req = rt
+            .auto()
+            .task(Task::Assistant)
+            .context(2048)
+            .expected_output_tokens(8);
+        assert!(req.explain().unwrap().selected().is_some());
+        assert!(matches!(
+            req.calibration_trial(SCOPE),
+            Err(gen2::Error::InvalidRequest(_))
+        ));
+        assert_eq!(rt.stats().models, 0);
+        assert!(rt.execution_reports().is_empty());
+    }
+}
+
+fn native_trial_runtime() -> Runtime {
+    static MODEL: std::sync::OnceLock<Candidate> = std::sync::OnceLock::new();
+    let candidate =
+        MODEL.get_or_init(|| trial_model::candidate(std::env::var_os("PIO_TEST_MODEL").unwrap()));
+    Runtime::builder()
+        .execution_history(2)
+        .max_active_sessions(1)
+        .catalog([candidate.clone()])
+        .build()
+        .unwrap()
+}
+
+fn trial_request(rt: &Runtime) -> gen2::planning::Request {
+    rt.auto()
+        .task(Task::Assistant)
+        .expected_output_tokens(8)
+        .context(2048)
+        .gpu_layers(0)
+}
+
+fn finish_trial(
+    trial: &mut gen2::planning::CalibrationTrial,
+    table: &mut Calibration,
+    accepted: bool,
+    peaks: gen2::planning::MemoryPeaks,
+) -> gen2::planning::TrialOutcome {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let outcome = trial.record(table, accepted, None, peaks).unwrap();
+        if !matches!(outcome, gen2::planning::TrialOutcome::Pending) {
+            return outcome;
+        }
+        assert!(Instant::now() < deadline, "no final scheduling receipt");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+#[ignore = "requires a local PIO_TEST_MODEL GGUF"]
+fn native_trials_bind_one_commit_and_one_turn_to_each_observation() {
+    use gen2::{
+        Session,
+        model::ThinkingMode,
+        planning::{MemoryPeaks, TrialOutcome},
+    };
+    let rt = native_trial_runtime();
+    let mut table = Calibration::new(2);
+    for warm in [false, true] {
+        let req = trial_request(&rt);
+        let key = req.calibration_key(SCOPE, "fixture").unwrap();
+        assert_eq!(key.warm, warm);
+        let mut trial = req.calibration_trial(SCOPE).unwrap();
+        assert_eq!(trial.key(), key);
+        let mut peaks = MemoryPeaks::default();
+        peaks.sample(&rt).unwrap();
+        let mut session = Session::new();
+        let turn = trial
+            .turn(&mut session)
+            .unwrap()
+            .user("Say hello in English")
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(8)
+            .greedy();
+        let id = turn.request_id().unwrap();
+        let response = turn.run().unwrap();
+        assert!(!response.text().is_empty());
+        assert!(trial.turn(&mut session).is_err());
+        peaks.sample(&rt).unwrap();
+        let TrialOutcome::Recorded(Measurement::Success(cost)) =
+            finish_trial(&mut trial, &mut table, true, peaks)
+        else {
+            panic!("expected an uncontended text sample")
+        };
+        let analysis = rt.explain_analyze(id).unwrap();
+        let commit = &analysis.load.as_ref().unwrap().commits[0];
+        assert_eq!(cost.setup_us, commit.elapsed_us);
+        assert_eq!(
+            cost.queue_us + cost.first_visible_us + cost.remaining_decode_us,
+            analysis.report.elapsed_us
+        );
+        assert_eq!(
+            cost.decode_intervals + 1,
+            analysis.report.completion_tokens.unwrap()
+        );
+        assert_eq!(cost.validation_us, 0);
+        assert_eq!(table.memory_peaks(key), Some(peaks));
+        assert_eq!(table.estimate(key).unwrap().successes, 1);
+        assert!(trial.record(&mut table, true, None, peaks).is_err());
+        assert_eq!(table.estimate(key).unwrap().successes, 1);
+        eprintln!("warm={warm} sample={cost:?} peaks={peaks:?}");
+    }
+
+    let mut cancelled = trial_request(&rt).calibration_trial(SCOPE).unwrap();
+    let key = cancelled.key();
+    let mut session = Session::new();
+    let mut stream = cancelled
+        .turn(&mut session)
+        .unwrap()
+        .user("Count from 1 to 200, spelling out every number.")
+        .reasoning(ThinkingMode::Off)
+        .greedy()
+        .max_tokens(512)
+        .stream()
+        .unwrap();
+    assert!(matches!(stream.next(), Some(Ok(gen2::Event::TextDelta(_)))));
+    stream.canceller().cancel();
+    stream.finish().unwrap();
+    assert!(matches!(
+        finish_trial(&mut cancelled, &mut table, false, MemoryPeaks::default()),
+        TrialOutcome::Recorded(Measurement::Cancelled)
+    ));
+    let mut session = Session::new();
+    let mut failed = trial_request(&rt).calibration_trial(SCOPE).unwrap();
+    failed
+        .turn(&mut session)
+        .unwrap()
+        .user("Say hello in English")
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(8)
+        .greedy()
+        .run()
+        .unwrap();
+    assert!(matches!(
+        finish_trial(&mut failed, &mut table, false, MemoryPeaks::default()),
+        TrialOutcome::Recorded(Measurement::Failed)
+    ));
+    let estimate = table.estimate(key).unwrap();
+    assert_eq!(
+        (
+            estimate.successes,
+            estimate.cancellations,
+            estimate.failures
+        ),
+        (1, 1, 1)
+    );
+    let archive = table.export().unwrap();
+    let restored = Calibration::import(&archive, 2).unwrap();
+    assert_eq!(restored.estimate(key).unwrap(), estimate);
+    assert!(!String::from_utf8(archive).unwrap().contains("Say hello"));
+}
+
+#[path = "fixtures/trial_model.rs"]
+mod trial_model;
+
+#[test]
+#[ignore = "requires a local PIO_TEST_MODEL GGUF"]
+fn native_trials_skip_unmatched_and_missing_observations() {
+    use gen2::{
+        Session,
+        model::ThinkingMode,
+        planning::{CalibrationTrial, HostSignals, TrialOutcome, TrialSkip},
+    };
+    use std::time::{Duration, Instant};
+
+    let rt = native_trial_runtime();
+    let stale = trial_request(&rt);
+    assert!(!stale.calibration_key(SCOPE, "fixture").unwrap().warm);
+    let resident = trial_request(&rt).load().unwrap();
+    let fresh = || trial_request(&rt).calibration_trial(SCOPE).unwrap();
+    let run = |trial: &mut CalibrationTrial| {
+        trial
+            .turn(&mut Session::new())
+            .unwrap()
+            .user("Say hello in English")
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(8)
+            .greedy()
+            .run()
+            .unwrap()
+    };
+    let mut table = Calibration::new(2);
+    let empty = table.export().unwrap();
+    let mut skip = |trial: &mut CalibrationTrial, why| {
+        let outcome = finish_trial(trial, &mut table, true, Default::default());
+        assert_eq!(outcome, TrialOutcome::Skipped(why));
+        assert!(
+            trial
+                .record(&mut table, true, None, Default::default())
+                .is_err()
+        );
+        assert_eq!(table.export().unwrap(), empty);
+    };
+    let mut changed = stale.calibration_trial(SCOPE).unwrap();
+    let response = run(&mut changed);
+    assert!(
+        rt.explain_analyze(response.execution_report().unwrap().request_id)
+            .unwrap()
+            .load
+            .unwrap()
+            .commits[0]
+            .admission
+            .snapshot
+            .already_resident
+    );
+    skip(&mut changed, TrialSkip::Residency);
+
+    let mut missing = fresh();
+    let id = run(&mut missing).execution_report().unwrap().request_id;
+    let mut disabled = fresh();
+    run(&mut disabled);
+    assert_eq!(
+        finish_trial(
+            &mut disabled,
+            &mut Calibration::new(0),
+            true,
+            Default::default()
+        ),
+        TrialOutcome::Skipped(TrialSkip::Disabled)
+    );
+    let mut refused = fresh();
+    let mut session = Session::new();
+    let turn = refused.turn(&mut session).unwrap().user("never dispatched");
+    turn.canceller().cancel();
+    turn.run().unwrap();
+    skip(&mut refused, TrialSkip::NoDispatch);
+    assert!(rt.execution_report(id).is_none());
+    skip(&mut missing, TrialSkip::MissingHistory);
+
+    let mut restore = fresh();
+    rt.evict(&resident).unwrap();
+    let response = run(&mut restore);
+    assert!(response.execution_report().unwrap().plan.requires_restore);
+    skip(&mut restore, TrialSkip::Residency);
+
+    let mut changed = fresh();
+    let mut sample = HostSignals::at(Instant::now());
+    sample.power_saving = Some(true);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !rt.update_host_signals(sample) {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    run(&mut changed);
+    skip(&mut changed, TrialSkip::Host);
+}
+
+#[cfg(feature = "validation")]
+#[test]
+#[ignore = "requires PIO_TEST_MODEL with strict JSON support"]
+fn native_trials_charge_checked_output_once_and_reject_incomplete_json() {
+    use gen2::{
+        RequestSchema, Session,
+        planning::{TrialOutcome, ValidationOutcome},
+    };
+    let rt = native_trial_runtime();
+    let mut table = Calibration::new(2);
+    let schema = RequestSchema::<String>::new()
+        .unwrap()
+        .string_enum_at("", ["merchant_42"])
+        .unwrap();
+    let req = || {
+        trial_request(&rt)
+            .task(Task::Extraction)
+            .calibration_trial(CalibrationScope {
+                workload: "string enum, greedy",
+                ..SCOPE
+            })
+            .unwrap()
+    };
+    let mut trial = req();
+    let mut session = Session::new();
+    let turn = trial
+        .turn(&mut session)
+        .unwrap()
+        .user("Copy the permitted value.")
+        .greedy()
+        .max_tokens(32);
+    let id = turn.request_id().unwrap();
+    let text = turn.validated_request(&schema).unwrap();
+    let result = finish_trial(
+        &mut trial,
+        &mut table,
+        text.value() == "merchant_42",
+        Default::default(),
+    );
+    let TrialOutcome::Recorded(Measurement::Success(cost)) = result else {
+        panic!("expected a qualified sample, got {result:?}")
+    };
+    let analysis = rt.explain_analyze(id).unwrap();
+    let validation = analysis.validation.unwrap();
+    assert_eq!(validation.outcome, ValidationOutcome::Accepted);
+    assert_eq!(
+        cost.setup_us,
+        analysis.load.unwrap().commits[0].elapsed_us + validation.prepare_us
+    );
+    assert_eq!(Some(cost.validation_us), validation.check_us);
+    assert_eq!(
+        cost.queue_us + cost.first_visible_us + cost.remaining_decode_us,
+        analysis.report.elapsed_us
+    );
+    eprintln!("checked sample={cost:?}");
+
+    let mut truncated = req();
+    let mut session = Session::new();
+    let turn = truncated
+        .turn(&mut session)
+        .unwrap()
+        .user("Copy the permitted value.")
+        .greedy()
+        .max_tokens(1);
+    assert!(turn.validated_request(&schema).is_err());
+    assert_eq!(
+        finish_trial(&mut truncated, &mut table, true, Default::default()),
+        TrialOutcome::Recorded(Measurement::Failed)
+    );
+}

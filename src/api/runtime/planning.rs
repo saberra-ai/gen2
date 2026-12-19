@@ -11,7 +11,7 @@ use crate::planning::{
     Requirements, Speculation, Task,
 };
 use crate::residency_policy::ModelMemoryPlan;
-pub use calibration::CalibrationScope;
+pub use calibration::{CalibrationScope, CalibrationTrial, TrialOutcome, TrialSkip};
 pub use eviction::IdleRelease;
 pub use recovery::{Degradation, DegradationPolicy, LoadAttempt, LoadReport, LoadStatus};
 use std::{

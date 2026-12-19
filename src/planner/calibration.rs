@@ -268,6 +268,10 @@ impl Calibration {
         }
     }
 
+    pub(crate) fn enabled(&self) -> bool {
+        self.capacity != 0
+    }
+
     pub fn reset(&mut self) {
         self.entries.clear();
     }
@@ -299,7 +303,7 @@ impl Calibration {
     }
 
     fn push(&mut self, key: CalibrationKey, record: Record) -> Result<()> {
-        if self.capacity == 0 {
+        if !self.enabled() {
             return Ok(());
         }
         if key.context_tokens == 0

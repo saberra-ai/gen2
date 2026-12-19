@@ -36,8 +36,8 @@ pub(crate) use timing::{Slot, YieldReason};
 mod selection;
 pub use crate::api::runtime::host::{HostSignals, HostState, Pressure, Thermal};
 pub use crate::api::runtime::planning::{
-    CalibrationScope, Candidate, Degradation, DegradationPolicy, IdleRelease, LoadAttempt,
-    LoadPlan, LoadReport, LoadStatus, Request,
+    CalibrationScope, CalibrationTrial, Candidate, Degradation, DegradationPolicy, IdleRelease,
+    LoadAttempt, LoadPlan, LoadReport, LoadStatus, Request, TrialOutcome, TrialSkip,
 };
 #[cfg(feature = "tokio")]
 pub(crate) use report::Delivery;

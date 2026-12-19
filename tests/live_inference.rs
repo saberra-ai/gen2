@@ -2368,29 +2368,43 @@ async fn prepared_tool_stream_checks_the_actual_call_before_host_use() {
 #[test]
 #[ignore = "requires PIO_TEST_MODEL with GPU offload and strict JSON support"]
 fn a_stalled_checked_stream_yields_the_gpu_and_resumes_without_loss() {
+    use gen2::planning::{Calibration, CalibrationScope, Task, TrialOutcome, TrialSkip};
     use gen2::{RequestSchema, Runtime, advanced::controller::EVENT_CHANNEL_CAPACITY};
     const CAPACITY: u64 = EVENT_CHANNEL_CAPACITY as u64;
     use std::time::{Duration, Instant};
 
+    let path = test_model().unwrap();
+    let candidate = trial_model::candidate(path);
     let rt = Runtime::builder()
+        .catalog([candidate])
         .execution_history(4)
         .max_active_sessions(2)
         .shared_gpu_permit(true)
         .build()
         .unwrap();
-    let model = rt
-        .load_with(test_model().unwrap())
-        .context(2048)
-        .load()
+    let request = || {
+        rt.auto()
+            .task(Task::Extraction)
+            .context(2048)
+            .expected_output_tokens(722)
+    };
+    let mut trial = request()
+        .calibration_trial(CalibrationScope {
+            device: "local GPU trial",
+            workload: "stalled checked string, greedy",
+        })
         .unwrap();
+    let model = request().load().unwrap();
+    assert_eq!(rt.stats().resident_models, 1);
     let value = "1a".repeat(360);
     let schema = RequestSchema::<String>::new()
         .unwrap()
         .string_enum_at("", [&value])
         .unwrap();
     let mut chat = Session::new();
-    let turn = model
+    let turn = trial
         .turn(&mut chat)
+        .unwrap()
         .user("Copy the only allowed value.")
         .max_tokens(1024)
         .greedy();
@@ -2432,8 +2446,22 @@ fn a_stalled_checked_stream_yields_the_gpu_and_resumes_without_loss() {
     assert!(analysis.report.text_events > CAPACITY);
     assert!(waits.consumer_us >= 50_000);
     assert_eq!(waits.host_us, 0);
+    let mut table = Calibration::new(1);
+    let before = table.export().unwrap();
+    let outcome = trial
+        .record(&mut table, true, None, Default::default())
+        .unwrap();
+    assert!(
+        matches!(outcome, TrialOutcome::Skipped(TrialSkip::Consumer)),
+        "{outcome:?}"
+    );
+    assert_eq!(table.export().unwrap(), before);
     eprintln!(
-        "grants_at_pause={} after_peer={after_peer} text_events={} decoded={:?} waits={waits:?}",
+        "trial={outcome:?} grants_at_pause={} after_peer={after_peer} text_events={} decoded={:?} waits={waits:?}",
         parked.grants, analysis.report.text_events, analysis.report.completion_tokens
     );
 }
+
+#[cfg(feature = "validation")]
+#[path = "fixtures/trial_model.rs"]
+mod trial_model;
