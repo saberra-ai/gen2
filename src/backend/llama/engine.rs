@@ -327,7 +327,9 @@ impl Backend for Engine {
         if _bundle.draft.is_some() {
             return basic | Caps::SPECULATION;
         }
-        basic | Caps::EXACT_CONTEXT | Caps::REQUEST_SCHEMA | Caps::SNAPSHOT_RESTORE
+        let mut caps = basic | Caps::EXACT_CONTEXT | Caps::REQUEST_SCHEMA | Caps::SNAPSHOT_RESTORE;
+        caps.set(Caps::ADAPTIVE_PREFILL, self.supports_cooperative_prefill());
+        caps
     }
     fn stats(&self) -> ExecutionStats {
         Engine::stats(self)

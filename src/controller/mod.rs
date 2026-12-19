@@ -140,7 +140,6 @@ pub(super) enum ChatRunState {
     Idle,
     Preparing {
         started: Instant,
-        receiver: Option<std::sync::Weak<std::sync::OnceLock<crate::kv::KvReuse>>>,
         delivered: Option<usize>,
         dropped: usize,
         disk_miss: Option<crate::kv::KvMiss>,
@@ -166,10 +165,6 @@ impl ChatRunState {
 
     pub(super) fn is_capturing_microphone(&self) -> bool {
         matches!(self, Self::CapturingMicrophone)
-    }
-
-    pub(super) fn abandoned_prefill(&self) -> bool {
-        matches!(self, Self::Preparing { receiver: Some(receiver), .. } if receiver.strong_count() == 0)
     }
 
     pub(super) fn is_runnable(&self) -> bool {
@@ -1146,6 +1141,7 @@ pub const EVENT_CHANNEL_CAPACITY: usize = 512;
 
 /// One active session + outbound events + explicit run state.
 pub(super) struct ChatRuntime {
+    receiver: Option<std::sync::Weak<std::sync::OnceLock<crate::kv::KvReuse>>>,
     pub(super) slot: Option<crate::planning::Slot>,
     pub(super) session: Arc<crate::session_rt::Session>,
     pub(super) tx: SyncSender<ControllerEvent>,
@@ -1170,8 +1166,7 @@ impl ChatRuntime {
         self.should_tick()
             && (background_allowed
                 || matches!(self.workload, WorkloadKind::PrimaryChat)
-                || self.cancel.load(std::sync::atomic::Ordering::Acquire)
-                || self.state.abandoned_prefill())
+                || self.cancel.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn queue_prefill(
@@ -1179,16 +1174,38 @@ impl ChatRuntime {
         delivered: Option<usize>,
         dropped: usize,
         disk_miss: Option<crate::kv::KvMiss>,
-        receiver: Option<std::sync::Weak<std::sync::OnceLock<crate::kv::KvReuse>>>,
     ) {
         self.last_used = Instant::now();
         self.state = ChatRunState::Preparing {
             started: self.last_used,
-            receiver,
             delivered,
             dropped,
             disk_miss,
         };
+    }
+}
+
+/// Reclaim disconnected invocations before admission, even when background
+/// work is suspended or the GPU belongs to another controller.
+fn refresh_active_turns(state: &mut ControllerState) {
+    for (_, chat) in state.chats.extract_if(|_, chat| {
+        if !chat.should_tick() {
+            return false;
+        }
+        if let Some(priority) = chat.slot.as_ref().and_then(crate::planning::Slot::priority) {
+            chat.workload = priority.into();
+        }
+        chat.receiver
+            .as_ref()
+            .is_some_and(|receiver| receiver.strong_count() == 0)
+    }) {
+        // Sending the terminal event records the disconnect.
+        lifecycle::terminate_runtime_owned(
+            &state.engine,
+            chat,
+            lifecycle::RuntimeOutcome::Completed(CompletionReason::ReceiverDropped),
+            state.metrics.as_ref(),
+        );
     }
 }
 
@@ -1310,6 +1327,11 @@ fn run_loop_with_engine(
             Err(RecvTimeoutError::Timeout) => {}
         }
 
+        // Hold priorities stable from permit eligibility through selection.
+        for job in &mut pending {
+            job.refresh_priority();
+        }
+        refresh_active_turns(&mut state);
         let mut plan = policy.signals.schedule();
         let background = plan.background_allowed;
         let mut permit = None;
@@ -1347,6 +1369,8 @@ fn run_loop_with_engine(
             if let ControlFlow::Break = commands::dispatch_cmd(job.dequeue(), &mut state) {
                 break;
             }
+            // Session setup can block. Honor changes before the first batch.
+            refresh_active_turns(&mut state);
             plan = policy.signals.schedule();
         }
         commands::tick_active_chats(&mut state, Duration::ZERO, plan);

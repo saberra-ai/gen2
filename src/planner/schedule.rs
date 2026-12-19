@@ -1,6 +1,42 @@
 use super::{HostState, Thermal};
+use crate::Priority;
 use serde::Serialize;
 use std::num::NonZeroUsize;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+/// A last-value update for exactly one invocation. Clones address the same
+/// turn. Keeping a handle alive retains no model, session or controller.
+#[derive(Clone, Debug)]
+pub struct PriorityHandle {
+    background: Arc<AtomicBool>,
+}
+
+impl PriorityHandle {
+    pub(crate) fn new(priority: Priority) -> Self {
+        Self {
+            background: Arc::new(AtomicBool::new(priority == Priority::Background)),
+        }
+    }
+
+    /// Replace the requested priority without waiting for the backend.
+    /// The local controller samples this at scheduling boundaries.
+    pub fn set(&self, priority: Priority) {
+        self.background
+            .store(priority == Priority::Background, Ordering::Release);
+    }
+
+    /// The latest request. A native call may still be running.
+    pub fn get(&self) -> Priority {
+        if self.background.load(Ordering::Acquire) {
+            Priority::Background
+        } else {
+            Priority::Foreground
+        }
+    }
+}
 
 pub(crate) const PREFILL_TARGET_US: u64 = 16_000;
 pub(crate) const PROBE_TOKENS: usize = 8;

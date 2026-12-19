@@ -41,6 +41,7 @@ pub struct ControllerTiming {
 #[derive(Default, Debug)]
 #[doc(hidden)]
 pub struct ControllerClock {
+    pub(crate) priority: OnceLock<super::PriorityHandle>,
     pub(crate) refused_start: OnceLock<()>,
     pub(crate) resume: OnceLock<Box<super::ResumeRequest>>,
     pub(crate) dispatch: OnceLock<Instant>,
@@ -63,7 +64,10 @@ fn micros(start: Instant, end: Instant) -> Option<u64> {
 
 impl ControllerClock {
     pub(crate) fn acquire(self: Arc<Self>) -> Option<Slot> {
-        if self.dispatch.get().is_none() && self.resume.get().is_none() {
+        if self.dispatch.get().is_none()
+            && self.resume.get().is_none()
+            && self.priority.get().is_none()
+        {
             return None;
         }
         self.started.get_or_init(Instant::now);
@@ -91,6 +95,14 @@ impl ControllerClock {
 pub(crate) struct Slot(Arc<ControllerClock>, super::PrefillStats);
 
 impl Slot {
+    pub(crate) fn observed(&self) -> bool {
+        self.0.dispatch.get().is_some()
+    }
+
+    pub(crate) fn priority(&self) -> Option<crate::Priority> {
+        self.0.priority.get().map(super::PriorityHandle::get)
+    }
+
     pub(crate) fn resume(&self) -> Option<&super::ResumeRequest> {
         self.0.resume.get().map(Box::as_ref)
     }

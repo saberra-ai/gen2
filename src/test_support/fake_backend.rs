@@ -186,6 +186,7 @@ pub type CallLog = Vec<String>;
 #[derive(Default)]
 struct Inner {
     calls: CallLog,
+    start_gate: Option<Arc<Gate>>,
     prefill_gate: Option<Arc<Gate>>,
     on_gpu: bool,
     /// Every message the backend was handed, in order, across every session.
@@ -417,6 +418,10 @@ impl Script {
         self
     }
 
+    pub(crate) fn block_next_start(&self, gate: Arc<Gate>) {
+        self.inner.lock().unwrap().start_gate = Some(gate);
+    }
+
     pub(crate) fn block_next_prefill(&self, gate: Arc<Gate>) {
         self.inner.lock().unwrap().prefill_gate = Some(gate);
     }
@@ -569,6 +574,10 @@ impl Backend for FakeBackend {
         _cancel: &AtomicBool,
     ) -> Result<Arc<dyn BackendSession>, ExecError> {
         self.script.record("start_session");
+        let gate = self.script.inner.lock().unwrap().start_gate.take();
+        if let Some(gate) = gate {
+            gate.hold();
+        }
         {
             let mut inner = self.script.inner.lock().unwrap();
             for m in &spec.messages {

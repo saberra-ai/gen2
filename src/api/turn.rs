@@ -248,6 +248,7 @@ pub struct Turn<'a> {
         Arc<crate::planning::ControllerClock>,
     )>,
     priority: crate::Priority,
+    priority_handle: std::sync::OnceLock<crate::planning::PriorityHandle>,
     start_before: Option<std::time::Instant>,
     cancel: Arc<AtomicBool>,
 }
@@ -270,6 +271,7 @@ impl<'a> Turn<'a> {
             resume_costs: None,
             observation: model.history().map(|h| (h.next(), Arc::default())),
             priority: crate::Priority::default(),
+            priority_handle: Default::default(),
             start_before: None,
             cancel: Arc::new(AtomicBool::new(false)),
         }
@@ -295,8 +297,12 @@ impl<'a> Turn<'a> {
 
     /// Preview the request without restoring weights, staging input, or invoking the controller.
     pub fn explain(&self) -> crate::planning::TurnPlan {
+        self.explain_at(self.current_priority())
+    }
+
+    fn explain_at(&self, priority: crate::Priority) -> crate::planning::TurnPlan {
         crate::planning::TurnPlan {
-            priority: self.priority,
+            priority,
             has_start_deadline: self.start_before.is_some(),
             version: 1,
             model_id: self.model.id().0,
@@ -492,7 +498,25 @@ impl<'a> Turn<'a> {
     /// Background turns remain eligible for service while foreground turns run.
     pub fn priority(mut self, priority: crate::Priority) -> Self {
         self.priority = priority;
+        if let Some(handle) = self.priority_handle.get() {
+            handle.set(priority);
+        }
         self
+    }
+
+    /// Change the priority of this invocation while queued or running.
+    /// Take the handle before consuming the turn. A new turn gets its own
+    /// priority even when it continues the same session.
+    pub fn priority_handle(&self) -> crate::planning::PriorityHandle {
+        self.priority_handle
+            .get_or_init(|| crate::planning::PriorityHandle::new(self.priority))
+            .clone()
+    }
+
+    fn current_priority(&self) -> crate::Priority {
+        self.priority_handle
+            .get()
+            .map_or(self.priority, |handle| handle.get())
     }
 
     /// Refuse to begin work at or after this monotonic deadline.
@@ -585,6 +609,7 @@ impl<'a> Turn<'a> {
 
     fn dispatch(self, microphone: bool) -> Result<Dispatch<'a>> {
         let schedule = self.explain_schedule();
+        let priority = self.current_priority();
         let recording =
             self.observation
                 .as_ref()
@@ -594,7 +619,7 @@ impl<'a> Turn<'a> {
                     crate::planning::Recording::start(
                         Arc::clone(history),
                         *id,
-                        self.explain(),
+                        self.explain_at(priority),
                         clock.clone(),
                     )
                 });
@@ -620,7 +645,7 @@ impl<'a> Turn<'a> {
         {
             return Err(Error::DeadlineExceeded);
         }
-        if (self.priority == crate::Priority::Background && !schedule.background_allowed)
+        if (priority == crate::Priority::Background && !schedule.background_allowed)
             || (self.model.loaded().source.is_local()
                 && schedule.host.pressure == Some(crate::planning::Pressure::Emergency))
         {
@@ -786,6 +811,9 @@ impl<'a> Turn<'a> {
             mark,
             clock: clock.get_or_insert_with(Arc::default).clone(),
         });
+        if let Some(handle) = self.priority_handle.into_inner() {
+            let _ = clock.get_or_insert_with(Arc::default).priority.set(handle);
+        }
         if let Some(costs) = self.resume_costs {
             let _ = clock.get_or_insert_with(Arc::default).resume.set(Box::new(
                 crate::planning::ResumeRequest {
@@ -795,7 +823,7 @@ impl<'a> Turn<'a> {
             ));
         }
         let schedule = super::chat::Schedule {
-            priority: self.priority,
+            priority,
             start_before: self.start_before,
             clock,
         };
@@ -1718,6 +1746,173 @@ mod tests {
                 assert_eq!(background.finish().unwrap().text(), "onetwo");
             }
         }
+    }
+
+    #[test]
+    fn priority_updates_apply_to_queued_work_before_a_permit() {
+        use crate::{Priority, planning::HostSignals};
+        use std::time::{Duration, Instant};
+        let runtime = Runtime::builder()
+            .execution_history(4)
+            .shared_gpu_permit(true)
+            .build()
+            .unwrap();
+        let gate = Gate::new();
+        let owner = Script::new().on_gpu().say(["held"]);
+        owner.block_next_prefill(gate.clone());
+        let a = runtime.scripted_in(owner, 1);
+        let peer = Script::new().on_gpu().say(["next"]);
+        let b = runtime.scripted_in(peer.clone(), 1);
+        let held = a.generate("hold").stream().unwrap();
+        assert!(gate.wait_until_reached());
+        let mut session = Session::new();
+        let turn = b.turn(&mut session).user("once");
+        let priority = turn.priority_handle();
+        let stream = turn.stream().unwrap();
+        let wait_for = |count| {
+            let until = Instant::now() + Duration::from_secs(1);
+            while runtime.gpu_permit_stats().unwrap().waiters != count {
+                assert!(
+                    Instant::now() < until,
+                    "expected {count} waiting controller(s)"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait_for(1);
+        let mut sample = HostSignals::at(Instant::now());
+        sample.paused = true;
+        assert!(runtime.update_host_signals(sample));
+        priority.set(Priority::Background);
+        wait_for(0);
+        priority.set(Priority::Foreground);
+        wait_for(1);
+        assert_eq!(peer.count("start_session"), 0);
+        gate.open();
+        assert_eq!(held.finish().unwrap().text(), "held");
+        let result = stream.finish().unwrap();
+        assert_eq!(result.text(), "next");
+        assert_eq!(
+            result.execution_report().unwrap().plan.priority,
+            Priority::Foreground
+        );
+        assert_eq!(peer.count("start_session"), 1);
+        assert_eq!(session.len(), 2);
+    }
+
+    #[test]
+    fn priority_updates_pause_and_resume_only_the_active_invocation() {
+        use crate::{Priority, planning::HostSignals};
+        let first = Gate::new();
+        let later = Gate::new();
+        let script = Script::new().turns([
+            vec![
+                Step::Hold(first.clone()),
+                Step::token("a"),
+                Step::Hold(later.clone()),
+                Step::token("b"),
+                Step::eos(),
+            ],
+            vec![Step::token("local"), Step::eos()],
+            vec![Step::token("next"), Step::eos()],
+        ]);
+        let runtime = Runtime::builder().execution_history(0).build().unwrap();
+        let model = runtime.scripted_in(script, 1);
+        let mut session = Session::new();
+        session.push_user("start");
+        let turn = model.turn(&mut session);
+        let control = turn.priority_handle();
+        let promote = turn.priority_handle();
+        control.set(Priority::Background);
+        assert_eq!(turn.explain().priority, Priority::Background);
+        promote.set(Priority::Foreground);
+        let stream = turn.stream().unwrap();
+        assert!(first.wait_until_reached());
+        let mut pause = HostSignals::at(std::time::Instant::now());
+        pause.paused = true;
+        assert!(runtime.update_host_signals(pause));
+        control.set(Priority::Background);
+        first.open();
+        assert_eq!(model.generate("urgent").text().unwrap(), "local");
+        assert!(!later.is_reached());
+        promote.set(Priority::Foreground);
+        assert!(later.wait_until_reached());
+        later.open();
+        assert_eq!(stream.finish().unwrap().text(), "ab");
+        control.set(Priority::Background);
+        let next = model
+            .turn(&mut session)
+            .user("next")
+            .start_before(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        assert_eq!(next.run().unwrap().text(), "next");
+    }
+
+    #[test]
+    fn priority_updates_during_setup_apply_before_the_first_batch() {
+        use crate::{Priority, planning::HostSignals};
+        let start = Gate::new();
+        let batch = Gate::new();
+        batch.open();
+        let script = Script::new().say(["ok"]);
+        script.block_next_start(start.clone());
+        script.block_next_prefill(batch.clone());
+        let runtime = Runtime::builder().build().unwrap();
+        let model = runtime.scripted_in(script, 1);
+        let mut session = Session::new();
+        let turn = model.turn(&mut session).user("start");
+        let control = turn.priority_handle();
+        let stream = turn.stream().unwrap();
+        assert!(start.wait_until_reached());
+        let mut pause = HostSignals::at(std::time::Instant::now());
+        pause.paused = true;
+        assert!(runtime.update_host_signals(pause));
+        control.set(Priority::Background);
+        start.open();
+        // The controller answers the snapshot after its dispatch/tick cycle.
+        model.info();
+        assert!(!batch.is_reached());
+        control.set(Priority::Foreground);
+        assert_eq!(stream.finish().unwrap().text(), "ok");
+        assert!(batch.is_reached());
+    }
+
+    #[test]
+    fn priority_updates_cannot_strand_a_dropped_decoder_in_the_only_slot() {
+        use crate::{Priority, planning::HostSignals};
+        let first = Gate::new();
+        let later = Gate::new();
+        let script = Script::new().turns([
+            vec![
+                Step::Hold(first.clone()),
+                Step::token("a"),
+                Step::Hold(later.clone()),
+                Step::eos(),
+            ],
+            vec![Step::token("next"), Step::eos()],
+        ]);
+        let runtime = Runtime::builder().max_active_sessions(1).build().unwrap();
+        let model = runtime.scripted_in(script, 1);
+        let mut session = Session::new();
+        let turn = model.turn(&mut session).user("start");
+        let control = turn.priority_handle();
+        let stream = turn.stream().unwrap();
+        assert!(first.wait_until_reached());
+        let mut pause = HostSignals::at(std::time::Instant::now());
+        pause.paused = true;
+        assert!(runtime.update_host_signals(pause));
+        control.set(Priority::Background);
+        first.open();
+        model.info();
+        drop(stream);
+        assert_eq!(model.generate("urgent").text().unwrap(), "next");
+        assert!(!later.is_reached());
+        assert_eq!(session.len(), 1);
+        let metrics = model
+            .engine()
+            .controller()
+            .get_controller_metrics()
+            .unwrap();
+        assert_eq!(metrics.receiver_disconnects, 1);
     }
 
     #[test]

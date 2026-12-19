@@ -111,6 +111,27 @@ A local turn also refuses admission under emergency memory pressure. The eight-t
 
 After slot release, `runtime.prefill_stats(id)` summarizes cooperative calls for a retained request. It returns `None` if none ran. Compare `limited_requests` (steps requesting a ceiling) with `limited_steps` (adaptive batches reporting counts under that request) and `max_limited_tokens` (largest reported count). `over_target_steps` and `max_step_us` measure controller wall time including backend waits. A missing token count cannot establish that the backend honored a limit.
 
+Use `gen2::model::RequestCapabilities::ADAPTIVE_PREFILL` with `require` during model selection or `model.check_request(...)` after loading. This checks backend support for eligible text turns. The capability conflicts with exact context, media and speculative decoding. The built-in local backend rejects requirements for `HARD_GPU_UTILIZATION_LIMIT` and `HARD_COMPLETION_DEADLINE`. A start deadline only limits how long work can wait to begin.
+
+### Change the priority of one turn
+
+Take a handle before starting work. A host can clone it for another thread and update it without waiting on the model.
+
+```rust
+use gen2::Priority;
+
+let turn = model.turn(&mut session).user("Summarize the document.")
+    .priority(Priority::Background);
+let priority = turn.priority_handle();
+let stream = turn.stream()?;
+priority.set(Priority::Foreground);
+let response = stream.finish()?;
+```
+
+The local controller reads the latest value while queued and between compute steps. Multiple updates can coalesce. A newly submitted background turn can be refused if the host is already paused. The handle cannot restart a refused turn or change a later turn in the same session. The execution report keeps the priority at dispatch. Priority updates also work with execution history disabled.
+
+Dropping an unfinished stream releases its local decoder at a scheduling boundary even while background work is paused. To retain a partial answer, cancel the turn explicitly and finish reading its stream.
+
 ### Keep shared work scoped
 
 A retained text turn renders the full new transcript and compares token IDs against the actual prefill and sampled IDs. A template can rewrite the end of the previous turn. `KvReuse::WarmAppend(n)` and `KvReuse::ExactRestore(n)` count only tokens retained. The backend trims an incompatible tail or rebuilds if it cannot confirm the native position. It evaluates at least the last token for logits.

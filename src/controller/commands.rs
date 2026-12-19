@@ -885,21 +885,6 @@ fn handle_chat_command(
     workload: WorkloadKind,
     clock: Option<Arc<crate::planning::ControllerClock>>,
 ) -> ControlFlow {
-    if let ControllerCmd::StartChat { chat_id, .. } | ControllerCmd::ContinueChat { chat_id, .. } =
-        &cmd
-        && state
-            .chats
-            .get(chat_id)
-            .is_some_and(|chat| chat.state.abandoned_prefill())
-    {
-        terminate_runtime(
-            &state.engine,
-            &mut state.chats,
-            chat_id,
-            RuntimeOutcome::Completed(CompletionReason::ReceiverDropped),
-            &state.metrics,
-        );
-    }
     match cmd {
         ControllerCmd::StartChat {
             chat_id,
@@ -1037,6 +1022,7 @@ fn handle_chat_command(
                         }),
                     );
                     let mut runtime = ChatRuntime {
+                        receiver,
                         slot,
                         session,
                         tx,
@@ -1048,7 +1034,7 @@ fn handle_chat_command(
                         health: Default::default(),
                     };
                     if runtime.session.has_pending_prefill() {
-                        runtime.queue_prefill(Some(delivered_count), dropped, disk_miss, receiver);
+                        runtime.queue_prefill(Some(delivered_count), dropped, disk_miss);
                         state.chats.insert(chat_id, runtime);
                         return ControlFlow::Continue;
                     }
@@ -1066,7 +1052,7 @@ fn handle_chat_command(
                             state.cache.record(
                                 runtime.session.0.kv_reuse(),
                                 disk_miss,
-                                receiver.as_ref(),
+                                runtime.receiver.as_ref(),
                             );
                             // The caller can now record what the engine holds.
                             let ack = emit_must_deliver(
@@ -1142,6 +1128,7 @@ fn handle_chat_command(
                 let slot = clock.and_then(|c| c.acquire());
                 chat.workload = workload;
                 chat.cancel = cancel;
+                chat.receiver = receiver;
                 chat.tx = tx.clone();
                 // The stats forwarder was registered with the first turn's
                 // channel; point it at this turn's, or every continuation's
@@ -1165,7 +1152,7 @@ fn handle_chat_command(
                     .and_then(|dropped| {
                         if chat.session.has_pending_prefill() {
                             chat.last_gen_spec = spec;
-                            chat.queue_prefill(Some(appended), dropped, None, receiver.clone());
+                            chat.queue_prefill(Some(appended), dropped, None);
                             return Ok(());
                         }
                         if dropped > 0 {
@@ -1185,7 +1172,7 @@ fn handle_chat_command(
                     Ok(()) => {
                         state
                             .cache
-                            .record(chat.session.0.kv_reuse(), None, receiver.as_ref());
+                            .record(chat.session.0.kv_reuse(), None, chat.receiver.as_ref());
                         let ack = emit_must_deliver(
                             state.metrics.as_ref(),
                             &chat.tx,
@@ -1662,21 +1649,15 @@ pub(super) fn tick_active_chats(
                 delivered,
                 dropped,
                 disk_miss,
-                ref receiver,
                 ..
             } = chat.state
             {
-                if chat.state.abandoned_prefill() {
-                    metrics_ref
-                        .receiver_disconnects
-                        .fetch_add(1, Ordering::Relaxed);
-                    chat.state = ChatRunState::Completed(CompletionReason::ReceiverDropped);
-                    to_remove.push(id);
-                    continue;
-                }
-                let receiver = receiver.clone();
                 let step = catch_unwind(AssertUnwindSafe(|| {
-                    let start = chat.slot.as_ref().map(|_| Instant::now());
+                    let start = chat
+                        .slot
+                        .as_ref()
+                        .filter(|slot| slot.observed())
+                        .map(|_| Instant::now());
                     let progress = chat
                         .session
                         .prefill_batch(&chat.cancel, plan.adaptive_prefill_limit);
@@ -1702,7 +1683,7 @@ pub(super) fn tick_active_chats(
                             state.cache.record(
                                 chat.session.0.kv_reuse(),
                                 disk_miss,
-                                receiver.as_ref(),
+                                chat.receiver.as_ref(),
                             );
                         }
                         if dropped > 0 {

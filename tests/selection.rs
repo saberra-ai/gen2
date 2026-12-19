@@ -7,6 +7,42 @@ use gen2::{
 mod fixtures;
 
 #[test]
+fn scheduling_advice_does_not_satisfy_hard_limits() {
+    use gen2::model::RequestCapabilities as Caps;
+    let dir = tempfile::tempdir().unwrap();
+    let file = fixtures::hybrid_header(dir.path());
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .shared_gpu_permit(true)
+        .build()
+        .unwrap();
+    for explicit in [false, true] {
+        let request = || {
+            if explicit {
+                runtime.load_with(&file)
+            } else {
+                runtime.auto().candidates([Candidate::local("test", &file)])
+            }
+        };
+        let plan = request().require(Caps::ADAPTIVE_PREFILL).explain().unwrap();
+        assert!(plan.selected().is_some(), "{plan:?}");
+        for flags in [
+            Caps::HARD_GPU_UTILIZATION_LIMIT,
+            Caps::HARD_COMPLETION_DEADLINE,
+            Caps::ADAPTIVE_PREFILL | Caps::EXACT_CONTEXT,
+            Caps::ADAPTIVE_PREFILL | Caps::SPECULATION,
+        ] {
+            let candidate = request().require(flags);
+            let plan = candidate.explain().unwrap();
+            assert_eq!(plan.selected(), None);
+            assert!(plan.candidates[0].reasons.contains(&Reason::Capability));
+            assert!(candidate.plan().is_err());
+        }
+    }
+    assert!(runtime.models().is_empty());
+}
+
+#[test]
 fn candidate_order_cannot_change_the_selected_configuration() {
     let d = tempfile::tempdir().unwrap();
     let path = fixtures::hybrid_header(d.path());

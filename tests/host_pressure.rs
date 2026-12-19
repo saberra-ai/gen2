@@ -109,6 +109,7 @@ fn native_utilities_share_one_charge_per_engine_until_the_last_handle_drops() {
 #[test]
 #[ignore = "requires a local PIO_TEST_MODEL GGUF"]
 fn native_pressure_limits_adaptive_prefill_on_cold_and_warm_inputs() {
+    use gen2::model::{CapabilityError, RequestCapabilities as Caps, RequestSupport};
     use gen2::{Session, advanced::runtime::KvReuse, model::ThinkingMode};
     let rt = Runtime::builder()
         .execution_history(4)
@@ -118,8 +119,22 @@ fn native_pressure_limits_adaptive_prefill_on_cold_and_warm_inputs() {
     let model = rt
         .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
         .context(2048)
+        .require(Caps::ADAPTIVE_PREFILL)
         .load()
         .unwrap();
+    assert_eq!(
+        model.check_request(Caps::ADAPTIVE_PREFILL).unwrap(),
+        RequestSupport::Supported
+    );
+    for cap in [
+        Caps::HARD_GPU_UTILIZATION_LIMIT,
+        Caps::HARD_COMPLETION_DEADLINE,
+    ] {
+        assert_eq!(
+            model.check_request(cap).unwrap(),
+            RequestSupport::Unsupported(CapabilityError::Missing(cap))
+        );
+    }
     eprintln!("offload={:?}", model.info().offload);
     let mut control = None;
     for limited in [false, true, true, false] {
@@ -190,4 +205,119 @@ fn native_pressure_limits_adaptive_prefill_on_cold_and_warm_inputs() {
             control = Some(replies);
         }
     }
+}
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires a local PIO_TEST_MODEL GGUF"]
+fn native_priority_updates_resume_a_deferred_prompt_while_paused() {
+    use gen2::{
+        Priority, Session,
+        model::{RequestCapabilities as Caps, ThinkingMode},
+    };
+    let rt = Runtime::builder()
+        .execution_history(8)
+        .max_active_sessions(2)
+        .build()
+        .unwrap();
+    let model = rt
+        .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
+        .context(2048)
+        .require(Caps::ADAPTIVE_PREFILL)
+        .load()
+        .unwrap();
+    let prompt = format!(
+        "{}\nWhat is the code word? One word only.",
+        "The code word is river. ".repeat(160)
+    );
+    let mut peer = Session::new();
+    let request = model
+        .turn(&mut peer)
+        .user(&prompt)
+        .priority(Priority::Background)
+        .reasoning(ThinkingMode::Off)
+        .greedy()
+        .max_tokens(8);
+    let priority = request.priority_handle();
+    let cancel = request.canceller();
+    let id = request.request_id().unwrap();
+    let stream = request.stream().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while cancel.controller_timing().unwrap().cooperative_steps == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "background prefill did not start"
+        );
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    loop {
+        let mut sample = HostSignals::at(Instant::now());
+        sample.paused = true;
+        if rt.update_host_signals(sample) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "could not publish pause");
+    }
+    let mut local = Session::new();
+    let mut foreground = || {
+        let response = model
+            .turn(&mut local)
+            .user("Say hello.")
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(6)
+            .run()
+            .unwrap();
+        assert!(!response.text().trim().is_empty());
+        let timing = cancel.controller_timing().unwrap();
+        assert!(timing.slot_released_us.is_none());
+        timing.cooperative_steps
+    };
+    let paused_at = foreground();
+    assert_eq!(paused_at, foreground());
+    assert!(rt.host_state().paused);
+    priority.set(Priority::Foreground);
+    let reply = stream.finish().unwrap();
+    assert!(rt.host_state().paused);
+    assert_eq!(
+        reply.execution_report().unwrap().plan.priority,
+        Priority::Background
+    );
+    assert!(rt.schedule_plan(id).unwrap().background_allowed);
+    let until = Instant::now() + Duration::from_secs(2);
+    while rt.controller_timing(id).unwrap().slot_released_us.is_none() {
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
+    let stats = rt.prefill_stats(id).unwrap();
+    assert!(stats.limited_steps > 0);
+    assert_eq!(stats.limited_steps + paused_at, stats.steps);
+    assert!(stats.max_limited_tokens <= 8);
+    assert_eq!(peer.len(), 2);
+    priority.set(Priority::Background);
+    let next = model
+        .turn(&mut peer)
+        .user("Repeat it.")
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(8)
+        .start_before(Instant::now() + Duration::from_secs(5))
+        .run()
+        .unwrap();
+    assert!(!next.text().trim().is_empty());
+    assert!(rt.update_host_signals(HostSignals::at(Instant::now())));
+    let control = model
+        .generate(prompt)
+        .reasoning(ThinkingMode::Off)
+        .greedy()
+        .max_tokens(8)
+        .run()
+        .unwrap();
+    assert!(!control.text().trim().is_empty());
+    assert_eq!(reply.text(), control.text());
+    assert_eq!(reply.finish_reason(), control.finish_reason());
+    eprintln!(
+        "priority={}",
+        serde_json::json!({"offload":format!("{:?}",model.info().offload),"paused_at":paused_at,"stats":stats})
+    );
 }

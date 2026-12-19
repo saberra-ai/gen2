@@ -94,8 +94,9 @@ pub enum Event {
 /// [`Turn::run`](super::turn::Turn::run) would have returned, with the
 /// assistant message already appended to the session.
 ///
-/// Dropping the stream early abandons the events; the generation runs on
-/// until it ends on its own. Use [`EventStream::canceller`] to stop it.
+/// Dropping early abandons the events. The local controller releases an
+/// unfinished decoder at a scheduling boundary. To keep partial output,
+/// use [`EventStream::canceller`] and finish reading the stream.
 pub struct EventStream<'a> {
     core: StreamCore,
     session: SessionSlot<'a>,

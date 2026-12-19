@@ -105,6 +105,18 @@ impl Envelope {
         self.reservation.is_some()
     }
 
+    pub(super) fn refresh_priority(&mut self) {
+        if let ControllerCmd::RunTurn {
+            priority,
+            clock: Some(clock),
+            ..
+        } = &mut self.cmd
+            && let Some(handle) = clock.priority.get()
+        {
+            *priority = handle.get();
+        }
+    }
+
     pub fn background(&self) -> bool {
         matches!(
             self.cmd,

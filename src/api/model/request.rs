@@ -26,6 +26,13 @@ bitflags::bitflags! {
         const SPECULATION = 1 << 13;
         /// Offer tool definitions while permitting an ordinary text response.
         const TOOL_DECLARATIONS = 1 << 14;
+        /// Adaptive prompt batches that accept host scheduling advice.
+        const ADAPTIVE_PREFILL = 1 << 15;
+        /// Enforceable utilization ceiling, beyond cooperative GPU scheduling.
+        const HARD_GPU_UTILIZATION_LIMIT = 1 << 16;
+        /// A completion bound even during a native call. A start deadline
+        /// and cooperative cancellation alone cannot satisfy this.
+        const HARD_COMPLETION_DEADLINE = 1 << 17;
     }
 }
 
@@ -76,6 +83,9 @@ impl Caps {
     }
 
     pub(crate) fn requirements(mut self) -> Result<Self, CapabilityError> {
+        if self.contains(Self::ADAPTIVE_PREFILL) {
+            self |= Self::COOPERATIVE_PREFILL;
+        }
         if self.contains(Self::REQUEST_SCHEMA) {
             self |= Self::GRAMMAR | Self::EXACT_CONTEXT;
         }
@@ -187,6 +197,8 @@ mod tests {
             Caps::GRAMMAR | Caps::SPECULATION,
             Caps::GRAMMAR | Caps::SPEECH,
             Caps::COOPERATIVE_PREFILL | Caps::AUDIO,
+            Caps::ADAPTIVE_PREFILL | Caps::AUDIO,
+            Caps::ADAPTIVE_PREFILL | Caps::EXACT_CONTEXT,
             Caps::REQUEST_SCHEMA | Caps::NAMED_TOOL,
         ] {
             assert!(matches!(
