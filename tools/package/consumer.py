@@ -63,13 +63,15 @@ def media_bytes(path):
     return size
 
 
-def exercise_runtime(package, reference):
+def exercise_runtime(package, reference, mode):
     example = Path("examples/embedded_runtime.rs")
     example.parent.mkdir(exist_ok=True)
     shutil.copyfile(package / example, example)
-    subprocess.run(["cargo", "build", "--offline", "--locked", "--example", example.stem],
-                   check=True)
-    binary = Path("target/debug/examples") / example.stem
+    command = ["cargo", "build", "--offline", "--locked", "--example", example.stem]
+    if mode == "release":
+        command.append("--release")
+    subprocess.run(command, check=True)
+    binary = Path("target") / mode / "examples" / example.stem
     outcomes = []
     for cancel in (False, True):
         env = os.environ.copy()
@@ -114,7 +116,7 @@ def main():
     if args.archives:
         if args.reuse:
             parser.error("--archives needs a fresh directory")
-        from registry import verify
+        from registry import verify, verify_host
         directory = ROOT / "target/package"
         release = verify(ROOT, directory)
         for name, info in release["archives"].items():
@@ -195,7 +197,8 @@ strip = true
         result["reply"] = run(binary, reference)
         result["reply_s"] = monotonic() - start
     if runtime_example:
-        result["runtime_outcomes"] = exercise_runtime(packages["gen2"], reference)
+        result["linked_symbols"] = verify_host(work, profile, mode, release["native"])
+        result["runtime_outcomes"] = exercise_runtime(packages["gen2"], reference, mode)
     print(json.dumps(result))
 
 

@@ -2,6 +2,7 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tomllib
@@ -37,6 +38,31 @@ def verify_lock(lock, expected, checksums):
                 and matches[0]["version"] == version and matches[0].get("source") == REGISTRY
                 and matches[0].get("checksum") == checksums[package],
                 f"expected one registry package matching the archive for {package}")
+
+
+def linked_symbols(link_map):
+    return set(re.findall(r"^0x[0-9A-Fa-f]+\s+0x[0-9A-Fa-f]+\s+\[ *\d+\] _([a-z_]+)$",
+                          link_map, re.MULTILINE))
+
+
+def verify_revision(revision, common, output):
+    require(revision.encode() in common, "native archive lacks the expected revision")
+    require(f"cargo:rustc-env=GEN2_LLAMA_REVISION={revision}" in output.splitlines(),
+            "Rust and native build revisions disagree")
+
+
+def verify_host(directory, profile, mode, revision):
+    tree = (directory / f"{profile}.tree").read_text()
+    for package, feature in [(SYS, "metal"), (SYS, "mtmd"), (WRAPPER, "llguidance")]:
+        require(f'gen2-{package} feature "{feature}"' in tree, f"missing {package}/{feature}")
+    build = directory / "target" / mode / "build"
+    native, = build.glob("gen2-llama-cpp-sys-2-*/out/build/common/libllama-common-base.a")
+    output, = build.glob("gen2-[0-9a-f]*/output")
+    verify_revision(revision, native.read_bytes(), output.read_text())
+    linked = linked_symbols((directory / f"{profile}.map").read_text(errors="replace"))
+    required = {"llama_decode", "llama_model_load_from_file", "mtmd_audio_stream_init"}
+    require(required <= linked, f"missing linked native symbols: {sorted(required - linked)}")
+    return sorted(required)
 
 
 def git(path, *args):

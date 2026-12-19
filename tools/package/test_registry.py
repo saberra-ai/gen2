@@ -36,3 +36,20 @@ class RegistryTest(unittest.TestCase):
         self.lock["package"].append(dict(name="llama-cpp-sys-2", version="0.1.156"))
         with self.assertRaises(ValueError):
             verify_lock(self.lock, self.expected, {"gen2-llama-cpp-sys-2": "abc"})
+
+
+class HostTest(unittest.TestCase):
+    def test_dead_code_does_not_qualify(self):
+        from registry import linked_symbols
+        symbols = linked_symbols("0x1000 0x20 [3] _llama_decode\n"
+                                 "<<dead>> 0x20 [4] _mtmd_audio_stream_init")
+        self.assertEqual(symbols, {"llama_decode"})
+
+    def test_release_artifact_matches_native_and_rust(self):
+        from registry import verify_revision
+        pin = "a" * 40
+        verify_revision(pin, pin.encode(), f"cargo:rustc-env=GEN2_LLAMA_REVISION={pin}")
+        with self.assertRaises(ValueError):
+            verify_revision(pin, pin.encode(), "cargo:rustc-env=GEN2_LLAMA_REVISION=abcd")
+        with self.assertRaises(ValueError):
+            verify_revision(pin, b"unrelated", f"cargo:rustc-env=GEN2_LLAMA_REVISION={pin}")
