@@ -35,6 +35,8 @@ pub struct CostSample {
     pub remaining_decode_us: u64,
     pub decode_intervals: u32,
     pub validation_us: u64,
+    /// Caller-defined legacy peak. Use `Calibration::record_with_memory`
+    /// for observations that can disqualify a promotion.
     pub peak_bytes: u64,
     pub energy_microjoules: Option<u64>,
 }
@@ -123,56 +125,132 @@ pub enum Recommendation {
     Unreliable,
     UnmeasuredEnergy,
     KeepControl,
+    /// Each populated side crossed a current limit in a matched trial.
+    MemoryLimit {
+        control: Option<MemoryPeaks>,
+        challenger: Option<MemoryPeaks>,
+        managed_limit_mb: u64,
+        process_limit_mb: u64,
+    },
     Candidate,
+}
+
+/// Absolute high-water marks for the entire runtime ledger and host process
+/// during one successful task. Neither is an incremental model charge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryPeaks {
+    pub managed_bytes: Option<u64>,
+    pub process_bytes: Option<u64>,
+}
+
+impl MemoryPeaks {
+    fn exceeds(self, limits: &super::LoadSnapshot) -> bool {
+        const MIB: u64 = 1024 * 1024;
+        self.managed_bytes
+            .is_some_and(|n| n.div_ceil(MIB) > limits.quota_mb)
+            || self
+                .process_bytes
+                .is_some_and(|n| n / MIB >= limits.process_limit_mb)
+    }
+}
+
+// Preserve the version-one representation of observations without scoped peaks.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Record {
+    Scoped {
+        sample: CostSample,
+        peaks: MemoryPeaks,
+    },
+    Plain(Measurement),
+}
+
+impl Record {
+    fn measurement(self) -> Measurement {
+        match self {
+            Self::Scoped { sample, .. } => Measurement::Success(sample),
+            Self::Plain(m) => m,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     key: CalibrationKey,
-    observations: VecDeque<Measurement>,
+    observations: VecDeque<Record>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Archive {
+struct Archive<T> {
     version: u8,
-    entries: VecDeque<Profile>,
+    entries: T,
 }
 
 /// A bounded, host-owned table. Zero capacity disables collection.
 /// It performs no hidden generations and never installs a recommendation.
 pub struct Calibration {
     capacity: usize,
-    archive: Archive,
+    entries: VecDeque<Profile>,
 }
 
 impl Calibration {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.min(MAX_PROFILES),
-            archive: Archive {
-                version: 1,
-                entries: VecDeque::new(),
-            },
+            entries: VecDeque::new(),
         }
     }
 
     pub fn reset(&mut self) {
-        self.archive.entries.clear()
+        self.entries.clear();
     }
 
     pub fn record(&mut self, key: CalibrationKey, sample: Measurement) -> Result<()> {
+        self.push(key, Record::Plain(sample))
+    }
+
+    /// Record a qualified success with at least one measured memory peak.
+    /// The host should use a matching workload and process baseline.
+    pub fn record_with_memory(
+        &mut self,
+        key: CalibrationKey,
+        sample: CostSample,
+        peaks: MemoryPeaks,
+    ) -> Result<()> {
+        self.push(key, Record::Scoped { sample, peaks })
+    }
+
+    /// Independent maxima across the retained observations for this profile.
+    pub fn memory_peaks(&self, key: CalibrationKey) -> Option<MemoryPeaks> {
+        let mut high = MemoryPeaks::default();
+        for record in self.observations(key)? {
+            if let Record::Scoped { peaks, .. } = record {
+                high.managed_bytes = high.managed_bytes.max(peaks.managed_bytes);
+                high.process_bytes = high.process_bytes.max(peaks.process_bytes);
+            }
+        }
+        (high != MemoryPeaks::default()).then_some(high)
+    }
+
+    fn push(&mut self, key: CalibrationKey, record: Record) -> Result<()> {
         if self.capacity == 0 {
             return Ok(());
         }
         if key.context_tokens == 0
             || key.output_tokens == 0
-            || matches!(sample,Measurement::Success(m) if m.duration().is_none_or(|v|v==0) || m.energy_microjoules==Some(0))
+            || matches!(record.measurement(),Measurement::Success(m) if m.duration().is_none_or(|v|v==0) || m.energy_microjoules==Some(0))
         {
             return Err(Error::InvalidRequest("invalid calibration sample".into()));
         }
-        let entries = &mut self.archive.entries;
+        if let Record::Scoped { peaks, .. } = record
+            && peaks == MemoryPeaks::default()
+        {
+            return Err(Error::InvalidRequest("missing memory peaks".into()));
+        }
+        let entries = &mut self.entries;
         let mut profile = if let Some(i) = entries.iter().position(|p| p.key == key) {
             entries.remove(i).expect("known profile")
         } else {
@@ -187,14 +265,13 @@ impl Calibration {
         if profile.observations.len() == HISTORY {
             profile.observations.pop_front();
         }
-        profile.observations.push_back(sample);
+        profile.observations.push_back(record);
         entries.push_back(profile);
         Ok(())
     }
 
-    fn observations(&self, key: CalibrationKey) -> Option<&VecDeque<Measurement>> {
-        self.archive
-            .entries
+    fn observations(&self, key: CalibrationKey) -> Option<&VecDeque<Record>> {
+        self.entries
             .iter()
             .find(|p| p.key == key)
             .map(|p| &p.observations)
@@ -207,7 +284,7 @@ impl Calibration {
     pub fn expected_visible_tokens(&self, key: CalibrationKey) -> Option<u32> {
         let mut lengths = Vec::new();
         for observation in self.observations(key)? {
-            if let Measurement::Success(sample) = observation {
+            if let Measurement::Success(sample) = observation.measurement() {
                 lengths.push(sample.decode_intervals.checked_add(1)?);
             }
         }
@@ -224,8 +301,8 @@ impl Calibration {
         let mut failures = 0;
         let mut cancellations = 0;
         for m in observations {
-            match m {
-                Measurement::Success(s) => samples.push(*s),
+            match m.measurement() {
+                Measurement::Success(s) => samples.push(s),
                 Measurement::Failed => failures += 1,
                 Measurement::Cancelled => cancellations += 1,
             }
@@ -284,11 +361,11 @@ impl Calibration {
         if left.len() != HISTORY || right.len() != HISTORY {
             return InsufficientEvidence;
         }
-        let successes = |rows: &VecDeque<Measurement>| {
+        let successes = |rows: &VecDeque<Record>| {
             rows.iter()
                 .filter_map(|m| {
-                    if let Measurement::Success(s) = m {
-                        Some(*s)
+                    if let Measurement::Success(s) = m.measurement() {
+                        Some(s)
                     } else {
                         None
                     }
@@ -326,8 +403,21 @@ impl Calibration {
         }
     }
 
+    fn archive_version(&self) -> u8 {
+        let scoped = self
+            .entries
+            .iter()
+            .flat_map(|p| &p.observations)
+            .any(|row| matches!(row, Record::Scoped { .. }));
+        if scoped { 2 } else { 1 }
+    }
+
     pub fn export(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec(&self.archive).map_err(|e| Error::InvalidRequest(e.to_string()))
+        let archive = Archive {
+            version: self.archive_version(),
+            entries: &self.entries,
+        };
+        serde_json::to_vec(&archive).map_err(|e| Error::InvalidRequest(e.to_string()))
     }
 
     pub fn import(data: &[u8], capacity: usize) -> Result<Self> {
@@ -337,8 +427,9 @@ impl Calibration {
         if data.len() > 1024 + table.capacity * HISTORY * 512 {
             return Err(invalid());
         }
-        let archive: Archive = serde_json::from_slice(data).map_err(|_| invalid())?;
-        if archive.version != 1 || archive.entries.len() > table.capacity {
+        let archive: Archive<VecDeque<Profile>> =
+            serde_json::from_slice(data).map_err(|_| invalid())?;
+        if !matches!(archive.version, 1 | 2) || archive.entries.len() > table.capacity {
             return Err(invalid());
         }
         for p in archive.entries {
@@ -348,9 +439,12 @@ impl Calibration {
             {
                 return Err(invalid());
             }
-            for sample in p.observations {
-                table.record(p.key, sample)?;
+            for record in p.observations {
+                table.push(p.key, record)?;
             }
+        }
+        if table.archive_version() != archive.version {
+            return Err(invalid());
         }
         Ok(table)
     }
@@ -387,6 +481,8 @@ pub struct CalibrationReview {
 #[derive(Clone)]
 pub(crate) struct Pair {
     key: CalibrationKey,
+    control_peaks: Option<MemoryPeaks>,
+    challenger_peaks: Option<MemoryPeaks>,
     review: CalibrationReview,
 }
 
@@ -398,6 +494,8 @@ impl Pair {
     ) -> Self {
         Self {
             key: control,
+            control_peaks: table.memory_peaks(control),
+            challenger_peaks: table.memory_peaks(challenger),
             review: CalibrationReview {
                 control_id: control_id.into(),
                 challenger_id: challenger_id.into(),
@@ -409,31 +507,70 @@ impl Pair {
         }
     }
 
-    pub(crate) fn evaluate(&self, plan: &mut super::Explanation) {
-        let mut review = self.review.clone();
-        let key = self.key;
+    fn matches_profile(&self, variant: &super::Alternative) -> bool {
+        variant.resident == self.key.warm
+            && variant
+                .admission
+                .as_ref()
+                .is_some_and(|p| p.snapshot.memory.context_tokens == self.key.context_tokens)
+    }
+
+    fn matches_request(&self, plan: &super::Explanation) -> bool {
         let req = &plan.requirements;
         let saving = req.power == super::Power::Saving;
-        let eligible = plan
-            .candidates
-            .iter()
-            .filter(|c| c.reasons.is_empty())
-            .collect::<Vec<_>>();
-        let matches = eligible.len() == 2
-            && review.control_id != review.challenger_id
-            && plan.selected() == Some(review.control_id.as_str())
+        let present = |id: &str| plan.candidates.iter().any(|v| v.id == id);
+        self.review.recommendation != Recommendation::Incompatible
+            && self.review.control_id != self.review.challenger_id
+            && present(&self.review.control_id)
+            && present(&self.review.challenger_id)
             && req.min_quality.is_some()
-            && req.expected_output_tokens == Some(key.output_tokens)
-            && saving == key.power_saving
+            && req.expected_output_tokens == Some(self.key.output_tokens)
+            && saving == self.key.power_saving
             && plan.host.power_saving.is_none_or(|power| power == saving)
-            && eligible.iter().all(|a| {
-                (a.id == review.control_id || a.id == review.challenger_id)
-                    && a.resident == key.warm
-                    && a.admission
-                        .as_ref()
-                        .is_some_and(|p| p.snapshot.memory.context_tokens == key.context_tokens)
-            });
-        if !matches {
+    }
+
+    // A measured overrun still matters when only one variant fits live admission.
+    fn memory_limit(&self, plan: &mut super::Explanation) -> Option<Recommendation> {
+        let mut limits = None;
+        let mut reject = |id: &str, peaks: Option<MemoryPeaks>| {
+            let observed = peaks?;
+            let variant = plan.candidates.iter_mut().find(|a| a.id == id)?;
+            let snapshot = &variant.admission.as_ref()?.snapshot;
+            if !self.matches_profile(variant) || !observed.exceeds(snapshot) {
+                return None;
+            }
+            variant.reasons.push(super::Reason::MeasuredMemoryLimit);
+            limits = Some((snapshot.quota_mb, snapshot.process_limit_mb));
+            Some(observed)
+        };
+        let control = reject(&self.review.control_id, self.control_peaks);
+        let challenger = reject(&self.review.challenger_id, self.challenger_peaks);
+        let (managed_limit_mb, process_limit_mb) = limits?;
+        Some(Recommendation::MemoryLimit {
+            control,
+            challenger,
+            managed_limit_mb,
+            process_limit_mb,
+        })
+    }
+
+    fn can_compare(&self, plan: &super::Explanation) -> bool {
+        let mut eligible = plan.candidates.iter().filter(|a| a.reasons.is_empty());
+        plan.selected() == Some(self.review.control_id.as_str())
+            && eligible.clone().count() == 2
+            && eligible.all(|a| {
+                (a.id == self.review.control_id || a.id == self.review.challenger_id)
+                    && self.matches_profile(a)
+            })
+    }
+
+    pub(crate) fn evaluate(&self, plan: &mut super::Explanation) {
+        let mut review = self.review.clone();
+        if !self.matches_request(plan) {
+            review.recommendation = Recommendation::Incompatible;
+        } else if let Some(limit) = self.memory_limit(plan) {
+            review.recommendation = limit;
+        } else if !self.can_compare(plan) {
             review.recommendation = Recommendation::Incompatible;
         } else if review.recommendation == Recommendation::Candidate
             && let (Some(left), Some(right)) = (review.control, review.challenger)

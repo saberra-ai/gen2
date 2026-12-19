@@ -921,3 +921,256 @@ fn a_matching_size_and_modified_time_cannot_reuse_a_replaced_header() {
             .any(|r| matches!(r, Reason::StaleEvidence | Reason::InvalidArtifact))
     );
 }
+
+mod measured_memory {
+    use super::*;
+    use gen2::planning::{
+        Calibration, CalibrationKey, CostSample, Measurement, MemoryPeaks, Recommendation,
+    };
+
+    fn profile(variant: u8) -> CalibrationKey {
+        CalibrationKey {
+            environment: [1; 32],
+            workload: [2; 32],
+            variant: [variant; 32],
+            context_tokens: 2048,
+            output_tokens: 8,
+            warm: false,
+            power_saving: false,
+        }
+    }
+
+    fn sample(us: u64) -> CostSample {
+        CostSample {
+            setup_us: 0,
+            queue_us: 0,
+            first_visible_us: us,
+            remaining_decode_us: us * 7,
+            decode_intervals: 7,
+            validation_us: 0,
+            peak_bytes: u64::MAX,
+            energy_microjoules: Some(100),
+        }
+    }
+
+    fn trials(peaks: MemoryPeaks) -> Calibration {
+        let mut table = Calibration::new(2);
+        for i in 0..60 {
+            table
+                .record(profile(1), Measurement::Success(sample(1000)))
+                .unwrap();
+            if i == 0 {
+                table
+                    .record_with_memory(profile(2), sample(800), peaks)
+                    .unwrap();
+            } else {
+                table
+                    .record(profile(2), Measurement::Success(sample(800)))
+                    .unwrap();
+            }
+        }
+        table
+    }
+
+    #[test]
+    fn calibrated_promotion_obeys_independent_managed_and_process_peaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixtures::hybrid_header(dir.path());
+        let runtime = Runtime::builder()
+            .resident_memory_budget_mb(4096)
+            .build()
+            .unwrap();
+        let request = || {
+            runtime
+                .auto()
+                .candidates([
+                    Candidate::local("a", &path).quality(Task::Assistant, 95),
+                    Candidate::local("b", &path).quality(Task::Assistant, 95),
+                ])
+                .task(Task::Assistant)
+                .min_quality(80)
+                .context(2048)
+                .expected_output_tokens(8)
+        };
+        let initial = request().explain().unwrap();
+        let snapshot = &initial.candidates[0].admission.as_ref().unwrap().snapshot;
+        let budget = snapshot.memory.total_mb;
+        let mib = 1024 * 1024;
+        let process = snapshot.process_limit_mb * mib;
+        for (managed_bytes, process_bytes, allowed) in [
+            (Some(budget * mib), Some(process - 1), true),
+            (Some(budget * mib + 1), None, false),
+            (None, Some(process), false),
+            (Some(u64::MAX), Some(u64::MAX), false),
+        ] {
+            let peaks = MemoryPeaks {
+                managed_bytes,
+                process_bytes,
+            };
+            let mut table = trials(peaks);
+            assert_eq!(
+                table.compare(profile(1), profile(2)),
+                Recommendation::Candidate
+            );
+            let request = request().memory_budget_mb(budget).calibrate_pair(
+                &table,
+                ("a", profile(1)),
+                ("b", profile(2)),
+            );
+            table.reset();
+            let plan = request.explain().unwrap();
+            let review = plan.calibration.as_ref().unwrap();
+            assert_eq!(plan.selected(), Some(if allowed { "b" } else { "a" }));
+            assert_eq!(review.applied, allowed);
+            if !allowed {
+                assert_eq!(plan.candidates[1].reasons, [Reason::MeasuredMemoryLimit]);
+                assert_eq!(
+                    review.recommendation,
+                    Recommendation::MemoryLimit {
+                        control: None,
+                        challenger: Some(peaks),
+                        managed_limit_mb: budget,
+                        process_limit_mb: snapshot.process_limit_mb,
+                    }
+                );
+                assert!(plan.to_string().contains("MemoryLimit"));
+                assert!(
+                    serde_json::to_string(&plan)
+                        .unwrap()
+                        .contains("managed_limit_mb")
+                );
+            }
+            assert_eq!(request.plan().unwrap().explanation(), &plan);
+            assert!(runtime.models().is_empty());
+        }
+    }
+
+    #[test]
+    fn matched_memory_limits_can_exclude_either_or_both_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixtures::hybrid_header(dir.path());
+        let runtime = Runtime::builder()
+            .resident_memory_budget_mb(4096)
+            .build()
+            .unwrap();
+        let mut table = Calibration::new(2);
+        let over = MemoryPeaks {
+            managed_bytes: Some(u64::MAX),
+            process_bytes: None,
+        };
+        for (id, expected) in [(1, Some("b")), (2, None)] {
+            table
+                .record_with_memory(profile(id), sample(800), over)
+                .unwrap();
+            let request = || {
+                runtime
+                    .auto()
+                    .candidates(
+                        ["a", "b"]
+                            .map(|id| Candidate::local(id, &path).quality(Task::Assistant, 95)),
+                    )
+                    .task(Task::Assistant)
+                    .min_quality(80)
+                    .context(2048)
+            };
+            let evaluate = |length| {
+                request()
+                    .expected_output_tokens(length)
+                    .calibrate_pair(&table, ("a", profile(1)), ("b", profile(2)))
+                    .explain()
+                    .unwrap()
+            };
+            let plan = evaluate(8);
+            assert_eq!(plan.selected(), expected);
+            assert_eq!(plan.candidates[0].reasons, [Reason::MeasuredMemoryLimit]);
+            assert_eq!(evaluate(9).selected(), Some("a"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PIO_TEST_MODEL and a larger PIO_TEST_SECOND_MODEL"]
+    fn measured_peak_veto_survives_a_late_smaller_model_retry() {
+        use gen2::planning::{Costs, Degradation, DegradationPolicy, LoadStatus};
+        use std::time::Duration;
+        let runtime = Runtime::builder()
+            .max_active_sessions(1)
+            .resident_memory_budget_mb(8192)
+            .build()
+            .unwrap();
+        let request = |table: &Calibration| {
+            runtime
+                .auto()
+                .candidates([
+                    Candidate::local("large", std::env::var_os("PIO_TEST_SECOND_MODEL").unwrap())
+                        .quality(Task::Assistant, 90)
+                        .costs(Costs {
+                            first_visible: Duration::from_millis(1),
+                            per_token: Duration::from_millis(1),
+                            energy_microjoules: None,
+                        }),
+                    Candidate::local("small", std::env::var_os("PIO_TEST_MODEL").unwrap())
+                        .quality(Task::Assistant, 90),
+                ])
+                .task(Task::Assistant)
+                .min_quality(80)
+                .context(2048)
+                .expected_output_tokens(8)
+                .calibrate_pair(table, ("large", profile(1)), ("small", profile(2)))
+        };
+        let mut table = trials(MemoryPeaks {
+            managed_bytes: Some(8192 * 1024 * 1024 + 1),
+            process_bytes: None,
+        });
+        let blocked = request(&table);
+        let plan = blocked.explain().unwrap();
+        assert_eq!(plan.selected(), Some("large"));
+        assert!(matches!(
+            plan.calibration.unwrap().recommendation,
+            Recommendation::MemoryLimit { .. }
+        ));
+        let large = plan.candidates[0]
+            .admission
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .memory
+            .total_mb;
+        let hold = runtime.reserve_working_memory(8192 - large + 1).unwrap();
+        let rechecked = request(&table).explain().unwrap();
+        assert_eq!(rechecked.selected(), None);
+        assert!(matches!(
+            blocked.generate("Say hello."),
+            Err(gen2::Error::InvalidRequest(_))
+        ));
+        assert_eq!(
+            rechecked.candidates[1].reasons,
+            [Reason::MeasuredMemoryLimit]
+        );
+        let policy = DegradationPolicy::new([Degradation::SmallerModel]);
+        let report = blocked.load_with_policy(&policy);
+        assert_eq!(report.attempts.len(), 1);
+        assert_eq!(report.attempts[0].status, LoadStatus::Denied);
+        assert!(matches!(
+            report.result,
+            Err(gen2::Error::ResourceLimit { .. })
+        ));
+        assert!(runtime.models().is_empty());
+        drop(hold);
+        table
+            .record(profile(2), Measurement::Success(sample(800)))
+            .unwrap();
+        let fresh = request(&table);
+        assert_eq!(fresh.explain().unwrap().selected(), Some("small"));
+        assert_eq!(blocked.explain().unwrap().selected(), Some("large"));
+        let loaded = fresh.load().unwrap();
+        let answer = loaded
+            .generate("Say hello.")
+            .greedy()
+            .max_tokens(16)
+            .run()
+            .unwrap();
+        assert!(!answer.text().is_empty());
+        assert_eq!(runtime.models().len(), 1);
+        assert_eq!(runtime.working_memory_reserved_mb(), 0);
+    }
+}

@@ -219,3 +219,69 @@ fn visible_length_requires_matched_successes_and_ignores_the_ceiling() {
     table.record(profile, Measurement::Success(row)).unwrap();
     assert_eq!(table.expected_visible_tokens(profile), None);
 }
+
+#[test]
+fn scoped_memory_follows_the_profile_window_and_legacy_peaks_remain_unscoped() {
+    use gen2::planning::MemoryPeaks;
+    let mut table = Calibration::new(1);
+    let profile = key(1);
+    let Measurement::Success(cost) = sample(90_000, Some(50)) else {
+        unreachable!()
+    };
+    table.record(profile, Measurement::Success(cost)).unwrap();
+    let legacy = table.export().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&legacy).unwrap()["version"],
+        1
+    );
+    let mut table = Calibration::import(&legacy, 1).unwrap();
+    assert_eq!(table.memory_peaks(profile), None);
+    let managed = MemoryPeaks {
+        managed_bytes: Some(2_000),
+        process_bytes: None,
+    };
+    let process = MemoryPeaks {
+        managed_bytes: None,
+        process_bytes: Some(5_000),
+    };
+    table.record_with_memory(profile, cost, managed).unwrap();
+    table.record_with_memory(profile, cost, process).unwrap();
+    let data = table.export().unwrap();
+    let mut encoded: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(encoded["version"], 2);
+    encoded["version"] = 1.into();
+    assert!(Calibration::import(&serde_json::to_vec(&encoded).unwrap(), 1).is_err());
+    let mut table = Calibration::import(&data, 1).unwrap();
+    assert_eq!(
+        table.memory_peaks(profile),
+        Some(MemoryPeaks {
+            managed_bytes: managed.managed_bytes,
+            process_bytes: process.process_bytes
+        })
+    );
+    assert_eq!(table.estimate(profile).unwrap().successes, 3);
+    for _ in 0..59 {
+        table.record(profile, Measurement::Cancelled).unwrap();
+    }
+    assert_eq!(table.memory_peaks(profile), Some(process));
+    table.record(profile, Measurement::Failed).unwrap();
+    assert_eq!(table.memory_peaks(profile), None);
+    let expired = table.export().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&expired).unwrap()["version"],
+        1
+    );
+    assert!(
+        table
+            .record_with_memory(profile, cost, MemoryPeaks::default())
+            .is_err()
+    );
+    assert_eq!(table.export().unwrap(), expired);
+    let restored = Calibration::import(&expired, 1).unwrap();
+    assert_eq!(restored.export().unwrap(), expired);
+    table.reset();
+    assert_eq!(
+        table.export().unwrap(),
+        Calibration::new(1).export().unwrap()
+    );
+}

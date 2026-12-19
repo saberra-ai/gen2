@@ -232,6 +232,16 @@ impl Request {
             return self.reduced_window(|c| Some(c.id.as_str()) == primary.explanation.selected());
         }
         let mut next = self.fresh_request();
+        // A retry recomputes live admission without applying the old ranking.
+        // Keep its measured exclusions for the same context and candidate.
+        for veto in primary
+            .explanation
+            .candidates
+            .iter()
+            .filter(|a| a.reasons.contains(&super::Reason::MeasuredMemoryLimit))
+        {
+            next.candidates.retain(|c| c.id != veto.id);
+        }
         match action {
             Degradation::Cpu if binding.gpu.is_none() => {
                 next.candidates

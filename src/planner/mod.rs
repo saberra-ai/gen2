@@ -8,7 +8,7 @@ pub use crate::kv::{Prewarm, PrewarmPlan, PrewarmReport, PrewarmStats, PrewarmSt
 mod calibration;
 pub(crate) use calibration::Pair;
 pub use calibration::{
-    Calibration, CalibrationKey, CalibrationReview, CostSample, Estimate, Measurement,
+    Calibration, CalibrationKey, CalibrationReview, CostSample, Estimate, Measurement, MemoryPeaks,
     Recommendation,
 };
 mod report;
@@ -42,6 +42,8 @@ pub use selection::{
 #[non_exhaustive]
 pub enum Reason {
     MemoryLimit,
+    /// A matched calibration trial crossed a current memory limit.
+    MeasuredMemoryLimit,
     ProcessLimit,
     MemoryPressure,
     ArithmeticOverflow,
