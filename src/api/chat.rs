@@ -17,7 +17,7 @@ use crate::generation::ToolCall;
 use crate::generation::{GenSpec, ThinkingMode};
 use crate::types::message::{FunctionDefinition, Message, ToolCall as MessageToolCall, ToolSpec};
 
-use super::engine::{Engine, event_channel};
+use super::engine::Engine;
 use super::error::{Error, Result};
 use super::session::Session;
 use super::stream::{Completion, Finish, TokenStream, Tokens};
@@ -488,16 +488,6 @@ impl<'a> Chat<'a> {
             return Err(Error::Unsupported(media.into()));
         }
 
-        let capacity = engine.event_channel_capacity();
-        // Capture readiness must fit alongside a context event even before the
-        // caller starts waiting for the controller's acknowledgement.
-        let capacity = if wire_tail.is_empty() {
-            capacity
-        } else {
-            capacity.max(2)
-        };
-        let (tx, rx) = event_channel(capacity);
-
         // Tools: this turn's, else the session's (api_spec.md §7.4).
         let tools = if self.suppress_tools {
             None
@@ -543,11 +533,12 @@ impl<'a> Chat<'a> {
             prefix.truncate(held);
             prefix
         });
-        let stream = TokenStream::new(rx);
+        let clock = schedule.clock.unwrap_or_default();
+        let (tx, stream) = TokenStream::managed(engine.event_channel_capacity(), &clock);
         if let Err(error) = engine.send(ControllerCmd::RunTurn {
             priority: schedule.priority,
             start_before: schedule.start_before,
-            clock: schedule.clock,
+            clock: Some(clock),
             receiver: Arc::downgrade(&stream.receiver_lifetime),
             chat_id: session.id().to_string(),
             messages,

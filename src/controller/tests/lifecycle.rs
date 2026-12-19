@@ -787,3 +787,125 @@ fn a_slow_receiver_does_not_stop_another_chat() {
     );
     drop(slow);
 }
+
+#[test]
+fn an_unread_full_stream_still_times_out_and_reports_the_error_once() {
+    let engine = crate::api::Engine::scripted_with_config(
+        Script::new().say(["one", "two"]),
+        ControllerConfig {
+            event_channel_capacity: 1,
+            generation_timeout: Duration::from_millis(100),
+            ..Default::default()
+        },
+    );
+    let mut stream = engine
+        .chat(&mut crate::Session::new())
+        .user("go")
+        .stream()
+        .unwrap();
+    let metrics = || engine.controller().get_controller_metrics().unwrap();
+    assert!(wait_until(|| metrics().generation_timeouts == 1));
+    assert!(matches!(stream.next(), Some(Ok(crate::api::TokenEvent::Token(t))) if t == "one"));
+    let error = stream.next().unwrap().unwrap_err();
+    assert!(error.to_string().contains("timed out"));
+    assert!(stream.next().is_none());
+    assert_eq!(metrics().dropped_must_deliver_events, 0);
+}
+
+#[test]
+fn dropping_a_full_stream_reclaims_its_session_without_another_pull() {
+    let blocked = Gate::new();
+    let script = Script::new().turns([
+        vec![
+            Step::token("first"),
+            Step::Hold(blocked.clone()),
+            Step::eos(),
+        ],
+        vec![Step::token("next"), Step::eos()],
+    ]);
+    let engine = crate::api::Engine::scripted_with_config(
+        script.clone(),
+        ControllerConfig {
+            max_active_chats: 1,
+            event_channel_capacity: 1,
+            ..Default::default()
+        },
+    );
+    let stream = engine
+        .chat(&mut crate::Session::new())
+        .user("go")
+        .stream()
+        .unwrap();
+    assert!(wait_until(|| script.count("pull") == 1));
+    for _ in 0..4 {
+        engine
+            .controller()
+            .get_controller_runtime_snapshot()
+            .unwrap();
+    }
+    drop(stream);
+    assert!(wait_until(|| script.live_sessions() == 0));
+    assert!(!blocked.is_reached());
+    assert_eq!(
+        engine
+            .chat(&mut crate::Session::new())
+            .user("new")
+            .stream()
+            .unwrap()
+            .text()
+            .unwrap(),
+        "next"
+    );
+}
+
+#[test]
+fn an_aged_background_reader_resumes_before_the_next_foreground_pull() {
+    use crate::{Priority, Runtime, Session};
+
+    let capacity = ControllerConfig::default().event_channel_capacity;
+    let resumed = Gate::new();
+    let first = Gate::new();
+    let second = Gate::new();
+    let mut fill = vec![Step::token("x"); capacity];
+    fill.extend([Step::Hold(resumed.clone()), Step::eos()]);
+    let script = Script::new().on_gpu().turns([
+        fill,
+        vec![
+            Step::Hold(first.clone()),
+            Step::token("live"),
+            Step::Hold(second.clone()),
+            Step::eos(),
+        ],
+    ]);
+    let rt = Runtime::builder()
+        .shared_gpu_permit(true)
+        .max_active_sessions(2)
+        .build()
+        .unwrap();
+    let model = rt.scripted_in(script, 0);
+    let mut session = Session::new();
+    let mut background = model
+        .turn(&mut session)
+        .user("index")
+        .priority(Priority::Background)
+        .stream()
+        .unwrap();
+    assert!(wait_until(
+        || rt.gpu_permit_stats().unwrap().grants >= capacity as u64
+    ));
+    let live = model.generate("foreground").stream().unwrap();
+    assert!(first.wait_until_reached());
+    assert!(matches!(background.next(), Some(Ok(crate::Event::TextDelta(t))) if t == "x"));
+    std::thread::sleep(Duration::from_millis(80));
+    first.open();
+    assert!(wait_until(|| resumed.is_reached() || second.is_reached()));
+    let won = resumed.is_reached();
+    resumed.open();
+    second.open();
+    assert!(
+        won,
+        "the foreground pulled twice despite an eligible aged peer"
+    );
+    assert_eq!(live.finish().unwrap().text(), "live");
+    assert_eq!(background.finish().unwrap().text(), "x".repeat(capacity));
+}

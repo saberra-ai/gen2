@@ -224,6 +224,7 @@ pub(super) fn start_ephemeral(
             let mut runtime = ChatRuntime {
                 slot: None,
                 receiver: None,
+                output: None,
                 session,
                 tx,
                 workload: WorkloadKind::SystemTask(task),

@@ -486,3 +486,152 @@ fn a_slow_public_reader_keeps_every_event_without_stalling_its_peer() {
     );
     assert_eq!(slow.text().unwrap(), "abcdefghijklmnop");
 }
+
+#[test]
+fn a_full_stream_releases_the_gpu_and_can_be_cancelled_before_reading() {
+    use crate::{Runtime, Session, output::FinishReason};
+    let rt = Runtime::builder()
+        .execution_history(4)
+        .shared_gpu_permit(true)
+        .max_active_sessions(2)
+        .build()
+        .unwrap();
+    let capacity = ControllerConfig::default().event_channel_capacity;
+    let model = rt.scripted_in(
+        Script::new().on_gpu().turns([
+            vec![Step::token("x"); capacity * 2],
+            vec![Step::token("peer"), Step::eos()],
+            vec![Step::token("fresh"), Step::eos()],
+        ]),
+        0,
+    );
+    let mut session = Session::new();
+    let turn = model.turn(&mut session).user("fill");
+    let id = turn.request_id().unwrap();
+    let slow = turn.stream().unwrap();
+    let controller = model.engine().controller();
+    let advance = |n| {
+        for _ in 0..n {
+            controller.get_controller_runtime_snapshot().unwrap();
+        }
+    };
+    advance(capacity + 16);
+    let parked = rt.gpu_permit_stats().unwrap();
+    assert!(parked.grants >= capacity as u64);
+    advance(16);
+    assert_eq!(rt.gpu_permit_stats().unwrap(), parked);
+    assert!(!parked.busy);
+    assert_eq!(model.generate("next").run().unwrap().text(), "peer");
+    slow.canceller().cancel();
+    advance(4);
+    assert!(rt.explain_analyze(id).is_none());
+    let response = slow.finish().unwrap();
+    assert_eq!(response.finish_reason(), &FinishReason::Cancelled);
+    assert_eq!(response.text(), "x".repeat(capacity));
+    let waits = rt.explain_analyze(id).unwrap().yields.unwrap();
+    assert!(waits.consumer_us > 0);
+    assert_eq!(waits.host_us, 0);
+    assert_eq!(
+        model.turn(&mut session).user("again").run().unwrap().text(),
+        "fresh"
+    );
+    let metrics = controller.get_controller_metrics().unwrap();
+    assert_eq!(metrics.dropped_token_events, 0);
+    assert_eq!(metrics.dropped_must_deliver_events, 0);
+}
+
+#[test]
+fn a_one_slot_stream_delivers_media_tools_and_a_backend_error_in_order() {
+    use crate::api::TokenEvent as Event;
+    use crate::generation::{MediaBoundary, SpeechChunk, TokenEvent};
+    let steps = [
+        Step::Emit(TokenEvent::MediaBoundary(MediaBoundary::BeginAudio {
+            idx: 7,
+        })),
+        Step::Emit(TokenEvent::Speech(SpeechChunk {
+            sample_rate: 8000,
+            samples: vec![0.25],
+        })),
+        Step::Emit(TokenEvent::MediaBoundary(MediaBoundary::EndAudio {
+            idx: 7,
+        })),
+        Step::tool_call("check", "{}"),
+        Step::token("done"),
+        Step::Fail("decoder failed"),
+    ];
+    let engine = crate::api::Engine::scripted_with_config(
+        Script::new().program(steps),
+        ControllerConfig {
+            event_channel_capacity: 1,
+            ..Default::default()
+        },
+    );
+    let mut stream = engine
+        .chat(&mut crate::Session::new())
+        .user("go")
+        .stream()
+        .unwrap();
+    for _ in 0..10 {
+        engine
+            .controller()
+            .get_controller_runtime_snapshot()
+            .unwrap();
+    }
+    assert!(matches!(
+        stream.next(),
+        Some(Ok(Event::MediaBoundary(MediaBoundary::BeginAudio {
+            idx: 7
+        })))
+    ));
+    assert!(matches!(stream.next(), Some(Ok(Event::Speech(chunk))) if chunk.samples == [0.25]));
+    assert!(matches!(
+        stream.next(),
+        Some(Ok(Event::MediaBoundary(MediaBoundary::EndAudio { idx: 7 })))
+    ));
+    assert!(matches!(stream.next(), Some(Ok(Event::ToolCall(call))) if call.name == "check"));
+    assert!(matches!(stream.next(), Some(Ok(Event::Token(text))) if text == "done"));
+    let error = stream.find(|e| e.is_err()).unwrap().unwrap_err();
+    assert!(error.to_string().contains("decoder failed"));
+    assert!(stream.next().is_none());
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn unpolled_async_output_larger_than_both_buffers_remains_lossless() {
+    use crate::{Event, Runtime, Session, output::FinishReason};
+    use futures::StreamExt;
+    let n = ControllerConfig::default().event_channel_capacity * 3;
+    let expected = (0..n).map(|i| format!("{i} ")).collect::<Vec<_>>();
+    let steps = expected.iter().map(|t| Step::token(t)).chain([Step::eos()]);
+    let model = Runtime::scripted(Script::new().program(steps));
+    let mut session = Session::new();
+    let mut stream = model
+        .turn(&mut session)
+        .user("count")
+        .stream_async()
+        .await
+        .unwrap();
+    for _ in 0..n {
+        model
+            .engine()
+            .controller()
+            .get_controller_runtime_snapshot()
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for text in &expected {
+            assert_eq!(
+                stream.next().await.unwrap().unwrap(),
+                Event::TextDelta(text.clone())
+            );
+        }
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            Event::Finished(FinishReason::Stop)
+        );
+        assert!(stream.next().await.is_none());
+        assert_eq!(stream.finish().await.unwrap().text(), expected.concat());
+    })
+    .await
+    .unwrap();
+}

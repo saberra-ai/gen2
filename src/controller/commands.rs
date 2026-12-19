@@ -967,6 +967,7 @@ fn handle_chat_command(
             if !admit_slot(state, clock.as_deref(), &tx) {
                 return ControlFlow::Continue;
             }
+            let output = super::OutputWindow::for_turn(clock.as_deref());
             let slot = clock.and_then(|c| c.acquire());
             // Keepwarm: wake an idle-unloaded model, then a saved KV blob
             // for this chat resumes without re-prefilling the whole
@@ -1047,6 +1048,7 @@ fn handle_chat_command(
                     );
                     let mut runtime = ChatRuntime {
                         receiver,
+                        output,
                         slot,
                         session,
                         tx,
@@ -1146,6 +1148,7 @@ fn handle_chat_command(
                     );
                     return ControlFlow::Continue;
                 }
+                chat.output = super::OutputWindow::for_turn(clock.as_deref());
                 let slot = clock.and_then(|c| c.acquire());
                 chat.workload = workload;
                 chat.cancel = cancel;
@@ -1589,7 +1592,34 @@ pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> C
     }
 }
 
-/// One scheduler pass over actively generating runtimes.
+pub(super) fn expire_generation(
+    id: &str,
+    chat: &mut ChatRuntime,
+    timeout: Duration,
+    metrics: &super::metrics::ControllerMetrics,
+) -> bool {
+    let Some(started) = chat.state.generation_started_at() else {
+        return false;
+    };
+    let elapsed = started.elapsed();
+    if elapsed <= timeout {
+        return false;
+    }
+    tracing::warn!(chat_id = %id, elapsed_secs = elapsed.as_secs(), "generation timed out");
+    emit_must_deliver(
+        metrics,
+        &chat.tx,
+        ControllerEvent::Error {
+            code: "timeout".into(),
+            message: format!("generation timed out after {}s", timeout.as_secs()),
+        },
+    );
+    metrics.generation_timeouts.fetch_add(1, Ordering::Relaxed);
+    chat.state = ChatRunState::Failed(FailureReason::Timeout);
+    chat.slot = None;
+    true
+}
+
 /// How often residency maintenance runs.
 ///
 /// It probes memory pressure and evicts idle runtimes — decisions measured in
@@ -1711,40 +1741,9 @@ pub(super) fn tick_active_chats(
                 }
                 continue;
             }
-            let timed_out = chat
-                .state
-                .generation_started_at()
-                .is_some_and(|t| t.elapsed() > generation_timeout);
-            if timed_out {
-                let elapsed_secs = chat
-                    .state
-                    .generation_started_at()
-                    .map(|t| t.elapsed().as_secs())
-                    .unwrap_or(0);
-                tracing::warn!(
-                    chat_id = %id,
-                    elapsed_secs,
-                    "generation timed out"
-                );
-                emit_must_deliver(
-                    metrics_ref,
-                    &chat.tx,
-                    ControllerEvent::Error {
-                        code: "timeout".into(),
-                        message: format!(
-                            "generation timed out after {}s",
-                            generation_timeout.as_secs()
-                        ),
-                    },
-                );
-                metrics_ref
-                    .generation_timeouts
-                    .fetch_add(1, Ordering::Relaxed);
-                chat.state = ChatRunState::Failed(FailureReason::Timeout);
+            if expire_generation(&id, chat, generation_timeout, metrics_ref) {
                 if chat.workload.is_system_task() {
                     to_remove.push(id.clone());
-                } else {
-                    chat.slot = None;
                 }
                 continue;
             }
@@ -1786,6 +1785,11 @@ pub(super) fn tick_active_chats(
             }
             let mut receiver_dead = false;
             let mut emit = |event: ControllerEvent| {
+                if event.is_data()
+                    && let Some(output) = &chat.output
+                {
+                    output.reserve();
+                }
                 let r = match event {
                     ControllerEvent::Token(t) => {
                         emit_best_effort(metrics_ref, &chat.tx, ControllerEvent::Token(t))
@@ -1827,6 +1831,9 @@ pub(super) fn tick_active_chats(
                 Ok(Some(Ok(TokenEvent::Stopped))) => {
                     emit(ControllerEvent::Stopped);
                     chat.state = ChatRunState::Completed(CompletionReason::StoppedByUser);
+                }
+                Ok(Some(Ok(TokenEvent::Speech(chunk)))) if chat.output.is_some() => {
+                    emit(ControllerEvent::Speech(chunk));
                 }
                 Ok(Some(Ok(TokenEvent::Speech(chunk)))) => {
                     if let ChatRunState::Generating { pending_speech, .. } = &mut chat.state {

@@ -2363,3 +2363,77 @@ async fn prepared_tool_stream_checks_the_actual_call_before_host_use() {
     );
     assert_eq!(session.messages().len(), 2);
 }
+
+#[cfg(feature = "validation")]
+#[test]
+#[ignore = "requires PIO_TEST_MODEL with GPU offload and strict JSON support"]
+fn a_stalled_checked_stream_yields_the_gpu_and_resumes_without_loss() {
+    use gen2::{RequestSchema, Runtime, advanced::controller::EVENT_CHANNEL_CAPACITY};
+    const CAPACITY: u64 = EVENT_CHANNEL_CAPACITY as u64;
+    use std::time::{Duration, Instant};
+
+    let rt = Runtime::builder()
+        .execution_history(4)
+        .max_active_sessions(2)
+        .shared_gpu_permit(true)
+        .build()
+        .unwrap();
+    let model = rt
+        .load_with(test_model().unwrap())
+        .context(2048)
+        .load()
+        .unwrap();
+    let value = "1a".repeat(360);
+    let schema = RequestSchema::<String>::new()
+        .unwrap()
+        .string_enum_at("", [&value])
+        .unwrap();
+    let mut chat = Session::new();
+    let turn = model
+        .turn(&mut chat)
+        .user("Copy the only allowed value.")
+        .max_tokens(1024)
+        .greedy();
+    let id = turn.request_id().unwrap();
+    let stream = turn.prepare_request(&schema).unwrap().stream().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let parked = loop {
+        let sample = rt.gpu_permit_stats().unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "no full output queue at {sample:?}"
+        );
+        if sample.grants >= CAPACITY && !sample.busy {
+            std::thread::sleep(Duration::from_millis(50));
+            if rt.gpu_permit_stats().unwrap() == sample {
+                break sample;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let peer = model
+        .generate("Say hello.")
+        .max_tokens(16)
+        .greedy()
+        .run()
+        .unwrap();
+    assert!(!peer.text().is_empty());
+    let after_peer = rt.gpu_permit_stats().unwrap().grants;
+    assert!(after_peer > parked.grants);
+    let result = stream.finish().unwrap();
+    assert_eq!(result.value(), &value);
+    let until = Instant::now() + Duration::from_secs(2);
+    while rt.controller_timing(id).unwrap().slot_released_us.is_none() {
+        assert!(Instant::now() < until, "slot stayed live after completion");
+        std::thread::yield_now();
+    }
+    let analysis = rt.explain_analyze(id).unwrap();
+    let waits = analysis.yields.unwrap();
+    assert!(analysis.report.text_events > CAPACITY);
+    assert!(waits.consumer_us >= 50_000);
+    assert_eq!(waits.host_us, 0);
+    eprintln!(
+        "grants_at_pause={} after_peer={after_peer} text_events={} decoded={:?} waits={waits:?}",
+        parked.grants, analysis.report.text_events, analysis.report.completion_tokens
+    );
+}

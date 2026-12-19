@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::{
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -41,6 +41,7 @@ pub struct ControllerTiming {
 #[derive(Default, Debug)]
 #[doc(hidden)]
 pub struct ControllerClock {
+    pub(crate) output_slots: OnceLock<Arc<AtomicUsize>>,
     #[cfg(feature = "validation")]
     pub(crate) validation: OnceLock<Arc<super::ValidationTrace>>,
     pub(crate) yields: OnceLock<YieldStats>,
@@ -106,6 +107,8 @@ impl ControllerClock {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct YieldStats {
+    /// The stream reader had yet to consume a queued data event.
+    pub consumer_us: u64,
     /// Host policy deferred this background invocation.
     pub host_us: u64,
     /// The controller could not acquire the shared GPU permit.
@@ -116,6 +119,7 @@ pub struct YieldStats {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum YieldReason {
+    Consumer,
     Host,
     GpuPermit,
     OtherTurn,
@@ -137,6 +141,7 @@ impl Slot {
         let now = now();
         if let Some((why, since)) = self.waiting {
             let total = match why {
+                YieldReason::Consumer => &mut self.yields.consumer_us,
                 YieldReason::Host => &mut self.yields.host_us,
                 YieldReason::GpuPermit => &mut self.yields.gpu_permit_us,
                 YieldReason::OtherTurn => &mut self.yields.other_turn_us,
@@ -209,6 +214,7 @@ mod tests {
         assert_eq!(
             clock.yields.get(),
             Some(&YieldStats {
+                consumer_us: 0,
                 host_us: 33,
                 gpu_permit_us: 10,
                 other_turn_us: 37,

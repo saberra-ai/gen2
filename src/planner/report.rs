@@ -248,8 +248,8 @@ impl fmt::Display for ExecutionAnalysis {
         if let Some(y) = self.yields {
             writeln!(
                 f,
-                "Waits   Host {} µs   GPU permit {} µs   Other turns {} µs",
-                y.host_us, y.gpu_permit_us, y.other_turn_us
+                "Waits   Host {} µs   GPU permit {} µs   Other turns {} µs   Consumer {} µs",
+                y.host_us, y.gpu_permit_us, y.other_turn_us, y.consumer_us
             )?;
         }
         if let Some(us) = self.controller.slot_released_us {

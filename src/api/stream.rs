@@ -1,6 +1,8 @@
 //! What comes back from a generation.
 
-use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
 
 use crate::controller::ControllerEvent;
 use crate::generation::{MediaBoundary, ToolCall};
@@ -109,9 +111,10 @@ pub enum Struggle {
 #[allow(unnameable_types)]
 pub struct TokenStream {
     rx: Receiver<ControllerEvent>,
+    output_slots: Option<Arc<AtomicUsize>>,
     // SyncSender cannot probe for disconnection without enqueueing an event.
     pub(crate) receiver_lifetime: std::sync::Arc<std::sync::OnceLock<crate::kv::KvReuse>>,
-    before_acceptance: std::collections::VecDeque<ControllerEvent>,
+    before_acceptance: Vec<ControllerEvent>,
     finish: Option<Finish>,
     done: bool,
     /// How many messages the engine acknowledged holding, if it has.
@@ -124,9 +127,27 @@ pub struct TokenStream {
 }
 
 impl TokenStream {
+    pub(crate) fn managed(
+        capacity: usize,
+        clock: &crate::planning::ControllerClock,
+    ) -> (SyncSender<ControllerEvent>, Self) {
+        const CONTROL_SLOTS: usize = 4;
+        let capacity = capacity.max(1);
+        let (tx, rx) = super::engine::event_channel(capacity + CONTROL_SLOTS);
+        let slots = Arc::new(AtomicUsize::new(capacity));
+        clock
+            .output_slots
+            .set(slots.clone())
+            .expect("one stream per invocation");
+        let mut stream = Self::new(rx);
+        stream.output_slots = Some(slots);
+        (tx, stream)
+    }
+
     pub(crate) fn new(rx: Receiver<ControllerEvent>) -> Self {
         Self {
             rx,
+            output_slots: None,
             receiver_lifetime: Default::default(),
             before_acceptance: Default::default(),
             finish: None,
@@ -156,6 +177,7 @@ impl TokenStream {
             match self.rx.recv().map_err(|_| Error::ControllerGone)? {
                 ControllerEvent::Accepted { delivered } => {
                     self.accepted = Some(delivered);
+                    self.before_acceptance.reverse();
                     return Ok(());
                 }
                 ControllerEvent::Error { code, message } => {
@@ -166,7 +188,7 @@ impl TokenStream {
                 }
                 event @ (ControllerEvent::ContextTruncated(_)
                 | ControllerEvent::ContextCompacted { .. }) => {
-                    self.before_acceptance.push_back(event);
+                    self.before_acceptance.push(event);
                 }
                 _ => {
                     return Err(Error::Generation {
@@ -356,17 +378,19 @@ impl Iterator for TokenStream {
         // The sender closing without a terminal event means the controller died
         // mid-generation. That is a failure, not a normal end — a caller that
         // saw `None` here would read a truncated reply as complete.
-        let Some(event) = self
-            .before_acceptance
-            .pop_front()
-            .or_else(|| self.rx.recv().ok())
-        else {
+        let Some(event) = self.before_acceptance.pop().or_else(|| self.rx.recv().ok()) else {
             self.done = true;
             return match self.finish {
                 Some(_) => None,
                 None => Some(Err(Error::ControllerGone)),
             };
         };
+
+        if event.is_data()
+            && let Some(slots) = &self.output_slots
+        {
+            slots.fetch_add(1, Ordering::Release);
+        }
 
         // Bookkeeping rather than something the caller asked for: record it
         // and read on, so an acknowledgement never interrupts a token stream.
@@ -437,6 +461,10 @@ mod tests {
     #[test]
     fn microphone_acceptance_preserves_context_events_for_the_reply() {
         let mut stream = stream_of(vec![
+            ControllerEvent::ContextCompacted {
+                compacted: 3,
+                strategy: "summary".into(),
+            },
             ControllerEvent::ContextTruncated(2),
             ControllerEvent::Accepted { delivered: 1 },
             ControllerEvent::Token("hello".into()),
@@ -444,6 +472,10 @@ mod tests {
         ]);
         stream.wait_until_accepted().unwrap();
         assert_eq!(stream.accepted(), Some(1));
+        assert!(matches!(
+            stream.next(),
+            Some(Ok(Event::ContextCompacted { compacted: 3, .. }))
+        ));
         let completion = stream.complete().unwrap();
         assert_eq!(completion.dropped, 2);
         assert_eq!(completion.text, "hello");

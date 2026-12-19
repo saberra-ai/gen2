@@ -27,9 +27,9 @@ pub struct ControllerConfig {
     /// observed. 120s gives headroom for larger contexts and slower hardware.
     pub generation_timeout: Duration,
 
-    /// Capacity for bounded event channels to callers.
-    /// Large enough to absorb burst without blocking the controller,
-    /// small enough to bound memory if the receiver stalls.
+    /// Data events per local turn before the controller pauses generation.
+    /// Managed streams allow at least one and reserve four additional entries
+    /// for control events. Raw controller channels use the caller's capacity.
     pub event_channel_capacity: usize,
 
     /// How long the controller sleeps between ticks when no chats are active.

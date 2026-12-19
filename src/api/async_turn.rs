@@ -716,10 +716,7 @@ mod tests {
     #[tokio::test]
     async fn the_bridge_is_bounded_and_holds_the_worker_until_polled() {
         let capacity = EVENT_BUFFER;
-        // More than the bridge holds, so the worker must park; fewer than
-        // the engine's channel holds, so however the threads interleave
-        // nothing is shed and every token arrives.
-        let n = 300;
+        let n = 2 * capacity;
         let gate = Gate::new();
         let mut steps: Vec<Step> = (0..n).map(|i| Step::token(&format!("{i} "))).collect();
         steps.push(Step::Hold(Arc::clone(&gate)));

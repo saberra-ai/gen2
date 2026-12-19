@@ -1,7 +1,4 @@
 //! Gen2 inference controller (session runtimes, dispatch, delivery).
-//!
-//! Runtime contract (lifecycle, teardown, delivery, snapshots): repository file
-//! `docs/gen2-controller-runtime-contract.md`.
 mod commands;
 mod compute;
 mod queue;
@@ -29,7 +26,7 @@ pub use state::ControllerState;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -531,6 +528,15 @@ pub enum ControllerEvent {
     Accepted {
         delivered: usize,
     },
+}
+
+impl ControllerEvent {
+    pub(crate) fn is_data(&self) -> bool {
+        matches!(
+            self,
+            Self::Token(_) | Self::ToolCall(_) | Self::MediaBoundary(_) | Self::Speech(_)
+        )
+    }
 }
 
 /// Keep request capacity refusals distinct from transient backend failures.
@@ -1139,9 +1145,31 @@ pub(crate) fn start_controller_with_engine_and_utilities(
 /// when a `ControllerHandle` or `InferenceHandle` is available.
 pub const EVENT_CHANNEL_CAPACITY: usize = 512;
 
+const CONSUMER_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+struct OutputWindow {
+    available: Arc<AtomicUsize>,
+    full_at_tick_start: bool,
+}
+
+impl OutputWindow {
+    fn for_turn(clock: Option<&crate::planning::ControllerClock>) -> Option<Self> {
+        Some(Self {
+            available: clock?.output_slots.get()?.clone(),
+            full_at_tick_start: false,
+        })
+    }
+
+    fn reserve(&self) {
+        let previous = self.available.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(previous > 0);
+    }
+}
+
 /// One active session + outbound events + explicit run state.
 pub(super) struct ChatRuntime {
     receiver: Option<std::sync::Weak<std::sync::OnceLock<crate::kv::KvReuse>>>,
+    output: Option<OutputWindow>,
     pub(super) slot: Option<crate::planning::Slot>,
     pub(super) session: Arc<crate::session_rt::Session>,
     pub(super) tx: SyncSender<ControllerEvent>,
@@ -1163,10 +1191,27 @@ impl ChatRuntime {
     }
 
     fn can_tick(&self, background_allowed: bool) -> bool {
-        self.should_tick()
-            && (background_allowed
-                || matches!(self.workload, WorkloadKind::PrimaryChat)
-                || self.cancel.load(std::sync::atomic::Ordering::Acquire))
+        self.should_tick() && self.blocked_by(background_allowed).is_none()
+    }
+
+    fn waiting_for_consumer(&self) -> bool {
+        self.state.is_generating()
+            && self
+                .output
+                .as_ref()
+                .is_some_and(|output| output.full_at_tick_start)
+    }
+
+    fn blocked_by(&self, background_allowed: bool) -> Option<crate::planning::YieldReason> {
+        use crate::planning::YieldReason;
+        let reason = if self.waiting_for_consumer() {
+            YieldReason::Consumer
+        } else if !background_allowed && !matches!(self.workload, WorkloadKind::PrimaryChat) {
+            YieldReason::Host
+        } else {
+            return None;
+        };
+        (!self.cancel.load(Ordering::Acquire)).then_some(reason)
     }
 
     fn queue_prefill(
@@ -1188,16 +1233,29 @@ impl ChatRuntime {
 /// Reclaim disconnected invocations before admission, even when background
 /// work is suspended or the GPU belongs to another controller.
 fn refresh_active_turns(state: &mut ControllerState) {
-    for (_, chat) in state.chats.extract_if(|_, chat| {
+    let timeout = state.generation_timeout();
+    for (_, chat) in state.chats.extract_if(|id, chat| {
         if !chat.should_tick() {
             return false;
         }
         if let Some(priority) = chat.slot.as_ref().and_then(crate::planning::Slot::priority) {
             chat.workload = priority.into();
         }
-        chat.receiver
+        if chat
+            .receiver
             .as_ref()
             .is_some_and(|receiver| receiver.strong_count() == 0)
+        {
+            return true;
+        }
+        if let Some(output) = &mut chat.output {
+            output.full_at_tick_start =
+                chat.state.is_generating() && output.available.load(Ordering::Acquire) == 0;
+            if output.full_at_tick_start && !chat.cancel.load(Ordering::Acquire) {
+                commands::expire_generation(id, chat, timeout, &state.metrics);
+            }
+        }
+        false
     }) {
         // Sending the terminal event records the disconnect.
         lifecycle::terminate_runtime_owned(
@@ -1222,20 +1280,16 @@ fn record_yields(state: &mut ControllerState, background_allowed: bool, step: Sc
         if !chat.should_tick() {
             continue;
         }
-        let eligible = chat.can_tick(background_allowed);
+        let blocked = chat.blocked_by(background_allowed);
         let Some(slot) = chat.slot.as_mut().filter(|slot| slot.observed()) else {
             continue;
         };
-        let reason = if !eligible {
-            Some(YieldReason::Host)
-        } else {
-            match step {
-                SchedulingStep::AwaitPermit => Some(YieldReason::GpuPermit),
-                SchedulingStep::Dispatch => Some(YieldReason::OtherTurn),
-                SchedulingStep::Tick(Some(key)) if key != id => Some(YieldReason::OtherTurn),
-                SchedulingStep::Tick(_) => None,
-            }
-        };
+        let reason = blocked.or_else(|| match step {
+            SchedulingStep::AwaitPermit => Some(YieldReason::GpuPermit),
+            SchedulingStep::Dispatch => Some(YieldReason::OtherTurn),
+            SchedulingStep::Tick(Some(key)) if key != id => Some(YieldReason::OtherTurn),
+            SchedulingStep::Tick(_) => None,
+        });
         slot.wait_for(reason, || *instant.get_or_insert_with(Instant::now));
     }
 }
@@ -1283,14 +1337,18 @@ fn run_loop_with_engine(
                 commands::dispatch_cmd(cmd, &mut state);
             }
         }
-        let idle = state.tick_idle();
+        let background = policy.signals.schedule().background_allowed;
+        let runnable = state.chats.values().any(|chat| chat.can_tick(background));
+        let idle = if !runnable && state.chats.values().any(ChatRuntime::waiting_for_consumer) {
+            CONSUMER_POLL_INTERVAL
+        } else {
+            state.tick_idle()
+        };
         let idle_wait = || {
             next.map_or(idle, |(deadline, _)| {
                 idle.min(deadline.saturating_duration_since(Instant::now()))
             })
         };
-        let background = policy.signals.schedule().background_allowed;
-        let runnable = state.chats.values().any(|chat| chat.can_tick(background));
         let admitted = pending.iter().any(|job| job.ready(background));
         if !runnable
             && !admitted
@@ -1392,7 +1450,7 @@ fn run_loop_with_engine(
             })
             .or_else(|| {
                 (!state.chats.values().any(|chat| {
-                    chat.should_tick() && matches!(chat.workload, WorkloadKind::PrimaryChat)
+                    chat.can_tick(background) && matches!(chat.workload, WorkloadKind::PrimaryChat)
                 }))
                 .then(|| pending.iter().position(|job| job.ready(background)))
                 .flatten()

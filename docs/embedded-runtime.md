@@ -220,17 +220,26 @@ The local controller reads the latest value while queued and between compute ste
 
 Dropping an unfinished stream releases its local decoder at a scheduling boundary even while background work is paused. To retain a partial answer, cancel the turn explicitly and finish reading its stream.
 
+### Slow stream readers
+
+If an application stops reading a local stream, Gen2 pauses that turn after 512 queued data events by default. Text fragments, tool calls, speech chunks and media boundaries each occupy one entry. Four more entries cover a context notice, acceptance, final statistics and termination. This limits the number of events. The bytes in each event vary. Tokio also buffers up to 64 events in the async bridge.
+
+The paused turn keeps its session and counts toward the active session limit. It releases the shared GPU permit, so other admitted turns can continue. Reading frees room to resume. When only readers are blocking progress, the controller checks again every 2 ms and can wake sooner for a command. The generation timeout still applies. If the application no longer needs the answer, drop the stream or cancel and drain it. A checked response still requires successful final validation.
+
+This contract covers the local blocking and Tokio turn APIs. A client that supplies its own raw controller channel remains responsible for draining it promptly. A full raw channel can lose events.
+
 ### Explain where an admitted turn waited
 
 For a retained request, read `runtime.yield_stats(id)` after `slot_released_us` is present. The controller attributes each interval to the last scheduling decision until work resumes, the reason changes or the slot is released.
 
 | Field | Reason |
 | --- | --- |
+| `consumer_us` | The local output queue was full. |
 | `host_us` | The host deferred this background turn. |
 | `gpu_permit_us` | An eligible turn waited for the optional shared GPU permit. |
 | `other_turn_us` | The controller dispatched or stepped another job. |
 
-These intervals are mutually exclusive within a turn. A deferred background turn accrues host time even when another job runs. The counters include time until the controller notices a change. They exclude initial queue delay and the turn's own compute. An admitted turn with no waits returns zeros. A request that never started has no slot and returns `None`.
+These intervals are mutually exclusive within a turn. A full queue takes precedence over host deferral. Otherwise a deferred background turn accrues host time even when another job runs. The counters include time until the controller notices a change. They exclude initial queue delay and the turn's own compute. An admitted turn with no waits returns zeros. A request that never started has no slot and returns `None`.
 
 Wall-clock latency already includes these waits. Keep contended samples separate when training an idle-device profile. Subtracting one aggregate from first visible time can erase time actually spent waiting during decode.
 
