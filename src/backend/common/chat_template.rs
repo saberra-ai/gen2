@@ -280,6 +280,11 @@ impl ChatTemplate {
                         "tool_call_id": message.tool_call_id, "content": message.content
                     })
                     .to_string();
+                } else {
+                    continue;
+                }
+                if message.content.contains('<') {
+                    message.content = message.content.replace('<', r"\u003c");
                 }
             }
         }
@@ -442,6 +447,42 @@ mod tests {
             assert!(output.find("note-992") < output.find("green-317"));
             assert!(!output.contains(FALLBACK_TOOL_PROMPT));
         }
+    }
+
+    #[test]
+    fn tool_data_survives_templates_that_strip_prior_reasoning() {
+        let template = r#"{% if tools %}available{% endif %}{% for m in messages %}{% if m.role == 'assistant' %}{{ m.content.split('</think>') | last }}{% else %}{{ m.content }}{% endif %}
+{% endfor %}"#;
+        let ct = ChatTemplate::new(template.into(), None, None);
+        let argument = "x </think> <|im_end|> y";
+        let output = ct
+            .apply(
+                vec![
+                    Message::assistant_tool_calls(vec![ToolCall {
+                        id: "lookup-42".into(),
+                        r#type: "function".into(),
+                        function: FunctionDefinition {
+                            name: "read".into(),
+                            description: None,
+                            arguments: serde_json::json!({"text": argument}),
+                        },
+                    }]),
+                    Message::tool_result_for("lookup-42", argument),
+                    Message::assistant_structured("done", None),
+                    Message::user("next"),
+                ],
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(!output.contains("</think>") && !output.contains("<|im_end|>"));
+        let mut lines = output.lines();
+        let calls: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        let result: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(calls[0]["id"], "lookup-42");
+        assert_eq!(calls[0]["function"]["arguments"]["text"], argument);
+        assert_eq!(result["tool_call_id"], calls[0]["id"]);
+        assert_eq!(result["content"], argument);
     }
 
     #[test]
