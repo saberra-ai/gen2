@@ -7,8 +7,13 @@ const native = require('./gen2.node')
 let closed = false
 
 function catalogValue(key, value) {
-  if (value === undefined || (typeof value === 'number' && !Number.isSafeInteger(value))) {
+  const input = this[key]
+  if (input === undefined || (typeof input === 'number' && !Number.isSafeInteger(input))) {
     throw new TypeError('Catalog fields must be representable in JSON with safe integers')
+  }
+  if (input !== null && typeof input === 'object' &&
+      !Array.isArray(input) && Object.getPrototypeOf(input) !== Object.prototype) {
+    throw new TypeError('Expected plain objects and arrays in the catalog')
   }
   return value
 }

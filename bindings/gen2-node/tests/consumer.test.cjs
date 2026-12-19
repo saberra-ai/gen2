@@ -60,7 +60,10 @@ test('the loader checks the ABI and all required symbols before opening a handle
 
 test('catalog serialization cannot silently discard a constraint', async () => {
   const models = [{ id: 'a', path: 'missing' }]
-  for (const field of [{ min_quality: NaN }, { gpu_layers: Infinity }, { unknown: undefined }]) {
+  for (const field of [
+    { min_quality: NaN }, { min_quality: Object(NaN) }, { min_quality: new Date(NaN) },
+    { gpu_layers: Infinity }, { unknown: undefined }, { models: [{ ...models[0], quality: Object(NaN) }] }
+  ]) {
     await assert.rejects(open({ models, ...field }).then(chat => chat.close()), TypeError)
   }
 })
@@ -152,7 +155,12 @@ test('slow consumption, break, abort, and reuse share one bounded native stream'
   let deltas = 0
   for await (const text of chat.stream('List the numbers from 1 to 500.', { ...options, signal: active.signal })) {
     assert.ok(text)
-    if (++deltas === 1) active.abort()
+    if (++deltas === 1) {
+      const flood = Promise.allSettled(Array.from({ length: 512 }, () => chat.report()))
+      active.abort()
+      const replies = await flood
+      assert.equal(replies.filter(r => r.status === 'fulfilled').length, 32)
+    }
   }
   assert.ok(deltas > 0)
   const second = await chat.report()
@@ -240,7 +248,8 @@ test('a flood of host requests leaves capacity for cancellation and close', asyn
   const results = await replies
   assert.ok(results.some(r => r.status === 'fulfilled'))
   const busy = results.filter(r => r.status === 'rejected')
-  assert.ok(busy.length > 0 && busy.every(r => status(6)(r.reason)))
+  assert.equal(busy.length, 512 - 32)
+  assert.ok(busy.every(r => status(6)(r.reason)))
   assert.equal(await chat.report(), null)
 
   const outstanding = Promise.allSettled(Array.from({ length: 512 }, () => chat.explain()))
