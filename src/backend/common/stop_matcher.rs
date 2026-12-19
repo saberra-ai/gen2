@@ -67,6 +67,8 @@ pub enum StopState {
 pub struct StopMatcher {
     patterns: Vec<StopPattern>,
     buf: String,
+    // Only chat defaults anchor bare roles. Caller-supplied stops are literal.
+    line_start: Option<bool>,
 }
 
 impl StopMatcher {
@@ -74,7 +76,34 @@ impl StopMatcher {
         Self {
             patterns,
             buf: String::new(),
+            line_start: None,
         }
+    }
+
+    pub fn chat() -> Self {
+        Self {
+            line_start: Some(true),
+            ..Self::new(Self::gemma4_chat_defaults())
+        }
+    }
+
+    fn can_start(&self, pattern: &StopPattern, pos: usize) -> bool {
+        let Some(at_line_start) = self.line_start else {
+            return true;
+        };
+        !pattern.text.ends_with('\n')
+            || if pos == 0 {
+                at_line_start
+            } else {
+                self.buf.as_bytes()[pos - 1] == b'\n'
+            }
+    }
+
+    pub(crate) fn consume(&mut self) {
+        if self.line_start.is_some() && !self.buf.is_empty() {
+            self.line_start = Some(self.buf.ends_with('\n'));
+        }
+        self.buf.clear();
     }
 
     pub fn from_strings(patterns: Vec<String>) -> Self {
@@ -102,7 +131,10 @@ impl StopMatcher {
             if p.text.is_empty() {
                 continue;
             }
-            if let Some(pos) = self.buf.find(p.text.as_str())
+            if let Some((pos, _)) = self
+                .buf
+                .match_indices(p.text.as_str())
+                .find(|&(pos, _)| self.can_start(p, pos))
                 && earliest.map(|(at, _)| pos < at).unwrap_or(true)
             {
                 earliest = Some((pos, p));
@@ -132,7 +164,7 @@ impl StopMatcher {
                 if !p.text.is_char_boundary(k) {
                     continue;
                 }
-                if self.buf.ends_with(&p.text[..k]) {
+                if self.buf.ends_with(&p.text[..k]) && self.can_start(p, self.buf.len() - k) {
                     if k > longest_hold {
                         longest_hold = k;
                     }
@@ -155,6 +187,7 @@ impl StopMatcher {
 
     /// Reset the accumulator between sessions.
     pub fn reset(&mut self) {
+        self.line_start = self.line_start.map(|_| true);
         self.buf.clear();
     }
 
@@ -163,7 +196,7 @@ impl StopMatcher {
     /// writes the next turn's header in plain text instead of emitting the
     /// `<turn|>` special token.
     ///
-    /// Two pattern families:
+    /// Three pattern families:
     ///   1. Role-word + newline: `user\n`, `system\n`, `assistant\n`.
     ///      Catches `...answer.\nuser\n` — the standard failure mode where
     ///      the model types the next turn header on a new line.

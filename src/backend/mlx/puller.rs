@@ -394,7 +394,7 @@ impl ArPuller {
             done: false,
             spec_drafted: 0,
             spec_accepted: 0,
-            filter: OutputFilter::new(StopMatcher::gemma4_chat_defaults()),
+            filter: OutputFilter::with_matcher(StopMatcher::chat()),
             grammar,
             aux_layer_ids: predictor_aux_layer_ids,
             pending_aux: None,
@@ -524,6 +524,17 @@ impl ArPuller {
             (Some(m), None) => Some(m),
             (None, Some(n)) => Some(n),
             (None, None) => None,
+        }
+    }
+
+    fn push_text(&mut self, token_id: u32, text: String) {
+        self.filter.push_token(token_id, text);
+        if self.filter.is_done() {
+            self.hooks.emit(HookEvent::FinalStats {
+                session_id: self.session_id,
+                stats: self.stats_now(),
+            });
+            self.done = true;
         }
     }
 
@@ -754,7 +765,7 @@ impl ArPuller {
             pipe.has_next = false;
         }
 
-        self.filter.push_token(token_id, text);
+        self.push_text(token_id, text);
         true
     }
 
@@ -1100,9 +1111,8 @@ impl ArPuller {
                             });
                             // Route through the shared filter — may hold,
                             // or trigger Full stop (which marks filter done).
-                            self.filter.push_token(tok, text);
-                            if self.filter.is_done() {
-                                self.done = true;
+                            self.push_text(tok, text);
+                            if self.done {
                                 return;
                             }
                         }
@@ -1239,7 +1249,7 @@ impl ArPuller {
 
         // Route through the shared filter — may hold (partial suffix match) or
         // trigger Full stop (marks filter done).
-        self.filter.push_token(token_id, text);
+        self.push_text(token_id, text);
     }
 }
 

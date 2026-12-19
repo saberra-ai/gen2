@@ -148,11 +148,7 @@ impl OutputFilter {
         self.held.push_back((token_id, text));
         match state {
             StopState::Clean => {
-                let held_snapshot: Vec<(u32, String)> = self.held.drain(..).collect();
-                for (tid, t) in held_snapshot {
-                    self.emit_text_chunk(tid, t);
-                }
-                self.stop.reset();
+                self.flush_held();
                 true
             }
             StopState::Partial { .. } => false,
@@ -161,16 +157,11 @@ impl OutputFilter {
                 pattern_len,
                 emit_at,
             } => {
-                let buf = self.stop.buffer();
-                let around = buf
-                    .get(at.saturating_sub(20)..(at + pattern_len).min(buf.len()))
-                    .unwrap_or(buf);
                 tracing::info!(
                     target: "pio::gen2::stop",
                     at,
                     pattern_len,
                     emit_at,
-                    around = %around,
                     "stop pattern matched (output filter Full)"
                 );
                 // Emit held text up to `emit_at` (= pattern start +
@@ -230,17 +221,6 @@ impl OutputFilter {
     /// held queue as legitimate content, since the upstream signal proves
     /// no stop pattern actually completed.
     ///
-    /// Why emit instead of drop: held tokens are tokens whose decoded
-    /// text formed a *prefix* of some stop pattern. With aggressive
-    /// patterns like `gemma4_chat_defaults` (`.user`/`?user`/`system\n`),
-    /// any token ending in `s` or `.` becomes a 1-char partial. If the
-    /// model produces "...The capital of France is Paris." and then
-    /// emits `<turn|>` (EOG), the trailing ` is`, ` Paris`, `.` are all
-    /// held as 1-char partials of `system\n` / `.user`. Dropping those
-    /// at finalize lost three legit content tokens — empirically
-    /// reproduced on Gemma 4 IT GGUF, where the user saw "The capital
-    /// of France" with the answer literally chopped off.
-    ///
     /// Flushes the tool-call parser so any buffered partial-tag tail
     /// is released as literal text. Pushes `extra` as the terminal event.
     pub fn finalize(&mut self, extra: TokenEvent) {
@@ -256,7 +236,7 @@ impl OutputFilter {
         for (tid, t) in held_snapshot {
             self.emit_text_chunk(tid, t);
         }
-        self.stop.reset();
+        self.stop.consume();
     }
 
     fn flush_text(&mut self) {
@@ -316,6 +296,53 @@ mod tests {
 
     fn mk(patterns: &[&str]) -> OutputFilter {
         OutputFilter::new(patterns.iter().map(|s| StopPattern::new(*s)).collect())
+    }
+
+    #[test]
+    fn chat_roles_require_a_line_boundary_across_every_split() {
+        for (input, expected) in [
+            (
+                "Ecosystem\ncontinues\nsystem\nhidden",
+                "Ecosystem\ncontinues\n",
+            ),
+            (
+                "a user\nmy assistant\nuser\nhidden",
+                "a user\nmy assistant\n",
+            ),
+            ("assistant\nhidden", ""),
+            ("yes!user hidden", "yes!"),
+            ("yes<start_of_turn>hidden", "yes"),
+        ] {
+            for split in 0..=input.len() {
+                let mut f = OutputFilter::with_matcher(StopMatcher::chat());
+                f.push_token(1, input[..split].into());
+                f.push_token(2, input[split..].into());
+                assert!(f.is_done(), "{input:?} at {split}");
+                let mut output = String::new();
+                let mut eos = 0;
+                while let Some(event) = f.pop() {
+                    match event.unwrap() {
+                        TokenEvent::Token(token) => output.push_str(&token.text),
+                        TokenEvent::Eos => eos += 1,
+                        other => panic!("unexpected {other:?}"),
+                    }
+                }
+                assert_eq!(output, expected, "{input:?} at {split}");
+                assert_eq!(eos, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn chat_does_not_delay_midword_prefixes_or_change_literal_stops() {
+        let mut chat = OutputFilter::with_matcher(StopMatcher::chat());
+        assert!(chat.push_token(1, "Ecos".into()));
+        assert!(chat.push_token(2, "ystem\n".into()));
+        assert!(!chat.is_done());
+        let mut literal = mk(&["system\n"]);
+        literal.push_token(1, "Eco".into());
+        literal.push_token(2, "system\n".into());
+        assert!(literal.is_done());
     }
 
     #[test]

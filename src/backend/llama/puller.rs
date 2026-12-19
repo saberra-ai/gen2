@@ -112,6 +112,14 @@ pub struct TokenPuller {
     _owner: crate::advanced::ownership::Owner,
 }
 
+fn chat_filter(bundle: &ModelBundle) -> OutputFilter {
+    if bundle.meta.architecture.as_deref() == Some("lfm3") {
+        OutputFilter::new(Vec::new())
+    } else {
+        OutputFilter::with_matcher(StopMatcher::chat())
+    }
+}
+
 impl TokenPuller {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn _new(
@@ -131,11 +139,7 @@ impl TokenPuller {
     ) -> Self {
         let batch = LlamaBatch::new(1, 1);
         let reply_decoder = ReplyDecoder::from_spec(&gen_spec, &bundle);
-        let stop_patterns = if bundle.meta.architecture.as_deref() == Some("lfm3") {
-            Vec::new()
-        } else {
-            StopMatcher::gemma4_chat_defaults()
-        };
+        let filter = chat_filter(&bundle);
         Self {
             #[cfg(feature = "resource-audit")]
             _owner: crate::advanced::ownership::Owner::new("llama_pullers"),
@@ -164,7 +168,7 @@ impl TokenPuller {
             done: false,
             #[cfg(feature = "llama-dflash2")]
             dflash: DFlashDecode::default(),
-            filter: OutputFilter::new(stop_patterns),
+            filter,
             state_slot: Default::default(),
         }
     }
@@ -621,11 +625,7 @@ impl TokenPuller {
     ) -> Self {
         let batch = LlamaBatch::new(1, 1);
         let reply_decoder = ReplyDecoder::from_spec(&gen_spec, &bundle);
-        let stop_patterns = if bundle.meta.architecture.as_deref() == Some("lfm3") {
-            Vec::new()
-        } else {
-            StopMatcher::gemma4_chat_defaults()
-        };
+        let filter = chat_filter(&bundle);
         Self {
             #[cfg(feature = "resource-audit")]
             _owner: crate::advanced::ownership::Owner::new("llama_pullers"),
@@ -655,7 +655,7 @@ impl TokenPuller {
             done: false,
             #[cfg(feature = "llama-dflash2")]
             dflash: DFlashDecode::default(),
-            filter: OutputFilter::new(stop_patterns),
+            filter,
             state_slot,
         }
     }
@@ -809,6 +809,9 @@ impl Iterator for TokenPuller {
             // On Clean/Full it pushes events into the pending queue
             // which the loop top drains.
             self.filter.push_token(token.0 as u32, out);
+            if self.filter.is_done() {
+                self.emit_final_stats();
+            }
         }
     }
 }
