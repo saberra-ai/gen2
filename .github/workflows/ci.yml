@@ -330,6 +330,7 @@ jobs:
           python3 -B -m unittest discover -s tools/package -p test_registry.py
           cargo package --list --locked "${crates[@]}"
           cargo publish --dry-run --locked "${crates[@]}"
+          cargo package --locked --offline --no-verify "${crates[@]}"
           python3 -B tools/package/registry.py
 
   # A build with no backend feature must compile and its plugin seam must

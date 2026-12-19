@@ -13,7 +13,7 @@ This is a development snapshot from the implementation branch based on `eddff569
 | M4 | Scoped snapshots, miss reasons, warm append receipts and [persistent histories](../../tests/session_store.rs). CPU Qwen native restore matched live continuation and refused an edited assistant history. Two concurrent forks reused 512 input tokens in total and matched cold greedy output under aligned prefill. | Long-idle resumption, device-specific copy costs and broader native parity. |
 | M5 | Pressure samples with expiry, idle eviction, active model pins, checked reservations and opt-in load recovery. Qwen embeddings and BGE reranking shared one ledger and released both charges. A live race forced one authorized smaller model. A separate Qwen run recovered from a 16,384-token refusal with a 2,048-token window covering the declared input and output. The defaults refused. | Optional LZ4 disk compression passed synthetic round-trip and budget tests. Check native compression costs, additional fault categories, every allocation and cleanup path, and [72-hour qualification](../../benches/soak/README.md). Two smoke cycles returned to zero owned charges. |
 | M6 | Bounded device profiles, explicit import and export, separate cancellations and failures, and opt-in two-window comparisons with ranking tests. | The [held-out launch](../../benches/results/embedded/README.md#check-a-frozen-forecast) yielded 7.23% and 9.10% median absolute percentage error for repeated decode only. Measure energy and end-to-end error on held-out prompts and devices. The DFlash2 crossover test uses historical cost inputs. The required 27B pair has not been measured here. |
-| M7 | [Rust example](../embedded-runtime.md), [offline bundle](../../examples/offline_bundle/README.md), [native package checks](../../tools/package/README.md) and [C ABI](../../bindings/gen2-ffi/README.md). Debug consumers linked for iOS arm64 26.5 and Android arm64 API 28. Two [Pio and Flock runs](../../tools/hosts/qualification.md) each matched 20 of 20 replies in-process. | Physical devices, socket and pairing coverage, registry-compatible fork distribution and five [independent developer integrations](../../tools/package/README.md). |
+| M7 | [Rust example](../embedded-runtime.md), [offline bundle](../../examples/offline_bundle/README.md), [native package checks](../../tools/package/README.md) and [C ABI](../../bindings/gen2-ffi/README.md). Debug consumers linked for iOS arm64 26.5 and Android arm64 API 28. Three [Pio and Flock runs](../../tools/hosts/qualification.md) each matched 20 of 20 replies in-process. | Physical devices, socket and pairing coverage, public distribution and five [independent developer integrations](../../tools/package/README.md). |
 
 ## Measurements and limits
 
@@ -33,7 +33,20 @@ This is a different protocol and host load from the earlier trials. Prefill miss
 
 The [offline example](../../examples/offline_bundle/) returned a reply from LFM2.5 1.2B on macOS with networking denied, an empty cache and no source weights after installation. Interrupting staging preserved the active version. Retry and rollback succeeded. The [embedded example](../../examples/embedded_runtime.rs) recalled a preference after process restart and returned a cancelled report on its next invocation. Histories are private application data. Protect their directory.
 
-The stripped debug consumers measured 34,383,192 bytes on iOS and 44,476,008 bytes on Android. These are cross-link checks. Android requires the shared C++ runtime and platform dependencies. Neither binary has run on a device. The source and prebuilt native packages matched on a macOS Qwen smoke run. Nine incompatible package cases were rejected. A registry dry run with stock wrappers failed to compile against the fork API. Use a checkout with its pinned dependencies while distribution is unresolved.
+The stripped debug consumers measured 34,383,192 bytes on iOS and 44,476,008 bytes on Android. These are cross-link checks. Android requires the shared C++ runtime and platform dependencies. Neither binary has run on a device. The source and prebuilt native packages matched on a macOS Qwen smoke run. Nine incompatible package cases were rejected. The stock wrappers failed to compile against the fork API. The coordinated Gen2 fork archives passed a clean publish dry run. No packages were uploaded.
+
+## Package and host checks at 3ae6ff99
+
+The [archive record](../../tools/package/archive-smoke.json) identifies the three staged packages and the Qwen3 0.6B Q4_K_M fixture. Cargo compiled each package in a clean checkout. The archive hashes matched a second offline packaging run. Cargo warned that the lockfile still includes yanked releases of serde, serde_core, serde_derive and pin-project-lite. These tests used the existing lock and cached dependencies. They do not qualify an unseeded installation.
+
+| Standalone host | Cold debug build | Stripped bytes | Process launch through reply and shutdown |
+| --- | ---: | ---: | ---: |
+| Minimal local | 446 s | 34,789,120 | 13.43 s |
+| Default | 438 s | 55,673,424 | 14.08 s |
+
+Both clients built offline from the unpacked archives and returned the same greedy reply. Each ran the packaged streaming example twice, with a normal stop followed by a cancellation. The Rust and native revisions agreed. Link maps showed live model load, decode and MTMD audio symbols. These single observations on a busy host do not establish relative build speed or the ten-minute onboarding target.
+
+The runtime regression suite passed 1,467 tests with 44 ignored. A separate invocation passed 23 selected native tests from the ignored set. Gen2 passed all-target Clippy with warnings denied and `--no-deps`. The separate vendored wrapper scan reported 121 warnings. After adding host signals and reports, C11 and C++17 passed severe pressure denial, two distinct turn IDs, repeatable report reads and cancellation on macOS.
 
 ## Prefill batch experiment
 

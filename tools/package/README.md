@@ -13,9 +13,13 @@ members out. No package is uploaded.
 crates=(-p gen2-llama-cpp-sys-2 -p gen2-llama-cpp-2 -p gen2)
 cargo package --list --locked "${crates[@]}"
 cargo publish --dry-run --locked "${crates[@]}"
+cargo package --locked --offline --no-verify "${crates[@]}"
 python3 -B tools/package/registry.py
 ```
 
+The dry run compiles all three archives. Cargo can leave them in a
+temporary staging directory. The offline packaging step writes the same
+archives to the documented output directory without a second compilation.
 The verifier reads the normalized manifests, including the Apple target
 dependency. It checks the lockfile checksums against the exact archives,
 the native revision against Git and the build inputs against the checkout.

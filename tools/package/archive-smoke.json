@@ -1,0 +1,93 @@
+{
+  "release": {
+    "head": "3ae6ff9936ca8731e07d72f84a99ddeb6937c82d",
+    "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
+    "archives": {
+      "gen2-llama-cpp-sys-2": {
+        "version": "0.1.156-gen2.1",
+        "sha256": "4955efb201dba11731cc2d33d7ce28bf3a0d8476de802b227a6b813027638270"
+      },
+      "gen2-llama-cpp-2": {
+        "version": "0.1.156-gen2.1",
+        "sha256": "989516fb496d85d52788acb03e80f087ce81e48d43d1cfe101779a6ec127d221"
+      },
+      "gen2": {
+        "version": "0.1.0",
+        "sha256": "83561853c541faee4430609a6177ec24efbd46959b8600bcb812f841727b472a"
+      }
+    }
+  },
+  "model": "Qwen3-0.6B-Q4_K_M.gguf",
+  "model_sha256": "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
+  "cargo": "cargo 1.98.0 (797e8a9bc 2026-08-05)",
+  "host": "Apple M4 Pro, 64 GB, macOS 26.3",
+  "conditions": "Shared machine. Clean per-profile targets, seeded dependency lock and populated Cargo cache. Separate builds overlapped.",
+  "consumers": [
+    {
+      "profile": "local",
+      "target": "aarch64-apple-darwin",
+      "mode": "debug",
+      "cold": true,
+      "build_s": 446.41668462503003,
+      "stripped_bytes": 34789120,
+      "dynamic": [
+        "\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5026.5.4)",
+        "\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 373.2.0)",
+        "\t/System/Library/Frameworks/MetalKit.framework/Versions/A/MetalKit (compatibility version 1.0.0, current version 173.7.0)",
+        "\t/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)",
+        "\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2100.43.0)",
+        "\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5026.5.4)",
+        "\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)",
+        "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)",
+        "\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)"
+      ],
+      "prebuilt": false,
+      "image_mtmd_live_bytes": 1930882,
+      "reply_s": 13.433917083020788,
+      "runtime_outcomes": [
+        "Stop",
+        "Cancelled"
+      ],
+      "linked_symbols": [
+        "llama_decode",
+        "llama_model_load_from_file",
+        "mtmd_audio_stream_init"
+      ]
+    },
+    {
+      "profile": "default",
+      "target": "aarch64-apple-darwin",
+      "mode": "debug",
+      "cold": true,
+      "build_s": 438.0988671670202,
+      "stripped_bytes": 55673424,
+      "dynamic": [
+        "\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5026.5.4)",
+        "\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 373.2.0)",
+        "\t/System/Library/Frameworks/MetalKit.framework/Versions/A/MetalKit (compatibility version 1.0.0, current version 173.7.0)",
+        "\t/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)",
+        "\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2100.43.0)",
+        "\t/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration (compatibility version 1.0.0, current version 1405.120.5)",
+        "\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)",
+        "\t/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit (compatibility version 1.0.0, current version 275.0.0)",
+        "\t/System/Library/Frameworks/OpenDirectory.framework/Versions/A/OpenDirectory (compatibility version 1.0.0, current version 1.0.0)",
+        "\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5026.5.4)",
+        "\t/System/Library/Frameworks/Security.framework/Versions/A/Security (compatibility version 1.0.0, current version 61901.120.67)",
+        "\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)",
+        "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)"
+      ],
+      "prebuilt": false,
+      "image_mtmd_live_bytes": 1922937,
+      "reply_s": 14.07808104204014,
+      "runtime_outcomes": [
+        "Stop",
+        "Cancelled"
+      ],
+      "linked_symbols": [
+        "llama_decode",
+        "llama_model_load_from_file",
+        "mtmd_audio_stream_init"
+      ]
+    }
+  ]
+}
