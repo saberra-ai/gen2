@@ -333,6 +333,11 @@ mod tests {
             ContextPolicy::Incompatible
         };
         assert_eq!(plan.context_policy, Some(expected));
+        assert_eq!(
+            plan.expected_context,
+            cfg!(feature = "backend-llamacpp")
+                .then_some(crate::planning::GenerationContext::Created)
+        );
         assert_eq!(plan.prefill_policy, PrefillPolicy::FirstText);
         assert_eq!(generation.explain_schedule(), plan);
         assert!(runtime.execution_reports().is_empty());
@@ -351,7 +356,24 @@ mod tests {
                 .to_string()
                 .contains(&format!("Context policy {expected:?}"))
         );
+        if plan.expected_context.is_some() {
+            assert_eq!(
+                serde_json::to_value(plan).unwrap()["expected_context"],
+                "Created"
+            );
+            assert!(
+                analysis
+                    .to_string()
+                    .contains("Context expected Created   Actual Unobserved")
+            );
+        }
         let conversation = model.turn(&mut Session::new()).greedy().explain_schedule();
+        assert!(
+            serde_json::to_value(conversation)
+                .unwrap()
+                .get("expected_context")
+                .is_none()
+        );
         assert!(
             serde_json::to_value(conversation)
                 .unwrap()
@@ -364,8 +386,14 @@ mod tests {
     fn context_policy_reports_why_reuse_is_declined() {
         use crate::planning::{ContextPolicy::*, HostSignals};
         let model = Runtime::scripted(Script::new());
-        let policy =
-            |generation: Generation<'_>| generation.explain_schedule().context_policy.unwrap();
+        let policy = |generation: Generation<'_>| {
+            let plan = generation.explain_schedule();
+            assert_eq!(
+                plan.expected_context.is_some(),
+                plan.context_policy == Some(TryReuse)
+            );
+            plan.context_policy.unwrap()
+        };
         assert_eq!(policy(model.generate("x").greedy()), Disabled);
 
         let runtime = Runtime::builder()

@@ -18,9 +18,18 @@ use super::metrics::ControllerMetrics;
 pub(crate) struct ControllerResidency {
     pub(super) ready: AtomicBool,
     active_turns: AtomicU64,
+    #[cfg(feature = "backend-llamacpp")]
+    spare_generation_plus_one_or_zero: AtomicU64,
 }
 
 impl ControllerResidency {
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) fn spare_generation(&self) -> Option<u64> {
+        self.spare_generation_plus_one_or_zero
+            .load(Ordering::Acquire)
+            .checked_sub(1)
+    }
+
     pub(crate) fn pin(&self) -> crate::Result<()> {
         self.active_turns
             .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
@@ -59,16 +68,52 @@ impl Drop for UnloadClaim<'_> {
     }
 }
 
+#[cfg(feature = "backend-llamacpp")]
+#[derive(Default)]
+pub(super) struct SpareSlot(Option<crate::backend::llama::SpareContext>);
+
+#[cfg(feature = "backend-llamacpp")]
+impl SpareSlot {
+    pub(super) fn occupied(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(super) fn retain(
+        &mut self,
+        model: &ControllerResidency,
+        generation: u64,
+        spare: crate::backend::llama::SpareContext,
+    ) {
+        debug_assert!(!self.occupied());
+        if let Some(epoch) = generation.checked_add(1) {
+            self.0 = Some(spare);
+            model
+                .spare_generation_plus_one_or_zero
+                .store(epoch, Ordering::Release);
+        }
+    }
+
+    pub(super) fn take(
+        &mut self,
+        model: &ControllerResidency,
+    ) -> Option<(u64, crate::backend::llama::SpareContext)> {
+        self.0.as_ref()?;
+        let generation = model.spare_generation();
+        model
+            .spare_generation_plus_one_or_zero
+            .store(0, Ordering::Release);
+        generation.zip(self.0.take())
+    }
+}
+
 /// Mutable controller thread bundle (engine + sessions + cached caps).
 pub struct ControllerState {
     pub(super) cache: crate::kv::Cache,
     pub(super) cache_model: Option<[u8; 32]>,
     #[cfg(feature = "backend-llamacpp")]
-    pub(super) spare_context: Option<crate::backend::llama::SpareContext>,
+    pub(super) spare_context: SpareSlot,
     #[cfg(feature = "backend-llamacpp")]
     pub(super) reuse_signals: Option<Arc<crate::api::runtime::host::Signals>>,
-    #[cfg(feature = "backend-llamacpp")]
-    pub(super) spare_generation: u64,
     #[cfg(feature = "backend-llamacpp")]
     pub(super) pressure_allows_spare: bool,
     pub(super) engine: Engine,
@@ -115,6 +160,7 @@ pub struct ControllerState {
 
 impl Drop for ControllerState {
     fn drop(&mut self) {
+        self.release_spare();
         self.model.ready.store(false, Ordering::Release);
     }
 }
@@ -147,11 +193,9 @@ impl ControllerState {
             cache: Default::default(),
             cache_model: None,
             #[cfg(feature = "backend-llamacpp")]
-            spare_context: None,
+            spare_context: Default::default(),
             #[cfg(feature = "backend-llamacpp")]
             reuse_signals: None,
-            #[cfg(feature = "backend-llamacpp")]
-            spare_generation: 0,
             #[cfg(feature = "backend-llamacpp")]
             pressure_allows_spare: false,
             engine,
@@ -188,7 +232,7 @@ impl ControllerState {
     pub(super) fn release_spare(&mut self) {
         #[cfg(feature = "backend-llamacpp")]
         {
-            self.spare_context = None;
+            drop(self.spare_context.take(&self.model));
         }
     }
 

@@ -108,6 +108,11 @@ pub struct SchedulePlan {
     /// One-shot permission at dispatch. Native timings record actual operations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_policy: Option<ContextPolicy>,
+    /// Advisory allocation snapshot for eligible one-shot requests. The spare
+    /// can change before dispatch. See [`super::ExecutionAnalysis::generation_context`]
+    /// for the observed outcome.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_context: Option<super::GenerationContext>,
     pub prewarm_allowed: bool,
     pub background_allowed: bool,
     /// Advisory for adaptive prompt batches. Fixed and aligned batches keep
@@ -139,6 +144,7 @@ impl HostState {
             host: self,
             one_shot: false,
             context_policy: None,
+            expected_context: None,
             prewarm_allowed,
             background_allowed,
             adaptive_prefill_limit: if prewarm_allowed {

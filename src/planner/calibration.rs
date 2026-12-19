@@ -26,7 +26,7 @@ pub struct CalibrationKey {
     pub power_saving: bool,
 }
 
-/// Native context allocation observed for a one-shot generation.
+/// Native context allocation expected or observed for a one-shot generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum GenerationContext {
     Created,
@@ -53,6 +53,30 @@ impl super::ExecutionAnalysis {
                 _ => GenerationContext::Unobserved,
             },
         )
+    }
+}
+
+impl super::SchedulePlan {
+    /// Forecast using only the expected one-shot allocation profile. Supply
+    /// the exact original calibration key (before [`CalibrationKey::for_generation`]),
+    /// including workload, token counts, weight residency and power mode.
+    /// This advisory snapshot reserves nothing and may race with dispatch.
+    pub fn generation_forecast(
+        &self,
+        table: &Calibration,
+        base: CalibrationKey,
+    ) -> Option<ReplyForecast> {
+        let context = self.expected_context?;
+        if context == GenerationContext::Unobserved
+            || (context == GenerationContext::Reused && !base.warm)
+            || self
+                .host
+                .power_saving
+                .is_some_and(|saving| saving != base.power_saving)
+        {
+            return None;
+        }
+        table.reply_forecast(base.for_generation(context))
     }
 }
 
@@ -859,4 +883,63 @@ impl Pair {
         }
         plan.calibration = Some(review);
     }
+}
+
+#[test]
+fn generation_forecast_requires_exact_context_and_environment() {
+    use GenerationContext::*;
+    let base = CalibrationKey {
+        environment: [1; 32],
+        workload: [2; 32],
+        variant: [3; 32],
+        context_tokens: 100,
+        output_tokens: 1,
+        warm: true,
+        power_saving: false,
+    };
+    let mut table = Calibration::new(5);
+    let fill = |table: &mut Calibration, key, first_visible_us| {
+        let sample = Measurement::Success(CostSample {
+            setup_us: 0,
+            queue_us: 0,
+            first_visible_us,
+            remaining_decode_us: 0,
+            decode_intervals: 0,
+            validation_us: 0,
+            peak_bytes: 0,
+            energy_microjoules: None,
+        });
+        for _ in 0..WINDOW {
+            table.record(key, sample).unwrap();
+        }
+    };
+    fill(&mut table, base, 10);
+    fill(&mut table, base.for_generation(Created), 20);
+    let mut plan = super::HostState::default().schedule();
+    assert_eq!(plan.generation_forecast(&table, base), None);
+    plan = plan.for_generation(true, true, true);
+    plan.expected_context = Some(Created);
+    assert_eq!(
+        plan.generation_forecast(&table, base)
+            .unwrap()
+            .first_visible_p50,
+        Duration::from_micros(20)
+    );
+    plan.expected_context = Some(Reused);
+    assert_eq!(plan.generation_forecast(&table, base), None);
+    fill(&mut table, base.for_generation(Reused), 30);
+    assert_eq!(
+        plan.generation_forecast(&table, base)
+            .unwrap()
+            .first_visible_p50,
+        Duration::from_micros(30)
+    );
+    let cold = CalibrationKey {
+        warm: false,
+        ..base
+    };
+    fill(&mut table, cold.for_generation(Reused), 40);
+    assert_eq!(plan.generation_forecast(&table, cold), None);
+    plan.host.power_saving = Some(true);
+    assert_eq!(plan.generation_forecast(&table, base), None);
 }

@@ -1403,7 +1403,7 @@ fn run_loop_with_engine(
             })
         } else if state.chats.is_empty() {
             #[cfg(feature = "backend-llamacpp")]
-            if state.spare_context.is_some() {
+            if state.spare_context.occupied() {
                 rx.recv_timeout(commands::MAINTENANCE_INTERVAL)
             } else {
                 rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -1483,8 +1483,9 @@ fn run_loop_with_engine(
         refresh_active_turns(&mut state, !pending.is_empty());
         let mut plan = policy.signals.schedule();
         #[cfg(feature = "backend-llamacpp")]
-        if state.spare_context.is_some()
-            && (!plan.prewarm_allowed || state.spare_generation != state.cache.prewarm_generation())
+        if state.spare_context.occupied()
+            && (!plan.prewarm_allowed
+                || state.model.spare_generation() != Some(state.cache.prewarm_generation()))
         {
             state.release_spare();
         }

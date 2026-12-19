@@ -250,6 +250,11 @@ impl fmt::Display for ExecutionAnalysis {
             if let Some(policy) = plan.context_policy {
                 writeln!(f, "Context policy {policy:?}")?;
             }
+            if let (Some(expected), Some(actual)) =
+                (plan.expected_context, self.generation_context())
+            {
+                writeln!(f, "Context expected {expected:?}   Actual {actual:?}")?;
+            }
             if let Some(r) = plan.prefill_review {
                 writeln!(
                     f,

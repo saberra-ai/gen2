@@ -225,6 +225,20 @@ impl GenerationOptions {
         plan.residency_generation = residency_generation;
         if one_shot {
             plan = plan.for_generation(enabled, candidate && ordinary, greedy);
+            #[cfg(feature = "backend-llamacpp")]
+            if plan.context_policy == Some(crate::planning::ContextPolicy::TryReuse) {
+                use crate::planning::GenerationContext;
+                let available = !requires_restore
+                    && model.loaded().session_cache.as_ref().is_some_and(|cache| {
+                        model.engine().controller().model.spare_generation()
+                            == Some(cache.prewarm_generation())
+                    });
+                plan.expected_context = Some(if available {
+                    GenerationContext::Reused
+                } else {
+                    GenerationContext::Created
+                });
+            }
         }
         plan.for_request(request, priority, prefill && ordinary, self.max_tokens)
     }

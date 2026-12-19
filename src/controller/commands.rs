@@ -1172,7 +1172,7 @@ fn handle_chat_command(
             let mut slot = slot;
             #[cfg(feature = "backend-llamacpp")]
             let spare = {
-                let spare = state.spare_context.take();
+                let spare = state.spare_context.take(&state.model);
                 if let Some(signals) = &state.reuse_signals
                     && let Some(slot) = slot.as_mut()
                     && slot.may_reuse_context()
@@ -1191,7 +1191,9 @@ fn handle_chat_command(
                         settings_version: state.engine.settings_version(),
                         prewarm_generation,
                     });
-                    spare.filter(|_| state.spare_generation == prewarm_generation)
+                    spare.and_then(|(generation, context)| {
+                        (generation == prewarm_generation).then_some(context)
+                    })
                 } else {
                     None
                 }
@@ -2113,7 +2115,7 @@ pub(super) fn tick_active_chats(
                             foreground_completion = Some(Instant::now());
                         }
                         #[cfg(feature = "backend-llamacpp")]
-                        if state.spare_context.is_none()
+                        if !state.spare_context.occupied()
                             && let Some(lease) = chat.slot.as_ref().and_then(|s| s.reusable_context)
                             && lease.settings_version == state.engine.settings_version()
                             && lease.prewarm_generation == state.cache.prewarm_generation()
@@ -2121,9 +2123,13 @@ pub(super) fn tick_active_chats(
                             && queue.policy.signals.schedule().prewarm_allowed
                             && state.pressure_allows_spare
                             && let ChatRunState::Generating { puller, .. } = &mut chat.state
+                            && let Some(spare) = puller.0.take_spare_context()
                         {
-                            state.spare_context = puller.0.take_spare_context();
-                            state.spare_generation = lease.prewarm_generation;
+                            state.spare_context.retain(
+                                &state.model,
+                                lease.prewarm_generation,
+                                spare,
+                            );
                         }
                     }
                     chat.state = ChatRunState::Completed(CompletionReason::Eos);

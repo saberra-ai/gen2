@@ -150,7 +150,7 @@ fn paired_context_reuse() {
 #[test]
 #[ignore = "requires a pinned PIO_TEST_MODEL"]
 fn preview_never_claims_a_spare_or_overrides_a_host_veto() {
-    use gen2::planning::{ContextPolicy, HostSignals, Thermal};
+    use gen2::planning::{ContextPolicy, GenerationContext, HostSignals, Thermal};
 
     let runtime = Runtime::builder()
         .execution_history(8)
@@ -188,6 +188,12 @@ fn preview_never_claims_a_spare_or_overrides_a_host_veto() {
             let preview = generation.explain_schedule();
             assert!(preview.one_shot);
             assert_eq!(preview.context_policy, Some(policy));
+            let expected = (policy == ContextPolicy::TryReuse).then_some(if hit {
+                GenerationContext::Reused
+            } else {
+                GenerationContext::Created
+            });
+            assert_eq!(preview.expected_context, expected);
             let response = generation.run().unwrap();
             assert_eq!(response.text(), [word; 4].join(" "));
             assert_eq!(runtime.stats().active_sessions, 0);
@@ -204,6 +210,10 @@ fn preview_never_claims_a_spare_or_overrides_a_host_veto() {
             );
             let json = serde_json::to_value(&analysis).unwrap();
             assert_eq!(json["schedule"]["context_policy"], json!(policy));
+            assert_eq!(
+                json["schedule"].get("expected_context").cloned(),
+                expected.map(|value| json!(value))
+            );
             phase_us(&analysis.native, NativePhase::ContextCreate, !hit);
             phase_us(&analysis.native, NativePhase::ContextReuse, hit);
             phase_us(
@@ -217,16 +227,25 @@ fn preview_never_claims_a_spare_or_overrides_a_host_veto() {
     let first = run(request("apple"), "apple", ContextPolicy::TryReuse, false);
     let second = request("green");
     for _ in 0..4 {
-        assert_eq!(
-            second.explain_schedule().context_policy,
-            Some(ContextPolicy::TryReuse)
-        );
+        let plan = second.explain_schedule();
+        assert_eq!(plan.context_policy, Some(ContextPolicy::TryReuse));
+        assert_eq!(plan.expected_context, Some(GenerationContext::Reused));
     }
     assert_eq!(runtime.execution_reports().len(), 1);
     assert_eq!(
         run(second, "green", ContextPolicy::TryReuse, true),
         first + 1
     );
+
+    let stale = request("apple");
+    let original = stale.explain_schedule();
+    assert_eq!(original.expected_context, Some(GenerationContext::Reused));
+    publish(Some(Thermal::Fair));
+    publish(None);
+    let current = stale.explain_schedule();
+    assert_eq!(current.context_policy, original.context_policy);
+    assert_eq!(current.expected_context, Some(GenerationContext::Created));
+    run(stale, "apple", ContextPolicy::TryReuse, false);
 
     let pending = request("blue");
     assert_eq!(
@@ -241,7 +260,11 @@ fn preview_never_claims_a_spare_or_overrides_a_host_veto() {
     let after_eviction = request("apple");
     assert!(after_eviction.explain_schedule().one_shot);
     assert_eq!(runtime.stats().estimated_resident_mb, 0);
-    assert_eq!(runtime.execution_reports().len(), 4);
+    assert_ne!(
+        after_eviction.explain_schedule().expected_context,
+        Some(GenerationContext::Reused)
+    );
+    assert_eq!(runtime.execution_reports().len(), 5);
 }
 
 #[path = "context_reuse/forecast.rs"]
