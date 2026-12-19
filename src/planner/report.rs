@@ -257,7 +257,11 @@ impl Recording {
             .take()
             .expect("one terminal report per recording");
         report.kv_reuse = self.reuse.as_ref().and_then(|r| r.get()).copied();
-        report.outcome = outcome;
+        report.outcome = if self.clock.refused_start.get().is_some() {
+            Outcome::Refused
+        } else {
+            outcome
+        };
         report.elapsed_us = elapsed(self.delivery.start);
         report.queue_delay_us = self.clock.queue_delay.get().copied();
         let clocks = &self.delivery.clocks;

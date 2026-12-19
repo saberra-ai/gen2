@@ -60,9 +60,12 @@ fn micros(start: Instant, end: Instant) -> Option<u64> {
 }
 
 impl ControllerClock {
-    pub(crate) fn acquire(self: Arc<Self>) -> Slot {
+    pub(crate) fn acquire(self: Arc<Self>) -> Option<Slot> {
+        if self.dispatch.get().is_none() && self.resume.get().is_none() {
+            return None;
+        }
         self.started.get_or_init(Instant::now);
-        Slot(self)
+        Some(Slot(self))
     }
 
     pub(crate) fn snapshot(&self) -> ControllerTiming {

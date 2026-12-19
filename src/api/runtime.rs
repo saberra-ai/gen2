@@ -1965,6 +1965,73 @@ mod tests {
     }
 
     #[test]
+    fn occupied_slot_refuses_a_queued_turn_without_committing_input() {
+        use crate::Session;
+        for history in [0, 8] {
+            let rt = Runtime::builder()
+                .max_active_sessions(1)
+                .execution_history(history)
+                .build()
+                .unwrap();
+            let model = rt.scripted_in(
+                Script::new()
+                    .capable_of(Capabilities::TEXT | Capabilities::MICROPHONE)
+                    .say(["done"]),
+                0,
+            );
+            let mut active = Session::new();
+            let capture = model.turn(&mut active).start_microphone().unwrap();
+            let mut waiting = Session::new();
+            waiting.push_user("kept");
+            let before = serde_json::to_vec(&waiting).unwrap();
+            let turn = model.turn(&mut waiting).user("once");
+            let id = turn.request_id();
+            let stream = turn.stream().unwrap();
+            assert!(matches!(stream.finish(), Err(Error::Busy)));
+            assert_eq!(serde_json::to_vec(&waiting).unwrap(), before);
+            if let Some(id) = id {
+                let report = rt.execution_report(id).unwrap();
+                assert_eq!(report.outcome, crate::planning::Outcome::Refused);
+                assert!(report.queue_delay_us.is_some());
+                let timing = rt.controller_timing(id).unwrap();
+                assert_eq!(timing.started_us, None);
+                assert_eq!(timing.slot_released_us, None);
+            }
+            drop(capture);
+            assert_eq!(
+                model.turn(&mut waiting).user("once").run().unwrap().text(),
+                "done"
+            );
+            assert_eq!(waiting.len(), 3);
+        }
+    }
+
+    #[test]
+    fn occupied_slot_reports_microphone_refusal_before_the_response_stream() {
+        use crate::Session;
+        let rt = Runtime::builder()
+            .max_active_sessions(1)
+            .execution_history(4)
+            .build()
+            .unwrap();
+        let model = rt.scripted_in(
+            Script::new().capable_of(Capabilities::TEXT | Capabilities::MICROPHONE),
+            0,
+        );
+        let mut active = Session::new();
+        let _capture = model.turn(&mut active).start_microphone().unwrap();
+        let mut waiting = Session::new();
+        let turn = model.turn(&mut waiting).user("staged");
+        let id = turn.request_id().unwrap();
+        assert!(matches!(turn.start_microphone(), Err(Error::Busy)));
+        assert_eq!(
+            rt.execution_report(id).unwrap().outcome,
+            crate::planning::Outcome::Refused
+        );
+        assert!(waiting.events().is_empty());
+    }
+
+    #[test]
     fn host_limits_busy_and_start_deadlines_are_checked_before_inference() {
         use crate::{Priority, Session};
         let rt = Runtime::builder()

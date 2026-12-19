@@ -1223,8 +1223,17 @@ fn run_loop_with_engine(
             && Instant::now() >= deadline
             && let Some(terminal) = pending.remove(index)
         {
-            // RunTurn checks stop and expiry before acquiring a slot or touching the backend.
-            commands::dispatch_cmd(terminal.dequeue(), &mut state);
+            let cmd = terminal.dequeue();
+            if let ControllerCmd::RunTurn {
+                start_before, tx, ..
+            } = &cmd
+                && start_before.is_none_or(|limit| limit > Instant::now())
+            {
+                // A missing receiver or an observed stop never needs a permit.
+                let _ = tx.try_send(ControllerEvent::Stopped);
+            } else {
+                commands::dispatch_cmd(cmd, &mut state);
+            }
         }
         let idle = state.tick_idle();
         let idle_wait = || {

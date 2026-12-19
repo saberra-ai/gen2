@@ -730,6 +730,7 @@ impl<'a> Turn<'a> {
 
         // ── Commit (§11.1) ──
         let mark = session.len();
+        let session_has_staged_input = !microphone && !self.staged.is_empty();
         let staged = if microphone {
             self.staged
         } else {
@@ -774,7 +775,7 @@ impl<'a> Turn<'a> {
             chat = chat.system_override(Some(system));
         }
         let mut clock = recording.as_ref().map(|r| r.clock.clone());
-        let deadline = self.start_before.map(|_| super::event::PendingInput {
+        let pending_input = session_has_staged_input.then(|| super::event::PendingInput {
             mark,
             clock: clock.get_or_insert_with(Arc::default).clone(),
         });
@@ -803,7 +804,7 @@ impl<'a> Turn<'a> {
             model,
             cancel: self.cancel,
             settled: Settled {
-                deadline,
+                pending_input,
                 pin: Some(pin),
                 recording: recording.map(|mut recording| {
                     recording.started();

@@ -120,6 +120,17 @@ Two subsequent release runs with permit counters recorded these times on the sha
 
 The shared policy took longer in all six comparisons. Both runs matched greedy replies and ended with no holder or waiters. The independent group ran first each time. These measurements show host contention, with no evidence of a latency benefit or a GPU utilization limit.
 
+### Refusal and cancellation under contention
+
+Seven scripted cases ran 12 times with four test threads. All 84 checks passed. With a peer holding the permit, the controller expired a waiting turn, withdrew a dropped receiver and observed cancellation even if the stop command had already passed. A separate async retry preserved the original tool call, revision and next ID with execution history disabled.
+
+With a simulated microphone holding the only session slot, a second request could enter the queue and then receive `Busy`. The refusal left the session log unchanged. A retained report included queue time and no slot start or release. Refusal during microphone setup also reported `Refused` before the caller had a reply stream. A separate overflow test exercised immediate queue rejection. These tests use controlled gates and scripted backends. They establish ordering and retry behavior.
+
+```sh
+cargo test --locked --features tokio --lib -- --test-threads=4 occupied_slot \
+  queued_cancellation_without queued_deadline dropping_a_queued_stream host_limits_busy
+```
+
 ## Recovery from slow prefill at 92e6d544
 
 The old controller rounded a fractional estimate down even when a batch finished below its 16 ms target. At one token per batch this could prevent growth indefinitely. The revised calculation rounds up below the target and down above it. Capacity, the eight-token probe and the maximum twofold change per step remain unchanged.

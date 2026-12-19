@@ -848,6 +848,7 @@ fn handle_microphone_command<T>(
 
 fn admit_slot(
     state: &mut ControllerState,
+    clock: Option<&crate::planning::ControllerClock>,
     tx: &std::sync::mpsc::SyncSender<ControllerEvent>,
 ) -> bool {
     if state.chats.len() < state.max_active_chats() {
@@ -861,6 +862,9 @@ fn admit_slot(
             state.metrics.as_ref(),
         );
         return true;
+    }
+    if let Some(clock) = clock {
+        let _ = clock.refused_start.set(());
     }
     emit_must_deliver(
         state.metrics.as_ref(),
@@ -879,7 +883,7 @@ fn handle_chat_command(
     cancel: Arc<AtomicBool>,
     receiver: Option<std::sync::Weak<std::sync::OnceLock<crate::kv::KvReuse>>>,
     workload: WorkloadKind,
-    slot: Option<crate::planning::Slot>,
+    clock: Option<Arc<crate::planning::ControllerClock>>,
 ) -> ControlFlow {
     if let ControllerCmd::StartChat { chat_id, .. } | ControllerCmd::ContinueChat { chat_id, .. } =
         &cmd
@@ -944,9 +948,10 @@ fn handle_chat_command(
                     );
                 }
             }
-            if !admit_slot(state, &tx) {
+            if !admit_slot(state, clock.as_deref(), &tx) {
                 return ControlFlow::Continue;
             }
+            let slot = clock.and_then(|c| c.acquire());
             // Keepwarm: wake an idle-unloaded model, then a saved KV blob
             // for this chat resumes without re-prefilling the whole
             // history. Lenient — any identity or transcript mismatch
@@ -1134,6 +1139,7 @@ fn handle_chat_command(
                     );
                     return ControlFlow::Continue;
                 }
+                let slot = clock.and_then(|c| c.acquire());
                 chat.workload = workload;
                 chat.cancel = cancel;
                 chat.tx = tx.clone();
@@ -1254,7 +1260,7 @@ fn handle_chat_command(
                     cancel,
                     receiver,
                     workload,
-                    slot,
+                    clock,
                 );
             }
             ControlFlow::Continue
@@ -1375,7 +1381,7 @@ fn handle_system_command(state: &mut ControllerState, cmd: ControllerCmd) -> Con
             required_node: _,
             tx,
         } => {
-            if !admit_slot(state, &tx) {
+            if !admit_slot(state, None, &tx) {
                 return ControlFlow::Continue;
             }
             let label = task.label().to_string();
@@ -1552,14 +1558,7 @@ pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> C
                     model_size_bytes: None,
                 },
             };
-            handle_chat_command(
-                state,
-                cmd,
-                cancel,
-                Some(receiver),
-                priority.into(),
-                clock.map(|c| c.acquire()),
-            )
+            handle_chat_command(state, cmd, cancel, Some(receiver), priority.into(), clock)
         }
         ControllerCmd::StopTurn { chat_id, cancel } => {
             if state

@@ -117,7 +117,13 @@ impl Envelope {
 
     pub(super) fn wakeup(&self, now: Instant) -> Option<Instant> {
         match &self.cmd {
-            ControllerCmd::RunTurn { receiver, .. } if receiver.strong_count() == 0 => Some(now),
+            ControllerCmd::RunTurn {
+                receiver, cancel, ..
+            } if receiver.strong_count() == 0
+                || cancel.load(std::sync::atomic::Ordering::Acquire) =>
+            {
+                Some(now)
+            }
             ControllerCmd::RunTurn { start_before, .. } => *start_before,
             _ => None,
         }

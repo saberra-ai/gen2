@@ -198,7 +198,7 @@ impl Generation<'_> {
 /// turn rebuilds from its messages, which do not include the abandoned reply.
 #[must_use = "streams do nothing unless polled"]
 pub struct AsyncEventStream<'a> {
-    deadline: Option<super::event::PendingInput>,
+    pending_input: Option<super::event::PendingInput>,
     delivery: Option<crate::planning::Delivery>,
     rx: Receiver<Result<Event>>,
     /// The worker pulling events; `None` once joined, or never spawned.
@@ -214,7 +214,7 @@ pub struct AsyncEventStream<'a> {
 impl<'a> AsyncEventStream<'a> {
     /// Send the core to a blocking worker and bridge its events back.
     fn start(mut core: StreamCore, session: SessionSlot<'a>) -> Self {
-        let deadline = core.deadline.take();
+        let pending_input = core.pending_input.take();
         let delivery = core.recording.as_ref().map(|r| r.delivery.clone());
         let model = core.model().clone();
         let canceller = core.canceller(session.id().to_string());
@@ -225,7 +225,7 @@ impl<'a> AsyncEventStream<'a> {
             drop(tx);
             return Self {
                 rx,
-                deadline,
+                pending_input,
                 delivery,
                 worker: None,
                 tail: Some(core),
@@ -248,7 +248,7 @@ impl<'a> AsyncEventStream<'a> {
         });
         Self {
             rx,
-            deadline,
+            pending_input,
             delivery,
             worker: Some(worker),
             tail: None,
@@ -355,7 +355,7 @@ impl futures::stream::FusedStream for AsyncEventStream<'_> {
 impl Drop for AsyncEventStream<'_> {
     fn drop(&mut self) {
         let refused = self
-            .deadline
+            .pending_input
             .as_ref()
             .is_some_and(|input| input.withdraw(&mut self.session));
         if !refused && self.tail.is_none() {

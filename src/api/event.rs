@@ -137,7 +137,7 @@ impl SessionSlot<'_> {
 /// keeps the `&mut Session`: the async surface pulls events here, and writes
 /// the outcome to the session back on the caller's side.
 pub(crate) struct StreamCore {
-    pub(crate) deadline: Option<PendingInput>,
+    pub(crate) pending_input: Option<PendingInput>,
     pub(crate) recording: Option<Box<crate::planning::Recording>>,
     inner: TokenStream,
     pin: Option<super::runtime::ResidencyPin>,
@@ -185,7 +185,7 @@ impl PendingInput {
 
 /// What a finished stream leaves behind for the session.
 pub(crate) struct Settled {
-    pub(crate) deadline: Option<PendingInput>,
+    pub(crate) pending_input: Option<PendingInput>,
     pub(crate) pin: Option<super::runtime::ResidencyPin>,
     pub(crate) recording: Option<Box<crate::planning::Recording>>,
     #[cfg(feature = "validation")]
@@ -220,7 +220,7 @@ impl StreamCore {
             failed: None,
             response: None,
             cancel,
-            deadline: settled.deadline,
+            pending_input: settled.pending_input,
             recording: settled.recording,
             pin: settled.pin,
             close_after: settled.close_after,
@@ -241,7 +241,7 @@ impl StreamCore {
             model,
             cancel,
             Settled {
-                deadline: None,
+                pending_input: None,
                 pin: None,
                 recording,
                 #[cfg(feature = "validation")]
@@ -293,11 +293,7 @@ impl StreamCore {
                 Some(Err(e)) => {
                     self.done = true;
                     if let Some(mut recording) = self.recording.take() {
-                        recording.end(if recording.clock.refused_start.get().is_some() {
-                            crate::planning::Outcome::Refused
-                        } else {
-                            crate::planning::Outcome::Failed
-                        });
+                        recording.end(crate::planning::Outcome::Failed);
                     }
                     self.pin.take();
                     self.failed = Some(StreamFailure {
@@ -474,7 +470,7 @@ impl Iterator for EventStream<'_> {
 
 impl Drop for EventStream<'_> {
     fn drop(&mut self) {
-        if let Some(input) = &self.core.deadline {
+        if let Some(input) = &self.core.pending_input {
             input.withdraw(&mut self.session);
         }
         // An ephemeral session is over with its stream, however it ended; the
@@ -870,6 +866,43 @@ mod tests {
     use super::*;
     use crate::generation::ToolCall as StreamToolCall;
     use crate::types::ExecutionStats;
+
+    #[test]
+    fn queued_cancellation_without_a_stop_command_does_not_need_a_gpu_permit() {
+        use crate::{
+            Runtime, Session,
+            test_support::{Gate, Script},
+        };
+        let rt = Runtime::builder().shared_gpu_permit(true).build().unwrap();
+        let gate = Gate::new();
+        let owner = Script::new().on_gpu().say(["first"]);
+        owner.block_next_prefill(gate.clone());
+        let first = rt.scripted_in(owner, 0);
+        let peer = Script::new().on_gpu().say(["unexpected"]);
+        let second = rt.scripted_in(peer.clone(), 0);
+        let running = first.generate("occupy").stream().unwrap();
+        assert!(gate.wait_until_reached());
+        let mut session = Session::new();
+        let stream = second
+            .turn(&mut session)
+            .user("cancelled")
+            .stream()
+            .unwrap();
+        // StopTurn may have reached the controller before RunTurn.
+        stream.canceller().flag.store(true, Ordering::Release);
+        let (done, receive) = std::sync::mpsc::channel();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = done.send(stream.finish());
+            });
+            let result = receive.recv_timeout(std::time::Duration::from_secs(2));
+            gate.open();
+            result.expect("cancel waited for a permit").unwrap()
+        });
+        assert_eq!(result.finish_reason(), &FinishReason::Cancelled);
+        assert_eq!(peer.count("start_session"), 0);
+        assert_eq!(running.finish().unwrap().text(), "first");
+    }
 
     fn assembler() -> Assembler {
         Assembler::new(CallIds::new(MessageId::for_test(7)), None)
