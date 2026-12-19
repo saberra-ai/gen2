@@ -186,6 +186,23 @@ for record in benches/results/embedded/soak/*.jsonl; do
 done
 ```
 
+## Tool checks at 042421a7
+
+Before the fix, six of 35 live tests failed when LFM2.5 1.2B Q4_K_M was the tool fixture. One answer contained a literal `<|tool_call_start|>` command that the tool handler never received. The planner chose that same GGUF over Qwen for a native-tool requirement. Its template lists the available tools but omits the assistant's prior calls. The [planner and loaded model](../embedded-runtime.md) now check for references to both declarations and call history. The broad compatibility summary still reports tools for that file. This filter can exclude custom templates and cannot prove correct dispatch.
+
+The [native regression](../../tests/live_inference.rs) observed automatic selection of Qwen, rejection of explicit LFM for the same requirement before loading and a matching refusal on a loaded LFM. Ordinary LFM loading still worked. A separate unseeded run with Qwen missed one deferred search. Five interaction tests now use greedy sampling. The swap test uses the separate chat artifact when available so sharing a tool and chat model cannot silently skip the swap.
+
+With Qwen3 0.6B Q4_K_M for chat and tools, Llama 3.2 3B Instruct Q4_K_M for swaps, Qwen3 Embedding 0.6B Q8_0 for embedding and LFM2.5 1.2B Q4_K_M for the negative control, all 36 default-feature live tests ran and passed. The selected suite with resource auditing, compression, Tokio, validation and external API support passed 1,481 tests with 48 ignored. Gen2 Clippy passed with `--no-deps --all-targets --features resource-audit -- -D warnings`.
+
+The earlier clean checkout of `1188c06a` passed the default library tests (1,312 passed, 26 ignored), fit, admission, schema and grammar tests (22 passed, four ignored), DFlash2 API tests (three passed) and doctests (78 passed, four ignored). The benchmark table was current with two rows. **The full roadmap lint command failed.** Including workspace dependencies with warnings denied reported 121 findings in the vendored llama.cpp Rust wrapper. CI's separate dependency scan and strict Gen2-only check cover different scopes.
+
+To repeat the live checks, set `PIO_TEST_MODEL`, `PIO_TEST_SECOND_MODEL`, `PIO_TEST_EMBEDDER` and `GEN2_TEST_LFM2` to those files. Scan the output for skip messages before counting passes.
+
+```sh
+PIO_TEST_TOOL_MODEL="$PIO_TEST_MODEL" cargo test --locked --test live_inference -- \
+  --include-ignored --test-threads=1 --nocapture
+```
+
 ## Repeat the checks
 
 Start with the pinned submodule and approved local files. Use the smaller Qwen artifact for `PIO_TEST_MODEL` and the larger Llama artifact for `PIO_TEST_SECOND_MODEL`. For the utility ledger check, set `GEN2_TEST_EMBEDDER` to the Qwen3 Embedding 0.6B Q8_0 GGUF and `GEN2_TEST_RERANKER` to the BGE reranker v2 M3 Q4_K_M GGUF. Tests that need a real model are opt-in. Do not count an ignored test as a pass.
