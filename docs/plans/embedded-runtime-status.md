@@ -163,11 +163,28 @@ The selected regression run passed 1,476 tests and ignored 48. Separate native r
 
 [`Model::prewarm`](../embedded-runtime.md#prepare-a-saved-conversation-on-a-worker) can stage a saved disk snapshot on a worker before execution. Its preview reports host eligibility, cache space and the most recent successful read cost. Preparation uses the loaded artifact's identity, one speculative slot and spare space in the runtime's scoped KV budget. The next eligible turn validates the snapshot. Only the execution report can confirm token reuse.
 
-The [cache tests](../../src/kv/cache.rs) cover withdrawal with a busy lock, one-shot consumption after file removal, refusal under tight budgets, isolation, newer saves, corrupt input and generation changes. A [compression test](../../src/kv/cache/prewarm.rs) disables caching between read and expansion. It verifies that expansion cannot reclaim the released reservation. The selected run passed 1,479 tests with 48 ignored. Formatting and all-target Clippy with warnings denied passed.
+The [cache tests](../../src/kv/cache.rs) cover withdrawal with a busy lock, one-shot consumption after file removal, refusal under tight budgets, isolation, newer saves, corrupt input and generation changes. A [compression test](../../src/kv/cache/prewarm.rs) disables caching between read and expansion. It verifies that expansion cannot reclaim the released reservation. The selected run passed 1,479 tests with 48 ignored. Formatting and Gen2-only all-target Clippy with `--no-deps` and warnings denied passed.
 
 At `3f734c69`, the [native restore test](../../tests/kv_cache.rs) passed separately on CPU Qwen3 0.6B and Llama 3.2 3B. It reopened a saved chat, tested pause and power-saving withdrawal, revoked another preparation, then prepared again and removed the disk files. Both models restored from memory and matched live text and prefix length. A build without default features and the existing macOS C11 and C++17 ABI consumers with Qwen passed. The hint API is currently Rust-only.
 
 The hint does not compute missing prefixes, load an evicted model or predict whether prewarming will pay off. Measure preparation cost and waste on host traces before automatic scheduling.
+
+## Native owner checks at b91b45fa
+
+The [soak probe](../../benches/soak/README.md) ran in two separate processes on the shared M4 Pro with 64 GB, macOS 26.3 and Rust 1.98.0. Both used the debug profile with defaults off, `backend-llamacpp,resource-audit`, a 4096 MiB budget and an eight-second minimum. Each process ran one extra warmup cycle before starting its clock. Counts below exclude that cycle.
+
+| Model | Timed cycles | Time | Contexts released | Model bundles released | Peak charge | Descriptors before → after | Threads before → after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Qwen3 0.6B Q4_K_M](../../benches/results/embedded/soak/b91b45fa-qwen.jsonl) | 9 | 9.002 s | 27 | 18 | 2229 MiB | 8 → 8 | 5 → 4 |
+| [Llama 3.2 3B Instruct Q4_K_M](../../benches/results/embedded/soak/b91b45fa-llama.jsonl) | 4 | 8.426 s | 12 | 8 | 3771 MiB | 8 → 8 | 5 → 5 |
+
+The SHA-256 digests were `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a` for Qwen and `6c99cc00ae910f6a532a80022cb4bc1939094527a089c29294b841c0bd87f74d` for Llama. The checker reconciled ten kinds of Gen2 owners and zero idle KV bytes. Both logs failed the 72-hour duration requirement as expected. The pilot and release soaks, backend-internal allocations and GPU lifetime checks remain open.
+
+```sh
+for record in benches/results/embedded/soak/*.jsonl; do
+  python3 -B benches/soak/check.py "$record" || exit 1
+done
+```
 
 ## Repeat the checks
 
