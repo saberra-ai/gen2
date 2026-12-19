@@ -1062,8 +1062,36 @@ mod tests {
             messages: msgs,
             ..Default::default()
         })?;
-        let report = s2.load_cache(crate::kv::KvLoadSpec::Strict(kv_path))?;
+        let report = s2.load_cache(crate::kv::KvLoadSpec::Strict(kv_path.clone()))?;
         assert!(report.loaded, "kv cache failed to load strictly");
+        let repeated = s2.save_cache(crate::kv::KvSaveSpec::InMemory)?;
+        assert_eq!(repeated.tokens_covered, snap.tokens_covered);
+        assert_eq!(repeated.meta.transcript_sha256, snap.meta.transcript_sha256);
+
+        let mut puller = s2.pull(GenSpec {
+            max_tokens: Some(4),
+            ..Default::default()
+        })?;
+        assert!(puller.any(|e| matches!(e, Ok(TokenEvent::Token(_)))));
+        drop(puller);
+        assert!(
+            !s2.load_cache(crate::kv::KvLoadSpec::Lenient(kv_path.clone()))?
+                .loaded
+        );
+        let other = e2.start_session(SessionSpec {
+            messages: vec![Message::user("World")],
+            ..Default::default()
+        })?;
+        let before = other.save_cache(crate::kv::KvSaveSpec::InMemory)?;
+        let declined = other.load_cache(crate::kv::KvLoadSpec::Lenient(kv_path.clone()))?;
+        assert!(!declined.loaded);
+        assert!(matches!(
+            other.load_cache(crate::kv::KvLoadSpec::Strict(kv_path)),
+            Err(ExecError::KvIncompatible(_))
+        ));
+        let after = other.save_cache(crate::kv::KvSaveSpec::InMemory)?;
+        assert_eq!(before.meta.transcript_sha256, after.meta.transcript_sha256);
+        assert_eq!(before.tokens_covered, after.tokens_covered);
         Ok(())
     }
 

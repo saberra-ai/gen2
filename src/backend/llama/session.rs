@@ -917,6 +917,21 @@ impl Session {
         if hdr.meta.template_fingerprint != expected_meta.template_fingerprint {
             incompatible_reasons.push("template_fingerprint".into());
         }
+        if let Some(prompt) = &self.text_prompt {
+            let prefilled = prompt.prefilled.lock();
+            if prefilled.is_empty()
+                || prefilled.len() as u64 != hdr.meta.kv_token_count
+                || state.cur_pos as usize != prefilled.len()
+                || !state.generated.is_empty()
+                || state.logits_i < 0
+                || transcript_sha256(&self.messages.read(), None, [0; 32], &prefilled)?
+                    != hdr.meta.transcript_sha256
+            {
+                incompatible_reasons.push("prompt or decode position".into());
+            }
+        } else {
+            incompatible_reasons.push("missing text prefix".into());
+        }
         if !incompatible_reasons.is_empty() {
             let reason = format!("incompatible: {}", incompatible_reasons.join(","));
             return match src {
@@ -942,11 +957,9 @@ impl Session {
         let read = state
             .ctx_cell
             .with_dependent_mut(|_, ctx| unsafe { ctx.set_state_data(payload) });
-        if let Some(prompt) = &self.text_prompt {
-            prompt.prefilled.lock().clear();
-            state.generated.clear();
-        }
         if read != payload.len() {
+            *guard = None;
+            self.stop();
             return Err(ExecError::KvCorrupt("incomplete native restore".into()));
         }
         let pos_max = state
@@ -954,6 +967,8 @@ impl Session {
             .with_dependent(|_, ctx| ctx.kv_cache_seq_pos_max(0));
         let tokens_covered = (pos_max + 1).max(0) as usize;
         if tokens_covered as u64 != hdr.meta.kv_token_count {
+            *guard = None;
+            self.stop();
             return Err(ExecError::KvCorrupt(
                 "restored KV token count mismatch".into(),
             ));
