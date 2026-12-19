@@ -7,6 +7,26 @@ use std::{
     time::Instant,
 };
 
+/// Lifetime totals for the optional shared GPU permit, across this runtime's controllers.
+/// Waits start at the first denied poll. Hold times cover completed permits only.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct GpuPermitStats {
+    pub busy: bool,
+    pub waiters: usize,
+    pub peak_waiters: usize,
+    pub grants: u64,
+    pub contended_grants: u64,
+    /// Sum of waits that ended in a grant.
+    pub wait_us: u64,
+    pub max_wait_us: u64,
+    pub withdrawals: u64,
+    /// Sum of waits that ended without taking the permit.
+    pub withdrawn_wait_us: u64,
+    pub held_us: u64,
+    pub max_held_us: u64,
+}
+
 /// A fresh view of controller work for a retained report. All offsets use
 /// the report's dispatch origin. The receiver may finish before teardown.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]

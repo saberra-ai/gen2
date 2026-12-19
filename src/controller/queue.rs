@@ -23,6 +23,10 @@ impl Default for Scheduling {
 }
 
 impl Scheduling {
+    pub(crate) fn gpu_permit_stats(&self) -> Option<crate::planning::GpuPermitStats> {
+        self.gpu.as_ref().map(|device| device.stats())
+    }
+
     pub(crate) fn with_queue_limits(mut self, max_jobs: usize, max_bytes: usize) -> Self {
         self.max_jobs = max_jobs;
         self.max_bytes = max_bytes;

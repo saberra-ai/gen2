@@ -423,6 +423,15 @@ fn native_two_controller_compute_permit_comparison() {
             assert!(texts.iter().all(|text| !text.is_empty()));
             assert_eq!(&texts, baseline.get_or_insert_with(|| texts.clone()));
         }
-        eprintln!("shared_gpu_permit={enabled} two_model_ms={samples:?}");
+        drop(models);
+        let stats = scheduling.gpu_permit_stats();
+        assert_eq!(stats.is_some(), enabled);
+        if let Some(gpu) = stats {
+            assert!(!gpu.busy);
+            assert_eq!(gpu.waiters, 0);
+            assert!(gpu.grants > 0 && gpu.held_us >= gpu.max_held_us && gpu.max_held_us > 0);
+            assert!(gpu.contended_grants <= gpu.grants);
+        }
+        eprintln!("shared_gpu_permit={enabled} two_model_ms={samples:?} stats={stats:?}");
     }
 }

@@ -17,7 +17,7 @@ pub use resume::{ResumeChoice, ResumeCosts, ResumePlan};
 pub(crate) use resume::{ResumeRequest, Snapshot};
 mod timing;
 pub(crate) use timing::Slot;
-pub use timing::{ControllerClock, ControllerTiming};
+pub use timing::{ControllerClock, ControllerTiming, GpuPermitStats};
 mod selection;
 pub use crate::api::runtime::host::{HostSignals, HostState, Pressure, Thermal};
 pub use crate::api::runtime::planning::{

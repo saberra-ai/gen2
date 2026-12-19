@@ -69,6 +69,26 @@ For GGUF, `model.capabilities().tools` means the template mentions tools. A turn
 - Keep the logical history in `SessionStore`. The session limit on the runtime bounds active contexts per model. Namespace the history and KV cache separately for each user. The KV memory limit is a standing reservation in bytes rounded up to MiB. Disk caching requires an explicit private directory. `KvCachePolicy::disabled()` overrides legacy environment-based persistence.
 - `execution_history(n)` retains at most n content-free execution reports. Use `Turn::request_id` before dispatch to look up a failed or dropped turn. Reading a report never starts inference. Reported charges are estimates. Monitor actual process and device memory separately.
 
+### Inspect shared GPU scheduling
+
+Set `Runtime::builder().shared_gpu_permit(true)` to serialize turn dispatch and inference steps across participating GPU controllers in one runtime. Model loads, native checkpoints and unrelated GPU work are outside this policy. This policy is opt-in. CPU-only controllers can run independently. When a turn's `start_before` expires in the pending queue, the waiting controller can return `Error::DeadlineExceeded` even while another controller holds the permit. The execution report records a refusal with queue time. A controller already inside a native call must return to its scheduling loop to process a deadline.
+
+```rust
+if let Some(stats) = runtime.gpu_permit_stats() {
+    println!("{} grants, {} after waiting", stats.grants, stats.contended_grants);
+    println!("{} waiting now, peak {}", stats.waiters, stats.peak_waiters);
+    println!("longest hold {} µs", stats.max_held_us);
+}
+```
+
+The counters span the runtime's lifetime. `None` means the permit policy is disabled. A controller can acquire the permit many times per turn. A grant may cover both dispatch and a compute step. The measured hold covers wall time in the permit scope, including host-side work. It cannot establish device utilization or enforce a GPU percentage.
+
+- `busy` shows whether a controller currently holds the permit. `held_us` and `max_held_us` count released permits.
+- `wait_us` and `max_wait_us` cover waits from the first denied poll to a successful grant. Repeated polls count as one wait.
+- `withdrawals` and `withdrawn_wait_us` count waits that ended without a grant. Waiters are controllers, so cancelling one of several queued requests need not withdraw a waiter.
+
+Use the execution report for an individual request's queue delay. It can overlap permit waits. Adding these durations would double-count time.
+
 ### Measure cancellation through release
 
 With execution history enabled, read `turn.canceller().controller_timing()` during execution and `runtime.controller_timing(request_id)` after the terminal report. The latter is available until the history evicts the report. Timestamps start at dispatch. A cooperative step measures a backend prompt preparation call. The sum excludes time spent waiting between batches. Other backends may report zero steps.

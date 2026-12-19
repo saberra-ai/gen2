@@ -469,6 +469,12 @@ impl Runtime {
             .saturating_add(self.inner.kv_cache.reserved_mb())
     }
 
+    /// Scheduling totals across models when shared GPU permits are enabled.
+    /// A grant may cover multiple operations and is independent of request counts.
+    pub fn gpu_permit_stats(&self) -> Option<crate::planning::GpuPermitStats> {
+        self.inner.scheduler.gpu_permit_stats()
+    }
+
     /// Counters for completed prefill paths across this runtime's controllers.
     pub fn kv_cache_stats(&self) -> crate::kv::KvCacheStats {
         self.inner.kv_cache.stats()
@@ -1806,6 +1812,8 @@ mod tests {
             .build()
             .unwrap();
         let gate = Gate::new();
+        assert_eq!(rt.gpu_permit_stats(), Some(Default::default()));
+        assert!(Runtime::new().unwrap().gpu_permit_stats().is_none());
         let owner = Script::new().on_gpu().say(["first"]);
         owner.block_next_prefill(gate.clone());
         let first = rt.scripted_in(owner, 0);
@@ -1814,6 +1822,7 @@ mod tests {
         let mut active = Session::new();
         let running = first.turn(&mut active).user("occupy").stream().unwrap();
         assert!(gate.wait_until_reached());
+        assert!(rt.gpu_permit_stats().unwrap().busy);
         let mut waiting = Session::new();
         let deadline = Instant::now() + Duration::from_millis(100);
         let turn = second

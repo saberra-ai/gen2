@@ -111,6 +111,15 @@ For ordinary cooperative prefill, the implementation uses C when the prompt exce
 
 A separate two-model test compared greedy replies with and without the shared GPU permit. On Qwen and Llama together, three completion times were 576, 538 and 542 ms without the permit and 554, 537 and 490 ms with it. Replies matched. Three samples cannot establish a scheduling advantage. The permit remains optional.
 
+Two subsequent release runs with permit counters recorded these times on the shared M4 Pro. Each group warmed both models before three measured completions. Counters include warmup.
+
+| Run | Independent (ms) | Shared (ms) | Contended grants | Longest wait (ms) | Longest hold (ms) |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 476, 471, 502 | 526, 537, 513 | 171 / 206 | 41.089 | 41.082 |
+| 2 | 466, 483, 500 | 527, 509, 537 | 171 / 206 | 39.359 | 39.352 |
+
+The shared policy took longer in all six comparisons. Both runs matched greedy replies and ended with no holder or waiters. The independent group ran first each time. These measurements show host contention, with no evidence of a latency benefit or a GPU utilization limit.
+
 ## Recovery from slow prefill at 92e6d544
 
 The old controller rounded a fractional estimate down even when a batch finished below its 16 ms target. At one token per batch this could prevent growth indefinitely. The revised calculation rounds up below the target and down above it. Capacity, the eight-token probe and the maximum twofold change per step remain unchanged.
