@@ -45,6 +45,25 @@ pub struct PrewarmReport {
     pub elapsed_us: u64,
 }
 
+/// Lifetime counters for the runtime's one speculative read slot.
+/// Bytes count completed input chunks, before any decompression.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct PrewarmStats {
+    /// Slot acquisitions, including files later found missing or invalid.
+    pub started: u64,
+    pub aborted: u64,
+    pub prepared: u64,
+    /// Handed to the backend for validation. Actual hits appear in KV reuse.
+    pub offered: u64,
+    /// Published but never offered, including withdrawals and expiry.
+    pub discarded: u64,
+    /// Input bytes from finished attempts, including aborted reads.
+    pub read_bytes: u64,
+    /// Aborted input plus discarded input. Excludes rejected backend offers.
+    pub unused_bytes: u64,
+}
+
 /// Scope for one speculative disk read. Keep it alive until the next turn
 /// consumes the snapshot. Drop or revoke to withdraw an unused hint.
 #[must_use]
@@ -61,6 +80,7 @@ pub(super) struct Prepared {
     interrupts: Arc<std::sync::atomic::AtomicU64>,
     started_at: u64,
     bytes: Bytes,
+    stored: u64,
     since: Instant,
     remaining: Duration,
 }
@@ -166,7 +186,7 @@ impl State {
             Err(reason) => reason,
             _ if policy.disk.is_none() => Disabled,
             _ if resident.is_some() => Resident,
-            _ if prepared.is_some() || self.staging > 0 => CacheBusy,
+            _ if prepared.is_some() || self.reading.is_some() => CacheBusy,
             _ if available == 0 => Budget,
             _ => Eligible,
         };
@@ -185,6 +205,9 @@ impl State {
     pub(super) fn release_prepared(&mut self) {
         if let Some(p) = self.prepared.take() {
             self.stats.memory_bytes -= p.bytes.len() as u64;
+            let stats = &mut self.stats.prewarm;
+            stats.discarded += 1;
+            stats.unused_bytes = stats.unused_bytes.saturating_add(p.stored);
         }
     }
 
@@ -192,10 +215,15 @@ impl State {
         if self.prepared.as_ref()?.key != key {
             return None;
         }
+        if self.prepared.as_ref()?.expired() {
+            self.release_prepared();
+            return None;
+        }
         let p = self.prepared.take()?;
+        self.stats.prewarm.offered += 1;
         // The cache lock stays held until native restore releases the borrow.
         self.stats.memory_bytes -= p.bytes.len() as u64;
-        (!p.expired()).then_some(p.bytes)
+        Some(p.bytes)
     }
 }
 
@@ -221,12 +249,29 @@ impl Drop for Prewarm {
     }
 }
 
-struct Staging<'a>(Option<&'a Cache>);
+struct Staging<'a> {
+    cache: Option<&'a Cache>,
+    read_bytes: u64,
+}
+
+impl Staging<'_> {
+    fn finish(&mut self, state: &mut State) {
+        self.cache = None;
+        state.reading = None;
+        state.staging = 0;
+        let stats = &mut state.stats.prewarm;
+        stats.read_bytes = stats.read_bytes.saturating_add(self.read_bytes);
+    }
+}
 
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
-        if let Some(cache) = self.0 {
-            cache.state.lock().staging = 0;
+        if let Some(cache) = self.cache {
+            let mut state = cache.state.lock();
+            self.finish(&mut state);
+            let stats = &mut state.stats.prewarm;
+            stats.aborted += 1;
+            stats.unused_bytes = stats.unused_bytes.saturating_add(self.read_bytes);
         }
     }
 }
@@ -309,7 +354,7 @@ impl Prewarm {
             .filter(|o| o.elapsed_us.is_some());
         let status = match self.eligible(&state) {
             Err(reason) => reason,
-            Ok(_) if state.staging > 0 => PrewarmStatus::CacheBusy,
+            Ok(_) if state.reading.is_some() => PrewarmStatus::CacheBusy,
             Ok(_) if available_bytes == 0 => PrewarmStatus::Budget,
             Ok(_) => PrewarmStatus::Eligible,
         };
@@ -348,8 +393,15 @@ impl Prewarm {
     /// Blocking. Run on a worker. Preparation never samples tokens or
     /// evicts existing entries. Exact restore still validates the transcript.
     pub fn prepare(&self) -> PrewarmReport {
+        self.prepare_using(std::convert::identity)
+    }
+
+    pub(super) fn prepare_using<R: Read>(
+        &self,
+        reader: impl FnOnce(std::fs::File) -> R,
+    ) -> PrewarmReport {
         let start = Instant::now();
-        let result = self.read();
+        let result = self.read(reader);
         if matches!(result, Err(PrewarmStatus::Missing | PrewarmStatus::Invalid))
             && let Some(mut state) = self.cache.state.try_lock()
             && let Some(key) = self.key(&state)
@@ -375,21 +427,38 @@ impl Prewarm {
         self.check()
     }
 
-    fn stage(&self, size: u64, started_at: u64) -> Result<Staging<'_>, PrewarmStatus> {
+    fn begin(&self) -> Result<(Key, super::KvCachePolicy, Staging<'_>), PrewarmStatus> {
+        use PrewarmStatus::*;
+        let mut state = self.cache.state.try_lock().ok_or(CacheBusy)?;
+        let key = self.eligible(&state)?;
+        if state.reading.is_some() {
+            return Err(CacheBusy);
+        }
+        let policy = state.policy.clone().ok_or(Disabled)?;
+        state.release_prepared();
+        state.reading = Some(key);
+        state.stats.prewarm.started += 1;
+        Ok((
+            key,
+            policy,
+            Staging {
+                cache: Some(&self.cache),
+                read_bytes: 0,
+            },
+        ))
+    }
+
+    fn stage(&self, size: u64, started_at: u64) -> Result<(), PrewarmStatus> {
         use PrewarmStatus::*;
         let mut state = self.cache.state.try_lock().ok_or(CacheBusy)?;
         self.check_interrupt(started_at)?;
         self.eligible(&state)?;
-        if state.staging != 0 {
-            return Err(CacheBusy);
-        }
-        state.release_prepared();
         let limit = state.policy.as_ref().ok_or(Disabled)?.memory;
         if size > limit.saturating_sub(state.stats.memory_bytes) {
             return Err(Budget);
         }
         state.staging = size;
-        Ok(Staging(Some(&self.cache)))
+        Ok(())
     }
 
     #[cfg(feature = "snapshot-compression")]
@@ -424,18 +493,15 @@ impl Prewarm {
         })
     }
 
-    fn read(&self) -> Result<u64, PrewarmStatus> {
+    fn read<R: Read>(&self, reader: impl FnOnce(std::fs::File) -> R) -> Result<u64, PrewarmStatus> {
         use PrewarmStatus::*;
         let started_at = self.cache.interrupts.load(Ordering::Acquire);
-        let (key, policy) = {
-            let state = self.cache.state.try_lock().ok_or(CacheBusy)?;
-            let key = self.eligible(&state)?;
-            (key, state.policy.clone().ok_or(Disabled)?)
-        };
+        let (key, policy, mut charge) = self.begin()?;
+        self.check_interrupt(started_at)?;
         let (root, limit) = policy.disk.as_ref().ok_or(Disabled)?;
         let path = Directory::snapshot(root, &policy.namespace, &key);
         let start = Instant::now();
-        let mut file = std::fs::File::open(path).map_err(|e| {
+        let file = std::fs::File::open(path).map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
                 Missing
             } else {
@@ -450,7 +516,8 @@ impl Prewarm {
         if size > *limit {
             return Err(Budget);
         }
-        let mut charge = self.stage(size, started_at)?;
+        self.stage(size, started_at)?;
+        let mut file = reader(file);
         let len = usize::try_from(size).map_err(|_| Budget)?;
         let mut buf = Vec::new();
         buf.try_reserve_exact(len).map_err(|_| Budget)?;
@@ -458,7 +525,9 @@ impl Prewarm {
         for chunk in buf.chunks_mut(256 * 1024) {
             self.check_interrupt(started_at)?;
             file.read_exact(chunk).map_err(|_| Storage)?;
+            charge.read_bytes += chunk.len() as u64;
         }
+        self.check_interrupt(started_at)?;
         if file.read(&mut [0]).map_err(|_| Storage)? != 0 {
             return Err(Invalid);
         }
@@ -467,35 +536,36 @@ impl Prewarm {
         #[cfg(feature = "snapshot-compression")]
         let bytes = self.unpack(bytes, started_at)?;
         let (header, _) = codec::parse_blob(&bytes).map_err(|_| Invalid)?;
-        let age = chrono::Utc::now()
-            .timestamp_micros()
-            .checked_sub(header.meta.created_at_us)
-            .and_then(|v| u64::try_from(v).ok())
-            .ok_or(Invalid)?;
-        let remaining = policy
-            .retention
-            .checked_sub(Duration::from_micros(age))
-            .filter(|t| !t.is_zero())
-            .ok_or(Invalid)?;
         let elapsed = start.elapsed();
         let mut state = self.cache.state.lock();
         self.check_interrupt(started_at)?;
         self.eligible(&state)?;
+        let since = Instant::now();
+        let remaining = policy
+            .remaining_at_restore(header.meta.created_at_us)
+            .map_err(|_| Invalid)?;
         let stored = size;
         let size = bytes.len() as u64;
-        charge.0 = None;
-        state.staging = 0;
+        charge.finish(&mut state);
+        state.stats.prewarm.prepared += 1;
         state.prepared = Some(self::Prepared {
             key,
             owner: self.revoked.clone(),
             interrupts: self.cache.interrupts.clone(),
             started_at,
             bytes,
-            since: Instant::now(),
+            stored,
+            since,
             remaining,
         });
         state.stats.memory_bytes += size;
-        state.observe(key, size, stored, Some(elapsed), remaining);
+        state.observe(
+            key,
+            size,
+            stored,
+            Some(elapsed),
+            remaining.saturating_sub(since.elapsed()),
+        );
         Ok(size)
     }
 }
@@ -523,7 +593,8 @@ fn disabling_between_file_read_and_expansion_cannot_reclaim_released_budget() {
     .1
     .unwrap();
     let size = packed.len() as u64;
-    let charge = hint.stage(size, 0).unwrap();
+    let (_, _, charge) = hint.begin().unwrap();
+    hint.stage(size, 0).unwrap();
     assert_eq!(cache.reserved_mb(), 8);
     cache.disable();
     assert_eq!(cache.reserved_mb(), 1);
@@ -559,7 +630,8 @@ fn a_staged_read_cannot_lend_its_last_byte_to_the_encoder() {
         Some([5; 32]),
         "reader",
     );
-    let read = hint.stage(1, 0).unwrap();
+    let (_, _, read) = hint.begin().unwrap();
+    hint.stage(1, 0).unwrap();
     let save = || cache.save([5; 32], "writer", 0, raw.len(), |_| Some(raw.clone()));
     save();
     let refused = cache.stats();

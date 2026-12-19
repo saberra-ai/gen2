@@ -111,6 +111,22 @@ Keep the hint until the turn starts. If the host loses interest, call `hint.revo
 
 `Prepared` means validated snapshot bytes are available in memory. The next eligible turn still checks the transcript, execution settings and token prefix, and may rebuild. Use the execution report for the actual count. A hint neither starts generation nor loads weights. It cannot compute a missing prefix.
 
+If a foreground turn looks up the same snapshot while the worker is reading, Gen2 revokes the read. A new save for that conversation also revokes it. A different conversation can restore independently. The worker keeps its memory charge until it releases its buffers. The foreground lookup proceeds against the remaining budget. It may read a second copy or rebuild from history.
+
+Inspect `runtime.kv_cache_stats().prewarm` to see whether preparing snapshots is worth the work. These counters accumulate over the runtime's lifetime.
+
+| Counter | What it counts |
+| --- | --- |
+| `started` | Reads admitted to the single worker slot. A busy or disabled refusal occupies no slot. |
+| `aborted` | Admitted attempts that ended before publication, including revoked, missing and invalid reads. |
+| `prepared` | Snapshots published to the cache. |
+| `offered` | Published snapshots passed to the backend. Check `ExecutionReport::kv_reuse` for actual reuse. |
+| `discarded` | Published snapshots removed before the backend saw them. |
+| `read_bytes` | Completed input chunks from finished attempts, measured before decompression. |
+| `unused_bytes` | Bytes from aborted reads and discarded snapshots. Backend rejections are excluded. |
+
+Compare counter differences before and after a workload, once the workers have finished and any remaining hints have been consumed or revoked. For example, a high fraction of unused bytes can indicate that the host starts work too early.
+
 ### Choose a reconstruction path
 
 Use `hint.plan_resume(costs, lead_us)` to compare cold prefill, on-demand restore and preparing the disk snapshot early. Supply microsecond measurements for the same prefix length, model, settings and device. Compare cold prefill to restore from memory over the same interval. Keep the file read, validation and decompression separate. Common suffix and generation costs cancel when comparing the two paths.

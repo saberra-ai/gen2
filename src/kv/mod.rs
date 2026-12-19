@@ -18,7 +18,7 @@ mod cache;
 pub(crate) use cache::Cache;
 #[cfg(feature = "backend-llamacpp")]
 pub(crate) use cache::PromptCache;
-pub use cache::{Prewarm, PrewarmPlan, PrewarmReport, PrewarmStatus};
+pub use cache::{Prewarm, PrewarmPlan, PrewarmReport, PrewarmStats, PrewarmStatus};
 pub use types::{KvCachePolicy, KvCacheStats, KvMiss, KvReuse};
 
 #[cfg(feature = "backend-llamacpp")]

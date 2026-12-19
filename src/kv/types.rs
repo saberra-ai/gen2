@@ -156,6 +156,7 @@ pub enum KvMiss {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KvCacheStats {
+    pub prewarm: super::PrewarmStats,
     pub enabled: bool,
     pub memory_bytes: u64,
     pub cold_starts: u64,

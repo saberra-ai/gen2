@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -13,10 +13,12 @@ use sha2::{Digest, Sha256};
 use super::store::Directory;
 use super::{KvCachePolicy, KvCacheStats, KvMiss, KvReuse, codec, store};
 
+#[cfg(test)]
+mod interruptions;
 mod prewarm;
 #[cfg(all(test, feature = "backend-llamacpp"))]
 mod qualification;
-pub use prewarm::{Prewarm, PrewarmPlan, PrewarmReport, PrewarmStatus};
+pub use prewarm::{Prewarm, PrewarmPlan, PrewarmReport, PrewarmStats, PrewarmStatus};
 
 type Key = [u8; 32];
 
@@ -33,9 +35,24 @@ struct State {
     stats: KvCacheStats,
     entries: VecDeque<(Key, Instant, Bytes)>,
     generation: u64,
+    reading: Option<Key>,
     staging: u64,
     prepared: Option<prewarm::Prepared>,
     observations: VecDeque<prewarm::Observation>,
+}
+
+impl KvCachePolicy {
+    fn remaining_at_restore(&self, created_at_us: i64) -> Result<Duration, KvMiss> {
+        let age = chrono::Utc::now()
+            .timestamp_micros()
+            .checked_sub(created_at_us)
+            .and_then(|us| u64::try_from(us).ok())
+            .ok_or(KvMiss::Corrupt)?;
+        self.retention
+            .checked_sub(Duration::from_micros(age))
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(KvMiss::Expired)
+    }
 }
 
 impl State {
@@ -102,20 +119,13 @@ impl State {
             #[cfg(feature = "snapshot-compression")]
             let bytes = super::compression::unpack(bytes, |peak| self.make_room(peak, policy))?;
             let (header, _) = codec::parse_blob(&bytes).map_err(|_| Corrupt)?;
-            let age = chrono::Utc::now()
-                .timestamp_micros()
-                .checked_sub(header.meta.created_at_us)
-                .and_then(|us| u64::try_from(us).ok())
-                .ok_or(Corrupt)?;
-            if u128::from(age) >= policy.retention.as_micros() {
-                return Err(Expired);
-            }
+            let remaining = policy.remaining_at_restore(header.meta.created_at_us)?;
             self.observe(
                 *key,
                 bytes.len() as u64,
                 size,
                 Some(start.elapsed()),
-                policy.retention - std::time::Duration::from_micros(age),
+                remaining,
             );
             Ok(Some(bytes))
         };
@@ -290,7 +300,7 @@ impl Cache {
 
     pub(crate) fn disable(&self) {
         let mut state = self.state.lock();
-        state.prepared = None;
+        state.release_prepared();
         state.observations.clear();
         state.entries.clear();
         state.stats.memory_bytes = 0;
@@ -306,7 +316,7 @@ impl Cache {
         let mut state = self.state.lock();
         state.generation += 1;
         self.interrupt_prewarm();
-        state.prepared = None;
+        state.release_prepared();
         state.observations.clear();
         state.entries.clear();
         state.stats.memory_bytes = 0;
@@ -401,6 +411,10 @@ impl Cache {
         if state.generation != generation {
             return;
         }
+        let key = Self::key(&policy, model, id);
+        if state.reading == Some(key) {
+            self.interrupt_prewarm();
+        }
         let peak = (size as u64)
             .saturating_mul(2)
             .saturating_add(codec::FRAME_LIMIT as u64);
@@ -408,7 +422,6 @@ impl Cache {
             state.miss(KvMiss::Budget);
             return;
         }
-        let key = Self::key(&policy, model, id);
         if state.prepared.as_ref().is_some_and(|p| p.key == key) {
             state.release_prepared();
         }
@@ -452,7 +465,13 @@ impl Cache {
                         if count > 0 {
                             state.observations.clear();
                         }
-                        state.observe(key, size, stored_size, None, policy.retention);
+                        state.observe(
+                            key,
+                            size,
+                            stored_size,
+                            None,
+                            policy.retention.saturating_sub(start.elapsed()),
+                        );
                         state.stats.compressed_bytes_saved = state
                             .stats
                             .compressed_bytes_saved
@@ -475,7 +494,7 @@ impl Cache {
         state.stats.memory_bytes += size;
         state.stats.bytes_saved = state.stats.bytes_saved.saturating_add(size);
         state.stats.saves += 1;
-        state.entries.push_back((key, Instant::now(), bytes));
+        state.entries.push_back((key, start, bytes));
     }
 
     /// Keep the buffer charged through native restore. The callback borrows
@@ -496,11 +515,17 @@ impl Cache {
             return (start(None).0, None);
         };
         let key = Self::key(&policy, model, id);
+        if state.reading == Some(key) {
+            self.interrupt_prewarm();
+        }
         state.make_room(0, &policy);
         if let Some(request) = resume {
             let plan = state.resume_plan(Some(key), request.costs, 0, Ok(()));
             let _ = request.plan.set(plan);
             if let Some(reason) = plan.skip_reason {
+                if state.prepared.as_ref().is_some_and(|p| p.key == key) {
+                    state.release_prepared();
+                }
                 state.miss(reason);
                 drop(state);
                 return (start(None).0, Some(reason));
@@ -561,6 +586,10 @@ mod tests {
     use std::fs;
 
     fn snapshot() -> Bytes {
+        snapshot_with_size(4096)
+    }
+
+    pub(super) fn snapshot_with_size(size: usize) -> Bytes {
         codec::build_blob(
             crate::kv::KvMeta {
                 model_uuid: "test".into(),
@@ -572,7 +601,7 @@ mod tests {
                 kv_token_count: 100,
                 transcript_sha256: [3; 32],
             },
-            &[7; 4096],
+            &vec![7; size],
         )
         .unwrap()
     }
