@@ -1,0 +1,175 @@
+"""Offline Gen2 text conversations over the version 1 C ABI."""
+
+import asyncio
+import ctypes as c
+import json
+import os
+from pathlib import Path
+from weakref import finalize
+
+_OK, _PENDING, _EVENT, _DONE, _SHORT, _IDLE = range(6)
+
+
+class _Reply(c.Structure):
+    _fields_ = [("code", c.c_int32), ("value", c.c_uint64)]
+
+
+class _Signals(c.Structure):
+    _fields_ = [(key, c.c_uint32) for key in
+                ("memory", "thermal", "power_saving", "foreground", "paused")]
+
+
+class Gen2Error(RuntimeError):
+    """A native operation failed or the conversation was in the wrong state."""
+
+    def __init__(self, operation, code):
+        self.code = code
+        super().__init__(f"{operation} returned Gen2 status {code}")
+
+
+def _check(reply, operation):
+    if reply.code != _OK:
+        raise Gen2Error(operation, reply.code)
+    return reply.value
+
+
+def _positive(value, bits):
+    if type(value) is not int or not 0 < value < 1 << bits:
+        raise ValueError(f"expected a positive {bits}-bit integer")
+    return value
+
+
+def _encode(text):
+    if not isinstance(text, str) or not text or "\0" in text:
+        raise ValueError("expected nonempty text without NUL")
+    return text.encode("utf-8")
+
+
+class Gen2:
+    """Load an explicit local gen2-ffi library. Each open owns one native runtime."""
+
+    def __init__(self, library):
+        native = c.CDLL(str(Path(library).resolve(strict=True)))
+        native.gen2_abi_version.argtypes = []
+        native.gen2_abi_version.restype = c.c_uint32
+        if native.gen2_abi_version() != 1:
+            raise RuntimeError("expected Gen2 ABI v1")
+        handle = c.c_uint64
+        for name in ("open", "open_catalog"):
+            self._bind(native, name, c.c_char_p, c.c_uint64, c.c_uint32)
+        for name in ("load", "close", "cancel"):
+            self._bind(native, name, handle)
+        for name in ("explain", "load_report", "poll", "report", "explain_analyze"):
+            self._bind(native, name, handle, c.POINTER(c.c_char), c.c_size_t)
+        self._bind(native, "start", handle, c.c_char_p, c.c_uint32)
+        self._bind(native, "signals", handle, _Signals)
+        self._native = native
+
+    @staticmethod
+    def _bind(native, name, *args):
+        function = getattr(native, "gen2_v1_" + name)
+        function.argtypes = args
+        function.restype = _Reply
+
+    def open(self, source, *, budget_mb=4096, context=2048):
+        """Open a trusted GGUF path or a local catalog dictionary."""
+        if isinstance(source, dict):
+            data = json.dumps(source, allow_nan=False)
+            operation = self._native.gen2_v1_open_catalog
+        else:
+            data = os.fspath(source)
+            operation = self._native.gen2_v1_open
+        result = operation(_encode(data), _positive(budget_mb, 64), _positive(context, 32))
+        return Conversation(self._native, _check(result, "open"))
+
+
+class Conversation:
+    """Use one consumer per conversation. Close it to join any pending work."""
+
+    def __init__(self, native, handle):
+        self._native = native
+        self._handle = handle
+        self._release = finalize(self, native.gen2_v1_close, handle)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        result = self._release()
+        if result is not None:
+            _check(result, "close")
+
+    def _read(self, operation):
+        read = getattr(self._native, "gen2_v1_" + operation)
+        result = read(self._handle, None, 0)
+        if result.code == _PENDING or (result.code == _IDLE and operation != "poll"):
+            return None
+        if result.code != _SHORT:
+            raise Gen2Error(operation, result.code)
+        buf = c.create_string_buffer(result.value)
+        result = read(self._handle, buf, len(buf))
+        if result.code not in (_OK, _EVENT, _DONE):
+            raise Gen2Error(operation, result.code)
+        return json.loads(buf.value)
+
+    def explain(self):
+        return self._read("explain")
+
+    def load(self):
+        _check(self._native.gen2_v1_load(self._handle), "load")
+
+    def load_report(self):
+        return self._read("load_report")
+
+    def report(self):
+        return self._read("report")
+
+    def explain_analyze(self):
+        return self._read("explain_analyze")
+
+    def signals(self, *, memory=0, thermal=0, power_saving=False, foreground=True, paused=False):
+        if (type(memory) is not int or memory not in range(5) or
+                type(thermal) is not int or thermal not in range(5) or
+                not all(type(v) is bool for v in (power_saving, foreground, paused))):
+            raise ValueError("invalid host signals")
+        sample = _Signals(memory, thermal, power_saving, foreground, paused)
+        _check(self._native.gen2_v1_signals(self._handle, sample), "signals")
+
+    def start(self, prompt, tokens=128):
+        result = self._native.gen2_v1_start(self._handle, _encode(prompt), _positive(tokens, 32))
+        _check(result, "start")
+
+    def poll(self):
+        """Return a text or finish event, or None while inference is pending."""
+        return self._read("poll")
+
+    def cancel(self):
+        result = self._native.gen2_v1_cancel(self._handle)
+        if result.code == _IDLE:
+            return False
+        _check(result, "cancel")
+        return True
+
+    async def _next_event(self):
+        while (event := self.poll()) is None:
+            await asyncio.sleep(0.005)
+        return event
+
+    async def stream(self, prompt, tokens=128):
+        """Yield text deltas. Use contextlib.aclosing when exiting early."""
+        self.start(prompt, tokens)
+        finished = False
+        try:
+            while True:
+                event = await self._next_event()
+                if "finish" in event:
+                    finished = True
+                    return
+                yield event["text"]
+        finally:
+            if not finished and self._release.alive and self.cancel():
+                while "finish" not in await self._next_event():
+                    pass

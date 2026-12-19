@@ -1,0 +1,150 @@
+import asyncio
+import hashlib
+import os
+import tempfile
+import time
+import unittest
+from contextlib import aclosing
+from pathlib import Path
+
+from gen2 import Gen2, Gen2Error
+
+
+MODEL = os.environ.get("PIO_TEST_MODEL")
+SECOND = os.environ.get("PIO_TEST_SECOND_MODEL")
+
+
+class CatalogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ai = Gen2(os.environ["GEN2_LIBRARY"])
+
+    def test_invalid_input_never_wraps_or_truncates(self):
+        for bad in ("x\0y", "", {"models": []}, {"models": [], "unknown": 1}):
+            with self.assertRaises((Gen2Error, ValueError)):
+                self.ai.open(bad)
+        with self.ai.open("missing") as chat:
+            for signals in ({"thermal": 2**32}, {"memory": -1}, {"paused": 2}):
+                with self.assertRaises(ValueError):
+                    chat.signals(**signals)
+        for key, value in (("budget_mb", 2**64), ("context", 2**32), ("budget_mb", -1)):
+            with self.assertRaises(ValueError):
+                self.ai.open("x", **{key: value})
+
+    def test_refusal_is_readable_without_a_turn(self):
+        with self.ai.open({"models": [
+            {"id": "b", "path": "/missing/private.gguf", "quality": 50},
+            {"id": "a", "path": "/missing/other.gguf"}],
+            "min_quality": 75, "fallback": ["smaller_model", "cpu"]}) as chat:
+            self.assertIsNone(chat.load_report())
+            self.assertIsNone(chat.report())
+            self.assertFalse(chat.cancel())
+            plan = chat.explain()
+            self.assertIsNone(plan["selected"])
+            self.assertIn("MissingEvidence", plan["candidates"][0]["reasons"])
+            self.assertIn("BelowQualityFloor", plan["candidates"][1]["reasons"])
+            with self.assertRaises(Gen2Error):
+                chat.load()
+            report = chat.load_report()
+            self.assertEqual(len(report["attempts"]), 1)
+            self.assertEqual(report["attempts"][0]["explanation"], plan)
+            self.assertNotIn(".gguf", repr(report))
+        chat.close()
+        with self.assertRaises(Gen2Error):
+            chat.explain()
+
+    def test_verification_is_bound_to_the_approved_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.gguf"
+            path.write_bytes(b"bad")
+            entry = {"id": "test", "path": str(path), "sha256": "0" * 64}
+            with self.assertRaises(Gen2Error):
+                self.ai.open({"models": [entry]})
+            entry["sha256"] = hashlib.sha256(b"bad").hexdigest()
+            with self.ai.open({"models": [entry]}) as chat:
+                self.assertIsNone(chat.explain()["selected"])
+
+    @unittest.skipUnless(MODEL and SECOND, "requires two local GGUFs")
+    def test_live_quality_budget_and_context_recovery(self):
+        config = {"models": [
+            {"id": "small", "path": MODEL, "quality": 80},
+            {"id": "large", "path": SECOND, "quality": 90}
+        ], "gpu_layers": 0, "min_quality": 80}
+        with self.ai.open(config, budget_mb=8192) as chat:
+            plan = chat.explain()
+            self.assertEqual(plan["selected"], "large")
+            small = next(a for a in plan["candidates"] if a["id"] == "small")
+            budget = small["admission"]["snapshot"]["memory"]["total_mb"]
+        with self.ai.open(config, budget_mb=budget) as chat:
+            self.assertEqual(chat.explain()["selected"], "small")
+        with self.ai.open(dict(config, min_quality=85), budget_mb=budget) as chat:
+            self.assertIsNone(chat.explain()["selected"])
+        with self.ai.open(config, budget_mb=budget, context=16384) as chat:
+            with self.assertRaises(Gen2Error):
+                chat.load()
+            self.assertEqual(len(chat.load_report()["attempts"]), 1)
+        config["fallback"] = [{"reduce_context": {"prompt_tokens": 1536, "output_tokens": 512}}]
+        with self.ai.open(config, budget_mb=budget, context=16384) as chat:
+            self.assertIsNone(chat.explain()["selected"])
+            chat.load()
+            load = chat.load_report()
+            first, retry = load["attempts"]
+            self.assertEqual(first["status"], "Denied")
+            self.assertEqual(retry["action"], "ReduceContext")
+            self.assertEqual(retry["explanation"]["selected"], "small")
+            self.assertEqual(retry["explanation"]["requirements"]["context"], 2048)
+            with self.assertRaises(Gen2Error):
+                chat.start("Over budget", 513)
+            chat.start("Say hello", 24)
+            self.assertTrue(drain(chat))
+            self.assertEqual(chat.explain_analyze()["load"]["id"], load["id"])
+            self.assertNotIn(MODEL, repr(load))
+
+    @unittest.skipUnless(MODEL, "requires a local GGUF")
+    def test_live_interrupt_and_reuse(self):
+        async def run():
+            with self.ai.open(Path(MODEL)) as chat:
+                chat.signals(foreground=True)
+                chat.load()
+                with self.assertRaises(ValueError):
+                    chat.start("bad\0prompt", 1)
+                async with aclosing(chat.stream("Count to 1000", 512)) as stream:
+                    async for text in stream:
+                        self.assertTrue(text)
+                        break
+                self.assertEqual(chat.report()["outcome"], "Cancelled")
+                pending = asyncio.Event()
+
+                async def interrupted_turn():
+                    async with aclosing(chat.stream("Count to 500", 512)) as stream:
+                        async for _ in stream:
+                            pending.set()
+                            await asyncio.Event().wait()
+
+                work = asyncio.create_task(interrupted_turn())
+                await pending.wait()
+                with self.assertRaises(Gen2Error) as busy:
+                    chat.start("Overlapping turn", 1)
+                self.assertEqual(busy.exception.code, 6)
+                work.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await work
+                self.assertEqual(chat.report()["outcome"], "Cancelled")
+                answer = "".join([s async for s in chat.stream("Say hello", 32)])
+                self.assertTrue(answer)
+                self.assertEqual(chat.explain_analyze()["report"], chat.report())
+        asyncio.run(asyncio.wait_for(run(), 120))
+
+
+def drain(chat):
+    end = time.monotonic() + 120
+    text = ""
+    while time.monotonic() < end:
+        event = chat.poll()
+        if event is None:
+            time.sleep(0.005)
+        elif "finish" in event:
+            return text
+        else:
+            text += event["text"]
+    raise TimeoutError("native stream did not finish")

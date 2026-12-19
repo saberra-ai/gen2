@@ -1,0 +1,102 @@
+# Gen2 for Python
+
+Run an offline text conversation with Python 3.10 or newer and a matching
+Gen2 ABI v1 library. The Python module uses the standard library. The wheel
+contains neither weights nor native code.
+
+From a Gen2 checkout with the llama.cpp submodule initialized, build the
+native library and install the Python package into your environment.
+
+```sh
+cargo build --locked --manifest-path bindings/gen2-ffi/Cargo.toml
+python3 -m pip install ./bindings/gen2-python
+export GEN2_LIBRARY="$PWD/bindings/gen2-ffi/target/debug/libgen2_ffi.dylib"
+export PIO_TEST_MODEL=/absolute/path/to/chat.gguf
+```
+
+Use an explicit path to your own trusted library. The macOS example uses
+a dylib. On Linux the shared library name is `libgen2_ffi.so`.
+
+```python
+import asyncio
+import os
+from contextlib import aclosing
+from gen2 import Gen2, Gen2Error
+
+ai = Gen2(os.environ["GEN2_LIBRARY"])
+
+async def reply(chat):
+    async with aclosing(chat.stream("Name a city in Brazil.", 64)) as stream:
+        async for text in stream:
+            print(text, end="", flush=True)
+    print()
+
+with ai.open(os.environ["PIO_TEST_MODEL"], budget_mb=4096, context=2048) as chat:
+    print(chat.explain()["selected"])
+    try:
+        chat.load()
+    except Gen2Error:
+        print(chat.load_report())
+        raise
+    asyncio.run(reply(chat))
+    print(chat.report()["outcome"])
+```
+
+Each conversation has its own runtime and memory budget. Use one consumer
+per conversation. Opening, previewing, loading and closing can block.
+Run them off the UI thread. Closing stops any active worker and joins it.
+Use `aclosing` to cancel and drain the stream on an early exit. Reuse
+the conversation after it drains. Partial text remains in history.
+
+## Approve more than one model
+
+Pass a dictionary in place of the path. Rust evaluates the
+[catalog and fallback policy](../gen2-ffi/README.md#approve-a-local-catalog).
+Scores below are illustrative. Supply evidence for your own workload.
+
+```python
+catalog = {
+    "models": [
+        {"id": "small", "path": "/models/small.gguf", "quality": 80},
+        {"id": "large", "path": "/models/large.gguf", "quality": 90},
+    ],
+    "min_quality": 80,
+    "fallback": ["smaller_model", "cpu"],
+}
+with ai.open(catalog) as chat:
+    plan = chat.explain()
+    if plan["selected"] is None:
+        print(plan["candidates"])
+    else:
+        chat.load()
+        print(chat.load_report())
+```
+
+The first preview freezes the primary selection. Open a new conversation
+to refresh it. Only an authorized retry gets a fresh observation.
+The returned reports include catalog IDs, so keep identifiers safe to log.
+
+## Integrate with a host loop
+
+- `start(prompt, tokens)` sets up one turn. `poll()` returns `None` while
+  pending, a dictionary with `text` for each delta and one with `finish`
+  on completion. Yield to your loop between pending polls.
+- `cancel()` requests a cooperative stop. Continue polling through finish.
+  Completion can win the race. Idle cancellation returns `False`.
+- `report()` and `explain_analyze()` return the last drained turn or `None`
+  before one is available. `load_report()` is independent of generation.
+- `signals(memory=0, thermal=0, power_saving=False, foreground=True, paused=False)`
+  replaces all host readings. Memory codes 0 through 4 mean unknown, normal,
+  constrained, severe and emergency. Thermal codes mean unknown, nominal,
+  fair, serious and critical. Refresh current readings within 30 seconds.
+- `Gen2Error.code` is the C status. A busy status of 6 means the request
+  was declined. Avoid retrying a generation that has emitted output.
+
+## Verify
+
+Run `python3 -B -m unittest discover -s bindings/gen2-python/tests -v` after
+installation. Set `GEN2_LIBRARY` to the built library. Without weights,
+the tests cover invalid requests, failed loads and artifact verification.
+The live tests use `PIO_TEST_MODEL` for Qwen3 0.6B Q4_K_M and
+`PIO_TEST_SECOND_MODEL` for Llama 3.2 3B Instruct Q4_K_M. The choice test
+requires the second model to be larger and both to fit individually.
