@@ -15,6 +15,13 @@ pub enum Degradation {
     SmallerModel,
     ReduceContext,
     EvictIdle,
+    SuspendSnapshots,
+}
+
+impl Degradation {
+    pub(super) fn reclaims_memory(self) -> bool {
+        matches!(self, Self::EvictIdle | Self::SuspendSnapshots)
+    }
 }
 
 /// A single invocation can make at most one additional load, before any generation.
@@ -92,6 +99,8 @@ pub struct LoadAttempt {
     pub status: LoadStatus,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub released: Vec<super::IdleRelease>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_release: Option<crate::planning::SnapshotRelease>,
 }
 
 /// An explicit load report is available independently of execution history.
@@ -116,12 +125,13 @@ struct LoadLog {
 impl LoadLog {
     fn run(&mut self, runtime: &Runtime, plan: &LoadPlan) -> Result<Model> {
         let attempt = self.attempts.len() as u8 + 1;
-        let mut released = Vec::new();
+        let mut released = super::Releases::default();
         let result = runtime.commit_plan(plan, attempt, Some(&mut self.commits), &mut released);
         self.attempts.push(LoadAttempt {
             attempt,
             action: plan.action,
-            released,
+            released: released.models,
+            snapshot_release: released.snapshots,
             explanation: plan.explanation.clone(),
             status: LoadStatus::classify(&result),
         });
@@ -181,6 +191,7 @@ impl Request {
                     explanation: self.explain()?,
                     status: LoadStatus::Denied,
                     released: Vec::new(),
+                    snapshot_release: None,
                 });
                 if let Some(plan) = self.recovery_plan(policy)? {
                     return log.run(&self.runtime, &plan);
@@ -196,7 +207,7 @@ impl Request {
         }
         for &action in &policy.actions {
             policy.check()?;
-            if action == Degradation::EvictIdle && status != LoadStatus::Denied {
+            if action.reclaims_memory() && status != LoadStatus::Denied {
                 continue;
             }
             let Some(mut plan) = self.alternative(action, &primary)? else {
@@ -236,7 +247,9 @@ impl Request {
             };
             let proposed = match action {
                 Degradation::ReduceContext => self.reduced_window(eligible)?,
-                Degradation::EvictIdle => self.eviction_plan(&primary.explanation, eligible)?,
+                _ if action.reclaims_memory() => {
+                    self.reclaim_plan(action, &primary.explanation, eligible)?
+                }
                 _ => continue,
             };
             if let Some(mut plan) = proposed {
@@ -248,14 +261,15 @@ impl Request {
         Ok(None)
     }
 
-    fn eviction_plan(
+    fn reclaim_plan(
         &self,
+        action: Degradation,
         primary: &Explanation,
         eligible: impl Fn(&super::Candidate) -> bool,
     ) -> Result<Option<LoadPlan>> {
         let mut next = self.fresh_request();
         next.candidates.retain(eligible);
-        let observation = next.evaluate_catalog(Some(primary))?;
+        let observation = next.evaluate_catalog(Some((action, primary)))?;
         Ok(observation.selected.map(|selected| LoadPlan {
             selected,
             origin: Arc::downgrade(&self.runtime.inner),
@@ -302,9 +316,11 @@ impl Request {
 
     fn alternative(&self, action: Degradation, primary: &LoadPlan) -> Result<Option<LoadPlan>> {
         let binding = &primary.selected.binding;
-        if action == Degradation::EvictIdle {
+        if action.reclaims_memory() {
             let selected = primary.explanation.selected();
-            return self.eviction_plan(&primary.explanation, |c| Some(c.id.as_str()) == selected);
+            return self.reclaim_plan(action, &primary.explanation, |c| {
+                Some(c.id.as_str()) == selected
+            });
         }
         if action == Degradation::ReduceContext {
             return self.reduced_window(|c| Some(c.id.as_str()) == primary.explanation.selected());

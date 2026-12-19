@@ -100,6 +100,8 @@ pub struct Alternative {
     pub outranked_by: Option<Preference>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub idle_releases: Vec<super::IdleRelease>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_release: Option<super::SnapshotRelease>,
 }
 
 /// First ranking field on which another eligible option won.
@@ -297,6 +299,9 @@ impl fmt::Display for Explanation {
                 "{}  llama.cpp  {:?}  {:?}  {:?}",
                 a.id, a.quantization, a.speculation, a.reasons
             )?;
+            if let Some(snapshot) = a.snapshot_release {
+                writeln!(f, "Would suspend snapshots ({} MiB)", snapshot.charge_mb)?;
+            }
             for release in &a.idle_releases {
                 writeln!(
                     f,

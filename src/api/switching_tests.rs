@@ -500,6 +500,81 @@ mod idle_recovery {
     }
 
     #[test]
+    fn cache_suspension_retry_only_affects_the_approved_generation_and_window() {
+        let (_, _dir, path, charge) = setup();
+        let rt = Runtime::builder()
+            .resident_memory_budget_mb(8192)
+            .max_active_sessions(1)
+            .kv_cache(crate::kv::KvCachePolicy::memory("private", 80 << 20))
+            .build()
+            .unwrap();
+        let script = Script::new();
+        let _idle = rt.scripted_in(script.clone(), 100);
+        let req = |cap| rt.load_with(&path).context(2048).memory_budget_mb(cap);
+        let action = Degradation::SuspendSnapshots;
+        let policy = DegradationPolicy::new([action, Degradation::EvictIdle]);
+        assert!(
+            req(charge + 99)
+                .recovery_plan(&DegradationPolicy::new([action]))
+                .unwrap()
+                .is_none()
+        );
+        let request = req(charge + 100);
+        assert!(request.load().is_err());
+        let preview = request.recovery_plan(&policy).unwrap().unwrap();
+        let selected = &preview.explanation().candidates[0];
+        assert_eq!(selected.snapshot_release.as_ref().unwrap().charge_mb, 80);
+        assert!(selected.idle_releases.is_empty());
+        assert_eq!(rt.working_memory_reserved_mb(), 80);
+        assert!(rt.kv_cache_stats().enabled);
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled = request
+            .recovery_plan(&policy.clone().cancel_when(flag.clone()))
+            .unwrap()
+            .unwrap();
+        flag.store(true, std::sync::atomic::Ordering::Release);
+        let cancelled = rt.load_plan_report(&cancelled);
+        assert_eq!(cancelled.attempts[0].status, LoadStatus::Cancelled);
+        assert!(cancelled.attempts[0].snapshot_release.is_none());
+        assert!(rt.kv_cache_stats().enabled);
+        let weights_first = request
+            .recovery_plan(&DegradationPolicy::new([Degradation::EvictIdle, action]))
+            .unwrap()
+            .unwrap();
+        let first = &weights_first.explanation().candidates[0];
+        assert!(first.snapshot_release.is_none());
+        assert_eq!(first.idle_releases.len(), 1);
+        rt.clear_kv_cache().unwrap();
+        let stale = rt.load_plan_report(&preview);
+        assert_eq!(stale.attempts[0].status, LoadStatus::Denied);
+        assert!(stale.attempts[0].snapshot_release.is_none());
+        assert_eq!(rt.working_memory_reserved_mb(), 80);
+        let report = request.load_with_policy(&policy);
+        assert!(report.result.is_err());
+        assert_eq!(report.attempts.len(), 2);
+        assert_eq!(report.attempts[1].action, Some(action));
+        assert_eq!(
+            report.attempts[1]
+                .snapshot_release
+                .as_ref()
+                .unwrap()
+                .charge_mb,
+            80
+        );
+        assert_eq!(report.commits[0].admission.snapshot.committed_mb, Some(100));
+        assert_eq!(
+            report.commits[0].admission.snapshot.memory.context_tokens,
+            2048
+        );
+        assert_eq!(script.count("unload_model"), 0);
+        assert!(rt.kv_cache_stats().suspended);
+        assert!(rt.resume_kv_cache().unwrap());
+        assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(180));
+        assert!(!serde_json::to_string(&report).unwrap().contains("private"));
+        assert!(report.to_string().contains("Suspended snapshots (80 MiB)"));
+    }
+
+    #[test]
     fn preview_names_only_enough_idle_charges_and_a_new_pin_blocks_commit() {
         let (rt, _dir, path, charge) = setup();
         let scripts = [Script::new(), Script::new(), Script::new()];

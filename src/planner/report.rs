@@ -150,6 +150,9 @@ fn format_load(
             write!(f, "   {action:?}")?;
         }
         writeln!(f)?;
+        if let Some(snapshot) = attempt.snapshot_release {
+            writeln!(f, "Suspended snapshots ({} MiB)", snapshot.charge_mb)?;
+        }
         for release in &attempt.released {
             writeln!(
                 f,

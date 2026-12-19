@@ -86,9 +86,31 @@ Use non-sensitive catalog IDs. Analyses include these IDs, estimates and any ver
 ## Handle resource changes
 
 - Use `Turn::priority(Priority::Background)` for disposable work. A full queue returns a retryable busy error. A start deadline limits waiting to begin work. Native calls can delay cancellation.
-- Report complete device observations with `Runtime::update_host_signals`. Older readings, future timestamps and readings older than 30 seconds are ignored. Memory pressure can tighten admission. Allow five seconds for a pressure spike to subside. Call `trim_idle` off the host event loop to release idle models under severe pressure.
+- Report complete device observations with `Runtime::update_host_signals`. Older readings, future timestamps and readings older than 30 seconds are ignored. Memory pressure can tighten admission. Allow five seconds for a pressure spike to subside. Call [`trim_idle`](#release-snapshot-memory-under-pressure) on a worker to release idle resources.
 - Keep the logical history in `SessionStore`. The session limit on the runtime bounds active contexts per model. Namespace the history and KV cache separately for each user. The KV memory limit is a standing reservation in bytes rounded up to MiB. Disk caching requires an explicit private directory. `KvCachePolicy::disabled()` overrides legacy environment-based persistence.
 - `execution_history(n)` retains at most n content-free execution reports. Use `Turn::request_id` before dispatch to look up a failed or dropped turn. Reading a report never starts inference. Reported charges are estimates. Monitor actual process and device memory separately.
+
+### Release snapshot memory under pressure
+
+`update_host_signals` publishes a reading without waiting for native cleanup. Call `runtime.trim_idle()?` from a worker after reporting pressure. The runtime uses the higher of host and governor pressure.
+
+| Pressure at trim | Effect |
+| --- | --- |
+| Normal | Keep current reservations. |
+| Constrained | Suspend the scoped KV cache. Keep model weights. |
+| Severe or emergency | Suspend the cache and unload eligible idle weights. Active models stay pinned. |
+
+The return value counts unloaded models. Zero can still mean a cache release. Check `runtime.kv_cache_stats().suspended` and `runtime.working_memory_reserved_mb()` for the cache state and total working charge. Suspension removes idle memory copies and stops new scoped snapshot saves, restores and prewarming. An interrupted disk reader retains its staging charge until it exits. Existing sessions, live inference contexts and files on disk survive. A clear still deletes scoped files while suspended.
+
+When conditions improve, call `runtime.resume_kv_cache()` on a worker. It reserves the original limit without evicting models or restoring any files. The next eligible turn can reuse a matching disk snapshot.
+
+| Result | Meaning |
+| --- | --- |
+| `Ok(true)` | The cache resumed. |
+| `Ok(false)` | No suspended cache, a reader is still draining, or host conditions defer background work. |
+| `Err(Error::ResourceLimit { .. })` | Capacity is in use or a live limit prevents readmission. The cache stays suspended. |
+
+After a deferral or refusal, reconsider on a later pressure or capacity change. Avoid retry loops. `disable_kv_cache()` is permanent for this runtime, including when the cache was already suspended. This policy applies to explicit `KvCachePolicy::memory` reservations. It does not manage environment-based legacy files.
 
 ### Inspect shared GPU scheduling
 
@@ -292,6 +314,28 @@ A fresh preview already considers every approved model. Recovery can follow a fa
 `context(n)` fixes the context. To allow a smaller window, use `context_window(preferred, full_prompt_tokens, reserved_output_tokens)` and include `Degradation::ReduceContext` in the policy. For example, `context_window(8192, 1536, 512).context_at_least(4096)` permits 4096 tokens after a memory refusal. Both counts must be positive. Supply safe upper bounds across all eligible tokenizers, including the template, tools, reasoning and control tokens. The planner cannot infer these from a load request. It never trims the conversation. Use `request.recovery_plan(&policy)` to inspect a smaller window after the initial preview refused admission. The preview makes no reservation.
 
 ### Make room without changing the model
+
+Use `Degradation::SuspendSnapshots` to let a planned load release the runtime's scoped KV reservation. This is an explicit permission affecting all models in this runtime. For example, the following policy tries to preserve both the selected weights and the full context by releasing idle snapshots first.
+
+```rust
+use gen2::planning::{Degradation, DegradationPolicy, Request};
+
+fn load(request: &Request) -> gen2::Result<gen2::Model> {
+    let policy = DegradationPolicy::new([
+        Degradation::SuspendSnapshots,
+        Degradation::EvictIdle,
+    ]);
+    let report = request.load_with_policy(&policy);
+    for attempt in &report.attempts {
+        if let Some(release) = attempt.snapshot_release {
+            eprintln!("Released {} MiB of snapshot capacity", release.charge_mb);
+        }
+    }
+    report.result
+}
+```
+
+The first action that can make the load fit gets the single retry. Gen2 never combines these actions in one retry. Only a managed quota refusal can authorize suspension. EXPLAIN shows the proposed `snapshot_release` on the candidate. The attempt's own `snapshot_release` records what actually happened. If another operation frees the needed capacity, the cache stays active. Clearing the cache invalidates a prior release proposal. If the load fails after suspension, the cache stays suspended until [readmission](#release-snapshot-memory-under-pressure).
 
 Use `Degradation::EvictIdle` to let the planner unload **other idle local text and image models**. This is a runtime-wide permission. Omit it if the host wants to keep all idle weights resident. Order it before `ReduceContext` to prefer the original window. The first viable action gets the single retry.
 

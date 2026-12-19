@@ -23,6 +23,13 @@ pub use prewarm::{Prewarm, PrewarmPlan, PrewarmReport, PrewarmStats, PrewarmStat
 
 type Key = [u8; 32];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct SnapshotRelease {
+    pub charge_mb: u64,
+    #[serde(skip)]
+    generation: u64,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Cache {
     state: Arc<Mutex<State>>,
@@ -61,6 +68,14 @@ impl State {
         self.policy
             .as_ref()
             .filter(|p| p.mode == CacheMode::Enabled)
+    }
+
+    fn reclaimable(&self) -> Option<SnapshotRelease> {
+        let reserved = self.active()?.memory.div_ceil(1024 * 1024);
+        Some(SnapshotRelease {
+            charge_mb: reserved.checked_sub(self.staging.div_ceil(1024 * 1024))?,
+            generation: self.generation,
+        })
     }
 
     fn suspended(&self) -> bool {
@@ -312,12 +327,23 @@ impl Cache {
         state.stats.memory_bytes = 0;
     }
 
-    pub(crate) fn suspend(&self) {
+    pub(crate) fn reclaimable(&self) -> Option<SnapshotRelease> {
+        self.state.lock().reclaimable()
+    }
+
+    pub(crate) fn suspend_if(
+        &self,
+        allowed: impl FnOnce(SnapshotRelease) -> bool,
+    ) -> Option<SnapshotRelease> {
         let mut state = self.state.lock();
-        if state.active().is_some() {
-            self.reset_memory(&mut state);
-            state.policy.as_mut().unwrap().mode = CacheMode::Suspended;
-        }
+        let release = state.reclaimable().filter(|r| allowed(*r))?;
+        self.reset_memory(&mut state);
+        state.policy.as_mut().unwrap().mode = CacheMode::Suspended;
+        Some(release)
+    }
+
+    pub(crate) fn suspend(&self) {
+        self.suspend_if(|_| true);
     }
 
     pub(crate) fn resume_charge_mb(&self) -> Option<u64> {

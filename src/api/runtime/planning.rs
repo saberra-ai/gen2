@@ -22,6 +22,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+#[derive(Default)]
+struct Releases {
+    models: Vec<IdleRelease>,
+    snapshots: Option<crate::planning::SnapshotRelease>,
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Artifact {
     path: PathBuf,
@@ -380,7 +386,7 @@ impl Runtime {
 
     pub fn load_plan(&self, plan: &LoadPlan) -> Result<Model> {
         let mut commits = Vec::new();
-        let mut released = Vec::new();
+        let mut released = Releases::default();
         let recording = self.inner.history.as_ref().map(|_| &mut commits);
         let mut model = self.commit_plan(plan, 1, recording, &mut released)?;
         if self.inner.history.is_some() {
@@ -389,7 +395,8 @@ impl Runtime {
                 attempts: vec![LoadAttempt {
                     attempt: 1,
                     action: plan.action,
-                    released,
+                    released: released.models,
+                    snapshot_release: released.snapshots,
                     explanation: plan.explanation.clone(),
                     status: LoadStatus::Loaded,
                 }],
@@ -404,7 +411,7 @@ impl Runtime {
         plan: &LoadPlan,
         attempt: u8,
         commits: Option<&mut Vec<crate::planning::LoadCommit>>,
-        released: &mut Vec<IdleRelease>,
+        released: &mut Releases,
     ) -> Result<Model> {
         let recording = commits.map(|sink| (sink, std::time::Instant::now()));
         let mut admission = None;
@@ -423,7 +430,7 @@ impl Runtime {
         &self,
         plan: &LoadPlan,
         admission: &mut Option<crate::planning::LoadPreview>,
-        released: &mut Vec<IdleRelease>,
+        released: &mut Releases,
     ) -> Result<Model> {
         if !Weak::ptr_eq(&Arc::downgrade(&self.inner), &plan.origin) {
             return Err(Error::InvalidRequest(
@@ -463,8 +470,10 @@ impl Runtime {
         snapshot.quota_mb = snapshot.quota_mb.min(cap);
         snapshot.already_resident = existing.as_ref().is_some_and(|(_, m)| m.is_resident());
         let checked = admission.insert(snapshot.into());
-        if checked.decision != Decision::Eligible && plan.action == Some(Degradation::EvictIdle) {
-            self.release_idle(
+        if checked.decision != Decision::Eligible
+            && plan.action.is_some_and(Degradation::reclaims_memory)
+        {
+            self.reclaim_memory(
                 plan,
                 existing.as_ref().map(|(id, _)| *id),
                 checked,
@@ -652,7 +661,10 @@ impl Request {
         Ok(self.frozen.get_or_init(|| observation))
     }
 
-    fn evaluate_catalog(&self, reclaim: Option<&Explanation>) -> Result<Observation> {
+    fn evaluate_catalog(
+        &self,
+        reclaim: Option<(Degradation, &Explanation)>,
+    ) -> Result<Observation> {
         let mut catalog: Vec<_> = self.candidates.iter().collect();
         catalog.sort_by_key(|c| &c.id);
         if catalog.len() > 256
@@ -707,8 +719,9 @@ impl Request {
                 reasons: vec![],
                 outranked_by: None,
                 idle_releases: Vec::new(),
+                snapshot_release: None,
             };
-            let context = reclaim.and_then(|prior| {
+            let context = reclaim.and_then(|(_, prior)| {
                 let old = prior.candidates.iter().find(|v| v.id == a.id)?;
                 Some(old.admission.as_ref()?.snapshot.memory.context_tokens)
             });
@@ -719,10 +732,11 @@ impl Request {
                 Err(reason) => a.reasons.push(reason),
             }
             a.evaluate(req);
-            if reclaim.is_some()
+            if let Some((action, _)) = reclaim
                 && let Some(selection) = selections.get(&a.id)
             {
-                self.runtime.project_idle(&mut a, &selection.binding)?;
+                self.runtime
+                    .project_reclaim(action, &mut a, &selection.binding)?;
             }
             candidates.push(a);
         }

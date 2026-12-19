@@ -411,3 +411,92 @@ fn host_pressure_releases_cache_capacity_without_permanently_disabling_it() {
     assert!(!runtime.kv_cache_stats().suspended);
     assert!(!runtime.resume_kv_cache().unwrap());
 }
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn native_cache_suspension_preserves_context_and_restores_after_readmission() {
+    use gen2::Session;
+    use gen2::model::ThinkingMode;
+    use gen2::planning::{Degradation, DegradationPolicy, LoadStatus};
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let builder = || Runtime::builder().max_active_sessions(1);
+    let probe = builder().resident_memory_budget_mb(8192).build().unwrap();
+    let charge = probe
+        .load_with(&path)
+        .gpu_layers(0)
+        .context(2048)
+        .explain()
+        .unwrap()
+        .candidates[0]
+        .admission
+        .as_ref()
+        .unwrap()
+        .snapshot
+        .memory
+        .total_mb;
+    drop(probe);
+    let dir = tempfile::tempdir().unwrap();
+    let rt = builder()
+        .resident_memory_budget_mb(charge + 128)
+        .execution_history(4)
+        .kv_cache(KvCachePolicy::memory("scope", 128 * MIB).with_disk(dir.path(), 128 * MIB))
+        .build()
+        .unwrap();
+    let req = rt.load_with(&path).gpu_layers(0).context(2048);
+    let primary = req.plan().unwrap();
+    let work = rt.reserve_working_memory(1).unwrap();
+    assert!(primary.load().is_err());
+    assert!(rt.kv_cache_stats().enabled);
+    let report = req.load_with_policy(&DegradationPolicy::new([Degradation::SuspendSnapshots]));
+    let model = report.result.unwrap();
+    assert_eq!(model.memory_plan().unwrap().context_tokens, 2048);
+    assert_eq!(report.attempts.len(), 2);
+    assert_eq!(report.attempts[0].status, LoadStatus::Denied);
+    assert_eq!(report.attempts[1].snapshot_release.unwrap().charge_mb, 128);
+    assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(charge + 1));
+    assert!(rt.kv_cache_stats().suspended);
+    assert!(matches!(
+        rt.resume_kv_cache(),
+        Err(gen2::Error::ResourceLimit { requested_mb: 128 })
+    ));
+    let run = |chat: &mut Session, input: &str| {
+        let response = model
+            .turn(chat)
+            .user(input)
+            .reasoning(ThinkingMode::Off)
+            .greedy()
+            .max_tokens(16)
+            .run()
+            .unwrap();
+        let analysis = rt
+            .explain_analyze(response.execution_report().unwrap().request_id)
+            .unwrap();
+        assert_eq!(analysis.load.unwrap().attempts, report.attempts);
+        assert!(!response.text().is_empty());
+        response.text()
+    };
+    run(&mut Session::new(), "Hello");
+    assert_eq!(rt.kv_cache_stats().saves, 0);
+    drop(work);
+    assert!(rt.resume_kv_cache().unwrap());
+    assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(charge + 128));
+    let first = "The code word is river. Say OK.";
+    let question = "What is the code word?";
+    let mut reference = Session::new();
+    let first_reply = run(&mut reference, first);
+    assert_eq!(rt.kv_cache_stats().saves, 1);
+    let expected = run(&mut reference, question);
+    assert_eq!(rt.kv_cache_stats().warm_appends, 1);
+    let mut chat = Session::new();
+    assert_eq!(run(&mut chat, first), first_reply);
+    let saved = serde_json::to_vec(&chat).unwrap();
+    rt.evict(&model).unwrap();
+    rt.preload(&model).unwrap();
+    let mut restored = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(run(&mut restored, question), expected);
+    assert_eq!(rt.kv_cache_stats().exact_restores, 1);
+    rt.evict(&model).unwrap();
+    rt.disable_kv_cache();
+    assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(0));
+}

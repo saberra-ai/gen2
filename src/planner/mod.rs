@@ -4,7 +4,9 @@ use crate::residency_policy::ModelMemoryPlan;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub use crate::kv::{Prewarm, PrewarmPlan, PrewarmReport, PrewarmStats, PrewarmStatus};
+pub use crate::kv::{
+    Prewarm, PrewarmPlan, PrewarmReport, PrewarmStats, PrewarmStatus, SnapshotRelease,
+};
 mod calibration;
 pub(crate) use calibration::Pair;
 pub use calibration::{
