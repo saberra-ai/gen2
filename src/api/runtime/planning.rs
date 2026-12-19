@@ -545,7 +545,19 @@ impl Request {
         challenger: (&str, crate::planning::CalibrationKey),
     ) -> Self {
         self.frozen.take();
-        self.calibration = Some(crate::planning::Pair::new(table, control, challenger));
+        let known = |(id, key)| {
+            let catalog_id = self
+                .candidates
+                .iter()
+                .find(|c| c.id == id)
+                .map_or("", |c| c.id.as_str());
+            (catalog_id, key)
+        };
+        self.calibration = Some(crate::planning::Pair::new(
+            table,
+            known(control),
+            known(challenger),
+        ));
         self
     }
 

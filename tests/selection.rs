@@ -1249,3 +1249,49 @@ fn analysis_follows_the_load_handle_across_resident_hits_and_eviction() {
     assert!(runtime.explain_analyze(first.report.request_id).is_none());
     assert!(first.to_string().contains("Selected  first"));
 }
+
+#[test]
+fn unknown_comparison_ids_do_not_enter_diagnostics() {
+    use gen2::planning::{Calibration, CalibrationKey, Recommendation};
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(dir.path());
+    let runtime = Runtime::new().unwrap();
+    let key = CalibrationKey {
+        environment: [1; 32],
+        workload: [2; 32],
+        variant: [3; 32],
+        context_tokens: 2048,
+        output_tokens: 8,
+        warm: false,
+        power_saving: false,
+    };
+    let comparison = runtime
+        .auto()
+        .candidates([Candidate::local("known", path)])
+        .task(Task::Assistant)
+        .context(2048)
+        .expected_output_tokens(8)
+        .calibrate_pair(
+            &Calibration::new(1),
+            ("known", key),
+            (
+                "/private/secret/model.gguf",
+                CalibrationKey {
+                    variant: [4; 32],
+                    ..key
+                },
+            ),
+        )
+        .explain()
+        .unwrap();
+    assert_eq!(comparison.selected(), Some("known"));
+    assert_eq!(
+        comparison.calibration.as_ref().unwrap().recommendation,
+        Recommendation::Incompatible
+    );
+    assert!(
+        !serde_json::to_string(&comparison)
+            .unwrap()
+            .contains("secret")
+    );
+}
