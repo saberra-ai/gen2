@@ -435,3 +435,54 @@ fn native_two_controller_compute_permit_comparison() {
         eprintln!("shared_gpu_permit={enabled} two_model_ms={samples:?} stats={stats:?}");
     }
 }
+
+#[test]
+fn a_slow_public_reader_keeps_every_event_without_stalling_its_peer() {
+    use crate::Session;
+    let gate = Gate::new();
+    let slow_steps = std::iter::once(Step::Hold(gate.clone()))
+        .chain(
+            "abcdefghijklmnop"
+                .chars()
+                .map(|c| Step::token(&c.to_string())),
+        )
+        .chain([Step::eos()])
+        .collect();
+    let engine = crate::api::Engine::scripted_with_config(
+        Script::new().turns([slow_steps, vec![Step::token("peer"), Step::eos()]]),
+        ControllerConfig {
+            max_active_chats: 2,
+            event_channel_capacity: 4,
+            ..Default::default()
+        },
+    );
+    let slow = engine
+        .chat(&mut Session::new())
+        .user("first")
+        .stream()
+        .unwrap();
+    assert!(gate.wait_until_reached());
+    let peer = engine
+        .chat(&mut Session::new())
+        .user("second")
+        .stream()
+        .unwrap();
+    gate.open();
+    assert_eq!(peer.text().unwrap(), "peer");
+    for _ in 0..20 {
+        engine
+            .controller()
+            .get_controller_runtime_snapshot()
+            .unwrap();
+    }
+    let metrics = engine.controller().get_controller_metrics().unwrap();
+    assert_eq!(
+        (
+            metrics.dropped_token_events,
+            metrics.dropped_must_deliver_events
+        ),
+        (0, 0),
+        "lost text and terminal events behind a slow reader"
+    );
+    assert_eq!(slow.text().unwrap(), "abcdefghijklmnop");
+}
