@@ -421,6 +421,206 @@ fn finish_trial(
 }
 
 #[test]
+fn generation_keys_separate_context_outcomes_and_preserve_verified_settings() {
+    use gen2::planning::{CalibrationKey, GenerationContext::*};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (path, digest) = artifact(dir.path(), 4096);
+    let rt = Runtime::builder()
+        .catalog([Candidate::verified_local("fixture", path, digest).unwrap()])
+        .build()
+        .unwrap();
+    let req = trial_request(&rt);
+    let base = req.calibration_key(SCOPE, "fixture").unwrap();
+    let other = req
+        .calibration_key(
+            CalibrationScope {
+                workload: "other",
+                ..SCOPE
+            },
+            "fixture",
+        )
+        .unwrap();
+    let mut workloads = std::collections::HashSet::from([base.workload]);
+    for context in [Created, Reused, Unobserved] {
+        let key = base.for_generation(context);
+        assert!(workloads.insert(key.workload));
+        assert_eq!(
+            key,
+            CalibrationKey {
+                workload: key.workload,
+                ..base
+            }
+        );
+        assert_eq!(key, base.for_generation(context));
+        assert_ne!(key, other.for_generation(context));
+    }
+    assert!(rt.models().is_empty());
+}
+
+#[test]
+#[ignore = "requires a local PIO_TEST_MODEL GGUF"]
+fn native_generation_preview_consumes_the_trial_without_dispatch() {
+    use gen2::planning::{ContextPolicy, TrialOutcome, TrialSkip};
+
+    let rt = native_trial_runtime();
+    let mut trial = trial_request(&rt).calibration_trial(SCOPE).unwrap();
+    {
+        let generation = trial.generate("Preview only").unwrap().greedy();
+        let preview = generation.explain_schedule();
+        assert!(preview.one_shot);
+        assert_eq!(preview.context_policy, Some(ContextPolicy::Disabled));
+    }
+    assert!(rt.execution_reports().is_empty());
+    assert!(trial.generate("again").is_err());
+    assert!(trial.turn(&mut gen2::Session::new()).is_err());
+    let mut table = Calibration::new(1);
+    let empty = table.export().unwrap();
+    assert_eq!(
+        finish_trial(&mut trial, &mut table, true, Default::default()),
+        TrialOutcome::Skipped(TrialSkip::MissingHistory)
+    );
+    assert_eq!(trial.recorded_key(), None);
+    assert_eq!(table.export().unwrap(), empty);
+}
+
+#[test]
+#[ignore = "requires a local PIO_TEST_MODEL GGUF"]
+fn native_generation_records_its_own_report_after_a_later_retained_turn() {
+    use gen2::{
+        model::ThinkingMode,
+        planning::{GenerationContext, TrialOutcome},
+    };
+
+    let rt = native_trial_runtime();
+    let _resident = trial_request(&rt).load().unwrap();
+    let fresh = || trial_request(&rt).calibration_trial(SCOPE).unwrap();
+    let mut trial = fresh();
+    let base = trial.key();
+    let created = base.for_generation(GenerationContext::Created);
+    let reply = trial
+        .generate("Say hello in English")
+        .unwrap()
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(8)
+        .run()
+        .unwrap();
+    let report = reply.execution_report().unwrap();
+    assert_eq!(trial.recorded_key(), None);
+    assert!(trial.generate("again").is_err());
+    assert!(trial.turn(&mut gen2::Session::new()).is_err());
+
+    let mut retained = fresh();
+    assert_eq!(retained.key(), base);
+    let other = retained
+        .turn(&mut gen2::Session::new())
+        .unwrap()
+        .user("Say hello in English")
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(4)
+        .run()
+        .unwrap();
+    assert!(retained.generate("again").is_err());
+    let other_id = other.execution_report().unwrap().request_id;
+    assert_ne!(other_id, report.request_id);
+    assert_eq!(
+        rt.explain_analyze(other_id).unwrap().generation_context(),
+        None
+    );
+
+    let mut table = Calibration::new(2);
+    let outcome = finish_trial(&mut trial, &mut table, true, Default::default());
+    let analysis = rt.explain_analyze(report.request_id).unwrap();
+    assert_eq!(
+        analysis.generation_context(),
+        Some(GenerationContext::Created)
+    );
+    let setup = analysis.load.unwrap().commits[0].elapsed_us;
+    let expected = Measurement::visible_text(report, true, setup, 0, None).unwrap();
+    assert!(matches!(expected, Measurement::Success(_)));
+    assert_eq!(outcome, TrialOutcome::Recorded(expected));
+    assert_eq!(trial.key(), base);
+    assert_eq!(trial.recorded_key(), Some(created));
+    assert!(
+        trial
+            .record(&mut table, true, None, Default::default())
+            .is_err()
+    );
+    assert_eq!(table.estimate(created).unwrap().successes, 1);
+    assert!(table.estimate(base).is_none());
+    assert!(matches!(
+        finish_trial(&mut retained, &mut table, true, Default::default()),
+        TrialOutcome::Recorded(Measurement::Success(_))
+    ));
+    assert_eq!(retained.recorded_key(), Some(base));
+    assert_eq!(table.estimate(base).unwrap().successes, 1);
+
+    let mut cancelled = fresh();
+    let mut stream = cancelled
+        .generate("Count from 1 to 200, spelling out every number.")
+        .unwrap()
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(512)
+        .stream()
+        .unwrap();
+    assert!(matches!(stream.next(), Some(Ok(gen2::Event::TextDelta(_)))));
+    stream.canceller().cancel();
+    stream.finish().unwrap();
+    assert_eq!(
+        finish_trial(&mut cancelled, &mut table, false, Default::default()),
+        TrialOutcome::Recorded(Measurement::Cancelled)
+    );
+    assert_eq!(cancelled.recorded_key(), Some(created));
+    assert_eq!(table.estimate(created).unwrap().cancellations, 1);
+    assert_eq!(table.estimate(base).unwrap().cancellations, 0);
+}
+
+#[test]
+#[ignore = "requires a local PIO_TEST_MODEL GGUF"]
+fn native_generation_skips_evicted_history_without_recording_a_replacement() {
+    use gen2::{
+        model::ThinkingMode,
+        planning::{TrialOutcome, TrialSkip},
+    };
+
+    let rt = native_trial_runtime();
+    let model = trial_request(&rt).load().unwrap();
+    let mut trial = trial_request(&rt).calibration_trial(SCOPE).unwrap();
+    let run = |g: gen2::model::Generation<'_>| {
+        g.greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(4)
+            .run()
+            .unwrap()
+            .execution_report()
+            .unwrap()
+            .request_id
+    };
+    let id = run(trial.generate("Say hello").unwrap());
+    assert!(rt.execution_report(id).is_some());
+    for _ in 0..2 {
+        run(model.generate("Say hello"));
+    }
+    assert!(rt.execution_report(id).is_none());
+    let mut table = Calibration::new(2);
+    let empty = table.export().unwrap();
+    assert_eq!(
+        finish_trial(&mut trial, &mut table, true, Default::default()),
+        TrialOutcome::Skipped(TrialSkip::MissingHistory)
+    );
+    assert_eq!(trial.recorded_key(), None);
+    assert!(
+        trial
+            .record(&mut table, true, None, Default::default())
+            .is_err()
+    );
+    assert_eq!(table.export().unwrap(), empty);
+}
+
+#[test]
 #[ignore = "requires a local PIO_TEST_MODEL GGUF"]
 fn native_trials_bind_one_commit_and_one_turn_to_each_observation() {
     use gen2::{

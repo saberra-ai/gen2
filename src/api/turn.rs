@@ -309,7 +309,11 @@ pub struct Turn<'a> {
 }
 
 impl<'a> Turn<'a> {
-    pub(crate) fn new(model: &'a Model, session: &'a mut Session) -> Self {
+    pub(crate) fn new(
+        model: &'a Model,
+        session: &'a mut Session,
+        request_id: Option<crate::planning::RequestId>,
+    ) -> Self {
         Self {
             model,
             session,
@@ -327,7 +331,9 @@ impl<'a> Turn<'a> {
             resume_costs: None,
             draft_policy: None,
             prefill_request: None,
-            observation: model.history().map(|h| (h.next(), Arc::default())),
+            observation: model
+                .history()
+                .map(|h| (request_id.unwrap_or_else(|| h.next()), Arc::default())),
             priority: crate::Priority::default(),
             priority_handle: Default::default(),
             start_before: None,

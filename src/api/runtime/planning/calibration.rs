@@ -1,6 +1,7 @@
 use super::{Error, Model, Power, Request, Result};
 use crate::planning::{
-    Calibration, CalibrationKey, ExecutionAnalysis, Measurement, MemoryPeaks, RequestId,
+    Calibration, CalibrationKey, ExecutionAnalysis, GenerationContext, Measurement, MemoryPeaks,
+    RequestId,
 };
 use sha2::{Digest, Sha256};
 
@@ -151,8 +152,8 @@ pub struct CalibrationTrial {
 
 enum TrialState {
     Ready,
-    Issued(RequestId),
-    Finished,
+    Issued { id: RequestId, one_shot: bool },
+    Finished(Option<CalibrationKey>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,17 +215,40 @@ impl CalibrationTrial {
         self.key
     }
 
-    /// Issue the only turn for this trial. Dropping it consumes the opportunity.
-    pub fn turn<'a>(&'a mut self, session: &'a mut crate::Session) -> Result<crate::Turn<'a>> {
+    /// The exact profile written by a completed trial, if any.
+    pub fn recorded_key(&self) -> Option<CalibrationKey> {
+        match self.state {
+            TrialState::Finished(key) => key,
+            _ => None,
+        }
+    }
+
+    fn issue(&mut self, one_shot: bool) -> Result<RequestId> {
         if !matches!(self.state, TrialState::Ready) {
             return Err(Error::InvalidRequest("trial turn already issued".into()));
         }
-        let turn = self.model.turn(session);
-        self.state = TrialState::Issued(
-            turn.request_id()
-                .ok_or_else(|| Error::InvalidRequest("missing trial request ID".into()))?,
-        );
-        Ok(turn)
+        let id = self
+            .model
+            .history()
+            .ok_or_else(|| Error::InvalidRequest("missing trial request ID".into()))?
+            .next();
+        self.state = TrialState::Issued { id, one_shot };
+        Ok(id)
+    }
+
+    /// Issue the only turn for this trial. Dropping it consumes the opportunity.
+    pub fn turn<'a>(&'a mut self, session: &'a mut crate::Session) -> Result<crate::Turn<'a>> {
+        let id = self.issue(false)?;
+        Ok(crate::Turn::new(&self.model, session, Some(id)))
+    }
+
+    /// Issue a one-shot generation in place of a session turn. Dropping it consumes the trial.
+    pub fn generate(
+        &mut self,
+        input: impl Into<crate::Input>,
+    ) -> Result<crate::model::Generation<'_>> {
+        let id = self.issue(true)?;
+        Ok(self.model.generate(input).with_request_id(id))
     }
 
     /// Call after the turn ends. Retry Pending after controller release or validation.
@@ -239,31 +263,45 @@ impl CalibrationTrial {
         peaks: MemoryPeaks,
     ) -> Result<TrialOutcome> {
         use TrialOutcome::*;
-        let TrialState::Issued(id) = self.state else {
+        let TrialState::Issued { id, one_shot } = self.state else {
             return Err(Error::InvalidRequest(
                 "trial has no outstanding turn".into(),
             ));
         };
+        let mut key = self.key;
         let outcome = if !table.enabled() {
             Skipped(TrialSkip::Disabled)
         } else if let Some(a) = self.model.runtime().explain_analyze(id) {
-            self.assess(&a, accepted, energy_microjoules)
+            let context = one_shot.then(|| {
+                a.generation_context()
+                    .unwrap_or(GenerationContext::Unobserved)
+            });
+            if let Some(context) = context {
+                key = key.for_generation(context);
+            }
+            self.assess(&a, accepted, energy_microjoules, context)
         } else {
             Skipped(TrialSkip::MissingHistory)
         };
         match outcome {
             Pending => return Ok(Pending),
             Recorded(Measurement::Success(cost)) if peaks != MemoryPeaks::default() => {
-                table.record_with_memory(self.key, cost, peaks)?
+                table.record_with_memory(key, cost, peaks)?
             }
-            Recorded(m) => table.record(self.key, m)?,
+            Recorded(m) => table.record(key, m)?,
             Skipped(_) => {}
         }
-        self.state = TrialState::Finished;
+        self.state = TrialState::Finished(matches!(outcome, Recorded(_)).then_some(key));
         Ok(outcome)
     }
 
-    fn assess(&self, a: &ExecutionAnalysis, accepted: bool, energy: Option<u64>) -> TrialOutcome {
+    fn assess(
+        &self,
+        a: &ExecutionAnalysis,
+        accepted: bool,
+        energy: Option<u64>,
+        context: Option<GenerationContext>,
+    ) -> TrialOutcome {
         use TrialOutcome::*;
         if a.report.outcome == crate::planning::Outcome::Refused
             || a.controller.started_us.is_none()
@@ -281,6 +319,17 @@ impl CalibrationTrial {
         };
         let report = &a.report;
         let setup = commit.elapsed_us;
+        if context.is_some() {
+            #[cfg(feature = "validation")]
+            if a.validation.is_some() {
+                return Skipped(TrialSkip::Unsupported);
+            }
+            if a.native
+                .contains_key(&crate::planning::NativePhase::GrammarSetup)
+            {
+                return Skipped(TrialSkip::Unsupported);
+            }
+        }
         let text = || {
             if report.plan.grammar {
                 return None;
@@ -303,6 +352,18 @@ impl CalibrationTrial {
         };
         if !matches!(m, Measurement::Success(_)) {
             return Recorded(m);
+        }
+        if let Some(context) = context {
+            if context == GenerationContext::Unobserved {
+                return Skipped(TrialSkip::Unsupported);
+            }
+            if (context == GenerationContext::Reused && !self.key.warm)
+                || report.kv_reuse != Some(crate::kv::KvReuse::Cold)
+                || a.native
+                    .contains_key(&crate::planning::NativePhase::Restore)
+            {
+                return Skipped(TrialSkip::Residency);
+            }
         }
         let Some(waits) = a.yields else {
             return Skipped(TrialSkip::Unsupported);
@@ -340,7 +401,7 @@ mod tests {
     };
     use std::sync::Arc;
 
-    fn fixture() -> (CalibrationTrial, ExecutionAnalysis) {
+    fn ready() -> CalibrationTrial {
         let dir = tempfile::tempdir().unwrap();
         let path = hybrid_header(dir.path());
         std::fs::OpenOptions::new()
@@ -390,11 +451,15 @@ mod tests {
                 admission,
             }],
         }));
-        let mut trial = CalibrationTrial {
+        CalibrationTrial {
             model,
             key,
             state: TrialState::Ready,
-        };
+        }
+    }
+
+    fn fixture() -> (CalibrationTrial, ExecutionAnalysis) {
+        let mut trial = ready();
         let mut session = Session::new();
         let turn = trial.turn(&mut session).unwrap().user("go");
         let id = turn.request_id().unwrap();
@@ -405,7 +470,7 @@ mod tests {
             .controller()
             .get_controller_runtime_snapshot()
             .unwrap();
-        let mut analysis = rt.explain_analyze(id).unwrap();
+        let mut analysis = trial.model.runtime().explain_analyze(id).unwrap();
         analysis.yields = Some(crate::planning::YieldStats::default());
         analysis.report.text_events = 2;
         analysis.report.completion_tokens = Some(2);
@@ -419,7 +484,7 @@ mod tests {
     fn trial_waits_for_teardown_and_excludes_each_scheduling_delay() {
         use TrialOutcome::*;
         let (trial, mut a) = fixture();
-        let assess = |a: &_| trial.assess(a, true, None);
+        let assess = |a: &_| trial.assess(a, true, None, None);
         let released = a.controller.slot_released_us.take().unwrap();
         assert_eq!(assess(&a), Pending);
         a.controller.slot_released_us = Some(released);
@@ -452,7 +517,10 @@ mod tests {
             }
             a.yields = Some(waits);
             assert_eq!(assess(&a), Skipped(reason));
-            assert_eq!(trial.assess(&a, false, None), Recorded(Measurement::Failed));
+            assert_eq!(
+                trial.assess(&a, false, None, None),
+                Recorded(Measurement::Failed)
+            );
         }
         a.report.outcome = crate::planning::Outcome::Cancelled;
         assert_eq!(assess(&a), Recorded(Measurement::Cancelled));
@@ -462,7 +530,7 @@ mod tests {
     fn changed_conditions_and_raw_grammars_cannot_train_the_clean_profile() {
         use TrialOutcome::Skipped;
         let (trial, mut a) = fixture();
-        let assess = |a: &_| trial.assess(a, true, None);
+        let assess = |a: &_| trial.assess(a, true, None, None);
         a.report.text_events = 1;
         assert_eq!(assess(&a), Skipped(TrialSkip::Unsupported));
         a.report.text_events = 2;
@@ -480,5 +548,135 @@ mod tests {
             .snapshot
             .already_resident = true;
         assert_eq!(assess(&a), Skipped(TrialSkip::Residency));
+    }
+
+    #[test]
+    fn generation_consumes_one_trial_and_records_failures_separately() {
+        let mut trial = ready();
+        let base = trial.key();
+        let mut table = Calibration::new(4);
+        let generation = trial.generate("go").unwrap();
+        assert!(generation.explain_schedule().one_shot);
+        let response = generation.stream().unwrap().finish().unwrap();
+        let TrialState::Issued { id, .. } = trial.state else {
+            panic!()
+        };
+        assert_eq!(response.execution_report().unwrap().request_id, id);
+        assert!(trial.generate("again").is_err());
+        assert!(trial.turn(&mut Session::new()).is_err());
+        trial
+            .model
+            .engine()
+            .controller()
+            .get_controller_runtime_snapshot()
+            .unwrap();
+        trial.key.output_tokens = 0;
+        assert!(
+            trial
+                .record(&mut table, false, None, MemoryPeaks::default())
+                .is_err()
+        );
+        assert_eq!(trial.recorded_key(), None);
+        trial.key = base;
+        assert_eq!(
+            trial
+                .record(&mut table, false, None, MemoryPeaks::default())
+                .unwrap(),
+            TrialOutcome::Recorded(Measurement::Failed)
+        );
+        assert_eq!(trial.key(), base);
+        assert_eq!(
+            trial.recorded_key(),
+            Some(base.for_generation(GenerationContext::Unobserved))
+        );
+        assert!(
+            trial
+                .record(&mut table, false, None, MemoryPeaks::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn dropped_builders_consume_the_trial_without_writing_a_key() {
+        let mut trial = ready();
+        drop(trial.generate("go").unwrap());
+        assert!(trial.turn(&mut Session::new()).is_err());
+        assert_eq!(
+            trial
+                .record(&mut Calibration::new(2), true, None, MemoryPeaks::default())
+                .unwrap(),
+            TrialOutcome::Skipped(TrialSkip::MissingHistory)
+        );
+        assert_eq!(trial.recorded_key(), None);
+        let mut trial = ready();
+        drop(trial.turn(&mut Session::new()).unwrap());
+        assert!(trial.generate("go").is_err());
+    }
+
+    #[test]
+    fn one_shot_cost_needs_unambiguous_allocation_and_cold_kv() {
+        use crate::planning::{ContextPolicy, NativePhase::*, NativeTiming};
+        use GenerationContext::*;
+        use TrialOutcome::*;
+        let (mut trial, mut a) = fixture();
+        let assess = |trial: &CalibrationTrial, a: &ExecutionAnalysis| {
+            trial.assess(a, true, None, a.generation_context())
+        };
+        assert_eq!(a.generation_context(), None);
+        a.schedule.as_mut().unwrap().one_shot = true;
+        a.report.kv_reuse = Some(crate::kv::KvReuse::Cold);
+        let once = NativeTiming {
+            calls: 1,
+            ..Default::default()
+        };
+        for (create, reuse) in [
+            (None, None),
+            (Some(1), Some(1)),
+            (Some(1), Some(0)),
+            (Some(2), None),
+            (None, Some(2)),
+            (None, Some(1)),
+        ] {
+            a.native.clear();
+            for (phase, calls) in [(ContextCreate, create), (ContextReuse, reuse)] {
+                if let Some(calls) = calls {
+                    a.native.insert(phase, NativeTiming { calls, ..once });
+                }
+            }
+            assert_eq!(a.generation_context(), Some(Unobserved));
+            assert_eq!(assess(&trial, &a), Skipped(TrialSkip::Unsupported));
+        }
+        a.native.clear();
+        a.native.insert(ContextReuse, once);
+        a.schedule.as_mut().unwrap().context_policy = Some(ContextPolicy::TryReuse);
+        assert_eq!(a.generation_context(), Some(Reused));
+        assert_eq!(assess(&trial, &a), Skipped(TrialSkip::Residency));
+        trial.key.warm = true;
+        a.load.as_mut().unwrap().commits[0]
+            .admission
+            .snapshot
+            .already_resident = true;
+        assert!(matches!(
+            assess(&trial, &a),
+            Recorded(Measurement::Success(_))
+        ));
+        a.native.remove(&ContextReuse);
+        a.native.insert(ContextCreate, once);
+        assert_eq!(a.generation_context(), Some(Created));
+        assert!(matches!(
+            assess(&trial, &a),
+            Recorded(Measurement::Success(_))
+        ));
+        a.native.insert(Restore, once);
+        assert_eq!(assess(&trial, &a), Skipped(TrialSkip::Residency));
+        a.native.remove(&Restore);
+        for kv in [
+            None,
+            Some(crate::kv::KvReuse::SharedPrompt(3)),
+            Some(crate::kv::KvReuse::WarmAppend(3)),
+        ] {
+            a.report.kv_reuse = kv;
+            assert_eq!(assess(&trial, &a), Skipped(TrialSkip::Residency));
+        }
     }
 }

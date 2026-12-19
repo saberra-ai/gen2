@@ -26,6 +26,55 @@ pub struct CalibrationKey {
     pub power_saving: bool,
 }
 
+/// Native context allocation observed for a one-shot generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum GenerationContext {
+    Created,
+    Reused,
+    /// Missing or inconsistent evidence. Only failures and cancellations qualify.
+    Unobserved,
+}
+
+impl super::ExecutionAnalysis {
+    /// Classify a one-shot invocation independently of KV and weight residency.
+    pub fn generation_context(&self) -> Option<GenerationContext> {
+        use super::{ContextPolicy, NativePhase};
+        let schedule = self.schedule.filter(|s| s.one_shot)?;
+        let calls = |phase| self.native.get(&phase).map(|timing| timing.calls);
+        Some(
+            match (
+                calls(NativePhase::ContextCreate),
+                calls(NativePhase::ContextReuse),
+            ) {
+                (Some(1), None) => GenerationContext::Created,
+                (None, Some(1)) if schedule.context_policy == Some(ContextPolicy::TryReuse) => {
+                    GenerationContext::Reused
+                }
+                _ => GenerationContext::Unobserved,
+            },
+        )
+    }
+}
+
+impl CalibrationKey {
+    /// Derive a distinct one-shot workload from the original planning key.
+    pub fn for_generation(mut self, context: GenerationContext) -> Self {
+        use sha2::{Digest, Sha256};
+        let tag = match context {
+            GenerationContext::Created => 1,
+            GenerationContext::Reused => 2,
+            GenerationContext::Unobserved => 0,
+        };
+        self.workload = Sha256::new()
+            .chain_update(b"gen2.generation.v1")
+            .chain_update([tag])
+            .chain_update(self.workload)
+            .finalize()
+            .into();
+        self
+    }
+}
+
 /// Disjoint intervals. Setup includes load or restore. The visible interval starts
 /// after both setup and queueing. Only count token intervals after first delivery.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -82,7 +82,7 @@ impl Model {
     /// # Ok::<(), gen2::Error>(())
     /// ```
     pub fn turn<'a>(&'a self, session: &'a mut Session) -> Turn<'a> {
-        Turn::new(self, session)
+        Turn::new(self, session, None)
     }
 
     /// What this model is.

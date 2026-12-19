@@ -1,6 +1,7 @@
 //! [`Generation`] — one prompt against a conversation that is thrown away.
 
 use crate::generation::ThinkingMode;
+use crate::planning::RequestId;
 
 use super::error::Result;
 use super::event::{EventStream, SessionSlot, StreamCore};
@@ -38,6 +39,7 @@ pub(crate) const TOOL_PROMPT: &str =
 #[must_use = "a Generation does nothing until .run(), .text(), or .structured() is called"]
 pub struct Generation<'m> {
     model: &'m Model,
+    request_id: Option<RequestId>,
     input: Input,
     system: Option<String>,
     options: GenerationOptions,
@@ -49,12 +51,18 @@ impl<'m> Generation<'m> {
     pub(crate) fn new(model: &'m Model, input: Input) -> Self {
         Self {
             model,
+            request_id: None,
             input,
             system: None,
             options: GenerationOptions::default(),
             tools: None,
             tool_choice: ToolChoice::Auto,
         }
+    }
+
+    pub(crate) fn with_request_id(mut self, id: RequestId) -> Self {
+        self.request_id = Some(id);
+        self
     }
 
     // ── Context ─────────────────────────────────────────────────────────────
@@ -245,6 +253,7 @@ impl<'m> Generation<'m> {
             session.set_tools(tools);
         }
         let staged = Staged {
+            request_id: self.request_id,
             message: self.input.into_message(),
             options: self.options,
             tool_choice: self.tool_choice,
@@ -255,6 +264,7 @@ impl<'m> Generation<'m> {
 
 /// What a one-shot call stages on its turn.
 pub(crate) struct Staged {
+    request_id: Option<RequestId>,
     message: crate::types::message::Message,
     options: GenerationOptions,
     tool_choice: ToolChoice,
@@ -262,8 +272,7 @@ pub(crate) struct Staged {
 
 impl Staged {
     pub(crate) fn turn<'a>(self, model: &'a Model, session: &'a mut Session) -> Turn<'a> {
-        model
-            .turn(session)
+        Turn::new(model, session, self.request_id)
             .one_shot()
             .message(self.message)
             .options(self.options)

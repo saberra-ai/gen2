@@ -23,8 +23,8 @@ mod calibration;
 pub(crate) use calibration::Pair;
 pub use calibration::{
     Calibration, CalibrationEvidence, CalibrationKey, CalibrationReview, CalibrationWindow,
-    CostChange, CostSample, Estimate, Measurement, MemoryPeaks, Recommendation, ReplyForecast,
-    WindowCosts,
+    CostChange, CostSample, Estimate, GenerationContext, Measurement, MemoryPeaks, Recommendation,
+    ReplyForecast, WindowCosts,
 };
 mod decode;
 pub use decode::{DecodeStats, DraftStats, FirstSample};
