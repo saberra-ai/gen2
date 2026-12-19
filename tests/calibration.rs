@@ -195,3 +195,27 @@ fn energy_thresholds_use_exact_window_totals_before_rounding_for_display() {
         Some(u64::MAX)
     );
 }
+
+#[test]
+fn visible_length_requires_matched_successes_and_ignores_the_ceiling() {
+    let mut table = Calibration::new(1);
+    let profile = key(1);
+    let Measurement::Success(mut row) = sample(90_000, None) else {
+        unreachable!()
+    };
+    for i in 0..29 {
+        row.decode_intervals = if i < 15 { 13 } else { 63 };
+        table.record(profile, Measurement::Success(row)).unwrap();
+    }
+    table.record(profile, Measurement::Failed).unwrap();
+    table.record(profile, Measurement::Cancelled).unwrap();
+    assert_eq!(table.expected_visible_tokens(profile), None);
+    table.record(profile, Measurement::Success(row)).unwrap();
+    assert_eq!(table.expected_visible_tokens(profile), Some(14));
+    assert_eq!(table.expected_visible_tokens(key(2)), None);
+    let restored = Calibration::import(&table.export().unwrap(), 1).unwrap();
+    assert_eq!(restored.expected_visible_tokens(profile), Some(14));
+    row.decode_intervals = u32::MAX;
+    table.record(profile, Measurement::Success(row)).unwrap();
+    assert_eq!(table.expected_visible_tokens(profile), None);
+}

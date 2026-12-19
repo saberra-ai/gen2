@@ -270,6 +270,20 @@ A fresh preview already considers every approved model. Recovery can follow a fa
 
 `context(n)` fixes the context. To allow a smaller window, use `context_window(preferred, full_prompt_tokens, reserved_output_tokens)` and include `Degradation::ReduceContext` in the policy. For example, `context_window(8192, 1536, 512).context_at_least(4096)` permits 4096 tokens after a memory refusal. Both counts must be positive. Supply safe upper bounds across all eligible tokenizers, including the template, tools, reasoning and control tokens. The planner cannot infer these from a load request. It never trims the conversation. Use `request.recovery_plan(&policy)` to inspect a smaller window after the initial preview refused admission. The preview makes no reservation.
 
+## Estimate reply length for planning
+
+For ordinary text where each delivery contains one token, `Calibration::expected_visible_tokens` returns the lower median length after at least 30 successful observations for the exact profile. A failed or cancelled observation cannot supply a length. Keep separate profiles for distinct tasks, devices, model variants and power settings. Hidden reasoning, multi-token deliveries and tools require separate measurements.
+
+```rust
+let mut request = runtime.auto().context_window(2048, 512, 64);
+if let Some(tokens) = table.expected_visible_tokens(profile) {
+    request = request.expected_output_tokens(tokens.min(64));
+}
+let decision = request.explain()?;
+```
+
+The reservation still covers up to 64 output tokens. The forecast changes how Gen2 ranks candidates with known costs. EXPLAIN shows the assumed length and each available completion estimate. A length observation alone cannot authorize a draft model or promote a calibrated variant. The [frozen reply forecasts](../tests/latency_forecast.rs) use this same estimator.
+
 ## Evaluate the policy
 
 [The embedded benchmark](../benches/results/embedded/README.md) records paired attempts. [The synthetic scorecard](../benches/fixtures/quality/v1.jsonl) separates qualification from held-out tasks. Run `python3 benches/quality.py run.json --baseline previous-score.json` to require review of changed answers. Each run supplies a `variant` with `sha256`, `template_sha256`, `quantization`, `backend`, `reasoning`, and `native_revision`. Supply one `answers` entry per case ID with a status and the completed value. Valid statuses are `completed`, `refused`, `invalid`, `cancelled` and `failed`. A completed null tool proposal means the model correctly abstained when no action was warranted.

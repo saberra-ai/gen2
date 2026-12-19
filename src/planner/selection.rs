@@ -253,6 +253,9 @@ impl Explanation {
 impl fmt::Display for Explanation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "Selected  {}", self.selected().unwrap_or("none"))?;
+        if let Some(tokens) = self.requirements.expected_output_tokens {
+            writeln!(f, "Expected output  {tokens} tokens")?;
+        }
         if let Some(review) = &self.calibration {
             writeln!(
                 f,
@@ -278,6 +281,11 @@ impl fmt::Display for Explanation {
                     "First visible {:?}, per token {:?}, energy (µJ) {:?}",
                     cost.first_visible, cost.per_token, cost.energy_microjoules
                 )?;
+            }
+            if let Some(tokens) = self.requirements.expected_output_tokens
+                && let Some(duration) = a.expected_duration(tokens)
+            {
+                writeln!(f, "Expected completion {duration:?}")?;
             }
             if let Some(p) = &a.admission {
                 writeln!(f, "{p}")?;

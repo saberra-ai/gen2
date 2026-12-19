@@ -371,7 +371,13 @@ fn historical_draft_crossover_includes_setup_and_first_visible_costs() {
         (500, 35, "ordinary"),
         (500, 36, "draft"),
     ] {
-        assert_eq!(choice(extra, n).explain().unwrap().selected(), Some(id))
+        let plan = choice(extra, n).explain().unwrap();
+        assert_eq!(plan.selected(), Some(id));
+        assert!(
+            plan.to_string()
+                .contains(&format!("Expected output  {n} tokens"))
+        );
+        assert!(plan.to_string().contains("Expected completion"));
     }
     assert_eq!(
         choice(0, 100)

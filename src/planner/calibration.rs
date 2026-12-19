@@ -200,6 +200,24 @@ impl Calibration {
             .map(|p| &p.observations)
     }
 
+    /// Lower median of successful visible-text lengths in this profile.
+    /// Requires at least 30 matched successes. Only use for profiles with
+    /// one output token in the first delivery and one per subsequent interval.
+    /// The profile's output bucket and the context reservation are unchanged.
+    pub fn expected_visible_tokens(&self, key: CalibrationKey) -> Option<u32> {
+        let mut lengths = Vec::new();
+        for observation in self.observations(key)? {
+            if let Measurement::Success(sample) = observation {
+                lengths.push(sample.decode_intervals.checked_add(1)?);
+            }
+        }
+        if lengths.len() < WINDOW {
+            return None;
+        }
+        lengths.sort_unstable();
+        Some(lengths[(lengths.len() - 1) / 2])
+    }
+
     pub fn estimate(&self, key: CalibrationKey) -> Option<Estimate> {
         let observations = self.observations(key)?;
         let mut samples = Vec::new();

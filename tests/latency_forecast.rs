@@ -53,16 +53,13 @@ fn predict(training: &[Latency]) -> Latency {
 
 fn predict_replies(training: &[Reply]) -> (u32, Latency, Latency) {
     assert_eq!(training.len(), 30);
-    let mut lengths = training.iter().map(|r| r.tokens).collect::<Vec<_>>();
-    lengths.sort_unstable();
-    assert!(lengths.iter().all(|n| (1..=LIMIT).contains(n)));
-    let tokens = lengths[(lengths.len() - 1) / 2];
+    assert!(training.iter().all(|r| (1..=LIMIT).contains(&r.tokens)));
     let key = CalibrationKey {
         environment: [1; 32],
         workload: [2; 32],
         variant: [3; 32],
         context_tokens: 2048,
-        output_tokens: tokens,
+        output_tokens: LIMIT,
         warm: true,
         power_saving: false,
     };
@@ -84,6 +81,7 @@ fn predict_replies(training: &[Reply]) -> (u32, Latency, Latency) {
         };
         table.record(key, Measurement::Success(sample)).unwrap();
     }
+    let tokens = table.expected_visible_tokens(key).unwrap();
     let estimate = table.estimate(key).unwrap();
     assert_eq!(estimate.successes, 30);
     let forecast = |n| Latency {
