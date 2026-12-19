@@ -261,6 +261,10 @@ For llama.cpp, `analysis.native` groups instrumented operations by `gen2::planni
 * During generation, `sampling` includes the wait for logits, grammar masking, token selection and sampler updates. `decode` times submissions to the native context. Metal can return from a submission with work pending. A long sampling interval alone cannot identify a slow sampler. The controller's `analysis.decode` covers both operations along with other work.
 * Use `load.commits[i].native` for weight loading during the corresponding admission attempt. A resident hit has no weight load. An automatic reload during a later invocation belongs to that turn's `native` map. Explicit `load_with_policy` reports include commit measurements even on a failed load.
 
+For llama.cpp text, `prefill.submitted_tokens` and `decode.submitted_tokens` count positions sent to the target across all batches. Read them under `analysis.native`. The fields are absent for unmeasured operations. A failed submission still counts. A verification batch includes the anchor and each proposed position, even if sampling later rejects a proposal. Use the completion count to measure emitted tokens.
+
+For a successful ordinary text turn with a retained prefix, add the retained count in `KvReuse` to the submitted prefill count and compare the sum with the reported prompt length. Also check `Session::shed()` and the expected input length. A shortened prompt can satisfy the sum. The [long-context experiment](../benches/results/embedded/long-context/README.md) checks both conditions.
+
 The counters include operations that return errors. Their wall times overlap the enclosing load, prefill, generation or draft clocks. Adding these intervals to the turn time would double count work. Absent phases mean no instrumented call was observed. These clocks never force a GPU synchronization.
 
 For completed DFlash2 blocks, `decode.draft` reports proposals before the output cap, the number sent for verification after clipping, and accepted proposals. Divide `accepted` by `verified` to check acceptance among submitted tokens when the denominator is positive. The proposal clock includes cleanup of the temporary draft state. Verification includes batch construction, target evaluation, sampling and rollback. Both are inside the backend call clock. Adding them to the call total would double count work. A selected pair can have no completed blocks, for example when only the initial token fits. Compare [paired runs](../benches/results/embedded/decode/README.md) before enabling a faster policy.
@@ -509,11 +513,25 @@ Wall-clock latency already includes these waits. Keep contended samples separate
 
 ### Keep shared work scoped
 
+For ordinary llama.cpp text, the current turn’s resolved output cap determines the reserve used for history truncation. The default without a cap is one quarter of the window. Gen2 bounds the reserve between 64 tokens and half the window, lowering the minimum for smaller windows. This is a best-effort fit policy. Use strict context enforcement when shedding any part of the transcript is unacceptable.
+
 A retained text turn renders the full new transcript and compares token IDs against the actual prefill and sampled IDs. A template can rewrite the end of the previous turn. `KvReuse::WarmAppend(n)` and `KvReuse::ExactRestore(n)` count only tokens retained. The backend trims an incompatible tail or rebuilds if it cannot confirm the native position. It evaluates at least the last token for logits.
+
+Keep a live `Session` for each conversation you want to revisit. When a new chat needs a slot, Gen2 first considers idle contexts whose owning session has been dropped. Within each group it evicts the least recently used idle context. A live handle gives a preference, never a reservation. Persist the conversation separately if you need it after a restart.
 
 Version 4 snapshots bind sampled tokens to the transcript with a digest. Older blobs become misses during automatic reuse. Keep the logical conversation separately so it can rebuild. A manual `load_cache` requires current logits at the matching position with the same input and sampled tokens. Strict loading returns an error on mismatch. Lenient loading reports an incompatible live prefix without changing it. Both modes can return a decode error for unreadable or obsolete files.
 
-`KvCachePolicy::memory("profile-1", bytes).with_shared_prompts()` opts an application into input-only checkpoints. Each fork gets its own mutable context. Eligible requests use aligned batches of at most 32 tokens. On the CPU fixture, changing the shape of prefill batches could change greedy output. Measure your workload before enabling this optimization. Exact continuation takes priority. Strict requests, tools, media, speculation and truncated inputs bypass shared prompts. Use a separate runtime and private namespace for each trust boundary.
+Choose what to save inside the snapshot budget.
+
+| Policy | Verified input prefixes | Full continuation after an eligible turn |
+| --- | --- | --- |
+| `KvCachePolicy::memory("profile-1", bytes)` | No | Yes |
+| `KvCachePolicy::memory("profile-1", bytes).with_shared_prompts()` | Yes | Yes |
+| `KvCachePolicy::prompts_only("profile-1", bytes)` | Yes | No |
+
+Use `prompts_only` for disposable branches that share a document or long instruction prefix. A live parent can still append. After eviction, Gen2 must rebuild from the transcript and any matching prefix. This policy skips the final continuation copy and leaves more room for prefixes. It still charges the full configured memory reservation. Combining it with `with_disk` fails at runtime construction. Use a continuation policy if the exact sampled state must survive eviction.
+
+Each fork gets its own mutable context. Eligible requests use aligned batches of at most 32 tokens. On the CPU fixture, changing the shape of prefill batches could change greedy output. Measure your workload before enabling this optimization. Exact continuation takes priority. Strict requests, tools, media, speculation and truncated inputs bypass shared prompts. Use a separate runtime and private namespace for each trust boundary.
 
 A pause holds running background turns at cooperative boundaries while allowing cancellation and foreground work. Submit a fresh complete observation when the application resumes. Host observations expire after 30 seconds. A host that needs a longer pause should refresh the signal. Neither a thermal sample nor a scheduler priority sets a hard device utilization limit.
 
