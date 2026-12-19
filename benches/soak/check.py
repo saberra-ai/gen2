@@ -11,6 +11,59 @@ MAX_GAP_MS = 300_000
 PERSISTENT = {"runtimes", "model_handles", "controllers", "utility_workers"}
 TRANSIENT = {"reservations", "streams", "llama_models", "llama_contexts",
              "llama_sessions", "llama_pullers"}
+HELD = {"reservations", "llama_models", "llama_sessions", "llama_contexts"}
+PER_REQUEST = {"llama_sessions", "llama_contexts", "streams", "llama_pullers"}
+STAGES = ("before", "capped", "cancelled", "dropped")
+
+
+def validate_owners(owners, live):
+    if not isinstance(owners, dict) or set(owners) != PERSISTENT | TRANSIENT:
+        raise ValueError("incomplete owner counters")
+    for name, counts in owners.items():
+        if not isinstance(counts, dict):
+            raise ValueError(f"invalid counts for {name}")
+        created, released = counts.get("created"), counts.get("released")
+        if type(created) is not int or type(released) is not int or released < 0:
+            raise ValueError(f"invalid counts for {name}")
+        if created - released != int(name in live):
+            raise ValueError(f"unreconciled {name}")
+
+
+def replay_one_shot(previous, row):
+    evidence = row.get("one_shot")
+    if previous["cycle"] and (evidence is None) != (previous.get("one_shot") is None):
+        raise ValueError("one-shot mode changed")
+    if evidence is None:
+        return None
+    if row.get("owners") is None:
+        raise ValueError("one-shot checks require resource-audit")
+    if not isinstance(evidence, dict) or set(evidence) != {*STAGES, "reused_tokens"}:
+        raise ValueError("invalid one-shot evidence")
+    reused = evidence["reused_tokens"]
+    if type(reused) is not int or reused <= 0:
+        raise ValueError("missing retained chat token reuse")
+
+    prior = evidence["before"]
+    for stage in STAGES:
+        snapshot = evidence[stage]
+        validate_owners(snapshot, PERSISTENT | HELD)
+        for name in PERSISTENT:
+            if snapshot[name] != row["owners"][name]:
+                raise ValueError(f"changed {name} during one-shot checks")
+        if stage != "before":
+            for name in TRANSIENT:
+                delta = snapshot[name]["created"] - prior[name]["created"]
+                if delta != int(name in PER_REQUEST):
+                    raise ValueError(f"unexpected {name} activity at {stage}")
+        prior = snapshot
+
+    for start, end in ((previous["owners"], evidence["before"]),
+                       (evidence["dropped"], row["owners"])):
+        for name in TRANSIENT:
+            minimum = 2 if name in {"streams", "llama_pullers"} else 1
+            if end[name]["created"] - start[name]["created"] < minimum:
+                raise ValueError(f"missing {name} activity around one-shot checks")
+    return reused
 
 
 def reconcile(previous, row, *, baseline=False, teardown=False):
@@ -22,20 +75,12 @@ def reconcile(previous, row, *, baseline=False, teardown=False):
     run_id = row.get("run_id")
     if not isinstance(run_id, str) or not run_id or previous.get("run_id", run_id) != run_id:
         raise ValueError("missing or changed run ID")
-    if not isinstance(owners, dict) or set(owners) != PERSISTENT | TRANSIENT:
-        raise ValueError("incomplete owner counters")
     idle = not (baseline or teardown)
     if idle and (type(row.get("kv_bytes")) is not int or row["kv_bytes"] != 0):
         raise ValueError("missing or retained KV cache")
+    validate_owners(owners, PERSISTENT if idle else set())
     for name, counts in owners.items():
-        if not isinstance(counts, dict):
-            raise ValueError(f"invalid counts for {name}")
-        created, released = counts.get("created"), counts.get("released")
-        if type(created) is not int or type(released) is not int or released < 0:
-            raise ValueError(f"invalid counts for {name}")
-        live = int(name in PERSISTENT and idle)
-        if created - released != live:
-            raise ValueError(f"unreconciled {name}")
+        created = counts["created"]
         prior = 0 if baseline else previous["owners"][name]["created"]
         if name in PERSISTENT:
             valid = created == (1 if baseline else 2)
@@ -51,6 +96,7 @@ class Audit:
     def __init__(self):
         self.last = {"cycle": 0, "elapsed_ms": 0}
         self.baseline = None
+        self.min_reused_tokens = None
         self.max_charge = 0
         self.max_rss = 0
         self.idle_min = None
@@ -101,6 +147,9 @@ class Audit:
         if not all(host) or not row["peak_rss_kib"]:
             raise ValueError("missing host measurements")
         reconcile(self.last, row)
+        reused = replay_one_shot(self.last, row)
+        if reused is not None and (self.min_reused_tokens is None or reused < self.min_reused_tokens):
+            self.min_reused_tokens = reused
         self.max_charge = max(self.max_charge, row["peak_charge_mb"])
         self.max_rss = max(self.max_rss, row["peak_rss_kib"])
         rss = row["rss_kib"]
@@ -139,6 +188,8 @@ class Audit:
             delta = teardown["rss_kib"] - self.baseline["rss_kib"]
         return dict(status=f"{required_hours}h_observed" if required_hours else "smoke",
                     analyzed=self.last.get("analyzed", 0), owners_checked=tracked, cycles=self.last["cycle"], elapsed_ms=self.last["elapsed_ms"],
+                    one_shot_checks=3 * self.last["cycle"] if self.min_reused_tokens else 0,
+                    min_reused_tokens=self.min_reused_tokens,
                     pressure_trims=self.last.get("pressure_trims", 0),
                     cache_resumes=self.last.get("cache_resumes", 0),
                     peak_charge_mb=self.max_charge, peak_rss_kib=peak,
@@ -146,7 +197,7 @@ class Audit:
                     teardown_rss_delta_kib=delta)
 
 
-def check(lines, require_72h, *, require_24h=False):
+def check(lines, require_72h, *, require_24h=False, require_one_shot=False):
     if require_72h and require_24h:
         raise ValueError("choose a single qualification duration")
     required_hours = 72 if require_72h else 24 if require_24h else 0
@@ -173,6 +224,8 @@ def check(lines, require_72h, *, require_24h=False):
             else:
                 end = row
         else:
+            if require_one_shot and row.get("one_shot") is None:
+                raise ValueError("missing required one-shot checks")
             audit.accept(row)
     return audit.finish(end, required_hours)
 
@@ -183,8 +236,10 @@ if __name__ == "__main__":
     duration = parser.add_mutually_exclusive_group()
     duration.add_argument("--require-24h", action="store_true")
     duration.add_argument("--require-72h", action="store_true")
+    parser.add_argument("--require-one-shot", action="store_true")
     args = parser.parse_args()
     try:
-        print(json.dumps(check(args.log, args.require_72h, require_24h=args.require_24h)))
+        print(json.dumps(check(args.log, args.require_72h, require_24h=args.require_24h,
+                               require_one_shot=args.require_one_shot)))
     except ValueError as error:
         parser.error(str(error))

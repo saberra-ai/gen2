@@ -14,7 +14,8 @@ Set `GEN2_SOAK_ANALYSIS=1` to exercise planned loads with a 2,048-token
 context and two retained reports. Each cycle after the first obtains a new
 planned handle for the same model. The probe checks the cancellation,
 recovery and post-restore reports against their analyses, verifies that
-they share a load ID, and checks that the third report displaces the first.
+they share a load ID, and checks that the first has left the two-entry
+history by the end of the cycle.
 The next cycle must receive a new load ID. The checker verifies three
 analyses per cycle and rejects a mid-run change of mode. Older logs count
 as zero analyses. Without the variable the probe keeps the original load
@@ -35,6 +36,40 @@ sample records `kv_before_trim` in bytes, `kv_bytes` after trim and cumulative
 empty trims and changes in mode. Older logs without pressure fields remain
 valid in the original mode. These samples exercise host signals on demand.
 They do not demonstrate how an OS delivers warnings or reclaims memory.
+
+## Check temporary requests before eviction
+
+An idle sample after eviction can hide a stranded session. Set
+`GEN2_SOAK_ONESHOT=1` with `resource-audit` to run three independent
+requests while a conversation holds one of two slots. The first request
+stops at one token. After the first visible text, the probe cancels the
+second request and drops the third stream without draining it.
+
+```sh
+GEN2_SOAK_ONESHOT=1 GEN2_SOAK_ANALYSIS=1 GEN2_SOAK_PRESSURE=1 \
+  cargo run --release --locked --example embedded_soak --no-default-features \
+    --features backend-llamacpp,resource-audit -- 300 > mixed.jsonl &&
+  python3 -B benches/soak/check.py --require-one-shot mixed.jsonl
+```
+
+The probe waits up to five seconds for cleanup at each checkpoint.
+It verifies one active session, unchanged resident charges and one MiB
+of working memory plus any cache reservation. It then continues the
+original conversation. The warm append counter must increase by one,
+and the skipped token count must increase. When history is enabled,
+the turn report must agree. Omit the analysis and pressure variables
+to test with diagnostics and snapshots disabled.
+
+Each cycle records cumulative owner counts under `one_shot.before`,
+`capped`, `cancelled` and `dropped`. The checker requires each temporary
+call to create and release one session, context, stream and token puller.
+The model and reservation stay live. It reports three checks per cycle
+and the shortest reused prefix across cycles. Use `--require-one-shot`
+to reject logs without this evidence. The five-second bound checks
+eventual cleanup. Measure [cancellation latency](../results/embedded/latency/README.md#cancellation)
+separately.
+
+## Duration and release checks
 
 The argument is the minimum active time in seconds. Zero runs two cycles.
 For a pilot use 86400 seconds and check the completed log with

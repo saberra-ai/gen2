@@ -61,6 +61,93 @@ fn owners() -> serde_json::Value {
     }
 }
 
+#[cfg(feature = "resource-audit")]
+fn probe_one_shot(
+    runtime: &Runtime,
+    model: &gen2::Model,
+    session: &mut Session,
+    peak: u64,
+    working_mb: u64,
+) -> Result<serde_json::Value> {
+    use gen2::advanced::{ownership, runtime::KvReuse};
+
+    let checkpoint = |stage: &str| {
+        let start = Instant::now();
+        loop {
+            let stats = runtime.stats();
+            assert_eq!(stats.resident_models, 1);
+            assert_eq!(stats.working_memory_reserved_mb, working_mb);
+            assert_eq!(stats.estimated_resident_mb, peak);
+            let snapshot = ownership::snapshot();
+            let live = |kind: &str| {
+                let counts = snapshot[kind];
+                counts.created - counts.released
+            };
+            if stats.active_sessions == 1
+                && live("llama_sessions") == 1
+                && live("llama_contexts") == 1
+                && live("llama_pullers") == 0
+                && live("streams") == 0
+            {
+                return snapshot;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{stage} did not settle, active sessions {}, {snapshot:?}",
+                stats.active_sessions
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let before = checkpoint("before");
+    let generate = || {
+        model
+            .generate("Count from 1 to 500, one number per line.")
+            .reasoning(ThinkingMode::Off)
+            .greedy()
+    };
+    let response = generate().max_tokens(1).run()?;
+    assert_eq!(*response.finish_reason(), FinishReason::Length);
+    let capped = checkpoint("capped");
+
+    let started = || -> Result<_> {
+        let mut stream = generate().max_tokens(400).stream()?;
+        assert!(matches!(stream.next().ok_or("empty temporary stream")??,
+            Event::TextDelta(text) if !text.trim().is_empty()));
+        Ok(stream)
+    };
+    let stream = started()?;
+    stream.canceller().cancel();
+    assert_eq!(*stream.finish()?.finish_reason(), FinishReason::Cancelled);
+    let cancelled = checkpoint("cancelled");
+    drop(started()?);
+    let dropped = checkpoint("dropped");
+
+    let prior = runtime.kv_cache_stats();
+    let continued = model
+        .turn(session)
+        .user("Say hello again.")
+        .reasoning(ThinkingMode::Off)
+        .greedy()
+        .max_tokens(12)
+        .run()?;
+    assert!(!continued.text().trim().is_empty());
+    let after = runtime.kv_cache_stats();
+    assert_eq!(after.warm_appends, prior.warm_appends + 1);
+    assert!(after.tokens_skipped > prior.tokens_skipped);
+    let reused_tokens = after.tokens_skipped - prior.tokens_skipped;
+    if let Some(report) = continued.execution_report() {
+        assert_eq!(
+            report.kv_reuse,
+            Some(KvReuse::WarmAppend(reused_tokens as usize))
+        );
+    }
+    Ok(
+        json!({ "before":before, "capped":capped, "cancelled":cancelled,
+        "dropped":dropped, "reused_tokens":reused_tokens }),
+    )
+}
+
 fn main() -> Result<()> {
     let seconds: u64 = std::env::args()
         .nth(1)
@@ -90,10 +177,17 @@ fn publish_pressure(runtime: &Runtime, level: Pressure) {
 fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Result<()> {
     let analyze = std::env::var("GEN2_SOAK_ANALYSIS").as_deref() == Ok("1");
     let pressure = std::env::var("GEN2_SOAK_PRESSURE").as_deref() == Ok("1");
+    let probe_enabled = std::env::var("GEN2_SOAK_ONESHOT").as_deref() == Ok("1");
+    if probe_enabled && !cfg!(feature = "resource-audit") {
+        return Err("GEN2_SOAK_ONESHOT requires resource-audit".into());
+    }
     let cache_mb = if pressure { 128 } else { 0 };
     let mut builder = Runtime::builder()
         .resident_memory_budget_mb(4096)
         .execution_history(if analyze { 2 } else { 0 });
+    if probe_enabled {
+        builder = builder.max_active_sessions(2);
+    }
     if pressure {
         builder = builder.kv_cache(KvCachePolicy::memory("soak", cache_mb << 20));
     }
@@ -181,6 +275,15 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
             .max_tokens(12)
             .run()?;
         assert!(!reply.text().trim().is_empty());
+        if let Some((_, load)) = cancelled {
+            assert_eq!(inspect(&reply)?.1, load);
+        }
+        #[cfg(feature = "resource-audit")]
+        let one_shot = probe_enabled
+            .then(|| probe_one_shot(&runtime, &model, &mut session, peak, cache_mb + 1))
+            .transpose()?;
+        #[cfg(not(feature = "resource-audit"))]
+        let one_shot = serde_json::Value::Null;
         drop(session);
         drop(work);
         assert_eq!(charge()?, resident);
@@ -198,7 +301,6 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
         if let Some((oldest, load)) = cancelled {
             assert_ne!(previous_load, Some(load));
             previous_load = Some(load);
-            assert_eq!(inspect(&reply)?.1, load);
             assert_eq!(inspect(&restored)?.1, load);
             assert!(runtime.explain_analyze(oldest).is_none());
             assert_eq!(runtime.execution_reports().len(), 2);
@@ -246,7 +348,7 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
             json!({
                 "run_id":run_id, "owners":owners(), "kv_bytes":kv_bytes,
                 "pressure_trims":pressure_trims, "cache_resumes":cache_resumes,
-                "kv_before_trim":kv_before_trim,
+                "kv_before_trim":kv_before_trim, "one_shot":one_shot,
                 "cycle":cycle, "elapsed_ms":elapsed.as_millis(), "cancelled":cycle,
                 "analyzed":analyzed, "recovered":cycle, "refused":cycle, "reloaded":cycle, "rss_kib":rss,
                 "peak_rss_kib":high, "descriptors":descriptors, "threads":threads,

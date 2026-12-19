@@ -20,8 +20,8 @@ def checkpoint(i, *, final=False, audited=True):
     return row
 
 
-def run(rows, release=False):
-    return check(map(json.dumps, rows), release)
+def run(rows, release=False, **options):
+    return check(map(json.dumps, rows), release, **options)
 
 
 class Qualification(unittest.TestCase):
@@ -29,6 +29,91 @@ class Qualification(unittest.TestCase):
         rows = [checkpoint(1, audited=audited), checkpoint(2, audited=audited),
                 checkpoint(2, audited=audited, final=True)]
         return [checkpoint(0)] + rows if audited else rows
+
+    def one_shot_fixture(self):
+        rows = self.fixture()
+        for i in (1, 2):
+            row = rows[i]
+            evidence = row["one_shot"] = dict(reused_tokens=48 // i)
+            for j, stage in enumerate(("before", "capped", "cancelled", "dropped")):
+                snapshot = {name: row["owners"][name].copy() for name in PERSISTENT}
+                for name in TRANSIENT:
+                    streaming = name in {"streams", "llama_pullers"}
+                    shared = name in {"llama_models", "reservations"}
+                    created = rows[i - 1]["owners"][name]["created"] + 1 + int(streaming)
+                    if not shared:
+                        created += j
+                    snapshot[name] = dict(created=created, released=created - int(not streaming))
+                evidence[stage] = snapshot
+            for name in TRANSIENT:
+                total = snapshot[name]["created"] + (2 if name in {"streams", "llama_pullers"} else 1)
+                row["owners"][name] = dict(created=total, released=total)
+        rows[-1]["owners"].update({name: rows[2]["owners"][name].copy() for name in TRANSIENT})
+        return rows
+
+    def test_one_shot_summary_and_optional_mode(self):
+        result = run(self.one_shot_fixture(), require_one_shot=True)
+        self.assertEqual(result["one_shot_checks"], 6)
+        self.assertEqual(result["min_reused_tokens"], 24)
+        for audited in (True, False):
+            rows = self.fixture(audited)
+            rows[-2]["one_shot"] = None
+            self.assertEqual(run(rows)["one_shot_checks"], 0)
+            self.assertIsNone(run(rows)["min_reused_tokens"])
+            with self.assertRaisesRegex(ValueError, "required one-shot"):
+                run(rows, require_one_shot=True)
+        rows = self.fixture(False)
+        rows[0]["one_shot"] = self.one_shot_fixture()[1]["one_shot"]
+        with self.assertRaisesRegex(ValueError, "resource-audit"):
+            run(rows)
+
+    def test_one_shot_missing_spliced_and_malformed(self):
+        for index in (1, 2):
+            for value in (None, False, [], {}, self.one_shot_fixture()[3 - index]["one_shot"]):
+                rows = self.one_shot_fixture()
+                rows[index]["one_shot"] = value
+                with self.subTest(index=index, kind=type(value)), self.assertRaises(ValueError):
+                    run(rows)
+        for field, value in (("extra", 1), ("before", {}), ("capped", None),
+                             ("cancelled", []), ("dropped", False),
+                             *(("reused_tokens", n) for n in (True, 1.0, 0, -1, None))):
+            rows = self.one_shot_fixture()
+            rows[1]["one_shot"][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                run(rows)
+
+    def test_one_shot_live_counts_and_exact_deltas(self):
+        for stage in ("before", "capped", "cancelled", "dropped"):
+            for name in PERSISTENT | TRANSIENT:
+                for mutation in ("leak", "extra", "missing", "boolean"):
+                    rows = self.one_shot_fixture()
+                    snapshot = rows[1]["one_shot"][stage]
+                    counts = snapshot[name]
+                    if mutation == "missing":
+                        del snapshot[name]
+                    elif mutation == "boolean":
+                        counts["released"] = True
+                    else:
+                        counts["created"] += 1
+                        if mutation == "extra":
+                            counts["released"] += 1
+                    with self.subTest(stage=stage, name=name, mutation=mutation), self.assertRaises(ValueError):
+                        run(rows)
+
+    def test_one_shot_requires_activity_on_both_sides(self):
+        for name in TRANSIENT:
+            for boundary in ("before", "after"):
+                rows = self.one_shot_fixture()
+                evidence = rows[1]["one_shot"]
+                remaining = int(name in {"streams", "llama_pullers"})
+                if boundary == "before":
+                    total = evidence["before"][name]["created"] - remaining
+                    rows[0]["owners"][name] = dict(created=total, released=total)
+                else:
+                    total = evidence["dropped"][name]["created"] + remaining
+                    rows[1]["owners"][name] = dict(created=total, released=total)
+                with self.subTest(name=name, boundary=boundary), self.assertRaises(ValueError):
+                    run(rows)
 
     def test_analysis_checks_cannot_stop_or_switch_mid_run(self):
         rows = self.fixture()
