@@ -2068,6 +2068,36 @@ mod tests {
     }
 
     #[test]
+    fn dropping_during_final_prefill_counts_one_disconnect_and_releases_the_slot() {
+        let gate = Gate::new();
+        let batch = Gate::new();
+        batch.open();
+        let script = Script::new().turns([
+            vec![Step::token("abandoned"), Step::eos()],
+            vec![Step::token("next"), Step::eos()],
+        ]);
+        script.block_next_prefill(batch);
+        script.block_next_pull(gate.clone());
+        let runtime = Runtime::builder().max_active_sessions(1).build().unwrap();
+        let model = runtime.scripted_in(script.clone(), 1);
+        let mut session = Session::new();
+        let stream = model.turn(&mut session).user("start").stream().unwrap();
+        assert!(gate.wait_until_reached());
+        drop(stream);
+        gate.open();
+        let metrics = model
+            .engine()
+            .controller()
+            .get_controller_metrics()
+            .unwrap();
+        assert_eq!(script.count("prompt_batch"), 2);
+        assert_eq!(script.live_sessions(), 0);
+        assert_eq!(metrics.receiver_disconnects, 1);
+        assert_eq!(model.generate("again").text().unwrap(), "next");
+        assert_eq!(session.len(), 1);
+    }
+
+    #[test]
     fn abandoning_a_prompt_between_batches_releases_it_for_a_fresh_turn() {
         let gate = Gate::new();
         let script = Script::new().say(["ok"]);

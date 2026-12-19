@@ -188,6 +188,7 @@ struct Inner {
     calls: CallLog,
     start_gate: Option<Arc<Gate>>,
     prefill_gate: Option<Arc<Gate>>,
+    pull_gate: Option<Arc<Gate>>,
     on_gpu: bool,
     /// Every message the backend was handed, in order, across every session.
     ///
@@ -420,6 +421,10 @@ impl Script {
 
     pub(crate) fn block_next_start(&self, gate: Arc<Gate>) {
         self.inner.lock().unwrap().start_gate = Some(gate);
+    }
+
+    pub(crate) fn block_next_pull(&self, gate: Arc<Gate>) {
+        self.inner.lock().unwrap().pull_gate = Some(gate);
     }
 
     pub(crate) fn block_next_prefill(&self, gate: Arc<Gate>) {
@@ -747,6 +752,10 @@ impl BackendSession for FakeSession {
 
     fn pull(&self, spec: GenSpec) -> Result<Box<dyn TokenPullerDyn>, ExecError> {
         self.script.record("pull");
+        let gate = self.script.inner.lock().unwrap().pull_gate.take();
+        if let Some(gate) = gate {
+            gate.hold();
+        }
         self.script.inner.lock().unwrap().specs_seen.push(spec);
         if let Some(fail) = self.script.inner.lock().unwrap().pull_result.as_ref() {
             return Err(fail());

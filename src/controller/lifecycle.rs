@@ -46,7 +46,7 @@ pub(super) fn finalize_runtime_session(
     engine: &Engine,
     mut chat: ChatRuntime,
     metrics: &metrics::ControllerMetrics,
-    terminal_event: ControllerEvent,
+    terminal_event: Option<ControllerEvent>,
 ) {
     let sid = chat.session.id();
     chat.session.stop();
@@ -54,7 +54,9 @@ pub(super) fn finalize_runtime_session(
     drop(chat.state);
     drop(chat.session);
     drop(chat.slot);
-    metrics::emit_must_deliver(metrics, &chat.tx, terminal_event);
+    if let Some(event) = terminal_event {
+        metrics::emit_must_deliver(metrics, &chat.tx, event);
+    }
 }
 
 /// Remove a runtime from the map (if present) and finalize its engine session once.
@@ -77,13 +79,20 @@ pub(super) fn terminate_runtime_owned(
     outcome: RuntimeOutcome,
     metrics: &metrics::ControllerMetrics,
 ) {
-    let terminal_event = if chat.state.is_capturing_microphone()
+    // An earlier failed send already counted this channel. A stop ordered
+    // from another channel can still have a live event receiver.
+    let terminal_event = if matches!(
+        chat.state,
+        ChatRunState::Completed(CompletionReason::ReceiverDropped)
+    ) {
+        None
+    } else if chat.state.is_capturing_microphone()
         && matches!(outcome, RuntimeOutcome::Failed(FailureReason::Timeout))
     {
         metrics.generation_timeouts.fetch_add(1, Ordering::Relaxed);
-        super::backend_failure(microphone_timeout())
+        Some(super::backend_failure(microphone_timeout()))
     } else {
-        ControllerEvent::Stopped
+        Some(ControllerEvent::Stopped)
     };
     if !chat.state.is_terminal() {
         chat.state = match outcome {
@@ -234,7 +243,7 @@ pub(super) fn start_ephemeral(
                             engine,
                             runtime,
                             &metrics,
-                            super::backend_failure(e),
+                            Some(super::backend_failure(e)),
                         );
                         return;
                     }

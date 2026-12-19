@@ -1691,22 +1691,16 @@ pub(super) fn tick_active_chats(
                                 chat.receiver.as_ref(),
                             );
                         }
-                        if dropped > 0 {
-                            emit_must_deliver(
-                                metrics_ref,
-                                &chat.tx,
-                                ControllerEvent::ContextTruncated(dropped),
-                            );
-                        }
-                        if let Some(delivered) = delivered
-                            && matches!(
-                                emit_must_deliver(
-                                    metrics_ref,
-                                    &chat.tx,
-                                    ControllerEvent::Accepted { delivered }
-                                ),
+                        let disconnected = |event| {
+                            matches!(
+                                emit_must_deliver(metrics_ref, &chat.tx, event),
                                 EmitResult::Disconnected
                             )
+                        };
+                        if (dropped > 0 && disconnected(ControllerEvent::ContextTruncated(dropped)))
+                            || delivered.is_some_and(|delivered| {
+                                disconnected(ControllerEvent::Accepted { delivered })
+                            })
                         {
                             chat.state = ChatRunState::Completed(CompletionReason::ReceiverDropped);
                             to_remove.push(id);
@@ -1718,7 +1712,7 @@ pub(super) fn tick_active_chats(
                             &state.engine,
                             failed,
                             metrics_ref,
-                            super::backend_failure(error),
+                            Some(super::backend_failure(error)),
                         );
                     }
                 }
