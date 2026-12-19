@@ -16,6 +16,8 @@ pub enum NativePhase {
     WeightLoad,
     Tokenization,
     GrammarSetup,
+    /// Creating a session context, including any paired draft context.
+    ContextCreate,
     Restore,
     Prefill,
     PrefillWait,
@@ -35,6 +37,7 @@ impl NativePhase {
             Self::WeightLoad => "weight_load",
             Self::Tokenization => "tokenization",
             Self::GrammarSetup => "grammar_setup",
+            Self::ContextCreate => "context_create",
             Self::Restore => "restore",
             Self::Prefill => "prefill",
             Self::PrefillWait => "prefill_wait",
@@ -153,6 +156,10 @@ mod tests {
         let (a, first) = slot(true);
         let (b, second) = slot(true);
         assert!(slot(false).0.native_scope().is_none());
+        {
+            let _scope = a.native_scope().unwrap();
+            NativeRecorder::observe(ContextCreate, 7);
+        }
         for (s, us) in [(&a, 3), (&b, 0), (&a, 9), (&b, 2)] {
             let _scope = s.native_scope().unwrap();
             NativeRecorder::observe(Decode, us);
@@ -160,7 +167,10 @@ mod tests {
         assert!(!NativeRecorder::active());
         assert_eq!(
             serde_json::to_value(first.snapshot()).unwrap(),
-            serde_json::json!({"decode":{"calls":2,"total_us":12,"max_us":9}})
+            serde_json::json!({
+                "context_create":{"calls":1,"total_us":7,"max_us":7},
+                "decode":{"calls":2,"total_us":12,"max_us":9}
+            })
         );
         assert_eq!(
             second.snapshot()[&Decode],

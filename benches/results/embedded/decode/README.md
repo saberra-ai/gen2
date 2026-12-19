@@ -196,3 +196,27 @@ cargo test --release --locked --offline --test one_shot --no-run
 python3 -B benches/one_shot.py results.jsonl --run "$CONTROL" "$CANDIDATE"
 python3 -B benches/one_shot.py results.jsonl
 ```
+
+## Cost of creating a native context
+
+On a resident Metal model, the time to allocate and initialize a fresh llama.cpp context occupied 63% of first-text latency for Qwen and 31% for Llama at a one-token cap. This clock starts inside Gen2 after tokenization and stops before prefill. A warm follow-up created no context in any of the 12 processes.
+
+| Model | Cap | Context ms | First text ms | Caller return ms | Context share of first text | Launch median range |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Qwen](qwen-context.jsonl) | 1 | 29.16 | 46.03 | 46.06 | 63.43% | 63.04–63.89% |
+| Qwen | 4 | 29.10 | 46.81 | 57.17 | 62.05% | 61.91–62.20% |
+| Qwen | 16 | 29.11 | 46.81 | 99.93 | 62.18% | 61.79–62.37% |
+| [Llama](llama-context.jsonl) | 1 | 30.12 | 97.77 | 97.81 | 30.65% | 30.17–31.56% |
+| Llama | 4 | 30.27 | 98.85 | 129.83 | 30.38% | 30.00–31.08% |
+| Llama | 16 | 30.19 | 98.96 | 254.09 | 30.39% | 29.92–31.41% |
+
+Each row reports medians over 30 calls. The share uses the ratio on each call. The range covers the six process medians. The [one-shot test](../../../../tests/one_shot.rs) checks one context construction on a fresh turn, a cold prefix, a single prompt batch, the expected decode submissions and exact repeated words. It excludes the first two calls per cap per process from scoring. All 252 temporary calls passed, including warmups. A [separate CPU test](../../../../tests/kv_cache.rs) on both models observed one context construction followed by one state restore after reopening a conversation. Continuing the live conversation observed neither.
+
+We used the M4 Pro on AC power with all 29 layers on Metal, native revision `8642541b255bfb5dc39cd351a178be09013a55d6` and release executable SHA-256 `6fdc580dab8d0f517d3fb891185f151c60d47d7f722a1d0232ac4c2b690336dd`. The host was shared. The runs used one executable and no control build. They identify time spent in construction. Any potential saving from reusing an allocation must also account for resetting it and the cost of keeping it resident.
+
+Use the [same model settings](#repeat-the-one-shot-comparison) and the executable for the current tree. Omit the binary to replay an existing file.
+
+```sh
+python3 -B benches/one_shot.py contexts.jsonl --contexts "$CANDIDATE"
+python3 -B benches/one_shot.py contexts.jsonl --contexts
+```

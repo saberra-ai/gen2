@@ -90,54 +90,56 @@ impl<'a> DepCtx<'a> {
         backend: &LlamaBackend,
         params: LlamaContextParams,
     ) -> Result<Self, ExecError> {
-        #[cfg(feature = "llama-dflash2")]
-        if let Some(draft) = &owner.draft {
-            let target = owner
-                .model
-                .new_context(
-                    backend,
-                    params
-                        .clone()
-                        .with_n_rs_seq(draft.config.max_tokens as u32)
-                        .with_output_limits(
-                            draft.config.max_tokens as u32 + 1,
-                            draft.config.max_tokens as u32 + 1,
-                        ),
+        super::timed(NativePhase::ContextCreate, || {
+            #[cfg(feature = "llama-dflash2")]
+            if let Some(draft) = &owner.draft {
+                let target = owner
+                    .model
+                    .new_context(
+                        backend,
+                        params
+                            .clone()
+                            .with_n_rs_seq(draft.config.max_tokens as u32)
+                            .with_output_limits(
+                                draft.config.max_tokens as u32 + 1,
+                                draft.config.max_tokens as u32 + 1,
+                            ),
+                    )
+                    .map_err(|e| ExecError::Other(e.into()))?;
+                let draft_ctx = draft
+                    .model
+                    .new_context_with_ctx_other(
+                        backend,
+                        // Match the server: draft KV is F16 independently of target KV.
+                        params
+                            .with_n_rs_seq(0)
+                            .with_type_k(llama_cpp_2::context::params::KvCacheType::F16)
+                            .with_type_v(llama_cpp_2::context::params::KvCacheType::F16)
+                            .with_output_limits(
+                                draft.config.max_tokens as u32 + 1,
+                                draft.config.max_tokens as u32 + 1,
+                            ),
+                        &target,
+                    )
+                    .map_err(|e| ExecError::Other(e.into()))?;
+                return llama_cpp_2::speculative::MtpSpeculative::new_dflash2(
+                    target,
+                    draft_ctx,
+                    draft.config.max_tokens,
                 )
-                .map_err(|e| ExecError::Other(e.into()))?;
-            let draft_ctx = draft
+                .map(Self::DFlash2)
+                .map_err(|e| ExecError::Other(e.into()));
+            }
+            owner
                 .model
-                .new_context_with_ctx_other(
-                    backend,
-                    // Match the server: draft KV is F16 independently of target KV.
-                    params
-                        .with_n_rs_seq(0)
-                        .with_type_k(llama_cpp_2::context::params::KvCacheType::F16)
-                        .with_type_v(llama_cpp_2::context::params::KvCacheType::F16)
-                        .with_output_limits(
-                            draft.config.max_tokens as u32 + 1,
-                            draft.config.max_tokens as u32 + 1,
-                        ),
-                    &target,
-                )
-                .map_err(|e| ExecError::Other(e.into()))?;
-            return llama_cpp_2::speculative::MtpSpeculative::new_dflash2(
-                target,
-                draft_ctx,
-                draft.config.max_tokens,
-            )
-            .map(Self::DFlash2)
-            .map_err(|e| ExecError::Other(e.into()));
-        }
-        owner
-            .model
-            .new_context(backend, params.with_output_limits(1, 1))
-            .map(|ctx| Self::Plain {
-                ctx,
-                #[cfg(feature = "resource-audit")]
-                _owner: crate::advanced::ownership::Owner::new("llama_contexts"),
-            })
-            .map_err(|e| ExecError::Other(e.into()))
+                .new_context(backend, params.with_output_limits(1, 1))
+                .map(|ctx| Self::Plain {
+                    ctx,
+                    #[cfg(feature = "resource-audit")]
+                    _owner: crate::advanced::ownership::Owner::new("llama_contexts"),
+                })
+                .map_err(|e| ExecError::Other(e.into()))
+        })
     }
 
     /// DFlash2 consumes target features after every physical prefill/decode batch.

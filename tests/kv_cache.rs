@@ -69,6 +69,7 @@ fn explicit_disable_overrides_keepwarm() {
 fn native_restore_matches_live_append_and_rejects_an_edited_assistant() {
     use gen2::advanced::runtime::KvReuse;
     use gen2::model::ThinkingMode;
+    use gen2::planning::NativePhase::{ContextCreate, Restore};
     use gen2::{Model, Session};
     let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -112,6 +113,12 @@ fn native_restore_matches_live_append_and_rejects_an_edited_assistant() {
     assert_eq!(stats.exact_restores, 0);
     let reports = reference.execution_reports();
     assert_eq!(reports[0].kv_reuse, Some(KvReuse::Cold));
+    let cold = reference.explain_analyze(reports[0].request_id).unwrap();
+    assert_eq!(cold.native[&ContextCreate].calls, 1);
+    assert!(!cold.native.contains_key(&Restore));
+    let warm = reference.explain_analyze(reports[1].request_id).unwrap();
+    assert!(!warm.native.contains_key(&ContextCreate));
+    assert!(!warm.native.contains_key(&Restore));
     assert_eq!(
         reports[1].kv_reuse,
         Some(KvReuse::WarmAppend(stats.tokens_skipped as usize))
@@ -220,6 +227,9 @@ fn native_restore_matches_live_append_and_rejects_an_edited_assistant() {
     let request_id = attempt.request_id().unwrap();
     assert_eq!(attempt.run().unwrap().text(), expected);
     assert_eq!(reader.resume_plan(request_id).unwrap(), plan);
+    let resumed = reader.explain_analyze(request_id).unwrap();
+    assert_eq!(resumed.native[&ContextCreate].calls, 1);
+    assert_eq!(resumed.native[&Restore].calls, 1);
     drop(hint);
     let stats = reader.kv_cache_stats();
     assert_eq!(stats.exact_restores, 1, "{stats:?}");

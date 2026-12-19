@@ -1,4 +1,4 @@
-"""Run or replay paired release tests for capped one-shot generation on Metal."""
+"""Run or replay paired release tests or candidate context timings for capped one-shot generation on Metal."""
 import argparse
 import hashlib
 import json
@@ -82,13 +82,63 @@ def check_launch(rows, baseline, reference):
                 and 0 < row["released_us"] <= row["barrier_us"], "invalid turn clocks")
 
 
+def check_release(reference, builds):
+    require(reference["sha256"] == PINS[reference["model"]]["sha256"] and metal(reference["offload"])
+            and re.fullmatch(r"[0-9a-f]{40}", reference["native"])
+            and all(isinstance(b, str) and re.fullmatch(r"[0-9a-f]{64}", b) for b in builds),
+            "expected pinned releases")
+
+
+def run_contexts(path, binary):
+    build = digest(binary)
+    with path.open("x") as output:
+        for index in range(PAIRS):
+            row = dict(binary=build, launch=index, candidate=launch(binary, False))
+            print(json.dumps(row, separators=(",", ":")), file=output, flush=True)
+
+
+def summarize_contexts(rows):
+    require(len(rows) == PAIRS, "expected six candidate launches")
+    build = rows[0]["binary"]
+    reference = None
+    for index, row in enumerate(rows):
+        require(type(row["launch"]) is int and row["launch"] == index and row["binary"] == build,
+                "mixed candidate launches")
+        candidate = row["candidate"]
+        if reference is None:
+            require(candidate, "missing candidate launch")
+            reference = candidate[0]
+            check_release(reference, [build])
+        check_launch(candidate, False, reference)
+        head, *samples, end = candidate
+        initial = head["initial"]
+        require(positive(initial.get("context_us")) and initial["context_us"] <= initial["elapsed_us"],
+                "invalid initial context timing")
+        require(end["resumed"].get("context_us", False) is None, "expected null resumed context timing")
+        for sample in samples:
+            require(positive(sample.get("context_us")) and sample["context_us"] <= sample["first_us"],
+                    "invalid sample context timing")
+
+    result = {}
+    for cap in CAPS:
+        launches = [[s for s in row["candidate"][1:-1] if s["cap"] == cap and s["trial"] >= 2]
+                    for row in rows]
+        metrics = {}
+        for key in ("first_us", "caller_us", "context_us", "context_fraction"):
+            values = [[s["context_us"] / s["first_us"] if key == "context_fraction" else s[key]
+                       for s in samples] for samples in launches]
+            medians = list(map(median, values))
+            metrics[key] = dict(median=median(v for group in values for v in group),
+                                min_launch_median=min(medians), max_launch_median=max(medians))
+        result[cap] = metrics
+    return result
+
+
 def summarize(rows):
     require(len(rows) == PAIRS, "expected six process pairs")
     reference, builds = rows[0]["control"][0], rows[0]["binaries"]
-    require(reference["sha256"] == PINS[reference["model"]]["sha256"] and metal(reference["offload"])
-            and re.fullmatch(r"[0-9a-f]{40}", reference["native"])
-            and builds["control"] != builds["candidate"]
-            and all(re.fullmatch(r"[0-9a-f]{64}", builds[k]) for k in ARMS), "expected pinned releases")
+    check_release(reference, [builds[k] for k in ARMS])
+    require(builds["control"] != builds["candidate"], "expected pinned releases")
     for pair, row in enumerate(rows):
         require(row["pair"] == pair and row["binaries"] == builds
                 and tuple(row["order"]) == (ARMS if pair % 2 == 0 else ARMS[::-1]), "mixed launch order")
@@ -117,8 +167,14 @@ def summarize(rows):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
-    parser.add_argument("--run", type=Path, nargs=2, metavar=("CONTROL", "CANDIDATE"))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--run", type=Path, nargs=2, metavar=("CONTROL", "CANDIDATE"))
+    mode.add_argument("--contexts", type=Path, nargs="?", const=True, metavar="BINARY",
+                      help="replay candidate context timings or record them with BINARY")
     args = parser.parse_args()
     if args.run:
         run(args.path, *args.run)
-    print(json.dumps(summarize([json.loads(line) for line in args.path.read_text().splitlines()])))
+    elif isinstance(args.contexts, Path):
+        run_contexts(args.path, args.contexts)
+    replay = summarize_contexts if args.contexts else summarize
+    print(json.dumps(replay([json.loads(line) for line in args.path.read_text().splitlines()])))

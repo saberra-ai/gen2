@@ -4,7 +4,7 @@ use gen2::{
     Model, Runtime, Session,
     advanced::runtime::KvReuse,
     model::ThinkingMode,
-    planning::{Candidate, NativePhase, Outcome, PrefillPolicy, Task},
+    planning::{Candidate, NativePhase, NativeTimings, Outcome, PrefillPolicy, Task},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -17,7 +17,19 @@ fn prompt() -> String {
     )
 }
 
-fn retained(model: &Model, session: &mut Session) -> Value {
+fn context_us(native: &NativeTimings, expected_calls: Option<u64>) -> Option<u64> {
+    // The control revision predates the ContextCreate variant.
+    let timing = native
+        .iter()
+        .find(|(phase, _)| phase.as_str() == "context_create")
+        .map(|(_, timing)| timing);
+    if let Some(calls) = expected_calls {
+        assert_eq!(timing.map_or(0, |t| t.calls), calls);
+    }
+    timing.map(|t| t.total_us)
+}
+
+fn retained(model: &Model, session: &mut Session, expected_creates: Option<u64>) -> Value {
     let response = model
         .turn(session)
         .user(prompt())
@@ -41,7 +53,10 @@ fn retained(model: &Model, session: &mut Session) -> Value {
             .is_some()
     );
     assert_eq!(response.text(), "apple");
-    json!({"reuse":report.kv_reuse, "sessions":count, "prompt":report.prompt_tokens, "elapsed_us":report.elapsed_us})
+    json!({
+        "reuse":report.kv_reuse, "sessions":count, "prompt":report.prompt_tokens,
+        "elapsed_us":report.elapsed_us, "context_us":context_us(&analysis.native, expected_creates)
+    })
 }
 
 #[test]
@@ -77,7 +92,7 @@ fn capped_generation() {
     let device = model.info().offload.unwrap();
     assert!(device.layers > 0 && device.backend.as_deref() == Some("MTL"));
     let mut session = Session::new();
-    let initial = retained(&model, &mut session);
+    let initial = retained(&model, &mut session, (!baseline).then_some(1));
     writeln!(output,"{}",json!({"model":name,"sha256":hash,"native":env!("GEN2_LLAMA_REVISION"),
         "debug":cfg!(debug_assertions),"offload":format!("{device:?}"),"baseline":baseline,"initial":initial})).unwrap();
     for trial in 0..7 {
@@ -124,12 +139,13 @@ fn capped_generation() {
             writeln!(output,"{}",json!({"trial":trial,"cap":cap,"id":r.request_id,"prompt":r.prompt_tokens,
                 "batch":stats.batch_tokens(),"outcome":r.outcome,"one_shot":schedule.get("one_shot"),"tokens":r.completion_tokens,
                 "output_sha256":hex::encode(Sha256::digest(response.text().as_bytes())),
+                "context_us":context_us(&a.native, (!baseline).then_some(1)),
                 "samples":a.native[&NativePhase::Sampling].calls,"advances":advances,"first":first,
                 "sessions":count,"first_us":r.first_visible_us,"elapsed_us":r.elapsed_us,
                 "caller_us":caller_us,"released_us":a.controller.slot_released_us,"barrier_us":barrier_us})).unwrap();
         }
     }
-    let resumed = retained(&model, &mut session);
+    let resumed = retained(&model, &mut session, (!baseline).then_some(0));
     if !baseline {
         assert!(resumed["reuse"]["WarmAppend"].as_u64().unwrap() > 0);
         assert_eq!(resumed["sessions"], 1);
