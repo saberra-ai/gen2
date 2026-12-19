@@ -352,13 +352,15 @@ fn interrupt(model: &Model, drain: bool) {
             }
         }
     }
-    assert!(!output.is_empty());
+    assert!(output.split_whitespace().count() >= 5);
+    let expected = ["apple"; 128].join(" ");
+    assert!(expected.starts_with(&output));
     if drain {
         stream.canceller().cancel();
         let partial = stream.finish().unwrap();
         assert_eq!(partial.finish_reason(), &FinishReason::Cancelled);
         assert!(partial.text().starts_with(&output));
-        assert!(["apple"; 128].join(" ").starts_with(&partial.text()));
+        assert!(expected.starts_with(&partial.text()));
     } else {
         drop(stream);
     }
@@ -371,7 +373,7 @@ fn interrupt(model: &Model, drain: bool) {
 
 #[test]
 #[ignore = "requires an eligible PIO_TEST_MODEL"]
-fn lookup_stops_after_verified_text() {
+fn lookup_cancellation_records_completed_blocks() {
     let rt = Runtime::builder()
         .include_meta(false)
         .execution_history(4)
@@ -402,4 +404,79 @@ fn lookup_stops_after_verified_text() {
             .expected_context,
         Some(GenerationContext::Created)
     );
+}
+
+#[test]
+fn replay_prompt_lookup() {
+    let pins: serde_json::Value =
+        serde_json::from_str(include_str!("../benches/fixtures/embedded/models.json")).unwrap();
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/results/embedded/lookup");
+    for (name, model) in [("qwen", "qwen3-0.6b"), ("llama", "llama-3.2-3b-instruct")] {
+        for launch in 1..=3 {
+            let path = root.join(format!("{name}-{launch}.json"));
+            let capture: Capture = serde_json::from_reader(File::open(path).unwrap()).unwrap();
+            assert_eq!(capture.model, model);
+            assert_eq!(pins[model]["sha256"], capture.sha256);
+            assert_eq!(capture.native, "8642541b255bfb5dc39cd351a178be09013a55d6");
+            assert!(capture.device.contains("MTL") && capture.device.contains("Apple M4 Pro"));
+            assert_eq!(capture.pairs.len(), PAIRS);
+            let mut savings = Vec::new();
+            for (i, pair) in capture.pairs.iter().enumerate() {
+                let (_, cap) = input(i);
+                let [plain, lookup] = if i % 2 == 0 {
+                    [&pair[0], &pair[1]]
+                } else {
+                    [&pair[1], &pair[0]]
+                };
+                plain.validate(cap, false);
+                lookup.validate(cap, true);
+                assert_eq!(plain.batches, lookup.batches);
+                assert_eq!(plain.text, lookup.text);
+                assert_eq!(plain.tokens, lookup.tokens);
+                assert_eq!(plain.length, lookup.length);
+                assert!(lookup.verification_us > 0 && lookup.max_block_us > 0);
+                assert!(lookup.max_block_us <= lookup.proposal_us + lookup.verification_us);
+                assert_eq!(lookup.verified, lookup.proposed);
+                if let Some(word) = WORDS.get(i) {
+                    assert_eq!(plain.text, [*word; 16].join(" "));
+                    assert_eq!((plain.decodes, lookup.decodes), (15, 5));
+                    assert_eq!(lookup.accepted, 11);
+                    continue;
+                }
+                match (i - WORDS.len()) % PROMPTS.len() {
+                    0 => {
+                        assert_eq!(plain.text, PASSAGE);
+                        assert_eq!(
+                            (plain.decodes, lookup.decodes, lookup.accepted),
+                            (22, 6, 16)
+                        );
+                        savings.push(1.0 - lookup.complete_us as f64 / plain.complete_us as f64);
+                    }
+                    1 => {
+                        assert_eq!(
+                            plain.text,
+                            PASSAGE.replace("north", "south").replace("noon", "sunset")
+                        );
+                        assert_eq!(
+                            (plain.decodes, lookup.decodes, lookup.accepted),
+                            (22, 10, 12)
+                        );
+                    }
+                    _ => {
+                        assert_eq!(lookup.accepted, 1);
+                        assert_eq!(lookup.decodes + 1, plain.decodes);
+                    }
+                }
+                assert!(lookup.accepted < lookup.verified);
+            }
+            savings.sort_by(f64::total_cmp);
+            assert_eq!(savings.len(), 3);
+            eprintln!(
+                "{name} launch {launch} median paired copy saving {:.1}%",
+                100.0 * savings[1]
+            );
+            assert!(savings[1] >= 0.10);
+        }
+    }
 }

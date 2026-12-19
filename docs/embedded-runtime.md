@@ -283,6 +283,28 @@ In the [independent four-token test](../benches/results/embedded/generation/READ
 
 For a short decision, request just the answer and validate it. A tight output cap can cut off a valid reply. On a [checked recall task](../benches/results/embedded/latency/README.md#preparing-a-known-prompt), Qwen returned eight tokens with a 64-token cap. With the known prefix prepared in advance, median completion was 98.1 ms and p95 was 116.3 ms. Only 14 of 20 replies finished within 100 ms. For longer answers, [stream the first text](#favor-earlier-text-on-a-quiet-device) and measure the gaps between deliveries.
 
+### Speed up copying and small edits
+
+When most of the answer already appears in the prompt, build with the experimental Cargo feature `llama-prompt-lookup` and opt in on that request. For a loaded model, try a short edit.
+
+```rust
+let reply = model
+    .generate("Copy this, changing north to south. Return only the sentence.\nThe old bridge crosses the river just north of the market.")
+    .greedy()
+    .max_tokens(32)
+    .prompt_lookup();
+let plan = reply.explain_schedule();
+let response = reply.run()?;
+```
+
+`plan.prompt_lookup` explains the decision. `TryLookup` allows the controller to try. `Host`, `Incompatible`, `NonGreedy` and `OutputLimit` leave the existing execution path in place. Use a local llama.cpp model, a single independent text generation and an explicit limit of 4 through 4,096 tokens. Leave tools, grammar, media and other speculation settings unset. The native path checks for a compatible Llama or Qwen3 model, a complete plain prompt and enough batch capacity. The build reserves an additional 9 MiB per planned concurrent session for unpaired Llama and Qwen3 models, even for requests that skip lookup. This is an admission estimate.
+
+The first token follows the ordinary path. After that, Gen2 looks for a matching suffix in the last 4,096 prompt tokens and the accepted output. It can check up to four proposed tokens in one target evaluation. The target samples each position, discards the suffix at the first miss and supplies the correction. No additional model is loaded. New proposals pause under host pressure or competing work. Tokens that already passed verification can still arrive together.
+
+Check `explain_analyze` after controller release. With history enabled, `decode.draft` reports completed blocks. A trial can finish with no blocks. Completed replies also expose `response.stats().execution().spec_accepted`. An interrupted stream may end before it receives final counters. Lookup requests stay out of ordinary generation forecasts and calibration even when no block runs.
+
+The [paired measurements](../benches/results/embedded/lookup/README.md) show shorter completion times on copying and edits, longer gaps between updates and little benefit for free writing. Changes in batch shape can change greedy answers. Check answer quality, gaps and cancellation on the target device before enabling lookup.
+
 ## Handle resource changes
 
 - Use `Turn::priority(Priority::Background)` for disposable work. A full queue returns a retryable busy error. A start deadline limits waiting to begin work. Native calls can delay cancellation.
