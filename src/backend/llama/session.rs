@@ -16,10 +16,10 @@ use self::microphone::MicrophoneCapture;
 use self::prefill::Batch;
 use super::bundle::ModelBundle;
 use super::media::MediaPrompt;
-use super::puller::TokenPuller;
+use super::puller::{Sampler, TokenPuller};
 use crate::Message;
 use crate::backend::common::chat_template::ChatTemplate;
-use crate::backend::common::grammar::{GrammarMatcher, GrammarVocab};
+use crate::backend::common::grammar::GrammarVocab;
 use crate::engine::{Capabilities, ExecError, HookBus, HookEvent, Settings};
 use crate::generation::{GenSpec, TokenEvent};
 use crate::kv::{
@@ -219,7 +219,7 @@ pub struct Session {
     enable_thinking: bool,
     strict_request: Option<GenSpec>,
     request_context: Option<crate::types::RequestContext>,
-    prepared_sampling: Mutex<Option<(LlamaSampler, Option<GrammarMatcher>)>>,
+    prepared_sampling: Mutex<Option<Sampler>>,
     #[cfg(feature = "resource-audit")]
     _owner: crate::advanced::ownership::Owner,
 }
@@ -681,7 +681,7 @@ impl Session {
                 gen_spec.speculative,
                 Some(crate::backend::common::speculative::SpeculativeMode::Off)
             );
-        let (sampler, grammar) = if let Some(request) = &self.strict_request {
+        let sampler = if let Some(request) = &self.strict_request {
             if &gen_spec != request {
                 return Err(ExecError::InvalidArg(
                     "strict request generation settings are frozen",
@@ -716,7 +716,6 @@ impl Session {
             state_slot,
             state,
             sampler,
-            grammar,
             gen_spec,
             self.paused.clone(),
             self.stopped.clone(),
@@ -731,7 +730,7 @@ impl Session {
         Ok(puller)
     }
 
-    /// Build the base sampler chain plus an optional [`GrammarMatcher`]
+    /// Build the base sampler chain plus an optional `GrammarMatcher`
     /// from `gen_spec.grammar`. The matcher masks logits in the puller
     /// (`TokenPuller::sample_one`) using the SAME llguidance engine the
     /// MLX backend uses — fed the GGUF's embedded vocab via
@@ -744,12 +743,18 @@ impl Session {
         settings: &Settings,
         gen_spec: &GenSpec,
         bundle: &ModelBundle,
-    ) -> Result<(LlamaSampler, Option<GrammarMatcher>), ExecError> {
+    ) -> Result<Sampler, ExecError> {
         let Some(spec) = gen_spec.grammar.clone() else {
-            return Ok((
-                Self::sampler_from_settings(settings, bundle, gen_spec.output_mode),
-                None,
-            ));
+            let chain = Self::sampler_modifiers(settings, bundle, gen_spec.output_mode);
+            // These contexts have no backend sampler. Only an unmodified
+            // text row has token IDs equal to its raw logit offsets.
+            if chain.is_empty()
+                && settings.sampling.temperature == Some(0.0)
+                && gen_spec.output_mode == crate::generation::OutputMode::Text
+            {
+                return Ok(Sampler::Greedy);
+            }
+            return Ok(Sampler::Native(Self::native_sampler(settings, chain)));
         };
         match super::timed("grammar_setup", || {
             bundle
@@ -768,7 +773,7 @@ impl Session {
                 // content ids and a count-proportional penalty poisons them
                 // (see GRAMMAR_ANTILOOP_PENALTIES).
                 let sampler = Self::sampler_from_settings_antiloop(settings, bundle);
-                Ok((sampler, Some(matcher)))
+                Ok(Sampler::Grammar(sampler, Box::new(matcher)))
             }
             Err(e) => {
                 if gen_spec.require_full_context {
@@ -781,10 +786,11 @@ impl Session {
                     ?e,
                     "llama grammar matcher build failed; generating unconstrained"
                 );
-                Ok((
-                    Self::sampler_from_settings(settings, bundle, gen_spec.output_mode),
-                    None,
-                ))
+                Ok(Sampler::Native(Self::sampler_from_settings(
+                    settings,
+                    bundle,
+                    gen_spec.output_mode,
+                )))
             }
         }
     }
@@ -1090,6 +1096,17 @@ impl Session {
         bundle: &ModelBundle,
         output_mode: crate::generation::OutputMode,
     ) -> LlamaSampler {
+        Self::native_sampler(
+            settings,
+            Self::sampler_modifiers(settings, bundle, output_mode),
+        )
+    }
+
+    fn sampler_modifiers(
+        settings: &Settings,
+        bundle: &ModelBundle,
+        output_mode: crate::generation::OutputMode,
+    ) -> Vec<LlamaSampler> {
         // Order: penalties → arch_bias → top_k → min_p → top_p → temp → dist
         let mut chain = Vec::new();
 
@@ -1101,6 +1118,10 @@ impl Session {
             chain.push(bias);
         }
 
+        chain
+    }
+
+    fn native_sampler(settings: &Settings, mut chain: Vec<LlamaSampler>) -> LlamaSampler {
         // Temperature zero means "take the most likely token", and the
         // truncation samplers below cannot change which token that is: they
         // discard tails, and the maximum is never in a tail. Running them
@@ -1247,8 +1268,10 @@ impl Session {
         let penalty_freq = sampling.penalty_freq.unwrap_or(0.0);
         let penalty_present = sampling.penalty_present.unwrap_or(0.0);
 
-        let repeat_is_default = (penalty_repeat - 1.0).abs() <= f32::EPSILON;
-        if penalty_last_n == 0 && repeat_is_default && penalty_freq == 0.0 && penalty_present == 0.0
+        // Match llama_sampler_penalties::is_disabled, including family
+        // defaults that set a penalty but leave the history window at zero.
+        if penalty_last_n == 0
+            || (penalty_repeat == 1.0 && penalty_freq == 0.0 && penalty_present == 0.0)
         {
             None
         } else {

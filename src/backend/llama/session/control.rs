@@ -184,3 +184,73 @@ fn paired_decode(settings: Settings, timed_pairs: usize) {
         }
     }
 }
+
+#[test]
+#[ignore = "fixed-row greedy sampling control, requires PIO_TEST_MODEL"]
+fn paired_greedy_sampling() {
+    use crate::backend::llama::puller::{Sampler, greedy};
+    use std::hint::black_box;
+
+    const CALLS: usize = 100;
+    let engine = Engine::new();
+    engine.upload_settings(control_settings()).unwrap();
+    engine
+        .load_model(LoadRequest {
+            model_path: std::env::var_os("PIO_TEST_MODEL").unwrap().into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let session = engine
+        .start_session(SessionSpec {
+            messages: vec![Message::user(PROMPT)],
+            thinking: ThinkingMode::Off,
+            ..Default::default()
+        })
+        .unwrap();
+    let spec = super::GenSpec {
+        temperature: Some(0.0),
+        ..Default::default()
+    };
+    let settings = session.settings.with_gen_spec_overrides(&spec);
+    assert!(matches!(
+        Session::build_sampler_and_grammar(&settings, &spec, &session.bundle).unwrap(),
+        Sampler::Greedy
+    ));
+    let mut native = Session::sampler_from_settings(&settings, &session.bundle, OutputMode::Text);
+    let guard = session.state.lock();
+    let state = guard.as_ref().unwrap();
+    let row = state.logits_i;
+    assert!(row >= 0);
+    state.ctx_cell.with_dependent(|_, ctx| {
+        let expected = native.sample(ctx, row).0;
+        let mut measure = |use_native: bool| {
+            let start = Instant::now();
+            for _ in 0..CALLS {
+                let id = if use_native {
+                    native.sample(ctx, black_box(row)).0
+                } else {
+                    greedy::argmax(black_box(ctx.get_logits_ith(black_box(row))))
+                };
+                assert!(black_box(id) == expected);
+            }
+            start.elapsed().as_nanos()
+        };
+        measure(true);
+        measure(false);
+        let mut pairs = Vec::with_capacity(20);
+        for i in 0..20 {
+            let native_first = i % 2 == 0;
+            let first = measure(native_first);
+            let second = measure(!native_first);
+            let (native_ns, greedy_ns) = if native_first { (first, second) } else { (second, first) };
+            pairs.push(serde_json::json!({ "native_first": native_first, "native_ns": native_ns, "greedy_ns": greedy_ns }));
+        }
+        println!("{}", serde_json::json!({
+            "benchmark":"paired_greedy_sampling", "calls_per_series":CALLS,
+            "vocab_size":ctx.get_logits_ith(row).len(), "optimized":!cfg!(debug_assertions),
+            "pairs":pairs
+        }));
+    });
+    drop(guard);
+    engine.end_session(session.id).unwrap();
+}

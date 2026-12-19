@@ -118,6 +118,14 @@ impl ReplyDecoder {
     }
 }
 
+pub(super) mod greedy;
+
+pub(crate) enum Sampler {
+    Greedy,
+    Native(LlamaSampler),
+    Grammar(LlamaSampler, Box<GrammarMatcher>),
+}
+
 pub struct TokenPuller {
     session_id: u64,
     hooks: Arc<HookBus>,
@@ -125,13 +133,7 @@ pub struct TokenPuller {
 
     // OWNED decode state parts (wrapped so we can move them back on Drop)
     ctx_cell: Option<SessionCtxCell>,
-    sampler: Option<LlamaSampler>,
-    /// Grammar-constrained decoding (JSON schema / regex / lark). When
-    /// `Some`, each step masks the logits via llguidance against the GGUF
-    /// vocab BEFORE the base sampler runs, then `observe`s the chosen
-    /// token. Bypasses llama.cpp's built-in `LlamaSampler::llguidance`,
-    /// whose Matcher rejected the opening token at this dep rev.
-    grammar: Option<GrammarMatcher>,
+    sampler: Option<Sampler>,
 
     batch: LlamaBatch<'static>,
     prompt_tokens: usize,
@@ -179,8 +181,7 @@ impl TokenPuller {
         hooks: Arc<HookBus>,
         bundle: Arc<ModelBundle>,
         ctx_cell: SessionCtxCell,
-        sampler: LlamaSampler,
-        grammar: Option<GrammarMatcher>,
+        sampler: Sampler,
         prompt_tokens: usize,
         cur_pos: i32,
         gen_spec: GenSpec,
@@ -200,7 +201,6 @@ impl TokenPuller {
             bundle,
             ctx_cell: Some(ctx_cell),
             sampler: Some(sampler),
-            grammar,
             batch,
             prompt_tokens,
             generated: Vec::new(),
@@ -291,13 +291,7 @@ impl TokenPuller {
         }
     }
 
-    /// Sample and accept one token at `logits_i`. With no grammar
-    /// this is the plain `LlamaSampler::sample`. With a [`GrammarMatcher`]
-    /// it masks the raw logits via llguidance (forcing schema validity),
-    /// runs the base sampler chain on the masked candidates, and advances
-    /// the matcher with the chosen token. Borrows of `sampler` / `grammar`
-    /// / `ctx_cell` are disjoint fields, released before the caller does
-    /// its own `&mut self` bookkeeping.
+    /// Sample and accept one token at the current logits row.
     fn sample_one(&mut self) -> Result<LlamaToken, ExecError> {
         let logits_i = self.logits_i;
         let ctx_ref = self
@@ -308,8 +302,14 @@ impl TokenPuller {
             .sampler
             .as_mut()
             .ok_or(ExecError::InvalidArg("sampler already consumed"))?;
-        match self.grammar.as_mut() {
-            Some(grammar) => {
+        match sampler {
+            Sampler::Greedy if logits_i >= 0 => Ok(ctx_ref
+                .with_dependent(|_, ctx| LlamaToken(greedy::argmax(ctx.get_logits_ith(logits_i))))),
+            // Media prefill uses -1, outside the binding's initialized row list.
+            Sampler::Greedy => {
+                Ok(ctx_ref.with_dependent(|_, ctx| LlamaSampler::greedy().sample(ctx, logits_i)))
+            }
+            Sampler::Grammar(sampler, grammar) => {
                 // `apply_mask` uses llguidance's `compute_mask_or_eos`, so a
                 // completed grammar yields an EOS-only mask here — the base
                 // chain then samples EOS and the caller's `is_eog_token`
@@ -359,7 +359,9 @@ impl TokenPuller {
                 sampler.accept(token);
                 Ok(token)
             }
-            None => Ok(ctx_ref.with_dependent(|_, ctx| sampler.sample(ctx, logits_i))),
+            Sampler::Native(sampler) => {
+                Ok(ctx_ref.with_dependent(|_, ctx| sampler.sample(ctx, logits_i)))
+            }
         }
     }
 
@@ -695,8 +697,7 @@ impl TokenPuller {
         bundle: Arc<ModelBundle>,
         state_slot: Weak<Mutex<Option<DecodeState>>>,
         state: DecodeState, // taken from Session
-        sampler: LlamaSampler,
-        grammar: Option<GrammarMatcher>,
+        sampler: Sampler,
         gen_spec: GenSpec,
         paused: Arc<AtomicBool>,
         stopped: Arc<AtomicBool>,
@@ -713,7 +714,6 @@ impl TokenPuller {
             bundle,
             ctx_cell: Some(state.ctx_cell),
             sampler: Some(sampler),
-            grammar,
             batch,
             generated: state.generated,
             prompt_tokens: state.cur_pos.max(0) as usize,
