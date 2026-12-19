@@ -830,10 +830,13 @@ impl Session {
             return Err(ExecError::Other(anyhow::anyhow!("no state available")));
         }
         let mut buf = Vec::new();
-        buf.try_reserve_exact(sz)
+        let capacity = sz
+            .checked_add(SAMPLED_DIGEST_BYTES)
+            .ok_or_else(|| ExecError::KvIncompatible("snapshot size overflow".into()))?;
+        buf.try_reserve_exact(capacity)
             .map_err(|e| ExecError::Other(e.into()))?;
         buf.resize(sz, 0);
-        // SAFETY: buf is allocated with exactly `sz` bytes, matching get_state_size().
+        // SAFETY: the writable slice has the length returned by get_state_size().
         // copy_state_data writes at most `sz` bytes and returns the actual count.
         let written = state
             .ctx_cell
@@ -859,11 +862,14 @@ impl Session {
             .as_ref()
             .ok_or(ExecError::FeatureUnsupported("media snapshot"))?;
         let prefilled = prompt.prefilled.lock();
-        if prefilled.is_empty() || prefilled.len() > tokens_covered {
+        if prefilled.is_empty()
+            || prefilled.len().checked_add(state.generated.len()) != Some(tokens_covered)
+        {
             return Err(ExecError::KvIncompatible("unknown token prefix".into()));
         }
         meta.transcript_sha256 =
             transcript_sha256(&self.messages.read(), reply, scope, &prefilled)?;
+        buf.extend_from_slice(&sampled_digest(&meta, &state.generated));
         let blob = build_blob(meta.clone(), &buf).map_err(ExecError::Other)?;
 
         match dst {
@@ -908,6 +914,8 @@ impl Session {
         };
         let blob = read_from_path(path).map_err(|e| ExecError::Io(e.to_string()))?;
         let (hdr, payload) = parse_blob(&blob).map_err(|e| ExecError::KvCorrupt(e.to_string()))?;
+        let (payload, sampled) = split_native_state(payload)
+            .ok_or_else(|| ExecError::KvCorrupt("missing native state or token digest".into()))?;
 
         // Validate meta compatibility (strict checks). Also verify tokenizer/template.
         let cur = &self.bundle.meta;
@@ -931,9 +939,10 @@ impl Session {
         if let Some(prompt) = &self.text_prompt {
             let prefilled = prompt.prefilled.lock();
             if prefilled.is_empty()
-                || prefilled.len() as u64 != hdr.meta.kv_token_count
-                || state.cur_pos as usize != prefilled.len()
-                || !state.generated.is_empty()
+                || state.cur_pos as u64 != hdr.meta.kv_token_count
+                || prefilled.len().checked_add(state.generated.len())
+                    != Some(state.cur_pos as usize)
+                || sampled_digest(&hdr.meta, &state.generated) != *sampled
                 || state.logits_i < 0
                 || transcript_sha256(&self.messages.read(), None, [0; 32], &prefilled)?
                     != hdr.meta.transcript_sha256
@@ -1004,6 +1013,24 @@ impl Session {
             transcript_sha256: [0u8; 32],
         })
     }
+}
+
+const SAMPLED_DIGEST_BYTES: usize = 32;
+
+fn sampled_digest(meta: &KvMeta, tokens: &[LlamaToken]) -> [u8; SAMPLED_DIGEST_BYTES] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"gen2/kv/sampled/v1");
+    hash.update(meta.transcript_sha256);
+    for token in tokens {
+        hash.update(token.0.to_le_bytes());
+    }
+    hash.finalize().into()
+}
+
+fn split_native_state(payload: &[u8]) -> Option<(&[u8], &[u8; SAMPLED_DIGEST_BYTES])> {
+    let (state, sampled) = payload.split_last_chunk::<SAMPLED_DIGEST_BYTES>()?;
+    (!state.is_empty()).then_some((state, sampled))
 }
 
 // Hash the complete wire record, including tool-call IDs. At the end
@@ -1212,7 +1239,7 @@ impl Session {
 
 impl Session {
     /// Verify the transcript and the original prefill before restoring KV.
-    /// The snapshot has no sampled token IDs, so replay the assistant suffix.
+    /// Keep sampled positions only if the new rendering reproduces the saved IDs.
     #[allow(clippy::too_many_arguments, clippy::arc_with_non_send_sync)]
     fn try_restore(
         enabled_tool_names: &Option<std::collections::HashSet<String>>,
@@ -1258,6 +1285,9 @@ impl Session {
         let (hdr, payload) = match parse_blob(blob) {
             Ok(v) => v,
             Err(e) => miss!(format!("kv blob corrupt: {e}")),
+        };
+        let Some((payload, sampled)) = split_native_state(payload) else {
+            miss!("missing native state or token digest".into());
         };
         let cur = &bundle.meta;
         if hdr.meta.model_uuid != cur.model_uuid
@@ -1355,6 +1385,12 @@ impl Session {
         }
 
         let mut state = DecodeState::ready(ctx_cell, restored_n as i32, -1, 0);
+        if full.starts_with(&previous)
+            && let Some(tail) = full.get(previous.len()..restored_n)
+            && sampled_digest(&hdr.meta, tail) == *sampled
+        {
+            state.generated.extend_from_slice(tail);
+        }
         let prompt = TextPrompt {
             tools: tools.clone(),
             prefilled: Mutex::new(previous),
@@ -2126,7 +2162,10 @@ impl BackendSession for Session {
         if state.microphone.is_some() || state.prefill.is_some() {
             return None;
         }
-        Some(state.ctx_cell.with_dependent(|_, ctx| ctx.get_state_size()))
+        state
+            .ctx_cell
+            .with_dependent(|_, ctx| ctx.get_state_size())
+            .checked_add(SAMPLED_DIGEST_BYTES)
     }
 
     fn checkpoint(&self, reply: &Message, scope: [u8; 32]) -> Result<KvSnapshot, ExecError> {
@@ -2207,6 +2246,18 @@ mod tests {
         assert_eq!(prefix(&[a, b, c], &[d], 5, &[a, b, c, d, e]), 3);
         assert_eq!(prefix(&[a, b, c], &[d], 2, &[a, b, c, d, e]), 0);
         assert_eq!(prefix(&[], &[a], 1, &[a, b]), 0);
+    }
+
+    #[test]
+    fn never_pass_the_token_digest_to_native_restore() {
+        for size in 0..=SAMPLED_DIGEST_BYTES {
+            assert!(split_native_state(&vec![0; size]).is_none());
+        }
+        let mut payload = vec![5, 6];
+        payload.extend([9; SAMPLED_DIGEST_BYTES]);
+        let (state, digest) = split_native_state(&payload).unwrap();
+        assert_eq!(state, [5, 6]);
+        assert_eq!(*digest, [9; SAMPLED_DIGEST_BYTES]);
     }
 
     #[test]

@@ -1078,6 +1078,11 @@ mod tests {
             !s2.load_cache(crate::kv::KvLoadSpec::Lenient(kv_path.clone()))?
                 .loaded
         );
+        let decoded = NamedTempFile::new()?;
+        let path = decoded.path().to_owned();
+        let saved = s2.save_cache(crate::kv::KvSaveSpec::ToPath(path.clone()))?;
+        let report = s2.load_cache(crate::kv::KvLoadSpec::Strict(path))?;
+        assert_eq!(report.tokens_covered, saved.tokens_covered);
         let other = e2.start_session(SessionSpec {
             messages: vec![Message::user("World")],
             ..Default::default()

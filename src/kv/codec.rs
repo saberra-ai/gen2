@@ -25,7 +25,8 @@ const MAGIC: &[u8; 7] = b"PIOKV1\0";
 /// Version-1 blobs are refused, not upgraded — they are cache entries, and
 /// the store's budget sweep reclaims them.
 /// Version 3 binds the complete acknowledged reply and execution identity.
-const FORMAT_VERSION: u16 = 3;
+/// Version 4 includes the llama.cpp sampled token digest after native state.
+const FORMAT_VERSION: u16 = 4;
 pub(crate) const FRAME_LIMIT: usize = 64 * 1024;
 
 /// Width of the framing's header digest.
@@ -432,7 +433,7 @@ mod tests {
         // the payload's bytes, not their layout, and the identity fields
         // would compare equal. Version is the only gate.
         let payload = b"state bytes";
-        for version in [0u16, 1, 2, 4, u16::MAX] {
+        for version in [0u16, 1, 2, 3, FORMAT_VERSION + 1, u16::MAX] {
             let header = KvHeader {
                 version,
                 meta: meta_fixture(),
