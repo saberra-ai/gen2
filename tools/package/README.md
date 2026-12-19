@@ -39,7 +39,8 @@ python3 -B tools/package/consumer.py default "$work/default" --archives
 The consumer pins Gen2 by version and patches its three packages to the
 unpacked archives. Cargo builds offline. The client runs a greedy reply,
 then compiles the packaged Rust example and checks streaming and cancellation
-reports in two processes. The generated feature tree and link map stay in
+reports in two processes. Each analysis must match its terminal report
+and include the successful load and admission check. The generated feature tree and link map stay in
 the host directory. The consumer checks the live entries for model load,
 decode and MTMD audio in the linker map. It also checks the Metal,
 MTMD and llguidance features and compares the compiled native revision

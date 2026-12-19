@@ -76,19 +76,29 @@ def exercise_runtime(package, reference, mode):
     outcomes = []
     for cancel in (False, True):
         env = os.environ.copy()
+        env["GEN2_EXPLAIN_ANALYZE"] = "json"
         env.pop("GEN2_CANCEL_AFTER_TEXT", None)
         if cancel:
             env["GEN2_CANCEL_AFTER_TEXT"] = "1"
         prompt = "Count from 1 to 100." if cancel else "Say hello."
         reply = subprocess.run([binary, reference, "state", prompt], env=env,
                                check=True, text=True, capture_output=True, timeout=120)
-        reports = [json.loads(line) for line in reply.stderr.splitlines()
+        records = [json.loads(line) for line in reply.stderr.splitlines()
                    if line.startswith('{"version":') and '"outcome":' in line]
         expected = {"Cancelled"} if cancel else {"Stop", "Length"}
-        if (len(reports) != 1 or reports[0]["outcome"] not in expected
-                or not reply.stdout.strip()):
-            raise RuntimeError(f"unexpected runtime response: {reply.stderr[-1000:]}")
-        outcomes.append(reports[0]["outcome"])
+        if len(records) != 2 or not reply.stdout.strip():
+            raise RuntimeError("expected a reply, execution report and analysis")
+        report, analysis = records
+        if (report["outcome"] not in expected or analysis["version"] != 1
+                or analysis["report"] != report or analysis["failure_code"] is not None):
+            raise RuntimeError("execution analysis disagrees with the terminal report")
+        attempt, = analysis["load"]["attempts"]
+        commit, = analysis["load"]["commits"]
+        if (attempt["status"] != "Loaded" or attempt["attempt"] != commit["attempt"]
+                or commit["admission"]["decision"] != "Eligible"
+                or any(value in json.dumps(analysis) for value in (prompt, str(reference)))):
+            raise RuntimeError("invalid or sensitive execution analysis")
+        outcomes.append(report["outcome"])
     return outcomes
 
 
