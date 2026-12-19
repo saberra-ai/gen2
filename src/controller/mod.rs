@@ -1321,7 +1321,7 @@ fn run_loop_with_engine(
             .enumerate()
             .filter_map(|(i, job)| job.wakeup(now).map(|deadline| (deadline, i)))
             .min();
-        if let Some((deadline, index)) = next
+        let retired = if let Some((deadline, index)) = next
             && Instant::now() >= deadline
             && let Some(terminal) = pending.remove(index)
         {
@@ -1336,7 +1336,10 @@ fn run_loop_with_engine(
             } else {
                 commands::dispatch_cmd(cmd, &mut state);
             }
-        }
+            true
+        } else {
+            false
+        };
         let background = policy.signals.schedule().background_allowed;
         let runnable = state.chats.values().any(|chat| chat.can_tick(background));
         let idle = if !runnable && state.chats.values().any(ChatRuntime::waiting_for_consumer) {
@@ -1379,7 +1382,7 @@ fn run_loop_with_engine(
             Ok(envelope) if envelope.is_job() => {
                 let background = envelope.background();
                 pending.push_back(envelope);
-                if background && pending.len() < 8 {
+                if background && !retired && pending.len() < 8 {
                     continue;
                 }
             }
