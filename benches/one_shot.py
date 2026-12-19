@@ -107,6 +107,7 @@ def summarize(rows):
             by_order = {arm: median(t for group in launches[i::2] for t in group)
                         for i, arm in enumerate(ARMS)}
             metrics[key] = dict(median=[median(x), median(y)], p95=[p95(x), p95(y)],
+                                under_100_ms=[sum(t < 100_000 for t in times) for times in (x, y)],
                                 paired_change=median(changes), paired_change_by_first_arm=by_order,
                                 faster_launches=sum(median(group) < 0 for group in launches))
         result[cap] = metrics

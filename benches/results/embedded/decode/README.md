@@ -169,6 +169,24 @@ Median caller time fell in all six cases, but Qwen's 16-token p95 increased from
 
 The [probe](../../../../tests/one_shot.rs) used the same checkout of the native engine, one shared M4 Pro on AC power, a 4,096 MiB managed budget, 4,096-token contexts, greedy sampling and reasoning off. We fixed the prompt at one FirstText batch, 38 tokens on Qwen and 61 on Llama. Each launch used one resident model. The two builds differ in both session cleanup and final token handling. The data measure their combined effect. A released controller slot in the previous build could still leave a cached conversation. The synchronous stats call checks the session count after the controller has handled completion.
 
+### How often did inference finish under 100 ms?
+
+On this repeated-word task, Qwen completed all 60 four-token calls under 100 ms. At 16 tokens it reached first text on time in all 60 calls but completed only five on time. Llama missed the deadline on every four-token completion.
+
+| Candidate build on Metal | Cap | First visible text under 100 ms | Caller returned under 100 ms | Caller p95 |
+| --- | ---: | ---: | ---: | ---: |
+| [Qwen](qwen-one-shot.jsonl) | 1 | 30/30 | 30/30 | 52.8 ms |
+| Qwen | 4 | 30/30 | 30/30 | 65.3 ms |
+| Qwen | 16 | 30/30 | 1/30 | 116.2 ms |
+| [Qwen repeat](qwen-one-shot-repeat.jsonl) | 1 | 30/30 | 30/30 | 51.5 ms |
+| Qwen repeat | 4 | 30/30 | 30/30 | 62.8 ms |
+| Qwen repeat | 16 | 30/30 | 4/30 | 110.4 ms |
+| [Llama](llama-one-shot.jsonl) | 1 | 16/30 | 16/30 | 103.9 ms |
+| Llama | 4 | 9/30 | 0/30 | 137.2 ms |
+| Llama | 16 | 9/30 | 0/30 | 268.5 ms |
+
+The [replay](../../../one_shot.py) reports `under_100_ms` in control and candidate order for each clock. The table uses the candidate count from `first_us` in Gen2's execution report and `caller_us` around the blocking call. A blocking caller sees the result only on return. Each request starts with a resident model and a fresh prompt. The output has a fixed length and matches the expected words. For an application that needs a valid decision, see the separate [checked label task](../latency/README.md#checked-labels).
+
 ### Repeat the one-shot comparison
 
 Build [the same test](../../../../tests/one_shot.rs) in a checkout at `6eceb9de` and in the current tree. Copy the test file into the control's `tests` directory first. Keep the pinned native sources, feature set, release profile and hardware the same. For each build, save the executable path printed by the first command. The [runner](../../../one_shot.py) takes the old executable followed by the new one. Set `GEN2_FIRST_TEXT_MODEL` to `qwen3-0.6b` or `llama-3.2-3b-instruct` and `PIO_TEST_MODEL` to the corresponding [pinned GGUF](../../../fixtures/embedded/models.json). Supply a new result path for each run.

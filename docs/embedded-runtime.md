@@ -226,6 +226,8 @@ For example, the [64-token Qwen control](../benches/results/embedded/decode/READ
 
 In a [paired generation test](../benches/results/embedded/decode/README.md#where-generation-waits), even the fastest 64-token Qwen delivery took 258 ms from first to last text. Preparing the prompt can shorten the initial wait. Hitting a 100 ms deadline for the full reply would also require faster generation or fewer tokens.
 
+A [short generation test](../benches/results/embedded/decode/README.md#how-often-did-inference-finish-under-100-ms) measured a resident Qwen3 0.6B model on an M4 Pro. All 60 four-token calls returned in under 100 ms. At 16 tokens, all 60 reached first text within that time, but only five returned. These calls repeated a word. Measure accepted results on your own workload.
+
 For a short decision, request just the answer and validate it. A tight output cap can cut off a valid reply. On a [checked recall task](../benches/results/embedded/latency/README.md#preparing-a-known-prompt), Qwen returned eight tokens with a 64-token cap. With the known prefix prepared in advance, median completion was 98.1 ms and p95 was 116.3 ms. Only 14 of 20 replies finished within 100 ms. For longer answers, [stream the first text](#favor-earlier-text-on-a-quiet-device) and measure the gaps between deliveries.
 
 ## Handle resource changes
