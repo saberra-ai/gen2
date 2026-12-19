@@ -83,14 +83,16 @@ impl SpareSlot {
         model: &ControllerResidency,
         generation: u64,
         spare: crate::backend::llama::SpareContext,
-    ) {
+    ) -> bool {
         debug_assert!(!self.occupied());
-        if let Some(epoch) = generation.checked_add(1) {
-            self.0 = Some(spare);
-            model
-                .spare_generation_plus_one_or_zero
-                .store(epoch, Ordering::Release);
-        }
+        let Some(epoch) = generation.checked_add(1) else {
+            return false;
+        };
+        self.0 = Some(spare);
+        model
+            .spare_generation_plus_one_or_zero
+            .store(epoch, Ordering::Release);
+        true
     }
 
     pub(super) fn take(
@@ -113,7 +115,7 @@ pub struct ControllerState {
     #[cfg(feature = "backend-llamacpp")]
     pub(super) spare_context: SpareSlot,
     #[cfg(feature = "backend-llamacpp")]
-    pub(super) reuse_signals: Option<Arc<crate::api::runtime::host::Signals>>,
+    pub(super) reuse_queue: Option<super::queue::Queue>,
     #[cfg(feature = "backend-llamacpp")]
     pub(super) pressure_allows_spare: bool,
     pub(super) engine: Engine,
@@ -195,7 +197,7 @@ impl ControllerState {
             #[cfg(feature = "backend-llamacpp")]
             spare_context: Default::default(),
             #[cfg(feature = "backend-llamacpp")]
-            reuse_signals: None,
+            reuse_queue: None,
             #[cfg(feature = "backend-llamacpp")]
             pressure_allows_spare: false,
             engine,

@@ -177,6 +177,37 @@ impl<'a> DepCtx<'a> {
     }
 }
 
+fn context_size(bundle: &ModelBundle, settings: &Settings) -> u32 {
+    // Create context. An explicit user setting wins; otherwise clamp
+    // the model's training context to what actually fits this host —
+    // n_ctx_train can be 262144, whose KV cache alone would blow the
+    // inference budget the fit/residency layers were built around.
+    settings.system.ctx_size.unwrap_or_else(|| {
+        use crate::bundle::gguf::fit_context;
+        let hw = crate::hardware::HardwareProfile::cached();
+        let kv = bundle.context_kv_bytes_per_token;
+        let fitted = fit_context(
+            hw.inference_budget_bytes(),
+            bundle.model.size(),
+            kv,
+            bundle.meta.n_ctx.max(128),
+            Some(hw.tier_context_cap()),
+        );
+        if fitted < bundle.meta.n_ctx {
+            tracing::info!(
+                target: "pio::gen2::llama::ctx_fit",
+                n_ctx_train = bundle.meta.n_ctx,
+                fitted,
+                kv_bytes_per_token = kv,
+                model_bytes = bundle.model.size(),
+                budget_bytes = hw.inference_budget_bytes(),
+                "clamped default context to fit host memory"
+            );
+        }
+        fitted.max(128)
+    })
+}
+
 fn context_params(settings: &Settings, ctx_size: u32, batch_size: u32) -> LlamaContextParams {
     use llama_cpp_2::context::params::KvCacheType;
     // The native physical micro-batch would otherwise cap larger prefill batches.
@@ -243,6 +274,16 @@ impl From<&LlamaContextParams> for ContextShape {
 pub struct SpareContext(SessionCtxCell);
 
 impl SpareContext {
+    pub(super) fn prepare(
+        bundle: Arc<ModelBundle>,
+        backend: &LlamaBackend,
+        settings: &Settings,
+    ) -> Result<Self, ExecError> {
+        let ctx_size = context_size(&bundle, settings);
+        let (cell, _) = SessionCtxCell::allocate(bundle, backend, settings, ctx_size, None)?;
+        Ok(Self(cell))
+    }
+
     pub(super) fn reset(mut cell: SessionCtxCell) -> Option<Self> {
         let empty = cell.with_dependent_mut(|_, ctx| match ctx {
             DepCtx::Plain { ctx, .. } => super::timed(NativePhase::ContextReset, || {
@@ -270,6 +311,25 @@ impl SpareContext {
         super::timed(NativePhase::ContextReuse, || {
             (self.0.borrow_dependent().kv_cache_seq_pos_max(0) == -1).then_some(self.0)
         })
+    }
+}
+
+impl SessionCtxCell {
+    fn allocate(
+        bundle: Arc<ModelBundle>,
+        backend: &LlamaBackend,
+        settings: &Settings,
+        ctx_size: u32,
+        spare: Option<SpareContext>,
+    ) -> Result<(Self, u32), ExecError> {
+        let batch_size = settings.system.batch_size.unwrap_or(DEFAULT_BATCH_SIZE);
+        let params = context_params(settings, ctx_size, batch_size);
+        let cell = match spare.and_then(|cell| cell.acquire(&bundle, &params)) {
+            Some(cell) => cell,
+            None => Self::try_new(bundle, |owner| DepCtx::create(owner, backend, params))
+                .map_err(|e| ExecError::Other(e.into()))?,
+        };
+        Ok((cell, batch_size))
     }
 }
 
@@ -1550,15 +1610,8 @@ impl Session {
             miss!("rendered conversation exceeds the context budget".into());
         }
 
-        let batch_size = settings.system.batch_size.unwrap_or(DEFAULT_BATCH_SIZE);
-        let mut ctx_cell = SessionCtxCell::try_new(bundle.clone(), |owner| {
-            DepCtx::create(
-                owner,
-                backend,
-                context_params(settings, ctx_size, batch_size),
-            )
-        })
-        .map_err(|e| ExecError::Other(e.into()))?;
+        let (mut ctx_cell, batch_size) =
+            SessionCtxCell::allocate(bundle.clone(), backend, settings, ctx_size, None)?;
 
         // SAFETY: payload came from copy_state_data on a context validated
         // compatible by the identity checks above.
@@ -1761,34 +1814,7 @@ impl Session {
             // messages it was passed.
         }
 
-        // Create context. An explicit user setting wins; otherwise clamp
-        // the model's training context to what actually fits this host —
-        // n_ctx_train can be 262144, whose KV cache alone would blow the
-        // inference budget the fit/residency layers were built around.
-        let ctx_size = settings.system.ctx_size.unwrap_or_else(|| {
-            use crate::bundle::gguf::fit_context;
-            let hw = crate::hardware::HardwareProfile::cached();
-            let kv = bundle.context_kv_bytes_per_token;
-            let fitted = fit_context(
-                hw.inference_budget_bytes(),
-                bundle.model.size(),
-                kv,
-                bundle.meta.n_ctx.max(128),
-                Some(hw.tier_context_cap()),
-            );
-            if fitted < bundle.meta.n_ctx {
-                tracing::info!(
-                    target: "pio::gen2::llama::ctx_fit",
-                    n_ctx_train = bundle.meta.n_ctx,
-                    fitted,
-                    kv_bytes_per_token = kv,
-                    model_bytes = bundle.model.size(),
-                    budget_bytes = hw.inference_budget_bytes(),
-                    "clamped default context to fit host memory"
-                );
-            }
-            fitted.max(128)
-        });
+        let ctx_size = context_size(&bundle, &settings);
 
         let execution = {
             use sha2::{Digest, Sha256};
@@ -1891,18 +1917,11 @@ impl Session {
             }
         }
         ExecError::check_cancelled(cancel)?;
-        let batch_size = settings.system.batch_size.unwrap_or(DEFAULT_BATCH_SIZE);
-        let params = context_params(&settings, ctx_size, batch_size);
         // A template rendering zero tokens would skip prefill and leave the
         // previous native logits row untouched. Never hand it a spare.
         let spare = spare.filter(|_| !tokens_list.is_empty());
-        let ctx_cell = match spare.and_then(|cell| cell.acquire(&bundle, &params)) {
-            Some(cell) => cell,
-            None => SessionCtxCell::try_new(bundle.clone(), |owner| {
-                DepCtx::create(owner, &backend, params)
-            })
-            .map_err(|e| ExecError::Other(e.into()))?,
-        };
+        let (ctx_cell, batch_size) =
+            SessionCtxCell::allocate(bundle.clone(), &backend, &settings, ctx_size, spare)?;
 
         // Query the actual single-sequence allocation before ANY prefill. The
         // same frozen rendered token vector below is checked and then consumed.

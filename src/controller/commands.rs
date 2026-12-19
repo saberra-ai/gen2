@@ -817,6 +817,73 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
     }
 }
 
+#[cfg(feature = "backend-llamacpp")]
+fn prepare_context(state: &mut ControllerState, generation: u64) -> crate::Result<bool> {
+    use crate::Error;
+
+    let unsupported = || Error::Unsupported("one-shot context preparation".into());
+    let Some(queue) = &state.reuse_queue else {
+        return Err(unsupported());
+    };
+    let crate::backend::Engine::LlamaCpp(engine) = &state.engine else {
+        return Err(unsupported());
+    };
+    if !engine.is_model_loaded() || !state.model.ready.load(Ordering::Acquire) {
+        return Err(Error::ModelNotLoaded);
+    }
+    if !state.engine.supports_cooperative_prefill()
+        || engine.settings().system.dflash2.is_some()
+        || state
+            .cache_model
+            .and_then(|model| state.cache.prompts(model))
+            .is_some()
+    {
+        return Err(unsupported());
+    }
+    if state.chats.len() >= state.max_active_chats()
+        || state.chats.values().any(|chat| chat.state.is_in_flight())
+    {
+        return Err(Error::Busy);
+    }
+
+    let settings = engine.settings_version();
+    let mut allowed = || {
+        state.pressure_allows_spare =
+            state.config.memory_governor().pressure() == crate::memory::MemoryPressureLevel::Normal;
+        state.pressure_allows_spare
+            && queue.policy.signals.schedule().prewarm_allowed
+            && state.cache.prewarm_generation() == generation
+            && engine.settings_version() == settings
+            && state.model.sole_pin()
+            && !queue.has_jobs()
+    };
+    if !allowed() {
+        if !state.pressure_allows_spare {
+            state.release_spare();
+        }
+        return Err(Error::Busy);
+    }
+    if state.spare_context.occupied() {
+        if state.model.spare_generation() == Some(generation) {
+            return Ok(false);
+        }
+        drop(state.spare_context.take(&state.model));
+    }
+
+    let _permit = queue
+        .policy
+        .gpu
+        .as_ref()
+        .filter(|_| state.engine.gpu_offload().is_some_and(|gpu| gpu.on_gpu()))
+        .map(|device| device.try_prepare_context())
+        .transpose()?;
+    let spare = engine.prepare_context()?;
+    if !allowed() || !state.spare_context.retain(&state.model, generation, spare) {
+        return Err(Error::Busy);
+    }
+    Ok(true)
+}
+
 fn handle_status_command(state: &mut ControllerState, cmd: ControllerCmd) -> ControlFlow {
     match cmd {
         ControllerCmd::IsModelLoaded { resp } => {
@@ -1173,7 +1240,7 @@ fn handle_chat_command(
             #[cfg(feature = "backend-llamacpp")]
             let spare = {
                 let spare = state.spare_context.take(&state.model);
-                if let Some(signals) = &state.reuse_signals
+                if let Some(queue) = &state.reuse_queue
                     && let Some(slot) = slot.as_mut()
                     && slot.may_reuse_context()
                     && matches!(state.engine, crate::backend::Engine::LlamaCpp(_))
@@ -1184,7 +1251,7 @@ fn handle_chat_command(
                     && cache.is_none()
                     && prompts.is_none()
                     && slot.resume().is_none()
-                    && signals.schedule().prewarm_allowed
+                    && queue.policy.signals.schedule().prewarm_allowed
                 {
                     let prewarm_generation = state.cache.prewarm_generation();
                     slot.reusable_context = Some(crate::planning::ContextLease {
@@ -1661,6 +1728,11 @@ pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> C
         | ControllerCmd::ApplySettings { .. }
         | ControllerCmd::LoadEmbedder { .. }
         | ControllerCmd::LoadReranker { .. } => handle_model_command(state, cmd),
+        #[cfg(feature = "backend-llamacpp")]
+        ControllerCmd::PrepareContext { generation, resp } => {
+            let _ = resp.send(prepare_context(state, generation));
+            ControlFlow::Continue
+        }
         #[cfg(feature = "backend-llamacpp")]
         ControllerCmd::GetGrammarPreparation { .. } => handle_status_command(state, cmd),
         ControllerCmd::IsModelLoaded { .. }

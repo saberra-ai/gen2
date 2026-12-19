@@ -75,9 +75,12 @@ impl Queue {
         }
     }
 
+    pub(super) fn has_jobs(&self) -> bool {
+        self.usage.lock().unwrap().jobs > 0
+    }
+
     pub(super) fn contended(&self) -> bool {
-        let queued = self.usage.lock().unwrap().jobs;
-        queued > 0
+        self.has_jobs()
             || self
                 .policy
                 .gpu_permit_stats()

@@ -260,6 +260,17 @@ impl Engine {
     }
 
     // 6) utils
+    pub(crate) fn prepare_context(&self) -> crate::Result<super::SpareContext> {
+        let bundle = self
+            .bundle
+            .load_full()
+            .ok_or(crate::Error::ModelNotLoaded)?;
+        let settings = self.settings();
+        settings.validate()?;
+        let backend = get_backend()?;
+        Ok(super::SpareContext::prepare(bundle, &backend, &settings)?)
+    }
+
     pub(crate) fn grammar_preparation(&self) -> crate::Result<GrammarPreparation> {
         let bundle = self
             .bundle

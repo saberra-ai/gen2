@@ -25,6 +25,13 @@ struct Waiter {
 }
 
 impl Device {
+    #[cfg(feature = "backend-llamacpp")]
+    pub(super) fn try_prepare_context(self: &Arc<Self>) -> crate::Result<Permit> {
+        Client::new(self.clone())
+            .try_acquire(Priority::Background)
+            .ok_or(crate::Error::Busy)
+    }
+
     pub(super) fn stats(&self) -> GpuPermitStats {
         let state = self.0.lock().unwrap();
         GpuPermitStats {
@@ -239,6 +246,25 @@ fn repeated_permit_polls_count_one_wait_and_separate_abandonment_from_service() 
 mod tests {
     use super::Priority::{Background, Foreground};
     use super::*;
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn preparation_never_leaves_a_gpu_waiter() {
+        let device = Arc::new(Device::default());
+        let guard = Client::new(device.clone())
+            .try_acquire(Priority::Foreground)
+            .unwrap();
+        assert!(matches!(
+            device.try_prepare_context(),
+            Err(crate::Error::Busy)
+        ));
+        assert_eq!(device.stats().waiters, 0);
+        drop(guard);
+        let preparation = device.try_prepare_context().unwrap();
+        assert!(device.stats().busy);
+        drop(preparation);
+        assert!(!device.stats().busy);
+    }
 
     fn client_with_distinct_thread_id(device: &Arc<Device>) -> Client {
         let device = device.clone();

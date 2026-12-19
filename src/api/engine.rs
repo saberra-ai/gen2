@@ -522,6 +522,20 @@ impl Engine {
         &self.handle
     }
 
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) fn prepare_context(&self, generation: u64) -> Result<bool> {
+        if self
+            .join
+            .as_ref()
+            .is_some_and(|join| join.thread().id() == std::thread::current().id())
+        {
+            return Err(Error::Busy);
+        }
+        let (resp, rx) = channel();
+        self.send(ControllerCmd::PrepareContext { generation, resp })?;
+        rx.recv().map_err(|_| Error::ControllerGone)?
+    }
+
     pub(crate) fn send(&self, cmd: ControllerCmd) -> Result<()> {
         self.handle.send_checked(cmd)
     }

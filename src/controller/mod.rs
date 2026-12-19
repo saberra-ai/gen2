@@ -238,6 +238,13 @@ impl SystemTask {
 /// - **Utility** — embeddings, system inference, shutdown
 #[non_exhaustive]
 pub enum ControllerCmd {
+    #[cfg(feature = "backend-llamacpp")]
+    #[doc(hidden)]
+    #[non_exhaustive]
+    PrepareContext {
+        generation: u64,
+        resp: Sender<crate::Result<bool>>,
+    },
     /// Bind the exact assistant record to the completed native invocation.
     #[doc(hidden)]
     CheckpointChat {
@@ -1341,7 +1348,7 @@ fn run_loop_with_engine(
     state.cache = cache;
     #[cfg(feature = "backend-llamacpp")]
     if policy.reuse_one_shot_contexts {
-        state.reuse_signals = Some(policy.signals.clone());
+        state.reuse_queue = Some(queue.clone());
     }
     loop {
         let now = Instant::now();

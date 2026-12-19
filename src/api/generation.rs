@@ -36,7 +36,7 @@ pub(crate) const TOOL_PROMPT: &str =
 /// println!("{}", response.text());
 /// # Ok::<(), gen2::Error>(())
 /// ```
-#[must_use = "a Generation does nothing until .run(), .text(), or .structured() is called"]
+#[must_use = "call .prepare_context() to prepare or .run(), .stream(), .text(), or .structured() to generate"]
 pub struct Generation<'m> {
     model: &'m Model,
     request_id: Option<RequestId>,
@@ -185,6 +185,51 @@ impl<'m> Generation<'m> {
                         .all(|part| matches!(part, super::input::InputPart::Text(_)))
             },
         )
+    }
+
+    /// Prepare an empty llama.cpp context on a worker before the first request.
+    /// Returns true on allocation or false if a spare is already available.
+    /// This blocks until the controller replies. It never restores a model,
+    /// processes the prompt or reserves the spare for this particular request.
+    ///
+    /// Requires [`reuse_one_shot_contexts`](crate::advanced::runtime::RuntimeBuilder::reuse_one_shot_contexts) and a
+    /// [crate::planning::ContextPolicy::TryReuse] schedule. Ineligible requests
+    /// return [crate::Error::Unsupported]. Host restrictions, competing work or
+    /// a full controller return [crate::Error::Busy]. An evicted model returns
+    /// [crate::Error::ModelNotLoaded].
+    pub fn prepare_context(&self) -> crate::Result<bool> {
+        let unsupported = || crate::Error::Unsupported("one-shot context preparation".into());
+        #[cfg(not(feature = "backend-llamacpp"))]
+        {
+            Err(unsupported())
+        }
+        #[cfg(feature = "backend-llamacpp")]
+        {
+            use crate::planning::ContextPolicy;
+            let loaded = self.model.loaded();
+            let generation = loaded
+                .session_cache
+                .as_ref()
+                .map(crate::kv::Cache::prewarm_generation);
+            let plan = self.explain_schedule();
+            match plan.context_policy {
+                Some(ContextPolicy::Host) => return Err(crate::Error::Busy),
+                Some(ContextPolicy::TryReuse) => {}
+                _ => return Err(unsupported()),
+            }
+            let _pin = loaded.pin()?;
+            if !loaded.is_resident() {
+                return Err(crate::Error::ModelNotLoaded);
+            }
+            if !loaded.engine.controller().model.sole_pin()
+                || plan.residency_generation != loaded.residency_generation()
+            {
+                return Err(crate::Error::Busy);
+            }
+            loaded
+                .engine
+                .prepare_context(generation.ok_or_else(unsupported)?)
+        }
     }
 
     // ── Running ─────────────────────────────────────────────────────────────
@@ -340,6 +385,11 @@ mod tests {
         );
         assert_eq!(plan.prefill_policy, PrefillPolicy::FirstText);
         assert_eq!(generation.explain_schedule(), plan);
+        assert!(matches!(
+            generation.prepare_context(),
+            Err(crate::Error::Unsupported(_))
+        ));
+        assert_eq!(runtime.stats().active_sessions, 0);
         assert!(runtime.execution_reports().is_empty());
         assert!(script.seen().is_empty());
         generation.run().unwrap();
@@ -407,6 +457,13 @@ mod tests {
             return;
         }
         assert_eq!(policy(text()), TryReuse);
+        let pin = model.loaded().pin().unwrap();
+        assert!(matches!(text().prepare_context(), Err(crate::Error::Busy)));
+        drop(pin);
+        assert!(matches!(
+            text().image("never-opened.png").prepare_context(),
+            Err(crate::Error::Unsupported(_))
+        ));
         assert_eq!(policy(text().temperature(0.7)), NonGreedy);
         assert_eq!(policy(text().image("never-opened.png")), Incompatible);
         assert_eq!(
@@ -425,6 +482,8 @@ mod tests {
         host.power_saving = Some(true);
         crate::api::runtime::host::publish_host_sample(&runtime, host);
         assert_eq!(policy(text()), Host);
+        assert!(matches!(text().prepare_context(), Err(crate::Error::Busy)));
+        runtime.evict(&model).unwrap();
     }
 
     #[test]
