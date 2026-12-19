@@ -30,17 +30,24 @@ class Qualification(unittest.TestCase):
                 checkpoint(2, audited=audited, final=True)]
         return [checkpoint(0)] + rows if audited else rows
 
-    def one_shot_fixture(self):
+    def one_shot_fixture(self, reuse=False):
         rows = self.fixture()
         for i in (1, 2):
             row = rows[i]
             evidence = row["one_shot"] = dict(reused_tokens=48 // i)
-            for j, stage in enumerate(("before", "capped", "cancelled", "dropped")):
+            stages = ["before", "capped", "cancelled", "dropped"]
+            if reuse:
+                stages.insert(2, "repeated")
+            for j, stage in enumerate(stages):
                 snapshot = {name: row["owners"][name].copy() for name in PERSISTENT}
                 for name in TRANSIENT:
                     streaming = name in {"streams", "llama_pullers"}
                     shared = name in {"llama_models", "reservations"}
                     created = rows[i - 1]["owners"][name]["created"] + 1 + int(streaming)
+                    if reuse and name == "llama_contexts":
+                        created += (0, 1, 1, 1, 2)[j]
+                        snapshot[name] = dict(created=created, released=created - (1, 2, 2, 1, 1)[j])
+                        continue
                     if not shared:
                         created += j
                     snapshot[name] = dict(created=created, released=created - int(not streaming))
@@ -50,6 +57,42 @@ class Qualification(unittest.TestCase):
                 row["owners"][name] = dict(created=total, released=total)
         rows[-1]["owners"].update({name: rows[2]["owners"][name].copy() for name in TRANSIENT})
         return rows
+
+    def test_context_reuse_summary_and_requirement(self):
+        rows = self.one_shot_fixture(reuse=True)
+        result = run(rows, require_context_reuse=True)
+        self.assertEqual(run(rows, require_one_shot=True), result)
+        self.assertEqual(result["one_shot_checks"], 8)
+        self.assertEqual(result["context_reuse_checks"], 2)
+        self.assertEqual(result["min_reused_tokens"], 24)
+        for rows in (self.fixture(), self.one_shot_fixture()):
+            self.assertEqual(run(rows)["context_reuse_checks"], 0)
+            with self.assertRaisesRegex(ValueError, "required context reuse"):
+                run(rows, require_context_reuse=True)
+
+    def test_context_reuse_mode_cannot_change(self):
+        for reuse in (True, False):
+            rows = self.one_shot_fixture(reuse)
+            rows[2:] = self.one_shot_fixture(not reuse)[2:]
+            with self.assertRaisesRegex(ValueError, "context reuse mode changed"):
+                run(rows)
+
+    def test_context_reuse_requires_distinct_complete_repeat(self):
+        for value in (None, {}, self.one_shot_fixture(True)[1]["one_shot"]["capped"]):
+            rows = self.one_shot_fixture(True)
+            rows[1]["one_shot"]["repeated"] = value
+            with self.assertRaises(ValueError):
+                run(rows)
+
+    def test_context_reuse_exact_lifetime(self):
+        for stage in ("capped", "repeated", "cancelled", "dropped"):
+            for created, released in ((0, 1), (0, -1), (1, 1), (-1, -1)):
+                rows = self.one_shot_fixture(True)
+                counts = rows[1]["one_shot"][stage]["llama_contexts"]
+                counts["created"] += created
+                counts["released"] += released
+                with self.subTest(stage=stage, counts=counts), self.assertRaisesRegex(ValueError, "llama_contexts"):
+                    run(rows)
 
     def test_one_shot_summary_and_optional_mode(self):
         result = run(self.one_shot_fixture(), require_one_shot=True)

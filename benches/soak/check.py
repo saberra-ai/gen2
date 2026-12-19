@@ -16,7 +16,7 @@ PER_REQUEST = {"llama_sessions", "llama_contexts", "streams", "llama_pullers"}
 STAGES = ("before", "capped", "cancelled", "dropped")
 
 
-def validate_owners(owners, live):
+def validate_owners(owners, live, *, spare_context=False):
     if not isinstance(owners, dict) or set(owners) != PERSISTENT | TRANSIENT:
         raise ValueError("incomplete owner counters")
     for name, counts in owners.items():
@@ -25,7 +25,8 @@ def validate_owners(owners, live):
         created, released = counts.get("created"), counts.get("released")
         if type(created) is not int or type(released) is not int or released < 0:
             raise ValueError(f"invalid counts for {name}")
-        if created - released != int(name in live):
+        expected = 2 if spare_context and name == "llama_contexts" else int(name in live)
+        if created - released != expected:
             raise ValueError(f"unreconciled {name}")
 
 
@@ -37,23 +38,31 @@ def replay_one_shot(previous, row):
         return None
     if row.get("owners") is None:
         raise ValueError("one-shot checks require resource-audit")
-    if not isinstance(evidence, dict) or set(evidence) != {*STAGES, "reused_tokens"}:
+    if not isinstance(evidence, dict):
+        raise ValueError("invalid one-shot evidence")
+    reuse = "repeated" in evidence
+    if previous["cycle"] and reuse != ("repeated" in previous["one_shot"]):
+        raise ValueError("context reuse mode changed")
+    stages = ("before", "capped", "repeated", "cancelled", "dropped") if reuse else STAGES
+    if set(evidence) != {*stages, "reused_tokens"}:
         raise ValueError("invalid one-shot evidence")
     reused = evidence["reused_tokens"]
     if type(reused) is not int or reused <= 0:
         raise ValueError("missing retained chat token reuse")
 
     prior = evidence["before"]
-    for stage in STAGES:
+    for stage in stages:
         snapshot = evidence[stage]
-        validate_owners(snapshot, PERSISTENT | HELD)
+        validate_owners(snapshot, PERSISTENT | HELD,
+                        spare_context=reuse and stage in ("capped", "repeated"))
         for name in PERSISTENT:
             if snapshot[name] != row["owners"][name]:
                 raise ValueError(f"changed {name} during one-shot checks")
         if stage != "before":
             for name in TRANSIENT:
                 delta = snapshot[name]["created"] - prior[name]["created"]
-                if delta != int(name in PER_REQUEST):
+                borrowed = reuse and name == "llama_contexts" and stage in ("repeated", "cancelled")
+                if delta != int(name in PER_REQUEST and not borrowed):
                     raise ValueError(f"unexpected {name} activity at {stage}")
         prior = snapshot
 
@@ -186,9 +195,11 @@ class Audit:
         if self.baseline:
             peak = max(peak, self.baseline["peak_rss_kib"])
             delta = teardown["rss_kib"] - self.baseline["rss_kib"]
+        reuse = "repeated" in (self.last.get("one_shot") or {})
         return dict(status=f"{required_hours}h_observed" if required_hours else "smoke",
                     analyzed=self.last.get("analyzed", 0), owners_checked=tracked, cycles=self.last["cycle"], elapsed_ms=self.last["elapsed_ms"],
-                    one_shot_checks=3 * self.last["cycle"] if self.min_reused_tokens else 0,
+                    one_shot_checks=(4 if reuse else 3) * self.last["cycle"] if self.min_reused_tokens else 0,
+                    context_reuse_checks=self.last["cycle"] if reuse else 0,
                     min_reused_tokens=self.min_reused_tokens,
                     pressure_trims=self.last.get("pressure_trims", 0),
                     cache_resumes=self.last.get("cache_resumes", 0),
@@ -197,7 +208,7 @@ class Audit:
                     teardown_rss_delta_kib=delta)
 
 
-def check(lines, require_72h, *, require_24h=False, require_one_shot=False):
+def check(lines, require_72h, *, require_24h=False, require_one_shot=False, require_context_reuse=False):
     if require_72h and require_24h:
         raise ValueError("choose a single qualification duration")
     required_hours = 72 if require_72h else 24 if require_24h else 0
@@ -227,6 +238,8 @@ def check(lines, require_72h, *, require_24h=False, require_one_shot=False):
             if require_one_shot and row.get("one_shot") is None:
                 raise ValueError("missing required one-shot checks")
             audit.accept(row)
+            if require_context_reuse and "repeated" not in (row.get("one_shot") or {}):
+                raise ValueError("missing required context reuse checks")
     return audit.finish(end, required_hours)
 
 
@@ -237,9 +250,11 @@ if __name__ == "__main__":
     duration.add_argument("--require-24h", action="store_true")
     duration.add_argument("--require-72h", action="store_true")
     parser.add_argument("--require-one-shot", action="store_true")
+    parser.add_argument("--require-context-reuse", action="store_true")
     args = parser.parse_args()
     try:
         print(json.dumps(check(args.log, args.require_72h, require_24h=args.require_24h,
-                               require_one_shot=args.require_one_shot)))
+                               require_one_shot=args.require_one_shot,
+                               require_context_reuse=args.require_context_reuse)))
     except ValueError as error:
         parser.error(str(error))

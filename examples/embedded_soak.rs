@@ -68,10 +68,14 @@ fn probe_one_shot(
     session: &mut Session,
     peak: u64,
     working_mb: u64,
+    reuse: bool,
+    analyze: bool,
 ) -> Result<serde_json::Value> {
     use gen2::advanced::{ownership, runtime::KvReuse};
 
-    let checkpoint = |stage: &str| {
+    use gen2::planning::{ContextPolicy, NativePhase, Outcome};
+
+    let checkpoint = |stage: &str, contexts: u64| {
         let start = Instant::now();
         loop {
             let stats = runtime.stats();
@@ -85,7 +89,7 @@ fn probe_one_shot(
             };
             if stats.active_sessions == 1
                 && live("llama_sessions") == 1
-                && live("llama_contexts") == 1
+                && live("llama_contexts") == contexts
                 && live("llama_pullers") == 0
                 && live("streams") == 0
             {
@@ -99,29 +103,64 @@ fn probe_one_shot(
             std::thread::sleep(Duration::from_millis(10));
         }
     };
-    let before = checkpoint("before");
-    let generate = || {
-        model
-            .generate("Count from 1 to 500, one number per line.")
+    let before = checkpoint("before", 1);
+    let mut created = before["llama_contexts"].created;
+    let mut snapshots = json!({"before": before});
+    let count = "Count from 1 to 500, one number per line.";
+    for (stage, prompt, outcome, hit) in [
+        ("capped", count, Outcome::Length, false),
+        ("repeated", "Say hello.", Outcome::Length, true),
+        ("cancelled", count, Outcome::Cancelled, reuse),
+        ("dropped", count, Outcome::Dropped, false),
+    ] {
+        if stage == "repeated" && !reuse {
+            continue;
+        }
+        let capped = outcome == Outcome::Length;
+        let generation = model
+            .generate(prompt)
             .reasoning(ThinkingMode::Off)
             .greedy()
-    };
-    let response = generate().max_tokens(1).run()?;
-    assert_eq!(*response.finish_reason(), FinishReason::Length);
-    let capped = checkpoint("capped");
-
-    let started = || -> Result<_> {
-        let mut stream = generate().max_tokens(400).stream()?;
-        assert!(matches!(stream.next().ok_or("empty temporary stream")??,
-            Event::TextDelta(text) if !text.trim().is_empty()));
-        Ok(stream)
-    };
-    let stream = started()?;
-    stream.canceller().cancel();
-    assert_eq!(*stream.finish()?.finish_reason(), FinishReason::Cancelled);
-    let cancelled = checkpoint("cancelled");
-    drop(started()?);
-    let dropped = checkpoint("dropped");
+            .max_tokens(if capped { 1 } else { 400 });
+        let preview = reuse.then(|| generation.explain_schedule());
+        if let Some(plan) = &preview {
+            assert_eq!(plan.context_policy, Some(ContextPolicy::TryReuse));
+        }
+        if capped {
+            assert_eq!(*generation.run()?.finish_reason(), FinishReason::Length);
+        } else {
+            let mut stream = generation.stream()?;
+            assert!(matches!(stream.next().ok_or("empty temporary stream")??,
+                Event::TextDelta(text) if !text.trim().is_empty()));
+            if outcome == Outcome::Cancelled {
+                stream.canceller().cancel();
+                assert_eq!(*stream.finish()?.finish_reason(), FinishReason::Cancelled);
+            }
+        }
+        let snapshot = checkpoint(stage, 1 + u64::from(reuse && capped));
+        created += u64::from(!hit);
+        assert_eq!(snapshot["llama_contexts"].created, created, "{stage}");
+        snapshots[stage] = json!(snapshot);
+        if reuse && analyze {
+            let report = runtime
+                .execution_reports()
+                .pop()
+                .ok_or("missing temporary report")?;
+            assert_eq!(report.outcome, outcome);
+            let analysis = runtime
+                .explain_analyze(report.request_id)
+                .ok_or("missing temporary analysis")?;
+            assert_eq!(analysis.schedule, preview);
+            for (phase, expected) in [
+                (NativePhase::ContextCreate, !hit),
+                (NativePhase::ContextReuse, hit),
+                (NativePhase::ContextReset, capped),
+            ] {
+                let calls = analysis.native.get(&phase).map_or(0, |timing| timing.calls);
+                assert_eq!(calls, u64::from(expected), "{stage} {phase:?}");
+            }
+        }
+    }
 
     let prior = runtime.kv_cache_stats();
     let continued = model
@@ -142,10 +181,8 @@ fn probe_one_shot(
             Some(KvReuse::WarmAppend(reused_tokens as usize))
         );
     }
-    Ok(
-        json!({ "before":before, "capped":capped, "cancelled":cancelled,
-        "dropped":dropped, "reused_tokens":reused_tokens }),
-    )
+    snapshots["reused_tokens"] = json!(reused_tokens);
+    Ok(snapshots)
 }
 
 fn main() -> Result<()> {
@@ -177,16 +214,24 @@ fn publish_pressure(runtime: &Runtime, level: Pressure) {
 fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Result<()> {
     let analyze = std::env::var("GEN2_SOAK_ANALYSIS").as_deref() == Ok("1");
     let pressure = std::env::var("GEN2_SOAK_PRESSURE").as_deref() == Ok("1");
-    let probe_enabled = std::env::var("GEN2_SOAK_ONESHOT").as_deref() == Ok("1");
+    let reuse = std::env::var("GEN2_SOAK_CONTEXT_REUSE").as_deref() == Ok("1");
+    let probe_enabled = reuse || std::env::var("GEN2_SOAK_ONESHOT").as_deref() == Ok("1");
     if probe_enabled && !cfg!(feature = "resource-audit") {
-        return Err("GEN2_SOAK_ONESHOT requires resource-audit".into());
+        let flag = if reuse {
+            "GEN2_SOAK_CONTEXT_REUSE"
+        } else {
+            "GEN2_SOAK_ONESHOT"
+        };
+        return Err(format!("{flag} requires resource-audit").into());
     }
     let cache_mb = if pressure { 128 } else { 0 };
     let mut builder = Runtime::builder()
         .resident_memory_budget_mb(4096)
         .execution_history(if analyze { 2 } else { 0 });
     if probe_enabled {
-        builder = builder.max_active_sessions(2);
+        builder = builder
+            .max_active_sessions(2)
+            .reuse_one_shot_contexts(reuse);
     }
     if pressure {
         builder = builder.kv_cache(KvCachePolicy::memory("soak", cache_mb << 20));
@@ -280,7 +325,17 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
         }
         #[cfg(feature = "resource-audit")]
         let one_shot = probe_enabled
-            .then(|| probe_one_shot(&runtime, &model, &mut session, peak, cache_mb + 1))
+            .then(|| {
+                probe_one_shot(
+                    &runtime,
+                    &model,
+                    &mut session,
+                    peak,
+                    cache_mb + 1,
+                    reuse,
+                    analyze,
+                )
+            })
             .transpose()?;
         #[cfg(not(feature = "resource-audit"))]
         let one_shot = serde_json::Value::Null;

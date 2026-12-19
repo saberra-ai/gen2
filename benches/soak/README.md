@@ -60,7 +60,7 @@ and the skipped token count must increase. When history is enabled,
 the turn report must agree. Omit the analysis and pressure variables
 to test with diagnostics and snapshots disabled.
 
-Each cycle records cumulative owner counts under `one_shot.before`,
+With reuse off, each cycle records cumulative owner counts under `one_shot.before`,
 `capped`, `cancelled` and `dropped`. The checker requires each temporary
 call to create and release one session, context, stream and token puller.
 The model and reservation stay live. It reports three checks per cycle
@@ -68,6 +68,26 @@ and the shortest reused prefix across cycles. Use `--require-one-shot`
 to reject logs without this evidence. The five-second bound checks
 eventual cleanup. Measure [cancellation latency](../results/embedded/latency/README.md#cancellation)
 separately.
+
+## Check cleared contexts under pressure
+
+`GEN2_SOAK_CONTEXT_REUSE=1` enables the temporary requests and opts into [cleared context reuse](../../docs/embedded-runtime.md#preview-an-independent-generation). The probe keeps a live conversation in one slot. Each temporary request occupies the other slot, with a fresh session and a fresh sampler.
+
+```sh
+GEN2_SOAK_CONTEXT_REUSE=1 GEN2_SOAK_ANALYSIS=1 GEN2_SOAK_PRESSURE=1 \
+  cargo run --release --locked --example embedded_soak --features resource-audit -- 0 > reuse.jsonl &&
+  python3 -B benches/soak/check.py --require-context-reuse reuse.jsonl
+```
+
+| Checkpoint | Contexts created since prior checkpoint | Live contexts | Expected result |
+| --- | ---: | ---: | --- |
+| `before` | | 1 | Original conversation stays resident |
+| `capped` | 1 | 2 | One token completes and leaves a cleared allocation |
+| `repeated` | 0 | 2 | A different prompt reuses and clears the same allocation |
+| `cancelled` | 0 | 1 | Cancellation releases the borrowed allocation |
+| `dropped` | 1 | 1 | Dropping the stream releases its newly allocated context |
+
+The probe requires the planner to authorize each attempt. With analysis enabled it compares the dispatch schedule with the preview and checks the native operation counts and terminal outcome. The log records the owner snapshots. The checker rejects a missing or unexpected creation, a leaked allocation, a missing checkpoint or a mode change. `context_reuse_checks` counts complete sequences and `one_shot_checks` counts individual requests. Omit `GEN2_SOAK_ANALYSIS` to exercise the same ownership rules without recording history.
 
 ## Duration and release checks
 
