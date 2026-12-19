@@ -1,0 +1,46 @@
+{
+  "preview": {
+    "version": 1,
+    "snapshot": {
+      "memory": {
+        "weights_mb": 384,
+        "context_mb": 448,
+        "working_mb": 500,
+        "total_mb": 1332,
+        "context_tokens": 2048,
+        "concurrent_sessions": 2,
+        "context_reduced": false,
+        "admission_budget_mb": 3968
+      },
+      "already_resident": false,
+      "committed_mb": 128,
+      "quota_mb": 4096,
+      "process_mb": 13,
+      "process_limit_mb": 49152,
+      "pressure_allows": true
+    },
+    "decision": "Eligible"
+  },
+  "commit": {
+    "version": 1,
+    "snapshot": {
+      "memory": {
+        "weights_mb": 384,
+        "context_mb": 448,
+        "working_mb": 500,
+        "total_mb": 1332,
+        "context_tokens": 2048,
+        "concurrent_sessions": 2,
+        "context_reduced": false,
+        "admission_budget_mb": 3968
+      },
+      "already_resident": false,
+      "committed_mb": 128,
+      "quota_mb": 4096,
+      "process_mb": 15,
+      "process_limit_mb": 49152,
+      "pressure_allows": true
+    },
+    "decision": "Eligible"
+  }
+}
