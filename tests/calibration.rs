@@ -157,3 +157,41 @@ fn decode_forecast_is_frozen_before_the_last_measured_launch() {
         );
     }
 }
+
+#[test]
+fn energy_thresholds_use_exact_window_totals_before_rounding_for_display() {
+    // Equal-sized windows let us compare totals without losing a microjoule.
+    let compare = |control: u64, candidate: u64, duration| {
+        let mut table = Calibration::new(2);
+        for i in 0..60 {
+            for (variant, time, total) in [(0, 100_000, control), (1, duration, candidate)] {
+                let energy = total / 30 + u64::from(i % 30 < total % 30);
+                table
+                    .record(key(variant), sample(time, Some(energy)))
+                    .unwrap();
+            }
+        }
+        table.compare(key(0), key(1))
+    };
+    // A fast variant may spend at most 5% more energy.
+    assert_eq!(compare(3001, 3152, 85_000), Recommendation::KeepControl);
+    assert_eq!(compare(3000, 3150, 85_000), Recommendation::Candidate);
+    // At identical latency the saving must be at least 10%.
+    assert_eq!(compare(3299, 2970, 100_000), Recommendation::KeepControl);
+    assert_eq!(compare(3300, 2970, 100_000), Recommendation::Candidate);
+
+    let mut table = Calibration::new(2);
+    for _ in 0..60 {
+        table
+            .record(key(0), sample(100_000, Some(u64::MAX)))
+            .unwrap();
+        table
+            .record(key(1), sample(90_000, Some(u64::MAX)))
+            .unwrap();
+    }
+    assert_eq!(table.compare(key(0), key(1)), Recommendation::Candidate);
+    assert_eq!(
+        table.estimate(key(1)).unwrap().costs.energy_microjoules,
+        Some(u64::MAX)
+    );
+}

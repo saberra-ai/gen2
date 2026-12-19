@@ -290,14 +290,14 @@ impl Calibration {
             .iter()
             .zip(r.as_chunks::<WINDOW>().0)
         {
-            let Some((ea, eb)) = mean_energy(a).zip(mean_energy(b)) else {
+            // Both windows have the same length. Compare total energy to
+            // avoid changing a promotion decision by rounding either mean.
+            let Some((ea, eb)) = total_energy(a).zip(total_energy(b)) else {
                 return UnmeasuredEnergy;
             };
-            let ta = percentile(a, |s| s.duration().unwrap(), 95);
-            let tb = percentile(b, |s| s.duration().unwrap(), 95);
-            let within = |base: u64, new: u64, percent: u128| {
-                u128::from(new) * 100 <= u128::from(base) * percent
-            };
+            let ta = u128::from(percentile(a, |s| s.duration().unwrap(), 95));
+            let tb = u128::from(percentile(b, |s| s.duration().unwrap(), 95));
+            let within = |base: u128, new: u128, percent: u128| new * 100 <= base * percent;
             latency &= within(ta, tb, 90) && within(ea, eb, 105);
             energy &= within(ea, eb, 90) && within(ta, tb, 105);
         }
@@ -343,11 +343,16 @@ fn percentile(samples: &[CostSample], project: impl Fn(&CostSample) -> u64, p: u
     values.sort_unstable();
     values[(samples.len() * p).div_ceil(100) - 1]
 }
+
+fn total_energy(samples: &[CostSample]) -> Option<u128> {
+    samples
+        .iter()
+        .map(|s| s.energy_microjoules.map(u128::from))
+        .sum()
+}
+
 fn mean_energy(samples: &[CostSample]) -> Option<u64> {
-    let sum = samples.iter().try_fold(0u128, |sum, s| {
-        Some(sum + u128::from(s.energy_microjoules?))
-    })?;
-    Some(sum.div_ceil(samples.len() as u128) as u64)
+    Some(total_energy(samples)?.div_ceil(samples.len() as u128) as u64)
 }
 
 /// Local evidence attached to a two-variant decision. Fingerprints stay private.
