@@ -55,7 +55,7 @@ passed. This replay used the same model and speech fixture as above.
 | Host lockfile | `d502faca02036d0a280bf3edde49884b663e5c955f90862bd8a1f02e63e7652d` |
 | Native package manifest | `0e3bb7f2073ef63b394aa572ade06f7cc8db156632d2a191a7a64ce7c177d8fe` |
 
-## Paired local sockets at 1188c06a
+## Paired local sockets at 2fec16c6
 
 Two launches of the same debug executable produced all 14 [recorded
 receipts](paired-record.json) in order. The first used the [paired verifier](README.md#exercise-paired-inference-over-local-sockets)
@@ -64,10 +64,10 @@ again under the same network policy with new profiles. The record identifies
 the executable, patches, Cargo graph, GGUF, audio and native package. The
 host was a shared Apple M4 Pro with 64 GB and macOS 26.3.
 
-The earlier prebuilt package was rejected because its wrapper digest no
-longer matched. A fresh source build exported a package with the same
-llama.cpp revision and the new wrapper identity. The two wire tests
-passed against the source build. The paired host consumed the new archive.
+Both wire tests, the in-process smoke and the paired executable used the
+[rebuilt native package](../package/local-smoke.json). Its wrapper digest
+and manifest digest match the standalone consumer records. The Pio fixture
+used Rust 1.95.0. The standalone Gen2 checks used Rust 1.98.0.
 
 | Probe | Observed outcome |
 | --- | --- |
@@ -87,7 +87,11 @@ interval for metadata refresh and requires the approved model before
 submitting chat. It never retries a submitted generation.
 
 A separate in-process smoke at the same engine revision matched 20 of 20
-replies, including 16 retained appends, with 7,680 prompt tokens per path.
+replies, including 16 retained appends, with 8,991 prompt tokens per path.
+The [fixture](candidate.rs) inserts a tool group with a fresh invocation ID
+at turn five. Replaying the call and its ID uses more context than omitting
+them. The fixture requires equal totals across both paths in the same run.
+The exact token total can vary between launches.
 The test validated a tool proposal and checked profile and revision changes.
 Its earlier receiver-drop check alone could not establish a transport stop.
 

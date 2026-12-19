@@ -1,5 +1,6 @@
 """Build a standalone Rust consumer, record the resolved wrappers and run a reply."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -96,7 +97,10 @@ def main():
     parser.add_argument("profile", choices=PROFILES)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--release", action="store_true")
-    parser.add_argument("--reuse", action="store_true", help="allow a warm target")
+    build = parser.add_mutually_exclusive_group()
+    build.add_argument("--reuse", action="store_true", help="allow a warm target")
+    build.add_argument("--fresh-lock", action="store_true",
+                       help="resolve from the offline cache without copying Gen2's lockfile")
     parser.add_argument("--archives", action="store_true", help="consume the three verified .crate archives")
     args = parser.parse_args()
     profile = args.profile
@@ -149,7 +153,8 @@ strip = true
 [profile.release]
 strip = true
 """)
-    shutil.copyfile(ROOT / "Cargo.lock", "Cargo.lock")
+    if not args.fresh_lock:
+        shutil.copyfile(ROOT / "Cargo.lock", "Cargo.lock")
     target = TARGETS.get(profile)
     if profile == "ios":
         sdk = run("xcrun", "--sdk", "iphoneos", "--show-sdk-path")
@@ -181,6 +186,8 @@ strip = true
             else run("otool", "-L", binary))
     result = dict(profile=profile, target=target or run("rustc", "-vV").split("host: ")[1].split()[0],
                   mode=mode, cold=cold, build_s=elapsed, stripped_bytes=binary.stat().st_size,
+                  lock_seeded=not args.fresh_lock,
+                  lock_sha256=hashlib.sha256(Path("Cargo.lock").read_bytes()).hexdigest(),
                   dynamic=deps.splitlines()[1:], prebuilt="GEN2_LLAMA_PREBUILT" in os.environ)
     if args.archives:
         result["release"] = release

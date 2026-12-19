@@ -1,0 +1,158 @@
+{
+  "release": {
+    "head": "8ac91c95411f935eca0ee76041870b97d54f5256",
+    "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
+    "archives": {
+      "gen2-llama-cpp-sys-2": {
+        "version": "0.1.156-gen2.1",
+        "sha256": "9c2e4d77efe746877fcf81aadde4be2668caa9f53b76a833a1abb11070914aa1"
+      },
+      "gen2-llama-cpp-2": {
+        "version": "0.1.156-gen2.1",
+        "sha256": "25429da8d66345b5aab39424f5e82011722eca28092257804982573af1bf76f1"
+      },
+      "gen2": {
+        "version": "0.1.0",
+        "sha256": "b11cc57f2e83a08ebef99fdb74e7464d1da341933e0ff4a1f0322df410d80362"
+      }
+    }
+  },
+  "model": "Qwen3-0.6B-Q4_K_M.gguf",
+  "model_sha256": "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
+  "host": "Apple M4 Pro, 64 GB, macOS 26.3",
+  "rustc": "1.98.0",
+  "deployment": "14.0",
+  "conditions": "Shared host. Standalone consumers used a path dependency on the same runtime sources, offline caches and stripped debug builds. Cargo verified the three archives separately. The prebuilt run reused the source target. The unseeded run used a new target and the same prebuilt native package.",
+  "wrapper_sha256": "e50530a59699d4923acbf038d8245166b3380df9dbf178fbe68e813707a52152",
+  "native_manifest_sha256": "432dae74990fe4aa7dda4d8e2f8196b54ddd724a1394508df9e756aa28c6377f",
+  "import_rejections": [
+    "manifest.json",
+    "target mismatch",
+    "deployment mismatch",
+    "native mismatch",
+    "wrapper_sha256 mismatch",
+    "compiler mismatch",
+    "abi mismatch",
+    "features mismatch",
+    "checksum mismatch"
+  ],
+  "consumers": {
+    "source": {
+      "profile": "local",
+      "target": "aarch64-apple-darwin",
+      "mode": "debug",
+      "cold": true,
+      "build_s": 137.70355487504276,
+      "stripped_bytes": 34788016,
+      "dynamic": [
+        "\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5026.5.4)",
+        "\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 373.2.0)",
+        "\t/System/Library/Frameworks/MetalKit.framework/Versions/A/MetalKit (compatibility version 1.0.0, current version 173.7.0)",
+        "\t/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)",
+        "\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2100.43.0)",
+        "\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5026.5.4)",
+        "\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)",
+        "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)",
+        "\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)"
+      ],
+      "prebuilt": false,
+      "image_mtmd_live_bytes": 1930142,
+      "reply": "Hello! How can I assist you today?",
+      "reply_s": 12.9850420000148,
+      "lock_seeded": true,
+      "observed_versions": {
+        "pin-project-lite": "0.2.17",
+        "serde": "1.0.229",
+        "serde_core": "1.0.229",
+        "serde_derive": "1.0.229"
+      }
+    },
+    "prebuilt": {
+      "profile": "local",
+      "target": "aarch64-apple-darwin",
+      "mode": "debug",
+      "cold": false,
+      "build_s": 4.3775858340086415,
+      "stripped_bytes": 34788016,
+      "lock_seeded": true,
+      "lock_sha256": "aa482e0b87742ce23f0ee79e357dc9732014f09dbf0e0b764b91cee00e1530d3",
+      "dynamic": [
+        "\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5026.5.4)",
+        "\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 373.2.0)",
+        "\t/System/Library/Frameworks/MetalKit.framework/Versions/A/MetalKit (compatibility version 1.0.0, current version 173.7.0)",
+        "\t/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)",
+        "\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2100.43.0)",
+        "\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5026.5.4)",
+        "\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)",
+        "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)",
+        "\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)"
+      ],
+      "prebuilt": true,
+      "image_mtmd_live_bytes": 1930142,
+      "reply": "Hello! How can I assist you today?",
+      "reply_s": 1.2409846250084229,
+      "observed_versions": {
+        "pin-project-lite": "0.2.17",
+        "serde": "1.0.229",
+        "serde_core": "1.0.229",
+        "serde_derive": "1.0.229"
+      }
+    },
+    "unseeded": {
+      "profile": "local",
+      "target": "aarch64-apple-darwin",
+      "mode": "debug",
+      "cold": true,
+      "build_s": 91.80344629200408,
+      "stripped_bytes": 35992608,
+      "lock_seeded": false,
+      "lock_sha256": "17a13fb8923fa25aacb0002516728993acc21cebde0c577637512f9101e3fc1f",
+      "dynamic": [
+        "\t/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5026.5.4)",
+        "\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 373.2.0)",
+        "\t/System/Library/Frameworks/MetalKit.framework/Versions/A/MetalKit (compatibility version 1.0.0, current version 173.7.0)",
+        "\t/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)",
+        "\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2100.43.0)",
+        "\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5026.5.4)",
+        "\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)",
+        "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)",
+        "\t/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)"
+      ],
+      "prebuilt": true,
+      "image_mtmd_live_bytes": 2695461,
+      "reply": "Hello! How can I assist you today?",
+      "reply_s": 1.4184794170432724,
+      "observed_versions": {
+        "pin-project-lite": "0.2.19",
+        "serde": "1.0.230",
+        "serde_core": "1.0.230",
+        "serde_derive": "1.0.230"
+      }
+    }
+  },
+  "replay": {
+    "release": {
+      "head": "2fec16c6f6f2db33e76e5def5114f3f58d719cf3",
+      "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
+      "archives": {
+        "gen2-llama-cpp-sys-2": {
+          "version": "0.1.156-gen2.1",
+          "sha256": "2a705d8288112911a9bf73860a2e53061dea14a32727ef32edec9b3c7f54d166"
+        },
+        "gen2-llama-cpp-2": {
+          "version": "0.1.156-gen2.1",
+          "sha256": "687071a55a977a5b65b05dd2068861671fe79d1995b2e59862fc1ccefd81dcdd"
+        },
+        "gen2": {
+          "version": "0.1.0",
+          "sha256": "3c11e24a48795d673734616a8912e553da9f5e92fbd9f1bcab2ef3632770d5e9"
+        }
+      }
+    },
+    "verified_with_existing_consumer_locks": [
+      "prebuilt",
+      "unseeded"
+    ],
+    "replies_matched": true
+  }
+}

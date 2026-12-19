@@ -61,11 +61,16 @@ work=$(mktemp -d)
 GEN2_LLAMA_EXPORT="$work/native" python3 tools/package/consumer.py local "$work/source" > "$work/source.json"
 python3 tools/package/test_native.py "$work/source" "$work/native"
 GEN2_LLAMA_PREBUILT="$work/native" python3 tools/package/consumer.py local "$work/prebuilt" > "$work/prebuilt.json"
+GEN2_LLAMA_PREBUILT="$work/native" python3 tools/package/consumer.py local "$work/unseeded" --fresh-lock > "$work/unseeded.json"
 python3 - "$work" <<'PY'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
-source, prebuilt = [json.loads((root / f"{name}.json").read_text()) for name in ("source", "prebuilt")]
-assert source["reply"] == prebuilt["reply"]
+source, prebuilt, unseeded = [
+    json.loads((root / f"{name}.json").read_text())
+    for name in ("source", "prebuilt", "unseeded")
+]
+assert source["lock_seeded"] and prebuilt["lock_seeded"] and not unseeded["lock_seeded"]
+assert source["reply"] == prebuilt["reply"] == unseeded["reply"]
 print(source["reply"])
 PY
 ```
@@ -83,6 +88,10 @@ The package supports the default Apple silicon native features only.
 Run `python3 tools/package/consumer.py PROFILE NEW_DIRECTORY` from the checkout.
 Each new directory gets a separate workspace and target. The tool seeds
 dependency resolution with the checkout lockfile and builds offline.
+Use `--fresh-lock` in a new directory to resolve independently from the
+offline cache. The report includes `lock_seeded` and the SHA-256 of the
+resolved consumer lockfile. Keep that file and the feature tree alongside
+the report. The available cache can affect which versions Cargo selects.
 Use `--release` for optimized Rust or `--reuse` to reuse a directory for
 incremental controls. Both profiles strip symbols. Use dedicated test
 directories because reuse replaces the host source, manifest, and lockfile.

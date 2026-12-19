@@ -13,7 +13,7 @@ This is a development snapshot from the implementation branch based on `eddff569
 | M4 | Scoped snapshots, miss reasons, verified token prefixes, [revocable disk prewarming](#revocable-snapshot-preparation), and [persistent histories](../../tests/session_store.rs). CPU Qwen and Llama disk restores matched live text and prefix lengths. Both refused edited assistant histories. Two concurrent forks reused 512 input tokens in total and matched cold greedy output under aligned prefill. | Prewarm cost estimates for each candidate, interrupted host trace replay, long-idle resumption, device-specific copy costs and broader native parity. |
 | M5 | Pressure samples with expiry, idle eviction, active model pins, checked reservations and opt-in load recovery. Qwen embeddings and BGE reranking shared one ledger and released both charges. A live race forced one authorized smaller model. A separate Qwen run recovered from a 16,384-token refusal with a 2,048-token window covering the declared input and output. The defaults refused. | Optional LZ4 disk compression passed synthetic round-trip and budget tests. Check native compression costs, additional fault categories, every allocation and cleanup path, and [72-hour qualification](../../benches/soak/README.md). Two smoke cycles returned to zero owned charges. |
 | M6 | Bounded device profiles, explicit import and export, separate cancellations and failures, and opt-in two-window comparisons with ranking tests. | The [held-out launch](../../benches/results/embedded/README.md#check-a-frozen-forecast) yielded 7.23% and 9.10% median absolute percentage error for repeated decode only. [Unseen 16-token previews](../../benches/results/embedded/README.md#forecast-unseen-text-previews) had 8.30% and 3.07% median completion error. Measure variable-length tasks, energy and additional devices. The DFlash2 crossover test uses historical cost inputs. The required 27B pair has not been measured here. |
-| M7 | [Rust example](../embedded-runtime.md), [offline bundle](../../examples/offline_bundle/README.md), [native package checks](../../tools/package/README.md) and [C ABI](../../bindings/gen2-ffi/README.md). [SwiftUI and Android apps](../../examples/embedded-mobile/) build for arm64 with the iOS 26.5 and Android 36 SDKs. The [Pio and Flock replay](../../tools/hosts/qualification.md#paired-local-sockets-at-1188c06a) matched 20 replies in-process. Two paired socket runs passed on one Mac, including transport shutdown during generation. | Physical devices, cross-device and cross-process failure tests, public distribution and five [independent developer integrations](../../tools/package/README.md). |
+| M7 | [Rust example](../embedded-runtime.md), [offline bundle](../../examples/offline_bundle/README.md), [native package checks](../../tools/package/README.md) and [C ABI](../../bindings/gen2-ffi/README.md). [SwiftUI and Android apps](../../examples/embedded-mobile/) build for arm64 with the iOS 26.5 and Android 36 SDKs. The [Pio and Flock replay](../../tools/hosts/qualification.md#paired-local-sockets-at-2fec16c6) matched 20 replies in-process. Two paired socket runs passed on one Mac, including transport shutdown during generation. | Physical devices, cross-device and cross-process failure tests, public distribution and five [independent developer integrations](../../tools/package/README.md). |
 
 ## Measurements and limits
 
@@ -86,7 +86,7 @@ Both use the Rust debug profile. These sizes exclude model weights. Host checks 
 
 ## Package and host checks at 3ae6ff99
 
-The [archive record](../../tools/package/archive-smoke.json) identifies the three staged packages and the Qwen3 0.6B Q4_K_M fixture. Cargo compiled each package in a clean checkout. The archive hashes matched a second offline packaging run. Cargo warned that the lockfile still includes yanked releases of serde, serde_core, serde_derive and pin-project-lite. These tests used the existing lock and cached dependencies. A separate offline resolution without the seeded lock selected serde 1.0.230 and pin-project-lite 0.2.19. That graph has not been qualified by execution.
+The [archive record](../../tools/package/archive-smoke.json) identifies the three staged packages and the Qwen3 0.6B Q4_K_M fixture. Cargo compiled each package in a clean checkout. The archive hashes matched a second offline packaging run. Cargo warned that the lockfile still includes yanked releases of serde, serde_core, serde_derive and pin-project-lite. These tests used the existing lock and cached dependencies. A separate offline resolution without the seeded lock selected serde 1.0.230 and pin-project-lite 0.2.19. The later [fresh-lock run](#package-and-wrapper-checks-at-8ac91c95) exercised those versions in a minimal local consumer.
 
 | Standalone host | Cold debug build | Stripped bytes | Process launch through reply and shutdown |
 | --- | ---: | ---: | ---: |
@@ -194,7 +194,7 @@ The [native regression](../../tests/live_inference.rs) observed automatic select
 
 With Qwen3 0.6B Q4_K_M for chat and tools, Llama 3.2 3B Instruct Q4_K_M for swaps, Qwen3 Embedding 0.6B Q8_0 for embedding and LFM2.5 1.2B Q4_K_M for the negative control, all 36 default-feature live tests ran and passed. The selected suite with resource auditing, compression, Tokio, validation and external API support passed 1,481 tests with 48 ignored. Gen2 Clippy passed with `--no-deps --all-targets --features resource-audit -- -D warnings`.
 
-The earlier clean checkout of `1188c06a` passed the default library tests (1,312 passed, 26 ignored), fit, admission, schema and grammar tests (22 passed, four ignored), DFlash2 API tests (three passed) and doctests (78 passed, four ignored). The benchmark table was current with two rows. **The full roadmap lint command failed.** Including workspace dependencies with warnings denied reported 121 findings in the vendored llama.cpp Rust wrapper. CI's separate dependency scan and strict Gen2-only check cover different scopes.
+The earlier clean checkout of `1188c06a` passed the default library tests (1,312 passed, 26 ignored), fit, admission, schema and grammar tests (22 passed, four ignored), DFlash2 API tests (three passed) and doctests (78 passed, four ignored). The benchmark table was current with two rows. At that revision, the full roadmap lint command reported 121 findings in the vendored llama.cpp Rust wrapper. The next [wrapper check](#package-and-wrapper-checks-at-8ac91c95) resolved them.
 
 To repeat the live checks, set `PIO_TEST_MODEL`, `PIO_TEST_SECOND_MODEL`, `PIO_TEST_EMBEDDER` and `GEN2_TEST_LFM2` to those files. Scan the output for skip messages before counting passes.
 
@@ -202,6 +202,37 @@ To repeat the live checks, set `PIO_TEST_MODEL`, `PIO_TEST_SECOND_MODEL`, `PIO_T
 PIO_TEST_TOOL_MODEL="$PIO_TEST_MODEL" cargo test --locked --test live_inference -- \
   --include-ignored --test-threads=1 --nocapture
 ```
+
+## Package and wrapper checks at 8ac91c95
+
+The full `cargo clippy --locked --all-targets -- -D warnings` check passed on the shared M4 Pro with Rust 1.98.0. CI now runs that command and the wrapper tests. All 22 wrapper tests passed, including invalid PCM alignment, partial samples, schema conversion recovery, log continuation and the GGUF vocabulary fixture in the pinned llama.cpp submodule. Run these tests in a checkout with that submodule initialized. The standalone packaged Rust wrapper lacks the sibling fixture.
+
+The default library suite passed 1,312 tests with 26 ignored. Doctests passed 78 with four ignored. Fit, admission, schema, grammar, selection and DFlash2 API tests passed 41 with 11 ignored. The full live replay passed 36 with no ignored tests or skip messages.
+
+Three [standalone consumers](../../tools/package/local-smoke.json) returned the same greedy Qwen3 0.6B reply offline. Each linked Gen2 by path with `backend-llamacpp` and defaults disabled. Each used a populated Cargo cache on macOS 26.3. The first source run exported the native package. The second reused the local target. The third used `--fresh-lock` and a new target. Other builds overlapped. These timings include different cache states and cannot establish a speedup or an independent developer's onboarding time.
+
+| Native code | Consumer dependencies | Build | Stripped bytes | Launch through shutdown |
+| --- | --- | ---: | ---: | ---: |
+| Source | Seeded, new target | 137.70 s | 34,788,016 | 12.99 s |
+| Prebuilt | Seeded, reused target | 4.38 s | 34,788,016 | 1.24 s |
+| Prebuilt | Fresh offline resolution, new target | 91.80 s | 35,992,608 | 1.42 s |
+
+The importer rejected a missing manifest, seven incompatible manifest fields and changed bindings. The fresh consumer resolved serde, serde_core and serde_derive 1.0.230 plus pin-project-lite 0.2.19. The checkout lockfile still pins the four yanked versions listed above.
+
+## Optional tools and replay
+
+The host check caught a regression after the live suite passed. At `8ac91c95`, the Pio worker offered tools during a full-context turn. Requiring native tool history for that offer caused the rebuilt turn to return `Unsupported`. At `8da6d352`, the same host matched 20 of 20 rebuilt replies and reused 16 turns. Two fresh paired profiles also completed the socket checks. Both standalone consumers reproduced the same reply with their original lockfiles.
+
+- `TOOL_DECLARATIONS` lets a turn offer tools and accept ordinary text. `ToolChoice::Auto` checks that capability when the turn has declarations.
+- `NATIVE_TOOLS` also checks for assistant tool-call history. A required or named call still needs the corresponding enforcement capability.
+- A template with declarations but no reference to `tool_calls` could turn a historical assistant call into empty text. At `ebf7f9ee`, the [template test](../../src/backend/common/chat_template.rs) verifies that the prior name, arguments, ID and result appear in message content with or without a fresh offer. This preserves the input history. It does not implement a parser for LFM's native output format.
+- At `2fec16c6`, literal `</think>` and `<|im_end|>` markers inside the serialized history no longer reach the template as control text. A regression test parses the rendered JSON and compares the original argument, call ID and result.
+
+## Release replay at 2fec16c6
+
+Cargo compiled all three [staged archives](../../tools/package/local-smoke.json) in a clean checkout. The dry run stopped before upload. The two offline prebuilt consumers returned the same answer with unchanged lockfile hashes. The [Pio checks](../../tools/hosts/qualification.md#paired-local-sockets-at-2fec16c6) used the same native manifest and wrapper. With the historical call visible, both conversation paths counted 8,991 prompt tokens in this run. At `8da6d352` they counted 7,680 each. The invocation IDs vary across runs.
+
+The default library suite passed 1,314 tests with 26 ignored, doctests passed 78 with four ignored, and the selected interface suites passed 41 with 11 ignored. All 36 default-feature live tests ran and passed. With resource auditing, snapshot compression, Tokio, validation and the external API, 1,483 selected tests passed and 48 were ignored. Strict all-target Clippy passed with and without resource auditing. These suites overlap.
 
 ## Repeat the checks
 

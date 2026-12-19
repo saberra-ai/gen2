@@ -6,9 +6,9 @@
   },
   "pio": "adfabed13c6106df5240f2e90e729bac8c173308",
   "flock": "4c086272fe40ff6de7afc34cbbe3c8ebbd1d4946",
-  "gen2_head": "1188c06ada89fc8c6cc630e945b1a5d9cffe4db8",
+  "gen2_head": "2fec16c6f6f2db33e76e5def5114f3f58d719cf3",
   "gen2_dirty": false,
-  "gen2_inventory": "552a3a8740356b77f2558c345c7a9e56c79788610e30da94b8f18195d46d0dc4",
+  "gen2_inventory": "0da393a1697b70ae4c9ef999a1631a135a676f1268c4a36fcb4c853f02a8893e",
   "gen2_features": [
     "asr-dynamic",
     "backend-asr-onnx",
@@ -19,8 +19,8 @@
   "target": "aarch64-apple-darwin",
   "host_patch": "a51a5c72d965b3c1f610dfd0ebdb3f1f234d5cd0dd038566e7f80e17dceabaeb",
   "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
-  "wrapper_sha256": "ffedb79652bfca349a0e70ed7dabcf007ef0409e9b74d6450c3d5ea72e455131",
-  "native_manifest_sha256": "0c616924c23f00d3803f42e6b9140e2e30353b5bedbe9ff2ccda40ea43e0dbb0",
+  "wrapper_sha256": "e50530a59699d4923acbf038d8245166b3380df9dbf178fbe68e813707a52152",
+  "native_manifest_sha256": "432dae74990fe4aa7dda4d8e2f8196b54ddd724a1394508df9e756aa28c6377f",
   "host": "Apple M4 Pro 64 GB, macOS 26.3 arm64",
   "rustc": "1.95.0",
   "model": "LFM2.5-1.2B-Instruct Q4_K_M",
@@ -28,13 +28,13 @@
   "speech_manifest_sha256": "8cd94f24f677b74f9e92306039491f23e3e22863205e59a5bdda322026f98f8c",
   "onnx_runtime_sha256": "f958c8c8f50a787f64cd13aa5f07710b97075d9869c6983dc0001d2452100eaa",
   "wav_sha256": "796da0040d50887b05a7a5217b5b29cc0876d2e817a53e19e8bdeb5bcae71c41",
-  "paired_binary_sha256": "ea9fc5457968f071af4b3f27c28da27ede5bfce09d4c2f489d3b8c996bccf49e",
+  "paired_binary_sha256": "52b99c65ab3a7bc4d560d110d7828588948e8936f260a54cbe91c77a3a9f1c5f",
   "identical_runs": 2,
   "receipts": [
     "paired=true flock=4c086272fe40ff6de7afc34cbbe3c8ebbd1d4946",
     "before_grant=denied",
     "grants=chat_and_dictation",
-    "engine=local.552a3a8740356b77f2558c345c7a9e56c79788610e30da94b8f18195d46d0dc4 model=approved",
+    "engine=local.0da393a1697b70ae4c9ef999a1631a135a676f1268c4a36fcb4c853f02a8893e model=approved",
     "chat=bound nonce=matched",
     "overflow=context_limit",
     "competing_chat=busy",
@@ -45,5 +45,13 @@
     "after_revoke=denied",
     "origin_stop=native_cancelled_after_partial",
     "paired_shutdown=ok"
-  ]
+  ],
+  "in_process": {
+    "matched_rebuilt": 20,
+    "retained": 16,
+    "prompt_tokens_each": 8991,
+    "revision_gap": "reconstructed",
+    "profile_mismatch": "denied",
+    "peer_tool_proposal": "validated"
+  }
 }
