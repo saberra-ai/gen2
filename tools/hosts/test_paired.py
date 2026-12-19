@@ -56,3 +56,26 @@ class PairedEvidence(unittest.TestCase):
                         log.replace(engine, "other"), log.replace(flock, "other")):
             with self.assertRaises(RuntimeError):
                 paired.check_receipts(invalid, engine, flock)
+
+    def test_paired_host_and_standalone_consumers_share_the_native_build(self):
+        here = Path(__file__).parent
+        host = json.loads((here / "paired-record.json").read_text())
+        package = json.loads((here.parent / "package" / "local-smoke.json").read_text())
+        replay = package["replay"]
+        self.assertFalse(host["gen2_dirty"])
+        self.assertEqual(host["gen2_head"], replay["release"]["head"])
+        self.assertEqual(host["native"], replay["release"]["native"])
+        self.assertEqual(host["native"], package["release"]["native"])
+        for field in ("wrapper_sha256", "native_manifest_sha256"):
+            self.assertRegex(host[field], r"^[a-f0-9]{64}$")
+            self.assertEqual(host[field], package[field])
+        self.assertGreaterEqual(host["identical_runs"], 2)
+        self.assertTrue(replay["replies_matched"])
+        consumers = package["consumers"]
+        self.assertEqual(set(replay["verified_with_existing_consumer_locks"]),
+                         {"prebuilt", "unseeded"})
+        self.assertTrue(consumers["prebuilt"]["lock_seeded"])
+        self.assertFalse(consumers["unseeded"]["lock_seeded"])
+        for name in ("prebuilt", "unseeded"):
+            self.assertEqual(consumers[name]["reply"], consumers["source"]["reply"])
+            self.assertRegex(consumers[name]["lock_sha256"], r"^[a-f0-9]{64}$")

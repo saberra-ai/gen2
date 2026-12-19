@@ -55,7 +55,7 @@ passed. This replay used the same model and speech fixture as above.
 | Host lockfile | `d502faca02036d0a280bf3edde49884b663e5c955f90862bd8a1f02e63e7652d` |
 | Native package manifest | `0e3bb7f2073ef63b394aa572ade06f7cc8db156632d2a191a7a64ce7c177d8fe` |
 
-## Paired local sockets at 2fec16c6
+## Paired local sockets at 0deebbd6
 
 Two launches of the same debug executable produced all 14 [recorded
 receipts](paired-record.json) in order. The first used the [paired verifier](README.md#exercise-paired-inference-over-local-sockets)
@@ -87,7 +87,7 @@ interval for metadata refresh and requires the approved model before
 submitting chat. It never retries a submitted generation.
 
 A separate in-process smoke at the same engine revision matched 20 of 20
-replies, including 16 retained appends, with 8,991 prompt tokens per path.
+replies, including 16 retained appends, with 9,086 prompt tokens per path.
 The [fixture](candidate.rs) inserts a tool group with a fresh invocation ID
 at turn five. Replaying the call and its ID uses more context than omitting
 them. The fixture requires equal totals across both paths in the same run.

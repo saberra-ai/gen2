@@ -6,9 +6,9 @@
   },
   "pio": "adfabed13c6106df5240f2e90e729bac8c173308",
   "flock": "4c086272fe40ff6de7afc34cbbe3c8ebbd1d4946",
-  "gen2_head": "2fec16c6f6f2db33e76e5def5114f3f58d719cf3",
+  "gen2_head": "0deebbd6ae032adeda100d19d81e61721dbd4074",
   "gen2_dirty": false,
-  "gen2_inventory": "0da393a1697b70ae4c9ef999a1631a135a676f1268c4a36fcb4c853f02a8893e",
+  "gen2_inventory": "38f6c3c72d7da150c3f855b14caffb0eb71b18882fe25212d255bfdfb5beb676",
   "gen2_features": [
     "asr-dynamic",
     "backend-asr-onnx",
@@ -28,13 +28,13 @@
   "speech_manifest_sha256": "8cd94f24f677b74f9e92306039491f23e3e22863205e59a5bdda322026f98f8c",
   "onnx_runtime_sha256": "f958c8c8f50a787f64cd13aa5f07710b97075d9869c6983dc0001d2452100eaa",
   "wav_sha256": "796da0040d50887b05a7a5217b5b29cc0876d2e817a53e19e8bdeb5bcae71c41",
-  "paired_binary_sha256": "52b99c65ab3a7bc4d560d110d7828588948e8936f260a54cbe91c77a3a9f1c5f",
+  "paired_binary_sha256": "da5be392e17408ae648289059cbdf7c8330fee83a55f61e074e56afe3d616059",
   "identical_runs": 2,
   "receipts": [
     "paired=true flock=4c086272fe40ff6de7afc34cbbe3c8ebbd1d4946",
     "before_grant=denied",
     "grants=chat_and_dictation",
-    "engine=local.0da393a1697b70ae4c9ef999a1631a135a676f1268c4a36fcb4c853f02a8893e model=approved",
+    "engine=local.38f6c3c72d7da150c3f855b14caffb0eb71b18882fe25212d255bfdfb5beb676 model=approved",
     "chat=bound nonce=matched",
     "overflow=context_limit",
     "competing_chat=busy",
@@ -49,7 +49,7 @@
   "in_process": {
     "matched_rebuilt": 20,
     "retained": 16,
-    "prompt_tokens_each": 8991,
+    "prompt_tokens_each": 9086,
     "revision_gap": "reconstructed",
     "profile_mismatch": "denied",
     "peer_tool_proposal": "validated"
