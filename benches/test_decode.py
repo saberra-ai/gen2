@@ -26,6 +26,11 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(metrics[64]["candidate"]["trials"], 18)
         self.assertNotIn("pulls", metrics[64]["control"])
         self.assertEqual(metrics[64]["candidate"]["pulls"]["median"], 65)
+        # First text can beat 100 ms while delivery alone exceeds it.
+        self.assertLess(metrics[64]["candidate"]["first_ms"]["high"], 100)
+        self.assertGreater(metrics[64]["candidate"]["delivery_span_ms"]["low"], 100)
+        self.assertAlmostEqual(metrics[64]["candidate"]["delivery_span_ms"]["median"],
+                               259.54, places=2)
         arm = rows[1]["candidate"]
         sample = arm["trials"][-1]
         for obj, key, value, message in (

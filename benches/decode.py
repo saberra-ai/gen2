@@ -179,6 +179,7 @@ def metrics(samples):
                     low=values[0], high=values[-1])
 
     results = dict(trials=len(samples), first_ms=spread(s["ttft_visible_ms"] for s in samples),
+                   delivery_span_ms=spread(s["span_ms"] for s in samples),
                    delivery_tps=spread(s["decode_tps"] for s in samples),
                    total_ms=spread(1000 * s["wall_s"] for s in samples),
                    longest_gap_ms=spread(s["gap_max_ms"] for s in samples))

@@ -17,6 +17,19 @@ The [runner](../../../decode.py) alternated the starting side across six process
 
 Each run delivered one nonempty text event per output token. All observed measured turns also counted one terminal call and recorded no scheduling waits. Delivery rate divides the number of intervals by the time from first to last text. Total time starts before turn construction and ends when the stream finishes. The observed arm waits for counter publication after this clock stops. The reported share is the median of each turn's backend time divided by its own total. Terminal calls count toward the backend total. The one-minute load average was 2.80 before Qwen, 2.17 before Llama and 36.08 at the end. Rerun on a quiet host before drawing conclusions about overhead.
 
+## Can the whole reply arrive within 100 ms?
+
+The same history-enabled trials show where a 100 ms deadline goes. The [replay](../../../decode.py) reports `first_ms` from request start to first text, `delivery_span_ms` from first to last text and `total_ms` through stream completion. Each column summarizes 18 trials independently, so medians need not sum to the median total. Times are milliseconds.
+
+| Model | Output tokens | Median first text | Median first to last | Fastest first to last | Median total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3 0.6B | 16 | 62.9 | 62.9 | 61.2 | 125.4 |
+| Qwen3 0.6B | 64 | 63.8 | 259.5 | 237.8 | 323.4 |
+| Llama 3.2 3B | 16 | 224.2 | 190.5 | 161.5 | 414.6 |
+| Llama 3.2 3B | 64 | 232.9 | 844.2 | 722.3 | 1,086.4 |
+
+Qwen delivered first text within 100 ms on all 36 turns. Neither model finished a turn within 100 ms. Even with an instantaneous first token and zero finalization cost, a 64-token turn would need to deliver the remaining 63 tokens at 630 tokens/s to finish in 100 ms. The fastest observed span was 237.8 ms. Reusing a prompt could help first text. Meeting the full deadline also requires faster delivery, fewer generated tokens where the task permits, or verified work done before the request.
+
 ## Which build ran
 
 The timing run used working changes on `52391f7f` that became `0d5609e7`. It predates the [frequency penalty correction](../../../../docs/plans/embedded-runtime-status.md#decode-work-and-sampling). The workload used default penalties. Two later checks matched the original output digests on both models with history off and on. The table above excludes those checks.
