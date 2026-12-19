@@ -140,6 +140,7 @@ def profiled_history(rows, profile, summary):
             and profile["offload"]["backend"] == "MTL" and positive(profile["offload"]["layers"])
             and re.fullmatch("[0-9a-f]{40}", profile["native"]) and profile["debug"] is False,
             "expected pinned release Metal history")
+    split = any("first_sample" in r.get("decode", {}) for r in rows)
     for i, row in enumerate(rows):
         if i % 4 == 3:
             require(row.get("profile") == profile, "mixed history profiles")
@@ -159,6 +160,13 @@ def profiled_history(rows, profile, summary):
         require(positive(pull["pulls"]) and positive(pull["first_us"])
                 and pull["first_us"] <= pull["max_us"] <= pull["total_us"] <= row["caller_complete_us"]
                 and pull["first_us"] <= r["backend_first_token_us"], "invalid backend pull")
+        if split:
+            first = pull.get("first_sample")
+            require(isinstance(first, dict) and positive(first.get("sample_us"))
+                    and positive(first.get("advance_us"))
+                    and first["sample_us"] + first["advance_us"] <= pull["first_us"]
+                    and r["completion_tokens"] == 1 and pull["pulls"] == 2,
+                    "invalid first sample timing or changed one-token fixture")
         adaptive_steps(steps, 0)
         require(steps["steps"] == controller["cooperative_steps"]
                 and steps["first_text_requests"] == steps["measured_steps"] == 0,
@@ -169,15 +177,75 @@ def profiled_history(rows, profile, summary):
                     "wrong retained work")
     for case, metrics in summary.items():
         samples = [s for s in rows if s.get("case") == case and s["trial"] > 0]
+        metrics.update(history_details(samples, split))
+
+
+def history_details(samples, split):
+    metrics = dict(
+        complete_p95_us=p95([s["caller_complete_us"] for s in samples]),
+        released_p95_us=p95([s["caller_release_us"] for s in samples]),
+        backend_first_p95_us=p95([s["report"]["backend_first_token_us"] for s in samples]),
+        first_pull_p95_us=p95([s["decode"]["first_us"] for s in samples]),
+        median_pull_share=median(s["decode"]["first_us"] / s["caller_visible_us"] for s in samples),
+        under_100ms=sum(s["caller_visible_us"] < 100_000 for s in samples),
+        correct=sum(s["correct"] and s["report"]["outcome"] == "Stop" for s in samples),
+    )
+    if split:
+        work = [s["decode"]["first_sample"] for s in samples]
+        # Subtract per observation. Quantiles of separate intervals need not coincide.
+        without_advance = [s["caller_visible_us"] - w["advance_us"]
+                           for s, w in zip(samples, work)]
         metrics.update(
-            complete_p95_us=p95([s["caller_complete_us"] for s in samples]),
-            released_p95_us=p95([s["caller_release_us"] for s in samples]),
-            backend_first_p95_us=p95([s["report"]["backend_first_token_us"] for s in samples]),
-            first_pull_p95_us=p95([s["decode"]["first_us"] for s in samples]),
-            median_pull_share=median(s["decode"]["first_us"] / s["caller_visible_us"] for s in samples),
-            under_100ms=sum(s["caller_visible_us"] < 100_000 for s in samples),
-            correct=sum(s["correct"] and s["report"]["outcome"] == "Stop" for s in samples),
+            median_sample_share=median(w["sample_us"] / s["caller_visible_us"]
+                                       for s, w in zip(samples, work)),
+            sample_p50_us=median(w["sample_us"] for w in work),
+            sample_p95_us=p95([w["sample_us"] for w in work]),
+            advance_p50_us=median(w["advance_us"] for w in work),
+            advance_p95_us=p95([w["advance_us"] for w in work]),
+            modeled_without_advance_p95_us=p95(without_advance),
+            modeled_without_advance_under_100ms=sum(t < 100_000 for t in without_advance),
         )
+    return metrics
+
+
+def history_series(paths):
+    """Pool validated launches of one model, retaining every non-warmup group."""
+    require(len(paths) >= 3, "need at least three warm probe launches")
+    runs, seen = [], set()
+    groups = {key: [] for key in ("retained", "rebuilt", "contended")}
+    profile = None
+    for path in paths:
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        trials = len(rows) // 4 - 1
+        require(trials >= 20 and trials % 2 == 0, "need balanced trial order in each launch")
+        metrics = history(rows, trials)
+        require("sample_p95_us" in metrics["retained"], "missing first sample evidence")
+        if profile is None:
+            profile = rows[3]["profile"]
+        require(rows[3]["profile"] == profile, "mixed profiles across launches")
+        runs.append(dict(file=path.name, trials=trials, metrics=metrics))
+        for first in range(4, len(rows), 4):
+            group = {r["case"]: r for r in rows[first:first + 3]}
+            clocks = tuple(group[k]["caller_visible_us"] for k in groups)
+            require(clocks not in seen, "duplicated measured group")
+            seen.add(clocks)
+            for case, samples in groups.items():
+                samples.append(group[case])
+
+    require(len(seen) >= 100, "need at least 100 measured groups per model")
+    pooled = {}
+    retained = [s["caller_visible_us"] for s in groups["retained"]]
+    for case, samples in groups.items():
+        visible = [s["caller_visible_us"] for s in samples]
+        metrics = history_details(samples, True)
+        metrics.update(median_us=median_low(visible), p95_us=p95(visible))
+        if case != "retained":
+            delta = [t - base for t, base in zip(visible, retained)]
+            metrics.update(delta_from_retained_p50_us=median_low(delta),
+                           delta_from_retained_p95_us=p95(delta))
+        pooled[case] = metrics
+    return dict(profile=profile, launches=runs, groups=len(seen), pooled=pooled,
+                busy_p95_ratio=pooled["contended"]["p95_us"] / pooled["retained"]["p95_us"])
 
 
 def adaptive_steps(stats, limited):
@@ -701,5 +769,11 @@ def summarize(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("records", nargs="+", type=Path)
-    for path in parser.parse_args().records:
-        print(json.dumps(summarize(path)))
+    parser.add_argument("--warm-series", action="store_true",
+                        help="pool three or more matched first-sample launches of one model")
+    args = parser.parse_args()
+    if args.warm_series:
+        print(json.dumps(history_series(args.records)))
+    else:
+        for path in args.records:
+            print(json.dumps(summarize(path)))

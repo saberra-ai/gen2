@@ -294,6 +294,17 @@ impl fmt::Display for ExecutionAnalysis {
                 "Decode {} pulls   Total {} µs   First {} µs   Longest {} µs",
                 stats.pulls, stats.total_us, stats.first_us, stats.max_us
             )?;
+            if let Some(sample) = stats.first_sample {
+                write!(
+                    f,
+                    "First sample including logits wait {} µs",
+                    sample.sample_us
+                )?;
+                if let Some(us) = sample.advance_us {
+                    write!(f, "   Context advance {us} µs")?;
+                }
+                writeln!(f)?;
+            }
             if let Some(draft) = stats.draft {
                 writeln!(
                     f,

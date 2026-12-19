@@ -20,7 +20,7 @@ pub use calibration::{
     Recommendation,
 };
 mod decode;
-pub use decode::{DecodeStats, DraftStats};
+pub use decode::{DecodeStats, DraftStats, FirstSample};
 mod draft;
 mod draft_calibration;
 pub(crate) use draft::DraftRequest;

@@ -1787,7 +1787,9 @@ fn pull_event(
     };
     let start = Instant::now();
     let event = catch_unwind(AssertUnwindSafe(|| {
-        puller.0.next_observed(&mut stats.draft)
+        puller
+            .0
+            .next_measured(&mut stats.draft, &mut stats.first_sample)
     }));
     stats.observe(start.elapsed().as_micros().try_into().unwrap_or(u64::MAX));
     event
@@ -2270,6 +2272,39 @@ mod decode_tests {
         assert!(stats.draft.is_none());
     }
 
+    #[test]
+    fn unobserved_pulls_skip_sample_timing_and_an_end_token_needs_no_advance() {
+        use crate::planning::FirstSample;
+        struct Terminal;
+        impl TokenPullerDyn for Terminal {
+            fn next_event(&mut self) -> Option<Result<TokenEvent, ExecError>> {
+                Some(Ok(TokenEvent::Eos))
+            }
+
+            fn next_measured(
+                &mut self,
+                _: &mut Option<DraftStats>,
+                first: &mut Option<FirstSample>,
+            ) -> Option<Result<TokenEvent, ExecError>> {
+                *first = Some(FirstSample {
+                    sample_us: 0,
+                    advance_us: None,
+                });
+                None
+            }
+        }
+        let mut stream = TokenPuller(Box::new(Terminal));
+        assert!(matches!(
+            pull_event(&mut stream, None),
+            Ok(Some(Ok(TokenEvent::Eos)))
+        ));
+        let mut stats = DecodeStats::default();
+        assert!(pull_event(&mut stream, Some(&mut stats)).unwrap().is_none());
+        assert_eq!(stats.pulls, 1);
+        let sample = stats.first_sample.unwrap();
+        assert_eq!(sample.advance_us, None);
+    }
+
     struct Speculative;
 
     impl TokenPullerDyn for Speculative {
@@ -2296,6 +2331,7 @@ mod decode_tests {
         let mut stats = DecodeStats::default();
         assert!(pull_event(&mut puller, Some(&mut stats)).unwrap().is_none());
         assert_eq!(stats.pulls, 1);
+        assert!(stats.first_sample.is_none());
         let draft = stats.draft.unwrap();
         assert_eq!(
             (draft.blocks, draft.proposed, draft.verified, draft.accepted),

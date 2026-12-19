@@ -331,6 +331,59 @@ class ResponsivenessTests(unittest.TestCase):
         rows[5]["correct"] = False
         self.assertEqual(responsiveness.history(rows, 20)["retained"]["correct"], 19)
 
+    def test_first_sample_replay_checks_complete_intervals_and_subtracts_per_turn(self):
+        rows = records("llama-sample-1.jsonl")
+        summary = responsiveness.history(rows, 34)["retained"]
+        self.assertEqual(summary["p95_us"], 111339)
+        self.assertEqual(summary["sample_p95_us"], 95955)
+        self.assertEqual(summary["advance_p95_us"], 4208)
+        self.assertEqual(summary["modeled_without_advance_p95_us"], 109469)
+        self.assertEqual(summary["correct"], 34)
+        first = rows[5]["decode"]["first_sample"]
+        for record, key, bad in [
+            (rows[5]["decode"], "first_sample", None),
+            (first, "sample_us", -1),
+            (first, "advance_us", True),
+            (first, "advance_us", rows[5]["decode"]["first_us"]),
+            (rows[5]["report"], "completion_tokens", 2),
+            (rows[5]["decode"], "pulls", 3),
+        ]:
+            with self.subTest(field=key):
+                original = record[key]
+                record[key] = bad
+                try:
+                    with self.assertRaisesRegex(ValueError, "first sample"):
+                        responsiveness.history(rows, 34)
+                finally:
+                    record[key] = original
+
+    def test_first_sample_series_rejects_repeated_measurements_and_old_probes(self):
+        directory = Path(__file__).parent / "results" / "embedded" / "latency"
+        launch = directory / "llama-sample-1.jsonl"
+        old = directory / "llama-history-auto.jsonl"
+        with self.assertRaisesRegex(ValueError, "three warm probe launches"):
+            responsiveness.history_series([launch])
+        with self.assertRaisesRegex(ValueError, "duplicated measured group"):
+            responsiveness.history_series([launch, launch, launch])
+        with self.assertRaisesRegex(ValueError, "missing first sample"):
+            responsiveness.history_series([old, launch, launch])
+        with self.assertRaisesRegex(ValueError, "mixed profiles"):
+            responsiveness.history_series([launch, directory / "qwen-sample-1.jsonl", launch])
+
+    def test_series_pools_turns_and_excludes_every_warmup(self):
+        directory = Path(__file__).parent / "results" / "embedded" / "latency"
+        paths = [directory / f"llama-sample-{i}.jsonl" for i in (1, 2, 3)]
+        report = responsiveness.history_series(paths)
+        self.assertEqual(report["groups"], 102)
+        pooled = report["pooled"]["retained"]
+        self.assertEqual(pooled["correct"], 102)
+        self.assertEqual(pooled["under_100ms"], 87)
+        self.assertEqual(pooled["p95_us"], 104778)
+        self.assertEqual(pooled["modeled_without_advance_p95_us"], 102443)
+        self.assertEqual(pooled["modeled_without_advance_under_100ms"], 94)
+        self.assertEqual([row["metrics"]["retained"]["p95_us"] for row in report["launches"]],
+                         [111339, 110089, 97712])
+
     def test_delivered_text_reuses_history(self):
         rows = records("qwen-history.jsonl")
         metrics = responsiveness.history(rows, 20)

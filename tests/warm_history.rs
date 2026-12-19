@@ -70,12 +70,19 @@ fn measure(
     let text = response.text();
     assert!(matches!(report.outcome, Outcome::Length | Outcome::Stop));
     assert!(report.first_reasoning_us.is_none());
+    let decode = runtime
+        .explain_analyze(report.request_id)
+        .unwrap()
+        .decode
+        .unwrap();
+    let first = decode.first_sample.unwrap();
+    assert!(first.sample_us + first.advance_us.unwrap() <= decode.total_us);
     let sample = json!({
         "trial":trial, "case":case, "caller_visible_us":visible,
         "controller":controller, "report":report,
         "caller_complete_us":complete,"caller_release_us":released,
         "prefill":runtime.prefill_stats(report.request_id),
-        "decode":runtime.explain_analyze(report.request_id).unwrap().decode,
+        "decode":decode,
         "correct":text.trim().trim_end_matches('.').eq_ignore_ascii_case("apple"),
     });
     writeln!(output, "{sample}").unwrap();

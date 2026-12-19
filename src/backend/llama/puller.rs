@@ -18,7 +18,7 @@ use crate::backend::common::stop_matcher::StopMatcher;
 use crate::engine::ExecError;
 use crate::engine::{ExecutionStats, HookBus, HookEvent};
 use crate::generation::{GenSpec, OutputMode, SpeechChunk, TokenEvent};
-use crate::planning::DraftStats;
+use crate::planning::{DraftStats, FirstSample};
 use std::collections::VecDeque;
 
 use parking_lot::Mutex;
@@ -612,6 +612,7 @@ impl TokenPuller {
     fn next_token(
         &mut self,
         _draft: Option<&mut Option<DraftStats>>,
+        first: Option<&mut Option<FirstSample>>,
     ) -> Result<LlamaToken, ExecError> {
         #[cfg(feature = "llama-dflash2")]
         if self.dflash.enabled {
@@ -642,9 +643,22 @@ impl TokenPuller {
             }
             return Ok(token);
         }
+        let timing = first
+            .filter(|slot| self.produced == 0 && slot.is_none())
+            .map(|slot| (slot, std::time::Instant::now()));
         let token = self.sample_one()?;
+        let measured = timing.map(|(slot, start)| (slot, start.elapsed().as_micros() as u64));
+        let mut advance_us = None;
         if !self.is_text_end(token) {
+            let start = measured.as_ref().map(|_| std::time::Instant::now());
             self.decode_single(token)?;
+            advance_us = start.map(|s| s.elapsed().as_micros() as u64);
+        }
+        if let Some((slot, sample_us)) = measured {
+            *slot = Some(FirstSample {
+                sample_us,
+                advance_us,
+            });
         }
         Ok(token)
     }
@@ -773,7 +787,7 @@ impl Iterator for TokenPuller {
     type Item = Result<TokenEvent, ExecError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.pull_next(None)
+        self.pull_next(None, None)
     }
 }
 
@@ -781,6 +795,7 @@ impl TokenPuller {
     fn pull_next(
         &mut self,
         mut draft: Option<&mut Option<DraftStats>>,
+        mut first: Option<&mut Option<FirstSample>>,
     ) -> Option<Result<TokenEvent, ExecError>> {
         // Outer loop handles stop-matcher hold-back: if a sampled token
         // ends up held (partial-match suffix), we sample again rather
@@ -825,7 +840,9 @@ impl TokenPuller {
             // GrammarMatcher is present — see `sample_one`).
             let step = self.start_speech().and_then(|()| match self.reply_decoder {
                 ReplyDecoder::Speech => self.step_speech(),
-                _ => self.next_token(draft.as_deref_mut()).map(Some),
+                _ => self
+                    .next_token(draft.as_deref_mut(), first.as_deref_mut())
+                    .map(Some),
             });
             let token = match step {
                 Ok(Some(token)) => token,
@@ -916,7 +933,15 @@ impl crate::backend::traits::TokenPullerDyn for TokenPuller {
         &mut self,
         draft: &mut Option<DraftStats>,
     ) -> Option<Result<TokenEvent, ExecError>> {
-        self.pull_next(Some(draft))
+        self.pull_next(Some(draft), None)
+    }
+
+    fn next_measured(
+        &mut self,
+        draft: &mut Option<DraftStats>,
+        first: &mut Option<FirstSample>,
+    ) -> Option<Result<TokenEvent, ExecError>> {
+        self.pull_next(Some(draft), Some(first))
     }
 }
 

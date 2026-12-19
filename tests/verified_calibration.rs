@@ -457,6 +457,10 @@ fn native_trials_bind_one_commit_and_one_turn_to_each_observation() {
             panic!("expected an uncontended text sample")
         };
         let analysis = rt.explain_analyze(id).unwrap();
+        let stats = analysis.decode.unwrap();
+        let first = stats.first_sample.unwrap();
+        assert!(first.sample_us + first.advance_us.unwrap() <= stats.total_us);
+        assert!(analysis.to_string().contains("Context advance"));
         let commit = &analysis.load.as_ref().unwrap().commits[0];
         assert_eq!(cost.setup_us, commit.elapsed_us);
         assert_eq!(
@@ -662,6 +666,10 @@ fn native_trials_charge_checked_output_once_and_reject_incomplete_json() {
         panic!("expected a qualified sample, got {result:?}")
     };
     let analysis = rt.explain_analyze(id).unwrap();
+    let stats = analysis.decode.unwrap();
+    let first = stats.first_sample.unwrap();
+    assert!(first.sample_us + first.advance_us.unwrap() <= stats.total_us);
+    assert_eq!(stats.draft, None);
     let validation = analysis.validation.unwrap();
     assert_eq!(validation.outcome, ValidationOutcome::Accepted);
     assert_eq!(

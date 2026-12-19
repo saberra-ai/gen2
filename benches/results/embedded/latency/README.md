@@ -67,6 +67,72 @@ cargo test --release --offline --locked --features validation \
 python3 -B benches/responsiveness.py history.jsonl
 ```
 
+## Time inside the first token
+
+How much earlier could a caller see text if the runtime handed over the first sampled token before advancing the context? The [warm history test](../../../../tests/warm_history.rs) now records both intervals on the same controller as the request. Ordinary llama.cpp text still advances the context before delivery. In both models that step accounts for a small fraction of the wait. Even removing it entirely in the timing model leaves Llama above 100 ms at p95.
+
+### Caller measurements
+
+Each model ran in three fresh processes with 34 measured groups per process. The table pools individual measurements across the launches. The first four columns after the model use retained state without background turns. Rebuilt and busy times are p95 to first text. Busy uses two active background turns. All timings below are milliseconds.
+
+| Model | First text p50 | First text p95 | Under 100 ms | Complete p95 | Rebuilt p95 | Busy p95 | Busy / idle p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Llama | 91.412 | 104.778 | 87/102 | 118.710 | 5744.743 | 134.114 | 1.28× |
+| Qwen | 25.340 | 28.804 | 102/102 | 32.626 | 1241.650 | 30.523 | 1.06× |
+
+All 612 measured turns returned the correct one-token answer. All 408 comparisons to the rebuilt reference matched on text and prompt token count. Within each group we also subtracted the retained time to first text from the other two measurements.
+
+| Paired difference | Median | p95 |
+| --- | ---: | ---: |
+| Llama rebuilt | 4785.278 | 5653.332 |
+| Llama contended | 26.516 | 44.224 |
+| Qwen rebuilt | 987.523 | 1211.937 |
+| Qwen contended | 2.170 | 4.758 |
+
+### Sampling and context advance
+
+The sampling interval includes waiting for logits from the final prompt batch. Its share is the median of the per-turn ratios to caller time. The context advance interval measures submitting the chosen token to llama.cpp. The last column subtracts that interval from each turn before taking p95. This is a hypothetical estimate with all other costs held fixed. The app did not receive a token early. No synchronization was added. These measurements cannot separate pure GPU execution from host work and waits.
+
+| Launch | Sample p50 | Share | Advance p50 | Advance p95 | First text p95 | Modeled p95 without advance |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Llama pooled | 80.760 | 87.4% | 1.143 | 2.815 | 104.778 | 102.443 |
+| [Llama 1](llama-sample-1.jsonl) | 83.110 | 87.2% | 2.049 | 4.208 | 111.339 | 109.469 |
+| [Llama 2](llama-sample-2.jsonl) | 80.540 | 88.9% | 1.211 | 2.724 | 110.089 | 107.526 |
+| [Llama 3](llama-sample-3.jsonl) | 80.385 | 88.5% | 1.006 | 2.604 | 97.712 | 95.678 |
+| Qwen pooled | 20.737 | 80.7% | 1.077 | 1.665 | 28.804 | 27.065 |
+| [Qwen 1](qwen-sample-1.jsonl) | 20.909 | 80.7% | 0.994 | 2.648 | 35.480 | 31.731 |
+| [Qwen 2](qwen-sample-2.jsonl) | 20.677 | 80.8% | 1.101 | 1.603 | 28.278 | 26.675 |
+| [Qwen 3](qwen-sample-3.jsonl) | 20.706 | 80.6% | 1.074 | 1.294 | 26.887 | 25.826 |
+
+We kept the existing order because a deferred context update can fail after delivery or leave an uncommitted token at cancellation. The next place to investigate is the final prompt batch and the wait for its logits. See [longer generations](../decode/README.md) for the separate cost of producing many tokens.
+
+### Repeat the series
+
+The [attention comparison](#attention-and-warm-inference) describes the prompt shape and hardware. We used automatic attention, ordinary greedy decoding and reasoning off. For each process we excluded one warmup group, alternated the order of retained and rebuilt work and ran the busy turn last. Each process used a fixed model from the [manifest](../../../fixtures/embedded/models.json) with all 29 layers on Metal. The launch order was Llama followed by Qwen, repeated three times. We used one release executable with SHA-256 `f9a9d6f3523f26d9c38f7aac51d7957f498a488978836583c45b8ac9294eba53` and native revision `8642541b255bfb5dc39cd351a178be09013a55d6`. The timing build included the new first-sample counters and preceded the catalog and ranking changes.
+
+The Mac was on AC power. One-minute host load varied substantially during the runs. These results describe shared-host behavior and cannot establish a controlled release pass, a speedup over another build or an energy benefit.
+
+Set `LLAMA_GGUF` and `QWEN_GGUF` to the two local files. The runner refuses to overwrite an existing result.
+
+```sh
+out=$(mktemp -d)
+for run in 1 2 3; do
+  for model in llama qwen; do
+    case "$model" in
+      llama) file="$LLAMA_GGUF"; id=llama-3.2-3b-instruct ;;
+      qwen) file="$QWEN_GGUF"; id=qwen3-0.6b ;;
+    esac
+    PIO_TEST_MODEL="$file" GEN2_FIRST_TEXT_MODEL="$id" GEN2_WARM_ATTENTION=auto \
+      GEN2_LATENCY_OUTPUT="$out/$model-sample-$run.jsonl" PIO_SCHEDULER_TRIALS=34 \
+      cargo test --release --offline --locked --features validation \
+        --test warm_history -- --ignored --test-threads=1 || exit 1
+  done
+done
+for model in llama qwen; do
+  python3 -B benches/responsiveness.py --warm-series "$out/$model"-sample-*.jsonl
+done
+```
+
 ## Repeat a launch
 
 Set `PIO_TEST_MODEL` to one local GGUF. Use a fresh output directory per model and per launch. Each probe refuses to overwrite an existing file. Run the same build on the same host in each comparison. To repeat the historical baseline, apply the probe from `6e12de82` to `8e8d346f` without later runtime changes.

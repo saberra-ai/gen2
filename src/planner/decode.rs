@@ -11,9 +11,22 @@ pub struct DecodeStats {
     /// Duration of the first pull, measured from entry into that call.
     pub first_us: u64,
     pub max_us: u64,
+    /// First completed ordinary text sample, which need not yield visible text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_sample: Option<FirstSample>,
     /// Work within the pulls, present only for completed DFlash2 blocks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<DraftStats>,
+}
+
+/// Wall time inside a backend pull. Both intervals are included in total_us.
+/// A backend can submit asynchronous work. Neither interval measures GPU time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct FirstSample {
+    /// Includes waiting for the final prompt logits, masking and selecting a token.
+    pub sample_us: u64,
+    /// Submitting that token to advance the context. Absent for an end token.
+    pub advance_us: Option<u64>,
 }
 
 /// Aggregate work for completed DFlash2 blocks in one turn.

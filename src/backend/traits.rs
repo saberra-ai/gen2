@@ -294,6 +294,16 @@ pub trait TokenPullerDyn {
     ) -> Option<Result<TokenEvent, ExecError>> {
         self.next_event()
     }
+
+    /// Record the first ordinary sample if available. Existing plugins retain
+    /// their observed pull and draft accounting without an extra iterator step.
+    fn next_measured(
+        &mut self,
+        draft: &mut Option<crate::planning::DraftStats>,
+        _first: &mut Option<crate::planning::FirstSample>,
+    ) -> Option<Result<TokenEvent, ExecError>> {
+        self.next_observed(draft)
+    }
 }
 
 /// KV cache save/load — optional capability on [`BackendSession`].
