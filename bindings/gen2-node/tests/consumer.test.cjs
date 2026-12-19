@@ -1,0 +1,249 @@
+const assert = require('node:assert/strict')
+const { test } = require('node:test')
+const { getEventListeners } = require('node:events')
+const { execFileSync } = require('node:child_process')
+const { createHash } = require('node:crypto')
+const { mkdtempSync, writeFileSync, rmSync } = require('node:fs')
+const { tmpdir } = require('node:os')
+const { join } = require('node:path')
+const { setTimeout: delay } = require('node:timers/promises')
+const { open, Gen2Error } = require('gen2-node')
+
+const { PIO_TEST_MODEL: small, PIO_TEST_SECOND_MODEL: large } = process.env
+
+async function conversation(t, source, options) {
+  const chat = await open(source, options)
+  t.after(() => chat.close())
+  return chat
+}
+
+async function collect(stream) {
+  let text = ''
+  for await (const chunk of stream) {
+    assert.equal(typeof chunk, 'string')
+    text += chunk
+  }
+  return text
+}
+
+function status(code) {
+  return e => e instanceof Gen2Error && e.code === code
+}
+
+test('invalid paths, catalog fields and numbers cannot wrap or truncate', async t => {
+  for (const source of ['', 'bad\ud800path', 'bad\0path', { models: [] }, { models: [{ id: 'x', path: 'x' }], cpu: 1 }]) {
+    await assert.rejects(open(source).then(chat => chat.close()))
+  }
+  await assert.rejects(open('missing', { library: '/missing/gen2.so' }))
+  for (const options of [{ budgetMb: -1 }, { budgetMb: 2 ** 53 }, { context: 1.5 }, { context: 2 ** 32 + 1 }]) {
+    await assert.rejects(open('missing', options))
+  }
+  const chat = await conversation(t, 'missing')
+  for (const sample of [{ memory: 5 }, { thermal: 2 ** 32 }, { foreground: 2 }]) {
+    await assert.rejects(chat.signals(sample))
+  }
+  await chat.signals({ memory: 1, thermal: 1, foreground: true })
+  assert.equal(await chat.cancel(), false)
+})
+
+test('the loader checks the ABI and all required symbols before opening a handle', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gen2-abi-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  for (const [version, message] of [[2, /Expected Gen2 ABI v1/], [1, /Missing gen2_v1_open/]]) {
+    const library = join(dir, `incomplete-${version}.so`)
+    execFileSync(process.env.CC || 'cc', [
+      '-x', 'c', '-fPIC', process.platform === 'darwin' ? '-dynamiclib' : '-shared', '-o', library, '-'
+    ], { input: `unsigned gen2_abi_version(void) { return ${version}; }\n` })
+    await assert.rejects(open('missing', { library }), { code: -3, message })
+  }
+})
+
+test('catalog serialization cannot silently discard a constraint', async () => {
+  const models = [{ id: 'a', path: 'missing' }]
+  for (const field of [{ min_quality: NaN }, { gpu_layers: Infinity }, { unknown: undefined }]) {
+    await assert.rejects(open({ models, ...field }).then(chat => chat.close()), TypeError)
+  }
+})
+
+test('a refused load has a stable plan and a content-free report', async t => {
+  const chat = await conversation(t, {
+    models: [{ id: 'b', path: '/private/b.gguf', quality: 50 }, { id: 'a', path: '/private/a.gguf' }],
+    min_quality: 75, fallback: ['smaller_model', 'cpu']
+  })
+  assert.equal(await chat.report(), null)
+  assert.equal(await chat.explainAnalyze(), null)
+  assert.equal(await chat.loadReport(), null)
+  const plan = await chat.explain()
+  assert.equal(plan.selected, null)
+  assert.ok(plan.candidates[0].reasons.includes('MissingEvidence'))
+  assert.ok(plan.candidates[1].reasons.includes('BelowQualityFloor'))
+  await assert.rejects(chat.load(), status(-3))
+  const { attempts } = await chat.loadReport()
+  assert.deepEqual(attempts.map(a => a.explanation), [plan])
+  assert.doesNotMatch(JSON.stringify(attempts), /private|\.gguf/)
+  await assert.rejects(collect(chat.stream('unloaded')), status(5))
+  await Promise.all([chat.close(), chat.close()])
+  await assert.rejects(chat.explain(), status(-2))
+})
+
+test('catalog digest verification binds the supplied bytes', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gen2-node-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, 'café.gguf')
+  writeFileSync(path, 'bad')
+  const entry = { id: 'test', path, sha256: '0'.repeat(64) }
+  await assert.rejects(open({ models: [entry] }), status(-3))
+  entry.sha256 = createHash('sha256').update('bad').digest('hex')
+  const chat = await conversation(t, { models: [entry] })
+  assert.equal((await chat.explain()).selected, null)
+})
+
+test('two conversations can close independently with outstanding requests', async t => {
+  const [a, b] = await Promise.all(['a', 'b'].map(path => conversation(t, path)))
+  const pending = Promise.allSettled([a.explain(), a.load(), a.close(), b.explain()])
+  const replies = await pending
+  assert.equal(replies[2].status, 'fulfilled')
+  assert.equal(replies[3].value.selected, null)
+  assert.deepEqual(await b.explain(), replies[3].value)
+})
+
+test('slow consumption, break, abort, and reuse share one bounded native stream', { skip: !small }, async t => {
+  const chat = await conversation(t, small)
+  let ticks = 0
+  const timer = setInterval(() => ++ticks, 10)
+  try {
+    await chat.load()
+  } finally {
+    clearInterval(timer)
+  }
+  assert.ok(ticks > 1, 'host timers ran while loading')
+  t.diagnostic(`10 ms timer callbacks during load: ${ticks}`)
+  await assert.rejects(collect(chat.stream('bad\0prompt')))
+  for (const tokens of [0, -1, 1.5, 2 ** 32 + 1]) {
+    await assert.rejects(collect(chat.stream('bad limit', { tokens })))
+  }
+  assert.equal(await chat.report(), null)
+  const stopped = new AbortController()
+  stopped.abort()
+  await collect(chat.stream('never run', { signal: stopped.signal })).catch(e => {
+    assert.equal(e.name, 'AbortError')
+  })
+  assert.equal(await chat.report(), null)
+
+  const options = { tokens: 512 }
+  const queued = chat.stream('List all the odd numbers below 1000.', options)
+  const started = queued.next()
+  assert.equal(await chat.cancel(), true)
+  if (!(await started).done) await collect(queued)
+  assert.equal((await chat.report()).outcome, 'Cancelled')
+
+  const stale = new AbortController()
+  for await (const text of chat.stream('Count from 1 to 1000 in full.', { ...options, signal: stale.signal })) {
+    assert.ok(text.length)
+    await delay(100)
+    assert.equal(await chat.report(), null)
+    await assert.rejects(collect(chat.stream('overlap')), status(6))
+    break
+  }
+  assert.equal(getEventListeners(stale.signal, 'abort').length, 0)
+  const first = await chat.report()
+  assert.equal(first.outcome, 'Cancelled')
+  const active = new AbortController()
+  let deltas = 0
+  for await (const text of chat.stream('List the numbers from 1 to 500.', { ...options, signal: active.signal })) {
+    assert.ok(text)
+    if (++deltas === 1) active.abort()
+  }
+  assert.ok(deltas > 0)
+  const second = await chat.report()
+  assert.equal(second.outcome, 'Cancelled')
+  assert.notEqual(second.request_id, first.request_id)
+  assert.equal(await chat.cancel(), false)
+
+  const prompt = 'Say hello in English.'
+  const fresh = chat.stream(prompt, { tokens: 32 })
+  const next = fresh.next()
+  stale.abort()
+  assert.ok((await next).value)
+  await collect(fresh)
+  const analysis = await chat.explainAnalyze()
+  assert.deepEqual(analysis.report, await chat.report())
+  assert.ok(['Stop', 'Length'].includes(analysis.report.outcome))
+  assert.equal(analysis.load.id, (await chat.loadReport()).id)
+  assert.ok(!JSON.stringify(analysis).includes(prompt))
+
+  const iter = chat.stream('List the first 500 numbers.', options)[Symbol.asyncIterator]()
+  assert.ok((await iter.next()).value)
+  const pending = iter.next()
+  const closed = chat.close()
+  await assert.rejects(pending, status(-2))
+  await closed
+})
+
+test('host pressure can deny admission before native loading', { skip: !small }, async t => {
+  const chat = await conversation(t, small)
+  await chat.signals({ memory: 3 })
+  await assert.rejects(chat.load(), status(-3))
+  const { attempts } = await chat.loadReport()
+  assert.equal(attempts[0].status, 'Denied')
+  assert.ok(attempts[0].explanation.candidates[0].reasons.includes('MemoryPressure'))
+  assert.equal(await chat.report(), null)
+})
+
+test('the Rust planner enforces quality, budgets, and authorized context recovery',
+  { skip: !small || !large }, async t => {
+    const catalog = {
+      models: [{ id: 'small', path: small, quality: 80 }, { id: 'large', path: large, quality: 90 }],
+      min_quality: 80, gpu_layers: 0
+    }
+    const wide = await conversation(t, catalog, { budgetMb: 8192 })
+    const plan = await wide.explain()
+    assert.equal(plan.selected, 'large')
+    const budgetMb = plan.candidates.find(c => c.id === 'small').admission.snapshot.memory.total_mb
+    await wide.close()
+    const limited = await conversation(t, catalog, { budgetMb })
+    assert.equal((await limited.explain()).selected, 'small')
+    await limited.close()
+    const strict = await conversation(t, { ...catalog, min_quality: 85 }, { budgetMb })
+    assert.equal((await strict.explain()).selected, null)
+    await strict.close()
+
+    const fallback = [{ reduce_context: { prompt_tokens: 1536, output_tokens: 512 } }]
+    const chat = await conversation(t, { ...catalog, fallback }, { budgetMb, context: 16384 })
+    assert.equal((await chat.explain()).selected, null)
+    await chat.load()
+    const load = await chat.loadReport()
+    assert.equal(load.attempts.length, 2)
+    const [first, retry] = load.attempts
+    assert.equal(first.status, 'Denied')
+    assert.equal(retry.action, 'ReduceContext')
+    assert.equal(retry.explanation.selected, 'small')
+    assert.equal(retry.explanation.requirements.context, 2048)
+    assert.ok(!JSON.stringify(load).includes(small))
+    await assert.rejects(collect(chat.stream('over budget', { tokens: 513 })), status(-1))
+    const stream = chat.stream('Count from 1 to 1000 in full.', { tokens: 512 })
+    let interrupted = false
+    for await (const text of stream) {
+      assert.ok(text)
+      if (!interrupted) interrupted = await chat.cancel()
+    }
+    assert.ok(interrupted)
+    assert.equal((await chat.report()).outcome, 'Cancelled')
+    assert.equal((await chat.explainAnalyze()).load.id, load.id)
+  })
+
+test('a flood of host requests leaves capacity for cancellation and close', async t => {
+  const chat = await conversation(t, 'missing')
+  const burst = Array.from({ length: 512 }, () => chat.report())
+  const replies = Promise.allSettled(burst)
+  assert.equal(await chat.cancel(), false)
+  const results = await replies
+  assert.ok(results.some(r => r.status === 'fulfilled'))
+  const busy = results.filter(r => r.status === 'rejected')
+  assert.ok(busy.length > 0 && busy.every(r => status(6)(r.reason)))
+  assert.equal(await chat.report(), null)
+
+  const outstanding = Promise.allSettled(Array.from({ length: 512 }, () => chat.explain()))
+  await chat.close()
+  assert.ok((await outstanding).every(r => r.status === 'rejected' && [-2, 6].includes(r.reason.code)))
+})

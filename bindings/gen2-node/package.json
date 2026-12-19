@@ -1,0 +1,18 @@
+{
+  "name": "gen2-node",
+  "version": "0.1.0",
+  "description": "Offline Gen2 text conversations and execution plans for Node.js",
+  "license": "MIT",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "os": ["darwin", "linux"],
+  "main": "./index.cjs",
+  "types": "./index.d.cts",
+  "exports": { ".": { "types": "./index.d.cts", "default": "./index.cjs" } },
+  "files": ["index.cjs", "worker.cjs", "index.d.cts", "build.cjs", "bridge.c", "gen2.h"],
+  "scripts": {
+    "prepack": "node -e \"require('node:fs').copyFileSync('../gen2-ffi/include/gen2.h', 'gen2.h')\"",
+    "install": "node build.cjs",
+    "test": "sh tests/run.sh"
+  }
+}

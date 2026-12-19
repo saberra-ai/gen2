@@ -1,0 +1,125 @@
+# Offline text in Node.js
+
+Open a local model, inspect its plan and stream a conversation. Each conversation
+owns one Node worker, one Rust runtime, one budget and one session. File
+verification, planning, model loading, polling and shutdown run on the worker.
+The [C ABI v1](../gen2-ffi/README.md) supplies the planner and the reports.
+
+## Install from a checkout
+
+Use Node 22 or newer with its headers, a C compiler and Rust. Initialize the
+llama.cpp submodule first. From the Gen2 repository root on macOS, run
+
+```sh
+cargo build --locked --manifest-path bindings/gen2-ffi/Cargo.toml
+export GEN2_LIBRARY="$PWD/bindings/gen2-ffi/target/debug/libgen2_ffi.dylib"
+export PIO_TEST_MODEL=/absolute/path/to/chat.gguf
+app=$(mktemp -d)
+(cd bindings/gen2-node && npm pack --offline --pack-destination "$app")
+cd "$app"
+npm init -y
+npm install --offline --no-audit --no-fund ./gen2-node-0.1.0.tgz
+```
+
+The source archive includes the matching C header and TypeScript declarations.
+Installation compiles the Node-API bridge. If needed, set `NODE_INCLUDE_DIR`
+to the directory containing `node_api.h` and `CC` to the compiler executable.
+If install scripts are disabled, run `node node_modules/gen2-node/build.cjs`
+in the app after installation. Supply your own trusted native library and model
+files. Use an absolute library path, or pass `library` to `open`. The Linux
+library name is `libgen2_ffi.so`. Only macOS arm64 has been exercised locally.
+
+## Run a conversation
+
+Save this as `chat.mjs` in the app and run `node chat.mjs`. The example
+checks a known order reference. Use Qwen3 0.6B Q4_K_M for this fixture.
+A normal stop alone cannot tell you whether the answer is correct.
+
+```js
+import { open } from 'gen2-node'
+
+const chat = await open(process.env.PIO_TEST_MODEL, {
+  budgetMb: 4096, context: 2048
+})
+try {
+  const plan = await chat.explain()
+  if (!plan.selected) throw new Error(JSON.stringify(plan.candidates))
+  await chat.load()
+  const prompt = 'Return only the order reference from this note. "Please ship order B-219 tomorrow."'
+  const signal = AbortSignal.timeout(30_000)
+  let reply = ''
+  for await (const text of chat.stream(prompt, { tokens: 32, signal })) {
+    reply += text
+  }
+  const { outcome } = (await chat.explainAnalyze()).report
+  if (outcome !== 'Stop' || reply.trim() !== 'B-219') {
+    throw new Error('Order reference check failed')
+  }
+  console.log(reply.trim())
+} finally {
+  await chat.close()
+}
+```
+
+To let Rust select a model, replace the first argument of `open` with a trusted
+[catalog](../gen2-ffi/README.md#approve-a-local-catalog). The scores below
+are examples. Supply scores from your own task evaluation.
+
+```js
+const catalog = {
+  models: [
+    { id: 'compact', path: '/models/compact.gguf', quality: 80 },
+    { id: 'full', path: '/models/full.gguf', quality: 92 }
+  ],
+  min_quality: 80,
+  fallback: ['smaller_model', 'cpu']
+}
+```
+
+- The first preview or load freezes the primary plan. Reopen to refresh it.
+  `loadReport()` returns the attempts, including refusals and any authorized
+  recovery. It returns `null` before load. A failed load rejects its promise.
+- `stream(prompt, { tokens, signal })` starts on the first read. The default
+  output limit is 128 tokens. One consumer can read at a time. The worker
+  requests the next event on demand. Rust queues up to 16 events plus a pending
+  read. A slow reader can hold an active session.
+- An already aborted signal ends the iterator without starting a turn. Later
+  aborts and `await chat.cancel()` request a cooperative stop. Keep reading
+  through completion to receive queued text. Completion can win the race.
+  `cancel()` returns false when idle. Breaking a loop cancels and drains in the
+  worker before returning. The session retains the partial response.
+- After draining, `report()` returns the terminal execution report.
+  `explainAnalyze()` adds load, admission, scheduling and controller details.
+  Both return `null` before a result is available. Fields use the Rust JSON
+  names. Treat thrown error messages as private.
+- `signals({ memory, thermal, powerSaving, foreground, paused })` replaces the
+  host observation. Memory codes 0–4 mean unknown, normal, constrained, severe
+  and emergency. Thermal codes 0–4 mean unknown, nominal, fair, serious and
+  critical. Boolean defaults are false, true and false respectively. Refresh a
+  current reading within 30 seconds. Pause affects background admission.
+- `Gen2Error.code` carries the ABI status. Code 6 also signals overlapping
+  streams or a full queue. Each conversation limits ordinary outstanding calls
+  to 32 and reserves room for cancellation and stream cleanup. Await each host
+  update. Avoid retrying turns that have emitted output.
+- Always await `close()` in a `finally` block. It rejects outstanding requests,
+  cancels generation and waits for the worker to exit. An in-progress native
+  load can delay shutdown. Closing again is safe. The library stays mapped for
+  Rust thread cleanup. Restart the process before replacing it.
+
+## Verify an installed package
+
+From the repository root, set `GEN2_LIBRARY` and run
+`sh bindings/gen2-node/tests/run.sh`. This packs, installs offline into a
+temporary app and tests the public API. Without models it exercises seven
+cases including ABI mismatch, declined loads, input validation and queue
+pressure. For all ten cases set `PIO_TEST_MODEL` to Qwen3 0.6B Q4_K_M and
+`PIO_TEST_SECOND_MODEL` to Llama 3.2 3B Instruct Q4_K_M. The live cases
+exercise cancellation before and after output, reuse, pressure denial and
+one explicitly authorized context reduction.
+
+To check task accuracy separately, copy [check-orders.mjs](examples/check-orders.mjs)
+into the installed app and run `node check-orders.mjs`. It sends five requests
+through one conversation and prints the finish reason and exact-match verdict
+for each. Any failed match sets exit status 1. The text ABI exposes provisional
+output. Use the [Rust validation helpers](../../docs/embedded-runtime.md#stream-a-checked-result)
+for schema-constrained JSON.

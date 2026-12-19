@@ -32,7 +32,7 @@ private because it may include either.
 Before load this call returns `GEN2_IDLE`. A new attempt replaces the
 report. Repeated loads on a loaded handle and starting a turn leave it
 unchanged. The load ID matches `load.id` in execution analysis. There
-is one approved model per handle and no automatic degradation.
+is one approved model per handle for the single-path API. Catalog handles can opt into the fallback policy below.
 
 Call `gen2_v1_signals` with a complete host observation when lifecycle,
 memory pressure, thermal state or power mode changes. Refresh it within
@@ -127,6 +127,7 @@ never retries a generation or downloads a missing model.
 | --- | --- | --- | --- |
 | 1 | macOS 26.3 arm64, C11 and C++17 | llama.cpp, Qwen3 0.6B Q4_K_M | Local text, planner JSON, load reports, severe pressure admission, cancellation, execution reports, analysis JSON, shutdown races |
 | 1 | macOS 26.3 arm64, [Python 3.14](../gen2-python/README.md) | llama.cpp, Qwen3 0.6B and Llama 3.2 3B Q4_K_M | Catalog selection, quality rejection, context recovery, polling, async cancellation and reuse |
+| 1 | macOS 26.3 arm64, [Node 22.16 and 25.9](../gen2-node/README.md) | llama.cpp, Qwen3 0.6B and Llama 3.2 3B Q4_K_M | Offline package install, worker streaming, catalog selection, pressure denial, authorized context recovery, cancellation, reuse and reports |
 | 1 | [Swift and JNI examples](../../examples/embedded-mobile/README.md) | llama.cpp, Qwen3 0.6B Q4_K_M | macOS probes, Swift simulator run, arm64 iOS and Android builds |
 
 The C and C++ tests use POSIX threads. Physical mobile operation is

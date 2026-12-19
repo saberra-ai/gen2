@@ -10,7 +10,7 @@ llama.cpp, mistral.rs, MLX, LiteRT-LM, or an OpenAI-compatible endpoint.
 inspectable plans, bounded scheduling and persistent conversations.
 For strict JSON and tool proposals, [stream a checked result](docs/embedded-runtime.md#stream-a-checked-result).
 For offline text in other languages, see the [C and C++ ABI](bindings/gen2-ffi/README.md),
-[Python binding](bindings/gen2-python/README.md) and [mobile examples](examples/embedded-mobile/README.md).
+[Node.js binding](bindings/gen2-node/README.md), [Python binding](bindings/gen2-python/README.md) and [mobile examples](examples/embedded-mobile/README.md).
 
 For local image generation, `Runtime::load_image_model` returns a typed
 `gen2::image::ImageModel` with progress, cancellation and shared runtime memory

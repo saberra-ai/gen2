@@ -232,6 +232,11 @@ jobs:
           sh tests/run.sh
           GEN2_LIBRARY="$PWD/target/debug/libgen2_ffi.so" PYTHONPATH=../gen2-python/src \
             python3 -B -m unittest discover -s ../gen2-python/tests -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the Node package offline and check ABI v1
+        run: GEN2_LIBRARY="$PWD/bindings/gen2-ffi/target/debug/libgen2_ffi.so" sh bindings/gen2-node/tests/run.sh
 
   # Every backend the README lists, built the way the README says to build it.
   # A backend that only compiles alongside another one is not a backend.
