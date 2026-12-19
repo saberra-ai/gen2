@@ -134,14 +134,14 @@ impl History {
             .map(|e| e.report.clone())
     }
 
-    pub(crate) fn timing(&self, id: RequestId) -> Option<super::ControllerTiming> {
+    pub(crate) fn clock(&self, id: RequestId) -> Option<Arc<super::ControllerClock>> {
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .rev()
             .find(|e| e.report.request_id == id)
-            .map(|e| e.clock.snapshot())
+            .map(|e| e.clock.clone())
     }
 
     fn record(&self, report: Arc<ExecutionReport>, clock: Arc<super::ControllerClock>) {

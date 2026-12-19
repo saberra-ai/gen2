@@ -909,7 +909,24 @@ impl Runtime {
         &self,
         id: crate::planning::RequestId,
     ) -> Option<crate::planning::ControllerTiming> {
-        self.inner.history.as_ref()?.timing(id)
+        Some(self.inner.history.as_ref()?.clock(id)?.snapshot())
+    }
+
+    /// Dispatch-time decision for a retained request that considered scoped
+    /// restore with supplied costs. See the report's KV reuse for the outcome.
+    pub fn resume_plan(
+        &self,
+        id: crate::planning::RequestId,
+    ) -> Option<crate::planning::ResumePlan> {
+        self.inner
+            .history
+            .as_ref()?
+            .clock(id)?
+            .resume
+            .get()?
+            .plan
+            .get()
+            .copied()
     }
 
     fn load_local(

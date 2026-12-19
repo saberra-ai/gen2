@@ -141,6 +141,7 @@ pub enum KvReuse {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub enum KvMiss {
+    PredictedCost,
     Unsupported,
     Incompatible,
     Truncated,

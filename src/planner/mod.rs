@@ -12,6 +12,9 @@ pub use calibration::{
     Recommendation,
 };
 mod report;
+mod resume;
+pub use resume::{ResumeChoice, ResumeCosts, ResumePlan};
+pub(crate) use resume::{ResumeRequest, Snapshot};
 mod timing;
 pub(crate) use timing::Slot;
 pub use timing::{ControllerClock, ControllerTiming};

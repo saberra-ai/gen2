@@ -33,7 +33,7 @@ struct State {
     generation: u64,
     staging: u64,
     prepared: Option<prewarm::Prepared>,
-    last_read: Option<(u64, u64)>,
+    observations: VecDeque<prewarm::Observation>,
 }
 
 impl State {
@@ -81,6 +81,9 @@ impl State {
             .trim(*limit, policy.retention, Some(&path))
             .map_err(|_| Storage)?;
         self.stats.evictions += evicted;
+        if evicted > 0 {
+            self.observations.clear();
+        }
         if let Some(miss) = reason {
             return Err(miss);
         }
@@ -91,6 +94,7 @@ impl State {
         if !self.make_room(size, policy) {
             return Err(Budget);
         }
+        let start = Instant::now();
         let bytes = codec::read_limited(&path, size).map_err(|_| Storage)?;
         let validate = || {
             #[cfg(feature = "snapshot-compression")]
@@ -104,6 +108,13 @@ impl State {
             if u128::from(age) >= policy.retention.as_micros() {
                 return Err(Expired);
             }
+            self.observe(
+                *key,
+                bytes.len() as u64,
+                size,
+                Some(start.elapsed()),
+                policy.retention - std::time::Duration::from_micros(age),
+            );
             Ok(Some(bytes))
         };
         let result = validate();
@@ -278,7 +289,7 @@ impl Cache {
     pub(crate) fn disable(&self) {
         let mut state = self.state.lock();
         state.prepared = None;
-        state.last_read = None;
+        state.observations.clear();
         state.entries.clear();
         state.stats.memory_bytes = 0;
         state.generation += 1;
@@ -294,7 +305,7 @@ impl Cache {
         state.generation += 1;
         self.interrupt_prewarm();
         state.prepared = None;
-        state.last_read = None;
+        state.observations.clear();
         state.entries.clear();
         state.stats.memory_bytes = 0;
         if let Some(policy) = &state.policy
@@ -436,14 +447,22 @@ impl Cache {
                 match write() {
                     Ok(count) => {
                         state.stats.evictions += count;
+                        if count > 0 {
+                            state.observations.clear();
+                        }
+                        state.observe(key, size, stored_size, None, policy.retention);
                         state.stats.compressed_bytes_saved = state
                             .stats
                             .compressed_bytes_saved
                             .saturating_add(size - stored_size);
                     }
-                    Err(_) => state.miss(KvMiss::Storage),
+                    Err(_) => {
+                        state.observations.clear();
+                        state.miss(KvMiss::Storage);
+                    }
                 }
             } else {
+                state.forget(key);
                 state.miss(KvMiss::Budget);
             }
         }
@@ -463,6 +482,7 @@ impl Cache {
         &self,
         model: Option<Key>,
         id: &str,
+        resume: Option<&crate::planning::ResumeRequest>,
         start: impl FnOnce(Option<(&[u8], Key)>) -> (T, bool),
     ) -> (T, Option<KvMiss>) {
         let Some(model) = model else {
@@ -475,6 +495,15 @@ impl Cache {
         };
         let key = Self::key(&policy, model, id);
         state.make_room(0, &policy);
+        if let Some(request) = resume {
+            let plan = state.resume_plan(Some(key), request.costs, 0, Ok(()));
+            let _ = request.plan.set(plan);
+            if let Some(reason) = plan.skip_reason {
+                state.miss(reason);
+                drop(state);
+                return (start(None).0, Some(reason));
+            }
+        }
         let prepared = state.take_prepared(key);
         let prewarmed = prepared.is_some();
         let memory = state
@@ -490,6 +519,9 @@ impl Cache {
             Ok(Some(bytes)) => bytes,
             other => {
                 let miss = other.err();
+                if !matches!(miss, Some(KvMiss::Budget | KvMiss::Storage)) {
+                    state.forget(key);
+                }
                 if let Some(reason) = miss {
                     state.miss(reason);
                 }
@@ -501,6 +533,7 @@ impl Cache {
         let (result, stale) = start(Some((&bytes, key)));
         state.stats.copy_time += started.elapsed();
         if stale {
+            state.forget(key);
             if let Some(i) = state.entries.iter().position(|e| e.0 == key) {
                 state.discard(i);
             }
@@ -543,6 +576,143 @@ mod tests {
     }
 
     #[test]
+    fn resume_uses_local_evidence_and_only_stages_when_the_work_fits() {
+        use crate::planning::{ResumeChoice, ResumeCosts};
+        let root = tempfile::tempdir().unwrap();
+        let policy = KvCachePolicy::memory("scope", 128 * 1024).with_disk(root.path(), 128 * 1024);
+        let model = [5; 32];
+        let cache = Cache::new(Some(policy)).unwrap();
+        let runtime = crate::Runtime::new().unwrap();
+        let hint = |id| Prewarm::new(runtime.clone(), cache.clone(), Some(model), id);
+        let costs = ResumeCosts {
+            cold_prefill_us: 100,
+            restore_us: 20,
+            prepare_us: Some(80),
+        };
+        let blob = snapshot();
+        let size = blob.len() as u64;
+        cache.save(model, "a", 0, 4096, |_| Some(blob.clone()));
+        let a = hint("a");
+        let resident = a.plan_resume(costs, 80);
+        assert_eq!(resident.choice, ResumeChoice::Exact);
+        assert_eq!(resident.exact_on_demand_us, Some(20));
+        assert_eq!(resident.peak_extra_bytes, Some(0));
+        cache.state.lock().discard(0);
+        let before = cache.stats();
+        let disk = a.plan_resume(costs, 80);
+        assert_eq!(disk.choice, ResumeChoice::Prewarm);
+        assert_eq!(disk.exact_on_demand_us, Some(100));
+        assert_eq!(disk.peak_extra_bytes, Some(size));
+        assert_eq!(a.plan_resume(costs, 79).choice, ResumeChoice::Cold);
+        assert!(a.prepare_if_faster(costs, 79).is_none());
+        assert_eq!(cache.stats(), before);
+        let cheaper = ResumeCosts {
+            prepare_us: Some(79),
+            ..costs
+        };
+        assert_eq!(a.plan_resume(cheaper, 0).choice, ResumeChoice::Exact);
+        let huge = ResumeCosts {
+            prepare_us: Some(u64::MAX),
+            ..costs
+        };
+        assert_eq!(a.plan_resume(huge, 0).choice, ResumeChoice::Cold);
+        let other = hint("b");
+        assert_eq!(other.plan_resume(cheaper, 90).choice, ResumeChoice::Probe);
+        assert!(other.prepare_if_faster(cheaper, 90).is_none());
+        assert_eq!(
+            a.prepare_if_faster(costs, 80).unwrap().status,
+            PrewarmStatus::Prepared
+        );
+        assert_eq!(cache.stats().memory_bytes, size);
+        let read = a.explain().last_prepare_us.unwrap();
+        a.revoke();
+        assert_eq!(
+            a.plan_resume(costs, 80).prewarm_status,
+            PrewarmStatus::Revoked
+        );
+        assert_eq!(cache.stats().memory_bytes, 0);
+        let fresh = hint("a");
+        assert_eq!(fresh.plan_resume(costs, 80).prepare_us, Some(read));
+        cache.save(model, "a", 0, 4096, |_| Some(blob.clone()));
+        assert_eq!(fresh.explain().last_prepare_us, None);
+        cache.clear().unwrap();
+        assert_eq!(fresh.plan_resume(costs, 80).snapshot_bytes, None);
+        assert!(fresh.prepare_if_faster(costs, 80).is_none());
+        assert_eq!(
+            hint("a").plan_resume(cheaper, 90).choice,
+            ResumeChoice::Probe
+        );
+    }
+
+    #[cfg(feature = "snapshot-compression")]
+    #[test]
+    fn prewarm_estimate_counts_packed_and_expanded_buffers_together() {
+        use crate::planning::{ResumeChoice, ResumeCosts};
+        let dir = tempfile::tempdir().unwrap();
+        let policy = KvCachePolicy::memory("scope", 256 * 1024)
+            .with_disk(dir.path(), 256 * 1024)
+            .with_compression(crate::kv::KvCompression {
+                codec_us_per_mib: 1,
+                storage_us_per_mib: 1000,
+                estimated_savings_percent: 50,
+            });
+        let model = [7; 32];
+        let key = Cache::key(&policy, model, "a");
+        let file = Directory::snapshot(dir.path(), "scope", &key);
+        let cache = Cache::new(Some(policy)).unwrap();
+        let blob = snapshot();
+        cache.save(model, "a", 0, 4096, |_| Some(blob.clone()));
+        let packed = file.metadata().unwrap().len();
+        let raw = blob.len() as u64;
+        assert!(packed < raw);
+        let peak = raw + packed;
+        let hint = Prewarm::new(
+            crate::Runtime::new().unwrap(),
+            cache.clone(),
+            Some(model),
+            "a",
+        );
+        let set_budget = |bytes| cache.state.lock().policy.as_mut().unwrap().memory = bytes;
+        cache.state.lock().discard(0);
+        let costs = ResumeCosts {
+            cold_prefill_us: 100,
+            restore_us: 20,
+            prepare_us: Some(30),
+        };
+        set_budget(peak - 1);
+        let refused = hint.plan_resume(costs, 30);
+        assert_eq!(refused.peak_extra_bytes, Some(peak));
+        assert_eq!(refused.prewarm_status, PrewarmStatus::Budget);
+        assert_eq!(refused.choice, ResumeChoice::Cold);
+        assert_eq!(refused.skip_reason, Some(KvMiss::Budget));
+        let request = crate::planning::ResumeRequest {
+            costs,
+            plan: Default::default(),
+        };
+        let (_, miss) = cache.restore(Some(model), "a", Some(&request), |v| {
+            assert!(v.is_none());
+            ((), false)
+        });
+        assert_eq!(miss, Some(KvMiss::Budget));
+        assert!(hint.prepare_if_faster(costs, 30).is_none());
+        assert_eq!(cache.stats().memory_bytes, 0);
+        set_budget(256 * 1024);
+        cache.save(model, "b", 0, 4096, |_| Some(blob.clone()));
+        set_budget(peak);
+        let reclaim = hint.plan_resume(costs, 30);
+        assert_eq!(reclaim.prewarm_status, PrewarmStatus::Budget);
+        assert_eq!(reclaim.choice, ResumeChoice::Exact);
+        assert_eq!(reclaim.reclaimable_limit_bytes, peak);
+        assert!(reclaim.available_bytes < peak);
+        assert!(hint.prepare_if_faster(costs, 30).is_none());
+        assert_eq!(cache.stats().memory_bytes, raw);
+        cache.state.lock().discard(0);
+        assert_eq!(hint.plan_resume(costs, 30).choice, ResumeChoice::Prewarm);
+        assert_eq!(hint.prepare_if_faster(costs, 30).unwrap().bytes, raw);
+        assert_eq!(cache.stats().memory_bytes, raw);
+    }
+
+    #[test]
     fn prepared_bytes_are_consumed_once_and_revocation_cannot_remove_a_later_save() {
         use PrewarmStatus::*;
         let root = tempfile::tempdir().unwrap();
@@ -558,6 +728,9 @@ mod tests {
         assert_eq!(first.prepare().status, Prepared);
         assert_eq!(first.explain().last_snapshot_bytes, Some(blob.len() as u64));
         assert_eq!(first.explain().status, Resident);
+        let other = Prewarm::new(runtime.clone(), cache.clone(), Some([5; 32]), "other");
+        assert_eq!(other.explain().last_snapshot_bytes, None);
+        assert_eq!(other.explain().last_prepare_us, None);
         let second = hint();
         assert_eq!(second.prepare().status, Resident);
         drop(second);
@@ -576,6 +749,7 @@ mod tests {
         assert_eq!(read(&cache, "thread").as_deref(), Some(blob.as_ref()));
         assert_eq!(cache.stats().memory_bytes, 0);
         assert_eq!(first.prepare().status, Missing);
+        assert_eq!(first.explain().last_prepare_us, None);
         fs::write(&path, &blob).unwrap();
         assert_eq!(first.prepare().status, Prepared);
         let newer = snapshot();
@@ -621,7 +795,7 @@ mod tests {
         let model = [5; 32];
         let cache = Cache::new(Some(policy.clone())).unwrap();
         let lookup = |id: &str| {
-            let ((), miss) = cache.restore(Some(model), id, |candidate| {
+            let ((), miss) = cache.restore(Some(model), id, None, |candidate| {
                 assert!(candidate.is_none());
                 ((), false)
             });
@@ -676,7 +850,7 @@ mod tests {
             policy.clone().with_disk(dir.path(), blob.len() as u64 - 1),
         ))
         .unwrap();
-        let reason = || reader.restore(Some(model), "id", |v| (v.is_none(), false));
+        let reason = || reader.restore(Some(model), "id", None, |v| (v.is_none(), false));
         assert_eq!(reason(), (true, Some(KvMiss::Budget)));
         assert!(!path.exists());
         write();
@@ -694,7 +868,7 @@ mod tests {
 
     fn read(cache: &Cache, id: &str) -> Option<Vec<u8>> {
         cache
-            .restore(Some([5; 32]), id, |candidate| {
+            .restore(Some([5; 32]), id, None, |candidate| {
                 (candidate.map(|(bytes, _)| bytes.to_vec()), false)
             })
             .0
@@ -804,7 +978,10 @@ mod tests {
         let a = open("../a");
         assert_eq!(read(&a, "id").as_deref(), Some(blob.as_ref()));
         assert!(read(&open("../A"), "id").is_none());
-        assert!(a.restore(Some([6; 32]), "id", |v| (v.is_none(), false)).0);
+        assert!(
+            a.restore(Some([6; 32]), "id", None, |v| (v.is_none(), false))
+                .0
+        );
         open("../A").clear().unwrap();
         let key = Cache::key(&policy("../a"), [5; 32], "id");
         let path = Directory::lock(root.path(), "../a").unwrap().path(&key);
@@ -824,7 +1001,7 @@ mod tests {
         cache.save([5; 32], "bad", 0, 4096, |_| Some(snapshot()));
         assert!(
             cache
-                .restore(Some([5; 32]), "bad", |v| (v.is_some(), true))
+                .restore(Some([5; 32]), "bad", None, |v| (v.is_some(), true))
                 .0
         );
         assert!(read(&cache, "bad").is_none());

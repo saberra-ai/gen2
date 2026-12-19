@@ -133,12 +133,24 @@ fn native_restore_matches_live_append_and_rejects_an_edited_assistant() {
     isolated.clear_kv_cache().unwrap();
     drop((isolated, model));
 
+    use gen2::planning::{ResumeChoice, ResumeCosts};
+    let costs = ResumeCosts {
+        cold_prefill_us: 1_000_000,
+        restore_us: 100,
+        prepare_us: None,
+    };
     let (reader, model) = open("alice");
     let mut restored = serde_json::from_slice(&bytes).unwrap();
     {
         use gen2::planning::{HostSignals, PrewarmStatus};
         let hint = model.prewarm(&restored);
         assert_eq!(hint.explain().status, PrewarmStatus::Eligible);
+        let before = reader.kv_cache_stats();
+        let unknown = hint.plan_resume(costs, u64::MAX);
+        assert_eq!(unknown.choice, ResumeChoice::Probe);
+        assert_eq!(unknown.snapshot_bytes, None);
+        assert!(hint.prepare_if_faster(costs, u64::MAX).is_none());
+        assert_eq!(before, reader.kv_cache_stats());
         assert_eq!(reader.kv_cache_stats().memory_bytes, 0);
         let mut signal = HostSignals::at(std::time::Instant::now());
         signal.paused = true;
@@ -156,7 +168,19 @@ fn native_restore_matches_live_append_and_rejects_an_edited_assistant() {
         assert!(reader.update_host_signals(signal));
         assert_eq!(reader.kv_cache_stats().memory_bytes, 0);
         assert!(reader.update_host_signals(HostSignals::at(std::time::Instant::now())));
-        assert_eq!(hint.prepare().status, PrewarmStatus::Prepared);
+        let measured = hint.plan_resume(costs, u64::MAX);
+        assert_eq!(measured.choice, ResumeChoice::Prewarm);
+        assert_eq!(measured.snapshot_bytes, Some(receipt.bytes));
+        assert_eq!(measured.peak_extra_bytes, Some(receipt.bytes));
+        assert_eq!(measured.prepare_us, hint.explain().last_prepare_us);
+        assert_eq!(reader.kv_cache_stats().memory_bytes, 0);
+        let other = model.prewarm(&Session::new()).plan_resume(costs, u64::MAX);
+        assert_eq!(other.choice, ResumeChoice::Probe);
+        assert_eq!(other.prepare_us, None);
+        assert_eq!(
+            hint.prepare_if_faster(costs, u64::MAX).unwrap().status,
+            PrewarmStatus::Prepared
+        );
         hint.revoke();
         assert_eq!(reader.kv_cache_stats().memory_bytes, 0);
         assert_eq!(hint.prepare().status, PrewarmStatus::Revoked);
@@ -178,7 +202,19 @@ fn native_restore_matches_live_append_and_rejects_an_edited_assistant() {
         }
     }
     assert!(removed > 0);
-    assert_eq!(run(&model, &mut restored, second), expected);
+    let plan = hint.plan_resume(costs, 0);
+    assert_eq!(plan.choice, ResumeChoice::Exact);
+    assert_eq!(plan.peak_extra_bytes, Some(0));
+    let attempt = model
+        .turn(&mut restored)
+        .input(second)
+        .reasoning(ThinkingMode::Off)
+        .greedy()
+        .max_tokens(16)
+        .resume_costs(costs);
+    let request_id = attempt.request_id().unwrap();
+    assert_eq!(attempt.run().unwrap().text(), expected);
+    assert_eq!(reader.resume_plan(request_id).unwrap(), plan);
     drop(hint);
     let stats = reader.kv_cache_stats();
     assert_eq!(stats.exact_restores, 1, "{stats:?}");
@@ -191,6 +227,32 @@ fn native_restore_matches_live_append_and_rejects_an_edited_assistant() {
         Some(KvReuse::ExactRestore(stats.tokens_skipped as usize))
     );
     assert!(stats.tokens_skipped > 0);
+
+    let mut rebuild: Session =
+        serde_json::from_slice(&serde_json::to_vec(&restored).unwrap()).unwrap();
+    let no_savings = ResumeCosts {
+        cold_prefill_us: costs.restore_us,
+        ..costs
+    };
+    let preview = model.prewarm(&rebuild).plan_resume(no_savings, 0);
+    assert!(preview.resident);
+    assert_eq!(preview.choice, ResumeChoice::Cold);
+    let attempt = model
+        .turn(&mut rebuild)
+        .input("Repeat.")
+        .reasoning(ThinkingMode::Off)
+        .greedy()
+        .max_tokens(16)
+        .resume_costs(no_savings);
+    let id = attempt.request_id().unwrap();
+    attempt.run().unwrap();
+    assert_eq!(reader.resume_plan(id).unwrap(), preview);
+    assert_eq!(
+        reader.execution_report(id).unwrap().kv_reuse,
+        Some(KvReuse::Miss(
+            gen2::advanced::runtime::KvMiss::PredictedCost
+        ))
+    );
 
     let mut edited = Session::new();
     run(&model, &mut edited, first);

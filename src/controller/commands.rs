@@ -977,7 +977,8 @@ fn handle_chat_command(
             let model_key = state.cache_model.filter(|_| cooperative && tools.is_none());
             #[cfg(feature = "backend-llamacpp")]
             let prompts = model_key.and_then(|key| state.cache.prompts(key));
-            let (session, disk_miss) = state.cache.restore(model_key, &chat_id, |_snapshot| {
+            let resume = slot.as_ref().and_then(crate::planning::Slot::resume);
+            let start = |_snapshot: Option<(&[u8], [u8; 32])>| {
                 #[cfg(feature = "backend-llamacpp")]
                 let restore = match _snapshot {
                     Some((bytes, key)) => Some(crate::kv::Restore::Exact(bytes, key)),
@@ -1004,7 +1005,8 @@ fn handle_chat_command(
                     )
                 });
                 (result, stale)
-            });
+            };
+            let (session, disk_miss) = state.cache.restore(model_key, &chat_id, resume, start);
             match session {
                 Err(e) => {
                     emit_must_deliver(state.metrics.as_ref(), &tx, super::backend_failure(e));

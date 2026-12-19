@@ -1,4 +1,5 @@
 use super::{Cache, Directory, Key, State, codec};
+use crate::planning::{ResumeChoice, ResumeCosts, ResumePlan, Snapshot};
 use crate::{Model, Runtime, Session};
 use bytes::Bytes;
 use serde::Serialize;
@@ -27,8 +28,7 @@ pub enum PrewarmStatus {
     Prepared,
 }
 
-/// Preview uses only local observations. The last sample belongs to this
-/// cache and may have a different size or compression ratio.
+/// Preview uses only local observations for this scoped model and session.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct PrewarmPlan {
     pub status: PrewarmStatus,
@@ -73,7 +73,115 @@ impl Prepared {
     }
 }
 
+pub(super) struct Observation {
+    key: Key,
+    bytes: u64,
+    peak: u64,
+    elapsed_us: Option<u64>,
+    since: Instant,
+    remaining: Duration,
+}
+
 impl State {
+    pub(super) fn forget(&mut self, key: Key) {
+        if let Some(i) = self.observations.iter().position(|o| o.key == key) {
+            self.observations.remove(i);
+        }
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        key: Key,
+        bytes: u64,
+        stored: u64,
+        elapsed: Option<Duration>,
+        remaining: Duration,
+    ) {
+        self.forget(key);
+        if self.observations.len() == 512 {
+            self.observations.pop_front();
+        }
+        self.observations.push_back(Observation {
+            key,
+            bytes,
+            peak: if stored == bytes {
+                bytes
+            } else {
+                stored.saturating_add(bytes)
+            },
+            elapsed_us: elapsed.map(|t| u64::try_from(t.as_micros()).unwrap_or(u64::MAX)),
+            since: Instant::now(),
+            remaining,
+        });
+    }
+
+    fn observation(&self, key: Key) -> Option<&Observation> {
+        self.observations
+            .iter()
+            .rev()
+            .find(|o| o.key == key && o.since.elapsed() < o.remaining)
+    }
+
+    fn available(&self) -> u64 {
+        let expired = self
+            .prepared
+            .as_ref()
+            .filter(|p| p.expired())
+            .map_or(0, |p| p.bytes.len() as u64);
+        self.policy.as_ref().filter(|p| !p.disabled).map_or(0, |p| {
+            p.memory
+                .saturating_sub(self.stats.memory_bytes - expired + self.staging)
+        })
+    }
+
+    pub(super) fn resume_plan(
+        &self,
+        key: Option<Key>,
+        costs: ResumeCosts,
+        lead_us: u64,
+        permission: Result<(), PrewarmStatus>,
+    ) -> ResumePlan {
+        use PrewarmStatus::*;
+        let available = self.available();
+        let (Some(key), Some(policy)) = (key, self.policy.as_ref().filter(|p| !p.disabled)) else {
+            return Snapshot::default().evaluate(
+                costs,
+                lead_us,
+                available,
+                permission.err().unwrap_or(Disabled),
+            );
+        };
+        let prepared = self.prepared.as_ref().filter(|p| !p.expired());
+        let resident = self
+            .entries
+            .iter()
+            .find(|e| e.0 == key && e.1.elapsed() < policy.retention)
+            .map(|e| e.2.len() as u64)
+            .or_else(|| {
+                prepared
+                    .filter(|p| p.key == key)
+                    .map(|p| p.bytes.len() as u64)
+            });
+        let status = match permission {
+            Err(reason) => reason,
+            _ if policy.disk.is_none() => Disabled,
+            _ if resident.is_some() => Resident,
+            _ if prepared.is_some() || self.staging > 0 => CacheBusy,
+            _ if available == 0 => Budget,
+            _ => Eligible,
+        };
+        let sample = self.observation(key);
+        Snapshot {
+            resident,
+            disk_enabled: policy.disk.is_some(),
+            reclaimable_limit_bytes: policy.memory.saturating_sub(self.staging),
+            bytes: sample.map(|s| s.bytes),
+            peak: sample.map(|s| s.peak),
+            measured_us: sample.and_then(|s| s.elapsed_us),
+        }
+        .evaluate(costs, lead_us, available, status)
+    }
+
     pub(super) fn release_prepared(&mut self) {
         if let Some(p) = self.prepared.take() {
             self.stats.memory_bytes -= p.bytes.len() as u64;
@@ -127,10 +235,7 @@ impl Prewarm {
     pub(super) fn new(runtime: Runtime, cache: Cache, model: Option<Key>, id: &str) -> Self {
         let target = model.and_then(|model| {
             let state = cache.state.lock();
-            let policy = state
-                .policy
-                .as_ref()
-                .filter(|p| !p.disabled && p.disk.is_some())?;
+            let policy = state.policy.as_ref().filter(|p| !p.disabled)?;
             Some((Cache::key(policy, model, id), state.generation))
         });
         Self {
@@ -173,7 +278,16 @@ impl Prewarm {
         if state.generation != generation {
             return Err(PrewarmStatus::Revoked);
         }
-        if state.entries.iter().any(|e| e.0 == key) {
+        let policy = state
+            .policy
+            .as_ref()
+            .filter(|p| p.disk.is_some())
+            .ok_or(PrewarmStatus::Disabled)?;
+        if state
+            .entries
+            .iter()
+            .any(|e| e.0 == key && e.1.elapsed() < policy.retention)
+        {
             return Err(PrewarmStatus::Resident);
         }
         if let Some(p) = state.prepared.as_ref().filter(|p| !p.expired()) {
@@ -188,19 +302,11 @@ impl Prewarm {
 
     pub fn explain(&self) -> PrewarmPlan {
         let state = self.cache.state.lock();
-        let expired = state
-            .prepared
-            .as_ref()
-            .filter(|p| p.expired())
-            .map_or(0, |p| p.bytes.len() as u64);
-        let available_bytes = state
-            .policy
-            .as_ref()
-            .filter(|p| !p.disabled)
-            .map_or(0, |p| {
-                p.memory
-                    .saturating_sub(state.stats.memory_bytes - expired + state.staging)
-            });
+        let available_bytes = state.available();
+        let read = self
+            .key(&state)
+            .and_then(|key| state.observation(key))
+            .filter(|o| o.elapsed_us.is_some());
         let status = match self.eligible(&state) {
             Err(reason) => reason,
             Ok(_) if state.staging > 0 => PrewarmStatus::CacheBusy,
@@ -210,16 +316,47 @@ impl Prewarm {
         PrewarmPlan {
             status,
             available_bytes,
-            last_snapshot_bytes: state.last_read.map(|v| v.0),
-            last_prepare_us: state.last_read.map(|v| v.1),
+            last_snapshot_bytes: read.map(|o| o.bytes),
+            last_prepare_us: read.and_then(|o| o.elapsed_us),
         }
+    }
+
+    fn key(&self, state: &State) -> Option<Key> {
+        let (key, generation) = self.target?;
+        (generation == state.generation && !self.revoked.load(Ordering::Acquire)).then_some(key)
+    }
+
+    /// Compare reconstruction paths without opening a file or reserving space.
+    /// Lead time is the work window before the next turn is expected.
+    pub fn plan_resume(&self, costs: ResumeCosts, lead_us: u64) -> ResumePlan {
+        let state = self.cache.state.lock();
+        let key = self.key(&state);
+        let permission = if key.is_none() && self.target.is_some() {
+            Err(PrewarmStatus::Revoked)
+        } else {
+            self.check()
+        };
+        state.resume_plan(key, costs, lead_us, permission)
+    }
+
+    /// Replan on the worker. Only a predicted win with sufficient lead time
+    /// starts I/O. The read still requires a valid permit and available space.
+    pub fn prepare_if_faster(&self, costs: ResumeCosts, lead_us: u64) -> Option<PrewarmReport> {
+        (self.plan_resume(costs, lead_us).choice == ResumeChoice::Prewarm).then(|| self.prepare())
     }
 
     /// Blocking. Run on a worker. Preparation never samples tokens or
     /// evicts existing entries. Exact restore still validates the transcript.
     pub fn prepare(&self) -> PrewarmReport {
         let start = Instant::now();
-        let result = self.read(start);
+        let result = self.read();
+        if matches!(result, Err(PrewarmStatus::Missing | PrewarmStatus::Invalid))
+            && let Some(mut state) = self.cache.state.try_lock()
+            && let Some(key) = self.key(&state)
+            && state.observation(key).is_some_and(|o| o.since < start)
+        {
+            state.forget(key);
+        }
         PrewarmReport {
             status: result
                 .as_ref()
@@ -287,7 +424,7 @@ impl Prewarm {
         })
     }
 
-    fn read(&self, start: Instant) -> Result<u64, PrewarmStatus> {
+    fn read(&self) -> Result<u64, PrewarmStatus> {
         use PrewarmStatus::*;
         let started_at = self.cache.interrupts.load(Ordering::Acquire);
         let (key, policy) = {
@@ -297,6 +434,7 @@ impl Prewarm {
         };
         let (root, limit) = policy.disk.as_ref().ok_or(Disabled)?;
         let path = Directory::snapshot(root, &policy.namespace, &key);
+        let start = Instant::now();
         let mut file = std::fs::File::open(path).map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
                 Missing
@@ -339,9 +477,11 @@ impl Prewarm {
             .checked_sub(Duration::from_micros(age))
             .filter(|t| !t.is_zero())
             .ok_or(Invalid)?;
+        let elapsed = start.elapsed();
         let mut state = self.cache.state.lock();
         self.check_interrupt(started_at)?;
         self.eligible(&state)?;
+        let stored = size;
         let size = bytes.len() as u64;
         charge.0 = None;
         state.staging = 0;
@@ -355,7 +495,7 @@ impl Prewarm {
             remaining,
         });
         state.stats.memory_bytes += size;
-        state.last_read = Some((size, start.elapsed().as_micros() as u64));
+        state.observe(key, size, stored, Some(elapsed), remaining);
         Ok(size)
     }
 }

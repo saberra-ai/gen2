@@ -232,6 +232,7 @@ impl GenerationOptions {
 pub struct Turn<'a> {
     model: &'a Model,
     session: &'a mut Session,
+    resume_costs: Option<crate::planning::ResumeCosts>,
     staged: Vec<Message>,
     options: GenerationOptions,
     tool_choice: ToolChoice,
@@ -266,11 +267,19 @@ impl<'a> Turn<'a> {
             request_schema: false,
             raw_grammar: false,
             schema_prepared: false,
+            resume_costs: None,
             observation: model.history().map(|h| (h.next(), Arc::default())),
             priority: crate::Priority::default(),
             start_before: None,
             cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Compare exact scoped restore with cold prefix prefill at dispatch.
+    /// Live appends and independent shared prompt matches remain eligible.
+    pub fn resume_costs(mut self, costs: crate::planning::ResumeCosts) -> Self {
+        self.resume_costs = Some(costs);
+        self
     }
 
     /// Lookup key for this invocation when the runtime collects reports.
@@ -763,10 +772,19 @@ impl<'a> Turn<'a> {
         if let Some(system) = self.system_override {
             chat = chat.system_override(Some(system));
         }
+        let mut clock = recording.as_ref().map(|r| r.clock.clone());
+        if let Some(costs) = self.resume_costs {
+            let _ = clock.get_or_insert_with(Arc::default).resume.set(Box::new(
+                crate::planning::ResumeRequest {
+                    costs,
+                    plan: Default::default(),
+                },
+            ));
+        }
         let schedule = super::chat::Schedule {
             priority: self.priority,
             start_before: self.start_before,
-            clock: recording.as_ref().map(|r| r.clock.clone()),
+            clock,
         };
         let (stream, session) = if microphone {
             chat.begin_microphone(&staged, self.cancel.clone(), schedule)?

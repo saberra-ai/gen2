@@ -21,6 +21,7 @@ pub struct ControllerTiming {
 #[derive(Default, Debug)]
 #[doc(hidden)]
 pub struct ControllerClock {
+    pub(crate) resume: OnceLock<Box<super::ResumeRequest>>,
     pub(crate) dispatch: OnceLock<Instant>,
     pub(crate) queue_delay: OnceLock<u64>,
     pub(crate) cancel: OnceLock<Instant>,
@@ -64,6 +65,10 @@ impl ControllerClock {
 pub(crate) struct Slot(Arc<ControllerClock>);
 
 impl Slot {
+    pub(crate) fn resume(&self) -> Option<&super::ResumeRequest> {
+        self.0.resume.get().map(Box::as_ref)
+    }
+
     pub(crate) fn step(&self, start: Instant) {
         self.0.prefill_us.fetch_add(
             micros(start, Instant::now()).unwrap_or(0),
