@@ -1905,6 +1905,7 @@ pub(super) fn tick_active_chats(
                 if let EmitResult::Disconnected = r {
                     receiver_dead = true;
                 }
+                r
             };
 
             match step {
@@ -1928,8 +1929,9 @@ pub(super) fn tick_active_chats(
                     }
                 }
                 Ok(Some(Ok(TokenEvent::Eos))) => {
-                    emit(ControllerEvent::Eos);
-                    if !receiver_dead && matches!(chat.workload, WorkloadKind::PrimaryChat) {
+                    if matches!(emit(ControllerEvent::Eos), EmitResult::Sent)
+                        && matches!(chat.workload, WorkloadKind::PrimaryChat)
+                    {
                         foreground_completion = Some(Instant::now());
                     }
                     chat.state = ChatRunState::Completed(CompletionReason::Eos);
@@ -2011,6 +2013,50 @@ pub(super) fn tick_active_chats(
         std::thread::sleep(tick_busy);
     }
     foreground_completion
+}
+
+#[test]
+fn host_handoff_requires_delivery_of_the_foreground_reply() {
+    for capacity in [0, 16] {
+        let script = crate::test_support::Script::new().say([]);
+        let mut state =
+            ControllerState::with_engine((script.into_engine_factory())(), Default::default());
+        let (resp, loaded) = std::sync::mpsc::channel();
+        let _ = dispatch_cmd(
+            ControllerCmd::LoadModel {
+                model_path: "/scripted/model.gguf".into(),
+                settings: Default::default(),
+                mmproj_path: None,
+                api_key: None,
+                api_format: None,
+                api_model: None,
+                resp,
+            },
+            &mut state,
+        );
+        loaded.try_recv().unwrap().unwrap();
+        let (tx, events) = std::sync::mpsc::sync_channel(capacity);
+        let _ = dispatch_cmd(
+            ControllerCmd::StartChat {
+                chat_id: "foreground".into(),
+                messages: vec![Message::user("hello")],
+                gen_spec: GenSpec::default(),
+                thinking: Default::default(),
+                model_id: None,
+                model_size_bytes: None,
+                tools: None,
+                tx,
+            },
+            &mut state,
+        );
+        let plan = crate::planning::HostState::default().schedule();
+        let completions = (0..3)
+            .filter_map(|_| tick_active_chats(&mut state, Duration::ZERO, plan))
+            .count();
+        let delivered = events.try_iter().any(|e| matches!(e, ControllerEvent::Eos));
+        assert_eq!(delivered, capacity > 0);
+        assert_eq!(completions, usize::from(delivered));
+    }
 }
 
 #[cfg(test)]
