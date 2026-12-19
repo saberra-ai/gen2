@@ -1,6 +1,6 @@
 # Metal cancellation, history reuse and scheduling
 
-These are exploratory release builds on a shared M4 Pro with 64 GB, macOS 26.3, Rust 1.98 and llama.cpp revision `8642541b`. The local GGUFs were [Qwen3 0.6B Q4_K_M](../qwen-preview.json) and [Llama 3.2 3B Instruct Q4_K_M](../llama-preview.json). The linked manifests identify the files. The cancellation and history runs used reduced process priority. Other jobs, power state and thermals were uncontrolled. Each p95 uses the nearest rank after excluding trial zero.
+These are exploratory release builds on a shared M4 Pro with 64 GB, macOS 26.3, Rust 1.98 and llama.cpp revision `8642541b`. The local GGUFs were [Qwen3 0.6B Q4_K_M](../qwen-preview.json) and [Llama 3.2 3B Instruct Q4_K_M](../llama-preview.json). The linked manifests identify the files. The original cancellation and history runs used reduced process priority. Other jobs, power state and thermals were uncontrolled. Each p95 uses the nearest rank after excluding trial zero.
 
 ## Cancellation
 
@@ -151,3 +151,48 @@ GEN2_FAIRNESS_OUTPUT="$out/qwen-device.jsonl" PIO_SCHEDULER_TRIALS=20 \
     -- --ignored --nocapture --test-threads=1
 python3 -B benches/responsiveness.py "$out/qwen-device.jsonl"
 ```
+
+## Cancellation at foreground completion
+
+The host often decides whether it still needs background work when a foreground reply ends. With the shared GPU permit, the next background batch can start while the host is processing that reply. Cancelling during submission can leave the controller waiting for GPU work as it drops the session.
+
+We compared the priority scheduler at `3b709067` with the handoff in `8b215c00`. The latter gives controllers already queued for background work up to 64 µs after foreground EOS for the host to send a command. The original aging deadline still applies. Each waiter gets one such window. Foreground work remains eligible. A later fix suppresses the window if a raw channel discards EOS. All measured foreground replies reached the caller.
+
+Run the [two-model command](#reproduce-the-comparison) at each revision in both role assignments. We ran the control with Qwen first and reversed the order for the handoff. Each cell below uses 20 measured pairs after one warmup, on the shared M4 Pro with Metal. All 80 pairs matched their idle greedy output. Both models made progress during every overlap.
+
+### What the caller and scheduler waited for
+
+The call clock surrounds `Canceller::cancel()`. The release clock runs from the stop signal to controller slot release, including synchronous cleanup. Both use whole microseconds, so a value of zero is below the resolution of the recording. The table reports p95, with release converted to milliseconds. The final column sums steps completed after the caller's final peer count sample, just before cancellation. That count includes failed steps and can include a step already in progress.
+
+| Background model | Build | Call (µs) | Release (ms) | Releases ≥20 ms | Later steps |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Llama | [Control](qwen-handoff-1.jsonl) | 1 | 24.480 | 10/20 | 13 |
+| Llama | [Handoff](qwen-handoff-2.jsonl) | 9 | 10.292 | 1/20 | 1 |
+| Qwen | [Control](llama-handoff-1.jsonl) | 1 | 23.831 | 5/20 | 13 |
+| Qwen | [Handoff](llama-handoff-2.jsonl) | 5 | 17.647 | 1/20 | 2 |
+
+Both revised misses included another step. The longest release took 22.409 ms on Llama and 22.871 ms on Qwen. The handoff cannot interrupt a submitted GPU batch.
+
+### Foreground latency during this comparison
+
+| Foreground model | Build | Idle p95 (ms) | Competing p95 (ms) | Competing / idle | Minimum peer progress (steps) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen | Control | 292.352 | 416.823 | 1.43× | 2 |
+| Qwen | Handoff | 522.188 | 633.071 | 1.21× | 4 |
+| Llama | Control | 1,573.458 | 1,853.632 | 1.18× | 18 |
+| Llama | Handoff | 1,607.243 | 2,105.708 | 1.31× | 19 |
+
+Foreground latency increased for both models. The host's one-minute load average was 13.09 before the control, 27.37 between builds and 143.21 after the handoff run. These single launches cannot isolate the runtime's effect on foreground latency or qualify a release target. Repeat in alternating order under stable load before drawing that conclusion.
+
+### Random arrivals under heavy load
+
+We repeated the [randomized probe](#repeat-a-launch) on each model with `--features validation`, normal process priority and no shared permit. This run included the delivery fix at `df1f3c4c`. Each phase had a warmup and 30 measured trials. The host's one-minute load average rose from 134.87 before the build to 337.98 after both launches. Treat this as a stress sample. The earlier A/B results used different load conditions and reduced process priority.
+
+| Model | Phase | Cancel call p95 (µs) | Cancel through finish p95 (ms) | Slot release p95 (ms) | Longest native call excluding cleanup (ms) |
+| --- | --- | ---: | ---: | ---: | --- |
+| [Qwen](qwen-cancel-5.jsonl) | Prefill | 16 | 31.538 | 28.408 | 43.490 prefill wait |
+| Qwen | Decode | 5 | 6.581 | 6.541 | 26.430 decode |
+| [Llama](llama-cancel-5.jsonl) | Prefill | 27 | 22.626 | 22.539 | 24.497 prefill wait |
+| Llama | Decode | 7 | 14.013 | 13.986 | 28.269 prefill wait |
+
+The native peak includes prompt processing during decode trials. Both prefill runs missed the 20 ms release target. All 60 measured prefill stops recorded `prefill_cleanup`. Its maximum duration was 18.587 ms on Qwen and 25.641 ms on Llama. Teardown can wait for native work when cancellation interrupts submission. These durations are already included in the release clock.

@@ -161,7 +161,9 @@ After a deferral or refusal, reconsider on a later pressure or capacity change. 
 
 Set `Runtime::builder().shared_gpu_permit(true)` to serialize turn dispatch and inference steps across participating GPU controllers in one runtime. Model loads, native checkpoints and unrelated GPU work are outside this policy. This policy is opt-in. CPU-only controllers can run independently.
 
-Each controller requests the permit at the highest priority of its ready work. A controller with foreground work goes ahead of background-only controllers until they have waited 64 ms. At that point they join the foreground class with their original queue positions. Within a class, the earliest waiter goes first. A controller with only background work can run immediately on an idle device.
+Each controller requests the permit at the highest priority of its ready work. A controller with foreground work goes ahead of background-only controllers until they have waited 64 ms. At that point they join the foreground class with their original queue positions. Within a class, the earliest waiter goes first. A new background request can run immediately on an idle device.
+
+When a foreground turn delivers end of sequence, background controllers already waiting for the GPU get a single 64 µs window for the host to react. Gen2 keeps the GPU free during this interval. The wait ends at the original 64 ms aging deadline if that comes first. Another reply cannot extend it. A foreground promotion can bypass it. This only affects controllers using the shared permit. The timer controls eligibility and OS scheduling can delay the next poll.
 
 Priority changes take effect when a controller polls again. The controller still schedules its own turns after it receives a grant. An active native step can run past the aging threshold. The [two-model measurements](../benches/results/embedded/latency/README.md#priority-across-two-models) show the effect on both foreground latency and background progress.
 
@@ -189,7 +191,9 @@ With execution history enabled, read `turn.canceller().controller_timing()` duri
 
 The caller can observe a terminal event while the controller is still releasing work. Check `slot_released_us` for that boundary. A queued or refused request that never started has no release timestamp. `cancel_to_release_us` measures time since the first explicit cancellation. It stays absent when a turn completed before cancellation. An idle retained conversation can keep its resources after the scheduler stops running the turn.
 
-On Metal, ordinary adaptive text prefill waits for outstanding work between unfinished batches. Measure both the native submission and the `prefill_wait` span. A GPU call can still outlast a cancellation deadline. The [randomized cancellation probe](../benches/results/embedded/latency/) reports slot release and caller completion separately.
+For responsive cancellation, keep a `Canceller` on the UI side and let a worker own the stream. On stop, call `cancel()` and ignore any more output from that invocation. The worker can drain the stream and call `finish()` to settle partial history. Check the terminal outcome because completion can race with cancellation. Wait for the worker before reusing the session. If capacity matters, inspect `controller_timing().cancel_to_release_us` with execution history enabled. Returning from `cancel()` only confirms the local signal.
+
+On Metal, ordinary adaptive text prefill waits for outstanding work between unfinished batches. The debug target `gen2::llama::blocking` reports native submission as `prefill` and synchronization as `prefill_wait`. If a batch fails or stops, `prefill_cleanup` measures destruction of its state, which can include waiting for submitted GPU work. A running GPU call can still outlast a cancellation deadline. See the [cancellation measurements](../benches/results/embedded/latency/README.md#cancellation-at-foreground-completion).
 
 ### Inspect scheduling under host pressure
 
