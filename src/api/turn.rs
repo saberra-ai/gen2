@@ -309,6 +309,44 @@ impl<'a> Turn<'a> {
         spec
     }
 
+    fn ordinary_text(&self, spec: &GenSpec) -> bool {
+        !self.require_full_context
+            && self.grammar.is_none()
+            && spec.grammar.is_none()
+            && self.resume_costs.is_none()
+            && spec.output_mode == OutputMode::Text
+            && (matches!(self.tool_choice, ToolChoice::None)
+                || self
+                    .tools_override
+                    .as_ref()
+                    .unwrap_or(self.session.tools())
+                    .is_empty())
+            && crate::session_rt::media_util::media_parts(
+                self.session.messages().iter().chain(&self.staged),
+            )
+            .next()
+            .is_none()
+    }
+
+    fn prefill_policy(&self, microphone: bool) -> crate::planning::PrefillPolicy {
+        use crate::planning::PrefillPolicy;
+        let policy = self.model.runtime().prefill_policy();
+        if policy == PrefillPolicy::Responsive || microphone || self.draft_costs.is_some() {
+            return PrefillPolicy::Responsive;
+        }
+        let spec = self.generation_spec();
+        if self.ordinary_text(&spec)
+            && matches!(
+                spec.speculative,
+                None | Some(crate::backend::common::speculative::SpeculativeMode::Off)
+            )
+        {
+            policy
+        } else {
+            PrefillPolicy::Responsive
+        }
+    }
+
     fn plan_draft(
         &self,
         spec: &GenSpec,
@@ -324,24 +362,7 @@ impl<'a> Turn<'a> {
             Some(crate::backend::common::speculative::SpeculativeMode::Off)
         ) {
             Some(DraftReason::ExplicitOff)
-        } else if microphone
-            || self.require_full_context
-            || self.grammar.is_some()
-            || spec.grammar.is_some()
-            || self.resume_costs.is_some()
-            || spec.output_mode != OutputMode::Text
-            || (!matches!(self.tool_choice, ToolChoice::None)
-                && !self
-                    .tools_override
-                    .as_ref()
-                    .unwrap_or(self.session.tools())
-                    .is_empty())
-            || crate::session_rt::media_util::media_parts(
-                self.session.messages().iter().chain(&self.staged),
-            )
-            .next()
-            .is_some()
-        {
+        } else if microphone || !self.ordinary_text(spec) {
             Some(DraftReason::Incompatible)
         } else if spec.temperature != Some(0.0) {
             Some(DraftReason::NonGreedy)
@@ -359,7 +380,11 @@ impl<'a> Turn<'a> {
     /// Preview scheduling advice without dispatch. The controller can
     /// revise this plan at a safe boundary if the host updates its signals.
     pub fn explain_schedule(&self) -> crate::planning::SchedulePlan {
-        self.model.runtime().host_state().schedule()
+        self.model
+            .runtime()
+            .host_state()
+            .schedule()
+            .for_prefill(self.prefill_policy(false), self.current_priority())
     }
 
     /// Preview the request without restoring weights, staging input, or invoking the controller.
@@ -680,8 +705,14 @@ impl<'a> Turn<'a> {
     }
 
     fn dispatch(self, microphone: bool) -> Result<Dispatch<'a>> {
-        let schedule = self.explain_schedule();
         let priority = self.current_priority();
+        let policy = self.prefill_policy(microphone);
+        let schedule = self
+            .model
+            .runtime()
+            .host_state()
+            .schedule()
+            .for_prefill(policy, priority);
         let mut recording =
             self.observation
                 .as_ref()
@@ -696,7 +727,7 @@ impl<'a> Turn<'a> {
                         clock.clone(),
                     )
                 });
-        let result = self.begin_dispatch(microphone, schedule, priority, &mut recording);
+        let result = self.begin_dispatch(microphone, schedule, priority, policy, &mut recording);
         if let (Err(error), Some(recording)) = (&result, recording.as_mut()) {
             recording.fail(error);
         }
@@ -708,11 +739,18 @@ impl<'a> Turn<'a> {
         microphone: bool,
         schedule: crate::planning::SchedulePlan,
         priority: crate::Priority,
+        policy: crate::planning::PrefillPolicy,
         recording: &mut Option<Box<crate::planning::Recording>>,
     ) -> Result<Dispatch<'a>> {
         let mut spec = self.generation_spec();
         let draft = self.plan_draft(&spec, schedule.host, microphone);
         let mut clock = recording.as_ref().map(|r| r.clock.clone());
+        if policy == crate::planning::PrefillPolicy::FirstText {
+            let _ = clock
+                .get_or_insert_with(Arc::default)
+                .prefill_policy
+                .set(policy);
+        }
         if let Some(plan) = draft
             && (clock.is_some() || plan.choice == crate::planning::Speculation::DFlash2)
         {
@@ -2067,6 +2105,85 @@ mod tests {
             .get_controller_metrics()
             .unwrap();
         assert_eq!(metrics.receiver_disconnects, 1);
+    }
+
+    #[test]
+    fn first_text_rechecks_priority_between_batches_and_preserves_dispatch_advice() {
+        use crate::{Priority, planning::PrefillPolicy};
+        let runtime = Runtime::builder()
+            .prefill_policy(PrefillPolicy::FirstText)
+            .execution_history(4)
+            .build()
+            .unwrap();
+        let script = Script::new().say(["ok"]);
+        let model = runtime.scripted_in(script.clone(), 1);
+        let mut session = Session::new();
+        assert_eq!(
+            model
+                .turn(&mut session)
+                .output_mode(crate::generation::OutputMode::Speech)
+                .explain_schedule()
+                .prefill_policy,
+            PrefillPolicy::Responsive
+        );
+        for priority in [Priority::Foreground, Priority::Background] {
+            let gate = Gate::new();
+            script.block_next_prefill(gate.clone());
+            let turn = model.turn(&mut session).user("hello").priority(priority);
+            let id = turn.request_id().unwrap();
+            let control = turn.priority_handle();
+            let plan = turn.explain_schedule();
+            let (expected, next) = match priority {
+                Priority::Foreground => (PrefillPolicy::FirstText, Priority::Background),
+                Priority::Background => (PrefillPolicy::Responsive, Priority::Foreground),
+            };
+            assert_eq!(plan.prefill_policy, expected);
+            let stream = turn.stream().unwrap();
+            assert!(gate.wait_until_reached());
+            control.set(next);
+            gate.open();
+            assert_eq!(stream.finish().unwrap().text(), "ok");
+            model.info();
+            assert_eq!(runtime.schedule_plan(id).unwrap(), plan);
+            let stats = runtime.prefill_stats(id).unwrap();
+            assert_eq!(stats.steps, 2);
+            assert_eq!(stats.first_text_requests, 1);
+            assert_eq!(stats.limited_requests, 0);
+            let analysis = runtime.explain_analyze(id).unwrap().to_string();
+            assert!(analysis.contains(&format!("Prefill {expected:?}")));
+            assert!(analysis.contains("FirstText requests 1"));
+        }
+    }
+
+    #[test]
+    fn first_text_yields_to_a_peer_queued_during_setup() {
+        use crate::planning::PrefillPolicy;
+        let runtime = Runtime::builder()
+            .prefill_policy(PrefillPolicy::FirstText)
+            .execution_history(4)
+            .max_active_sessions(2)
+            .build()
+            .unwrap();
+        let script = Script::new().say(["ok"]);
+        let start = Gate::new();
+        let batch = Gate::new();
+        batch.open();
+        script.block_next_start(start.clone());
+        script.block_next_prefill(batch);
+        let model = runtime.scripted_in(script, 1);
+        let mut session = Session::new();
+        let turn = model.turn(&mut session).user("first");
+        let id = turn.request_id().unwrap();
+        let first = turn.stream().unwrap();
+        assert!(start.wait_until_reached());
+        let peer = model.generate("peer").stream().unwrap();
+        start.open();
+        assert_eq!(first.finish().unwrap().text(), "ok");
+        assert_eq!(peer.finish().unwrap().text(), "ok");
+        model.info();
+        let stats = runtime.prefill_stats(id).unwrap();
+        assert_eq!(stats.steps, 2);
+        assert_eq!(stats.first_text_requests, 0);
     }
 
     #[test]

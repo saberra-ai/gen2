@@ -13,6 +13,7 @@ mod prefill;
 mod prefix;
 
 use self::microphone::MicrophoneCapture;
+use self::prefill::Batch;
 use super::bundle::ModelBundle;
 use super::media::MediaPrompt;
 use super::puller::TokenPuller;
@@ -313,9 +314,10 @@ impl TextPrefill {
         ctx: &mut SessionCtxCell,
         pos: i32,
         cancel: &AtomicBool,
-        adaptive: bool,
+        batch: Batch,
+        metal: bool,
     ) -> Result<i32, ExecError> {
-        let metal = adaptive && ctx.borrow_owner().offload.backend.as_deref() == Some("MTL");
+        let adaptive = batch != Batch::Fixed;
         let single_batch = if metal && pos > 0 { 64 } else { 32 };
         use crate::planning::PROBE_TOKENS;
         if adaptive && self.cursor == 0 && self.tokens.len() > single_batch {
@@ -325,7 +327,7 @@ impl TextPrefill {
             .capture
             .as_ref()
             .map_or(self.tokens.len(), |c| c.boundary);
-        let end = (self.cursor + self.limit).min(boundary);
+        let end = (self.cursor + batch.limit(self.capacity, self.limit)).min(boundary);
         self.batch.clear();
         for (offset, &token) in self.tokens[self.cursor..end].iter().enumerate() {
             let last = self.cursor + offset + 1 == self.tokens.len();
@@ -355,10 +357,7 @@ impl TextPrefill {
             }
         }
         if adaptive && end < self.tokens.len() {
-            self.limit = prefill::next_limit(count, elapsed, self.capacity);
-            if metal {
-                self.limit = self.limit.max(PROBE_TOKENS.min(self.capacity));
-            }
+            self.limit = batch.after_step(count, elapsed, self.capacity, metal);
         }
         tracing::debug!(target: "gen2::llama::prefill", batch_tokens = count, elapsed_us = elapsed as u64, processed = end, total = self.tokens.len(), next_limit = self.limit);
         Ok(count as i32)
@@ -551,8 +550,7 @@ impl Session {
     fn advance_prefill(
         &self,
         cancel: &AtomicBool,
-        adaptive: bool,
-        limit: Option<NonZeroUsize>,
+        batch: Batch,
     ) -> Result<(Poll<()>, Option<usize>), ExecError> {
         let mut guard = self.state.lock();
         let state = guard
@@ -561,11 +559,11 @@ impl Session {
         let Some(prompt) = state.prefill.as_mut() else {
             return Ok((Poll::Ready(()), None));
         };
-        let adaptive = adaptive && !prompt.aligned_batches;
-        if adaptive && let Some(limit) = limit {
-            prompt.limit = prompt.limit.min(limit.get());
-        }
-        let count = match prompt.step(&mut state.ctx_cell, state.cur_pos, cancel, adaptive) {
+        let metal = batch != Batch::Fixed
+            && !prompt.aligned_batches
+            && state.ctx_cell.borrow_owner().offload.backend.as_deref() == Some("MTL");
+        let batch = batch.resolve(prompt.aligned_batches, metal);
+        let count = match prompt.step(&mut state.ctx_cell, state.cur_pos, cancel, batch, metal) {
             Ok(count) => count,
             Err(error) => {
                 super::timed("prefill_cleanup", || *guard = None);
@@ -573,7 +571,7 @@ impl Session {
                 return Err(error);
             }
         };
-        let adaptive_tokens = adaptive.then_some(count as usize);
+        let adaptive_tokens = (batch != Batch::Fixed).then_some(count as usize);
         state.cur_pos += count;
         if prompt.cursor < prompt.tokens.len() {
             return Ok((Poll::Pending, adaptive_tokens));
@@ -590,7 +588,7 @@ impl Session {
     }
 
     pub(super) fn finish_prefill(&self, cancel: &AtomicBool) -> Result<(), ExecError> {
-        while self.advance_prefill(cancel, false, None)?.0.is_pending() {}
+        while self.advance_prefill(cancel, Batch::Fixed)?.0.is_pending() {}
         Ok(())
     }
 
@@ -2204,7 +2202,7 @@ impl BackendSession for Session {
             .is_some_and(|state| state.prefill.is_some())
     }
     fn prefill_step(&self, cancel: &AtomicBool) -> Result<Poll<()>, ExecError> {
-        self.advance_prefill(cancel, true, None)
+        self.advance_prefill(cancel, Batch::Responsive(None))
             .map(|(progress, _)| progress)
     }
     fn prefill_batch(
@@ -2212,7 +2210,14 @@ impl BackendSession for Session {
         cancel: &AtomicBool,
         limit: Option<NonZeroUsize>,
     ) -> Result<(Poll<()>, Option<usize>), ExecError> {
-        self.advance_prefill(cancel, true, limit)
+        self.advance_prefill(cancel, Batch::Responsive(limit))
+    }
+    fn prefill_scheduled(
+        &self,
+        cancel: &AtomicBool,
+        plan: crate::planning::SchedulePlan,
+    ) -> Result<(Poll<()>, Option<usize>), ExecError> {
+        self.advance_prefill(cancel, Batch::scheduled(plan))
     }
     fn pull_cancellable(
         &self,

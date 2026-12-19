@@ -1,3 +1,59 @@
+use crate::planning::{PROBE_TOKENS, PrefillPolicy, SchedulePlan};
+use std::num::NonZeroUsize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Batch {
+    Fixed,
+    Responsive(Option<NonZeroUsize>),
+    FirstText,
+}
+
+impl Batch {
+    pub(super) fn scheduled(plan: SchedulePlan) -> Self {
+        match (plan.prefill_policy, plan.adaptive_prefill_limit) {
+            (PrefillPolicy::FirstText, None) => Self::FirstText,
+            (_, limit) => Self::Responsive(limit),
+        }
+    }
+
+    pub(super) fn resolve(self, aligned: bool, metal: bool) -> Self {
+        match self {
+            _ if aligned => Self::Fixed,
+            Self::FirstText if !metal => Self::Responsive(None),
+            _ => self,
+        }
+    }
+
+    pub(super) fn limit(self, capacity: usize, responsive: usize) -> usize {
+        match self {
+            Self::Fixed => responsive,
+            Self::FirstText => capacity.min(64),
+            Self::Responsive(limit) => limit.map_or(responsive, |n| responsive.min(n.get())),
+        }
+    }
+
+    pub(super) fn after_step(
+        self,
+        count: usize,
+        elapsed: u128,
+        capacity: usize,
+        metal: bool,
+    ) -> usize {
+        match self {
+            Self::Fixed => capacity,
+            Self::FirstText => PROBE_TOKENS.min(capacity),
+            Self::Responsive(_) => {
+                let next = next_limit(count, elapsed, capacity);
+                if metal {
+                    next.max(PROBE_TOKENS.min(capacity))
+                } else {
+                    next
+                }
+            }
+        }
+    }
+}
+
 const SLICE_US: u128 = crate::planning::PREFILL_TARGET_US as u128;
 
 pub(super) fn next_limit(count: usize, elapsed_us: u128, capacity: usize) -> usize {
@@ -12,7 +68,24 @@ pub(super) fn next_limit(count: usize, elapsed_us: u128, capacity: usize) -> usi
 
 #[cfg(test)]
 mod tests {
-    use super::next_limit;
+    use super::{Batch, next_limit};
+    use crate::planning::{HostState, PROBE_TOKENS, PrefillPolicy};
+
+    #[test]
+    fn first_text_is_bounded_and_resets_the_responsive_probe() {
+        let plan = HostState::default()
+            .schedule()
+            .for_prefill(PrefillPolicy::FirstText, crate::Priority::Foreground);
+        let request = Batch::scheduled(plan);
+        assert_eq!(request.resolve(true, true).limit(512, 32), 32);
+        assert_eq!(request.resolve(false, false).limit(512, 8), 8);
+        let fast = request.resolve(false, true);
+        assert_eq!(fast.limit(512, 8), 64);
+        assert_eq!(fast.limit(27, 8), 27);
+        let next = fast.after_step(64, 1, 512, true);
+        assert_eq!(fast.limit(512, next), 64);
+        assert_eq!(Batch::Responsive(None).limit(512, next), PROBE_TOKENS);
+    }
 
     #[test]
     fn recovers_from_a_slow_probe_even_with_fixed_launch_cost() {

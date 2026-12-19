@@ -7,6 +7,7 @@ use std::time::Instant;
 pub(crate) struct Scheduling {
     max_jobs: usize,
     max_bytes: usize,
+    pub(crate) prefill_policy: crate::planning::PrefillPolicy,
     pub(crate) signals: Arc<crate::api::runtime::host::Signals>,
     pub(super) gpu: Option<Arc<super::compute::Device>>,
 }
@@ -16,6 +17,7 @@ impl Default for Scheduling {
         Self {
             max_jobs: 512,
             max_bytes: 64 * 1024 * 1024,
+            prefill_policy: Default::default(),
             signals: Arc::default(),
             gpu: None,
         }
@@ -47,24 +49,31 @@ struct Usage {
 
 #[derive(Clone)]
 pub(super) struct Queue {
-    max_jobs: usize,
-    max_bytes: usize,
+    pub(super) policy: Scheduling,
     usage: Arc<Mutex<Usage>>,
 }
 
 impl Queue {
     pub(super) fn new(policy: Scheduling) -> Self {
         Self {
-            max_jobs: policy.max_jobs,
-            max_bytes: policy.max_bytes,
+            policy,
             usage: Arc::default(),
         }
+    }
+
+    pub(super) fn contended(&self) -> bool {
+        let queued = self.usage.lock().unwrap().jobs;
+        queued > 0
+            || self
+                .policy
+                .gpu_permit_stats()
+                .is_some_and(|stats| stats.waiters > 0)
     }
 
     pub(super) fn enqueue(&self, cmd: ControllerCmd) -> crate::Result<Envelope> {
         let reservation = if let Some(bytes) = job_bytes(&cmd) {
             let mut used = self.usage.lock().unwrap();
-            if used.jobs >= self.max_jobs || bytes > self.max_bytes - used.bytes {
+            if used.jobs >= self.policy.max_jobs || bytes > self.policy.max_bytes - used.bytes {
                 return Err(crate::Error::Busy);
             }
             used.jobs += 1;

@@ -845,12 +845,12 @@ impl Session {
         self.0.has_pending_prefill()
     }
 
-    pub(crate) fn prefill_batch(
+    pub(crate) fn prefill_scheduled(
         &self,
         cancel: &AtomicBool,
-        limit: Option<std::num::NonZeroUsize>,
+        plan: crate::planning::SchedulePlan,
     ) -> Result<(std::task::Poll<()>, Option<usize>), ExecError> {
-        self.0.prefill_batch(cancel, limit)
+        self.0.prefill_scheduled(cancel, plan)
     }
 
     pub(crate) fn pull_cancellable(

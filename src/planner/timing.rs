@@ -51,6 +51,7 @@ pub struct ControllerClock {
     pub(crate) dispatch: OnceLock<Instant>,
     pub(crate) queue_delay: OnceLock<u64>,
     pub(crate) cancel: OnceLock<Instant>,
+    pub(crate) prefill_policy: OnceLock<super::PrefillPolicy>,
     pub(crate) schedule: OnceLock<super::SchedulePlan>,
     pub(crate) draft: OnceLock<Box<super::DraftRequest>>,
     pub(crate) prefill: OnceLock<Box<super::PrefillStats>>,
@@ -72,6 +73,7 @@ impl ControllerClock {
         if self.dispatch.get().is_none()
             && self.resume.get().is_none()
             && self.priority.get().is_none()
+            && self.prefill_policy.get().is_none()
         {
             return None;
         }
@@ -153,6 +155,10 @@ impl Slot {
 
     pub(crate) fn observed(&self) -> bool {
         self.clock.dispatch.get().is_some()
+    }
+
+    pub(crate) fn prefill_policy(&self) -> super::PrefillPolicy {
+        self.clock.prefill_policy.get().copied().unwrap_or_default()
     }
 
     pub(crate) fn priority(&self) -> Option<crate::Priority> {

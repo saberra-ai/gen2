@@ -212,6 +212,16 @@ pub trait BackendSession: std::fmt::Debug {
         self.prefill_step(cancel).map(|progress| (progress, None))
     }
 
+    /// Apply live scheduling advice to one cooperative prompt batch.
+    /// Backends without policy support keep their existing ceiling behavior.
+    fn prefill_scheduled(
+        &self,
+        cancel: &AtomicBool,
+        plan: crate::planning::SchedulePlan,
+    ) -> Result<(std::task::Poll<()>, Option<usize>), ExecError> {
+        self.prefill_batch(cancel, plan.adaptive_prefill_limit)
+    }
+
     /// Backends with multiple native steps per pull can poll between them.
     fn pull_cancellable(
         &self,

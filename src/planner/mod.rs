@@ -26,7 +26,7 @@ mod report;
 mod schedule;
 #[cfg(feature = "backend-llamacpp")]
 pub(crate) use schedule::{PREFILL_TARGET_US, PROBE_TOKENS};
-pub use schedule::{PrefillStats, PriorityHandle, SchedulePlan};
+pub use schedule::{PrefillPolicy, PrefillStats, PriorityHandle, SchedulePlan};
 mod resume;
 pub use resume::{ResumeChoice, ResumeCosts, ResumePlan};
 pub(crate) use resume::{ResumeRequest, Snapshot};

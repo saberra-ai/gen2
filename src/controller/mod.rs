@@ -1069,16 +1069,25 @@ pub(crate) fn spawn_controller(
     tracing::debug!(?config, "starting inference controller");
     let (tx, rx) = channel();
     let handle_config = config.clone();
-    let policy = scheduling.clone();
+    let queue = queue::Queue::new(scheduling);
+    let controller_queue = queue.clone();
     let ready = Arc::new(AtomicBool::new(false));
     let resident = Arc::downgrade(&ready);
     let join = thread::spawn(move || {
-        run_loop_with_engine(rx, config, build(), utilities, cache, policy, ready)
+        run_loop_with_engine(
+            rx,
+            config,
+            build(),
+            utilities,
+            cache,
+            controller_queue,
+            ready,
+        )
     });
-    let wake = scheduling.gpu.as_ref().map(|_| join.thread().clone());
+    let wake = queue.policy.gpu.as_ref().map(|_| join.thread().clone());
     let tx = CommandSender::Local {
         tx,
-        queue: queue::Queue::new(scheduling),
+        queue,
         resident,
         wake,
     };
@@ -1302,13 +1311,14 @@ fn run_loop_with_engine(
     engine: crate::backend::Engine,
     utilities: Option<crate::utilities::UtilityWorker>,
     cache: crate::kv::Cache,
-    policy: Scheduling,
+    queue: queue::Queue,
     ready: Arc<AtomicBool>,
 ) {
     use std::sync::atomic::Ordering::Release;
     #[cfg(feature = "resource-audit")]
     let _controller = crate::advanced::ownership::Owner::new("controllers");
-    let mut client = policy.gpu.map(compute::Client::new);
+    let policy = &queue.policy;
+    let mut client = policy.gpu.clone().map(compute::Client::new);
     let mut pending = std::collections::VecDeque::<queue::Envelope>::new();
     let mut state = match utilities {
         Some(utilities) => ControllerState::with_engine_and_utilities(engine, config, utilities),
@@ -1486,6 +1496,18 @@ fn run_loop_with_engine(
             // Session setup can block. Honor changes before the first batch.
             refresh_active_turns(&mut state);
             plan = policy.signals.schedule();
+        }
+        if policy.prefill_policy == crate::planning::PrefillPolicy::FirstText {
+            let mut active = state.chats.values().filter(|chat| chat.should_tick());
+            if let Some(chat) = active.next()
+                && matches!(chat.state, ChatRunState::Preparing { .. })
+                && matches!(chat.workload, WorkloadKind::PrimaryChat)
+                && let Some(slot) = &chat.slot
+                && active.next().is_none()
+                && !queue.contended()
+            {
+                plan = plan.for_prefill(slot.prefill_policy(), Priority::Foreground);
+            }
         }
         let completion = commands::tick_active_chats(&mut state, Duration::ZERO, plan);
         if let Some(permit) = &mut permit {

@@ -954,6 +954,10 @@ impl Runtime {
             .copied()
     }
 
+    pub(super) fn prefill_policy(&self) -> crate::planning::PrefillPolicy {
+        self.inner.scheduler.prefill_policy
+    }
+
     pub(super) fn apply_generation_defaults(&self, spec: &mut crate::generation::GenSpec) {
         self.inner.settings.apply_to_gen_spec(spec);
     }
@@ -1722,6 +1726,13 @@ impl RuntimeBuilder {
     /// Bound pending jobs and their payload bytes on each model controller.
     pub fn queue_limits(mut self, max_jobs: usize, max_bytes: usize) -> Self {
         self.scheduler = self.scheduler.with_queue_limits(max_jobs, max_bytes);
+        self
+    }
+
+    /// Choose the scheduling tradeoff for ordinary foreground text prompts.
+    /// FirstText can increase cancellation latency while a batch runs.
+    pub fn prefill_policy(mut self, policy: crate::planning::PrefillPolicy) -> Self {
+        self.scheduler.prefill_policy = policy;
         self
     }
 

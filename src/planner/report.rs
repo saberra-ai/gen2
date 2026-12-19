@@ -218,8 +218,11 @@ impl fmt::Display for ExecutionAnalysis {
         if let Some(plan) = self.schedule {
             writeln!(
                 f,
-                "{:?}   Target step {} µs   Background allowed {}",
-                self.report.plan.priority, plan.target_step_us, plan.background_allowed
+                "{:?}   Prefill {:?}   Target step {} µs   Background allowed {}",
+                self.report.plan.priority,
+                plan.prefill_policy,
+                plan.target_step_us,
+                plan.background_allowed
             )?;
         }
         if let Some(plan) = self.resume {
@@ -241,8 +244,8 @@ impl fmt::Display for ExecutionAnalysis {
         if let Some(stats) = self.prefill {
             writeln!(
                 f,
-                "Prefill {} steps   Longest {} µs   Over target {}",
-                stats.steps, stats.max_step_us, stats.over_target_steps
+                "Prefill {} steps   FirstText requests {}   Longest {} µs   Over target {}",
+                stats.steps, stats.first_text_requests, stats.max_step_us, stats.over_target_steps
             )?;
         }
         if let Some(y) = self.yields {

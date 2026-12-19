@@ -334,16 +334,48 @@ fn native_priority_updates_resume_a_deferred_prompt_while_paused() {
 #[test]
 #[ignore = "requires a local PIO_TEST_MODEL GGUF with cooperative prefill"]
 fn pressure_changes_the_limit_during_native_prefill_and_drains_after_cancel() -> gen2::Result<()> {
-    use gen2::{Session, model::ThinkingMode, planning::Outcome};
+    change_limit_during_prefill(false)
+}
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires a Metal GGUF in PIO_TEST_MODEL"]
+fn pressure_overrides_first_text_during_native_prefill() -> gen2::Result<()> {
+    change_limit_during_prefill(true)
+}
+
+#[cfg(feature = "backend-llamacpp")]
+fn change_limit_during_prefill(first_text: bool) -> gen2::Result<()> {
+    use gen2::{
+        Session,
+        model::ThinkingMode,
+        planning::{Outcome, PrefillPolicy},
+    };
+    let policy = if first_text {
+        PrefillPolicy::FirstText
+    } else {
+        PrefillPolicy::Responsive
+    };
     let rt = Runtime::builder()
+        .prefill_policy(policy)
         .execution_history(2)
         .max_active_sessions(1)
         .build()?;
-    let model = rt
+    let load = rt
         .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
-        .gpu_layers(0)
-        .context(2048)
-        .load()?;
+        .context(2048);
+    let model = if first_text {
+        let model = load.load()?;
+        assert!(
+            model
+                .info()
+                .offload
+                .is_some_and(|gpu| gpu.layers > 0 && gpu.backend.as_deref() == Some("MTL"))
+        );
+        model
+    } else {
+        load.gpu_layers(0).load()?
+    };
     let mut chat = Session::new();
     let turn = model
         .turn(&mut chat)
@@ -353,6 +385,7 @@ fn pressure_changes_the_limit_during_native_prefill_and_drains_after_cancel() ->
         .greedy();
     let id = turn.request_id().unwrap();
     let schedule = turn.explain_schedule();
+    assert_eq!(schedule.prefill_policy, policy);
     let stop = turn.canceller();
     let stream = turn.stream()?;
     let wait = |ready: &dyn Fn(gen2::planning::ControllerTiming) -> bool| {
@@ -388,6 +421,16 @@ fn pressure_changes_the_limit_during_native_prefill_and_drains_after_cancel() ->
     wait(&|t| t.slot_released_us.is_some());
     let stats = rt.prefill_stats(id).unwrap();
     assert!(stats.limited_requests > 0, "{stats:?}");
+    if first_text {
+        assert!(stats.first_text_requests > 0);
+        assert_eq!(stats.max_adaptive_tokens, 64);
+        assert_eq!(
+            stats.first_text_requests + stats.limited_requests,
+            stats.steps
+        );
+    } else {
+        assert_eq!(stats.first_text_requests, 0);
+    }
     assert!(
         stats.limited_steps > 0 && (1..=limit).contains(&stats.max_limited_tokens),
         "{stats:?}"
