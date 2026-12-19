@@ -1,0 +1,6 @@
+(version 1)
+(allow default)
+(deny network-outbound (remote ip "*:*"))
+(allow network-outbound (remote ip "localhost:*"))
+(deny network-inbound (remote ip "*:*"))
+(allow network-inbound (remote ip "localhost:*"))

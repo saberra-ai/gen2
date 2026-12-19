@@ -54,3 +54,45 @@ passed. This replay used the same model and speech fixture as above.
 | Host patch | `a51a5c72d965b3c1f610dfd0ebdb3f1f234d5cd0dd038566e7f80e17dceabaeb` |
 | Host lockfile | `d502faca02036d0a280bf3edde49884b663e5c955f90862bd8a1f02e63e7652d` |
 | Native package manifest | `0e3bb7f2073ef63b394aa572ade06f7cc8db156632d2a191a7a64ce7c177d8fe` |
+
+## Paired local sockets at 1188c06a
+
+Two launches of the same debug executable produced all 14 [recorded
+receipts](paired-record.json) in order. The first used the [paired verifier](README.md#exercise-paired-inference-over-local-sockets)
+and a clean detached Gen2 checkout. The second ran the resulting binary
+again under the same network policy with new profiles. The record identifies
+the executable, patches, Cargo graph, GGUF, audio and native package. The
+host was a shared Apple M4 Pro with 64 GB and macOS 26.3.
+
+The earlier prebuilt package was rejected because its wrapper digest no
+longer matched. A fresh source build exported a package with the same
+llama.cpp revision and the new wrapper identity. The two wire tests
+passed against the source build. The paired host consumed the new archive.
+
+| Probe | Observed outcome |
+| --- | --- |
+| Mutual pairing | Temporary encrypted profiles compared pairing words and confirmed both sides over local IP. |
+| Target selection before grants | Model lookup and dictation returned `Denied`. Granting chat alone still left dictation denied. |
+| Remote generation | The approved peer returned the prompt identifier with the correct attempt and step IDs, a stop finish and no tool calls. |
+| Bounds and concurrency | The oversized prompt returned `ContextLimit`. A second chat on the occupied worker returned `Busy`. |
+| Concurrent tasks | Local chat on a separate Pio worker matched the identifier. Paired dictation returned a nonempty transcript while peer chat was still pending. |
+| Explicit cancellation and receiver drop | Two independent requests reached partial native output and settled as cancelled without tool calls. |
+| Chat permission revoked during a request | The caller received `Interrupted`. Native work cancelled. Subsequent chat and dictation calls after their respective revocations returned `Denied`. |
+| Origin transport stopped during generation | With the receiver still alive, the caller received `Interrupted` and the remote worker cancelled after partial output. Both hosts closed. |
+
+An early attempt selected a target before granting access and failed with
+`Denied` after the grant. The host caches settled model lookups for five
+seconds. The final test requires the initial denial, allows that one cache
+interval for metadata refresh and requires the approved model before
+submitting chat. It never retries a submitted generation.
+
+A separate in-process smoke at the same engine revision matched 20 of 20
+replies, including 16 retained appends, with 7,680 prompt tokens per path.
+The test validated a tool proposal and checked profile and revision changes.
+Its earlier receiver-drop check alone could not establish a transport stop.
+
+These results cover two profiles in one process on one Mac. Partial text
+was observed inside the computing worker. The originating peer receives a
+terminal result. This exercise leaves physical peers, cross-process failure,
+OS key custody, public relays, speech accuracy and shared-scheduler latency
+unqualified.

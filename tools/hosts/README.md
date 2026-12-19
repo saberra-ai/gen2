@@ -57,7 +57,7 @@ The host accepts complete frames only after `Stop` and checks names,
 duplicate keys and schemas against the frozen catalog. Model import hashes a private temporary copy
 before load, leaving Pio's platform-specific production pinning alone.
 
-The test drives the Pio worker and Flock request codec, cancellation guard
+The standalone `--smoke` test drives the Pio worker and Flock request codec, cancellation guard
 and settlement loop in one process. It exercises the post-admission path.
 It opens no peer sockets and measures no pairing or transport behavior.
 Authentication, the two Flock service slots and tool authority remain with
@@ -69,3 +69,46 @@ policy can append. Edits, tool results, catalog changes and revision gaps
 rebuild from Pio's projection. The 20-turn replay checks greedy output and
 prompt accounting. Strict context rebuilds native state, so retaining a
 host session does not demonstrate KV reuse or a speedup.
+
+## Exercise paired inference over local sockets
+
+On macOS, use the same environment and approved inputs as the smoke test.
+The audio file must be 20 ms to 60 seconds long. Use a synthetic or approved
+speech fixture. The executable sends it to the other local test profile.
+Run this from the repository root.
+
+```sh
+nice -n 14 python3 -B tools/hosts/verify.py /path/to/pio --paired
+```
+
+The verifier builds Pio in a disposable worktree and applies
+[`paired.patch`](paired.patch) after the base candidate patch. It runs
+the two-profile example under [a macOS network policy](loopback.sb)
+that restricts IP traffic to localhost. The fixture uses direct pairing
+hints, a loopback relay address and no Bluetooth or nearby fallback. It
+compares both sets of pairing words and confirms both sides automatically
+inside the test. It never prints the invitation, chat text or transcript.
+Only the paired executable runs under this policy. The build and optional
+`--smoke` step run outside it.
+
+Use the fixture only for disposable profiles. It replaces the macOS
+Keychain provider in the temporary debug host with random, process-local
+wrapping keys. The databases are encrypted and cannot be reopened in a
+later process. The upstream Flock sources, identity checks, permission
+grants and service limits stay intact. A private snapshot of the approved
+GGUF is checked against `PIO_MODEL_SHA256` before loading.
+
+The test selects both remote targets before granting either permission.
+It requires denials for model lookup and dictation. Chat authorization
+alone must still leave dictation denied. After both grants, the verifier
+polls metadata through the router's five-second cached denial. It submits
+each generation once. A second concurrent chat must return `Busy` and an
+oversized context must return `ContextLimit`.
+
+A local Pio worker exercises foreground chat while the other profile runs
+chat and dictation. The service observes partial text at the compute
+worker. Pio's paired protocol returns a single bound response to the origin.
+The test distinguishes explicit cancellation, receiver drop, permission
+revocation and stopping the origin's transport with its receiver still
+alive. Each requires a cancelled native completion without tool calls.
+A successful run ends with `paired_shutdown=ok`.

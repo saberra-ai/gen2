@@ -1,0 +1,49 @@
+{
+  "paired_fixture": {
+    "paired.patch": "da2c9a41acd0fe7046207323cbe0adf2ba9fdf041eb475c20dca64e3e3714b77",
+    "loopback.sb": "ce7d9926903acfb42e03cfaf587c79201ff8acb4f61c8396f1a0fe8d43159182",
+    "paired.py": "8e226958fe059331b8c7080629d364f13ca2b98313cc54419b3e271338935bd2"
+  },
+  "pio": "adfabed13c6106df5240f2e90e729bac8c173308",
+  "flock": "4c086272fe40ff6de7afc34cbbe3c8ebbd1d4946",
+  "gen2_head": "1188c06ada89fc8c6cc630e945b1a5d9cffe4db8",
+  "gen2_dirty": false,
+  "gen2_inventory": "552a3a8740356b77f2558c345c7a9e56c79788610e30da94b8f18195d46d0dc4",
+  "gen2_features": [
+    "asr-dynamic",
+    "backend-asr-onnx",
+    "backend-llamacpp",
+    "onnx-dynamic"
+  ],
+  "host_lock": "b343f64aa74f8ef7db51546affb7bdd85bb6ade726fd5e5e8a9fba61d753693d",
+  "target": "aarch64-apple-darwin",
+  "host_patch": "a51a5c72d965b3c1f610dfd0ebdb3f1f234d5cd0dd038566e7f80e17dceabaeb",
+  "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
+  "wrapper_sha256": "ffedb79652bfca349a0e70ed7dabcf007ef0409e9b74d6450c3d5ea72e455131",
+  "native_manifest_sha256": "0c616924c23f00d3803f42e6b9140e2e30353b5bedbe9ff2ccda40ea43e0dbb0",
+  "host": "Apple M4 Pro 64 GB, macOS 26.3 arm64",
+  "rustc": "1.95.0",
+  "model": "LFM2.5-1.2B-Instruct Q4_K_M",
+  "model_sha256": "856aeee6d85ac684b1db8dee48795b44fc06731ecda03aee36ece682413a9b9a",
+  "speech_manifest_sha256": "8cd94f24f677b74f9e92306039491f23e3e22863205e59a5bdda322026f98f8c",
+  "onnx_runtime_sha256": "f958c8c8f50a787f64cd13aa5f07710b97075d9869c6983dc0001d2452100eaa",
+  "wav_sha256": "796da0040d50887b05a7a5217b5b29cc0876d2e817a53e19e8bdeb5bcae71c41",
+  "paired_binary_sha256": "ea9fc5457968f071af4b3f27c28da27ede5bfce09d4c2f489d3b8c996bccf49e",
+  "identical_runs": 2,
+  "receipts": [
+    "paired=true flock=4c086272fe40ff6de7afc34cbbe3c8ebbd1d4946",
+    "before_grant=denied",
+    "grants=chat_and_dictation",
+    "engine=local.552a3a8740356b77f2558c345c7a9e56c79788610e30da94b8f18195d46d0dc4 model=approved",
+    "chat=bound nonce=matched",
+    "overflow=context_limit",
+    "competing_chat=busy",
+    "foreground=ok dictation=ok peer=pending",
+    "cancel=native_cancelled_after_partial",
+    "receiver_drop=native_cancelled_after_partial",
+    "revoke=native_cancelled_after_partial",
+    "after_revoke=denied",
+    "origin_stop=native_cancelled_after_partial",
+    "paired_shutdown=ok"
+  ]
+}

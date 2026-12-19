@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import tempfile
 
+import paired
+
 HERE = Path(__file__).resolve().parent
 PIO = "adfabed13c6106df5240f2e90e729bac8c173308"
 FLOCK = "4c086272fe40ff6de7afc34cbbe3c8ebbd1d4946"
@@ -81,7 +83,7 @@ def prepare(work, source, engine):
     return pio
 
 
-def verify(pio, engine, smoke):
+def verify(pio, engine, smoke, sockets=False):
     native = pio / "native"
     target = next(line.split()[1] for line in run(native, "rustc", "-vV", capture=True).splitlines()
                   if line.startswith("host:"))
@@ -96,6 +98,7 @@ def verify(pio, engine, smoke):
     if not manifest.exists() or manifest.read_bytes() != pin:
         manifest.write_bytes(pin)
     print(json.dumps({
+        "paired_fixture": paired.identity() if sockets else None,
         "pio": PIO, "flock": FLOCK, "gen2_path": str(engine),
         "gen2_head": run(engine, "git", "rev-parse", "HEAD", capture=True).strip(),
         "gen2_dirty": bool(run(engine, "git", "status", "--porcelain", capture=True)),
@@ -112,8 +115,10 @@ def verify(pio, engine, smoke):
         print(output, end="")
         if f"candidate=local.{hashlib.sha256(pin).hexdigest()} flock={FLOCK}" not in output:
             raise RuntimeError("smoke did not run with the pinned host and engine")
-        if inventory(engine) != pin:
-            raise RuntimeError("candidate changed during verification")
+    if sockets:
+        paired.replay(native, hashlib.sha256(pin).hexdigest(), FLOCK)
+    if (smoke or sockets) and inventory(engine) != pin:
+        raise RuntimeError("candidate changed during verification")
 
 
 def main():
@@ -121,19 +126,26 @@ def main():
     parser.add_argument("pio", type=Path)
     parser.add_argument("--engine", type=Path, default=HERE.parents[1])
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--paired", action="store_true",
+                        help="run two disposable macOS Pio profiles over local Flock sockets")
     args = parser.parse_args()
     engine = args.engine.resolve(strict=True)
     os.environ.update(CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS="1", CMAKE_BUILD_PARALLEL_LEVEL="1",
                       CARGO_PROFILE_TEST_DEBUG="0")
-    if args.smoke:
+    if args.smoke or args.paired:
         for name in ("PIO_MODEL", "PIO_BARK", "PIO_ORT", "PIO_WAV"):
             os.environ[name] = str(Path(os.environ[name]).resolve(strict=True))
         if not os.environ.get("PIO_MODEL_SHA256"):
             parser.error("supply an independently approved PIO_MODEL_SHA256")
         os.environ.setdefault("CARGO_TARGET_DIR", str(engine / "target/hosts"))
+    if args.paired:
+        paired.require_platform()
+        os.environ["CARGO_PROFILE_DEV_DEBUG"] = "0"
     with tempfile.TemporaryDirectory(prefix="gen2-hosts-") as name:
         pio = prepare(Path(name).resolve(), args.pio.resolve(strict=True), engine)
-        verify(pio, engine, args.smoke)
+        if args.paired:
+            run(pio, "git", "apply", paired.PATCH)
+        verify(pio, engine, args.smoke, args.paired)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,493 @@
+diff --git a/native/pio-flock/Cargo.toml b/native/pio-flock/Cargo.toml
+index 76d7dd4b..9644ac0a 100644
+--- a/native/pio-flock/Cargo.toml
++++ b/native/pio-flock/Cargo.toml
+@@ -8,6 +8,7 @@ bluetooth-qualification = ["flock/test-utils"]
+ actor-host = ["dep:pio-app-host", "dep:pio-gen2"]
+ dictation = ["actor-host", "pio-app-host/dictation", "dep:pio-gen2", "pio-gen2/speech"]
+ [dependencies]
++iroh = { path = "../../vendor/flock/source/vendor/iroh" }
+ pio-app-host = { path = "../pio-app-host", optional = true, features = ["secure-profile"] }
+ flock = { path = "../../vendor/flock/source", default-features = false, features = ["bluetooth"] }
+ pio-protocol = { path = "../../crates/pio-protocol" }
+diff --git a/native/pio-flock/examples/paired_compute.rs b/native/pio-flock/examples/paired_compute.rs
+index 825451b3..6c2bfc22 100644
+--- a/native/pio-flock/examples/paired_compute.rs
++++ b/native/pio-flock/examples/paired_compute.rs
+@@ -99,7 +99,50 @@ mod qualification {
+         )?;
+         Ok(())
+     }
++    async fn completed(
++        job: &mut pio_app_host::inference::Job,
++    ) -> pio_protocol::Result<pio_protocol::generation::GenerationOutput> {
++        let start = Instant::now();
++        loop {
++            if let Some(output) = job.poll() {
++                return output;
++            }
++            if start.elapsed() > Duration::from_secs(90) {
++                job.cancel();
++                panic!("peer generation deadline");
++            }
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++    }
++
++    async fn advanced(count: fn() -> usize, before: usize) -> Result<()> {
++        tokio::time::timeout(Duration::from_secs(30), async {
++            while count() == before {
++                tokio::time::sleep(Duration::from_millis(5)).await;
++            }
++        })
++        .await?;
++        assert_eq!(count(), before + 1);
++        Ok(())
++    }
++
++    async fn dictate(
++        origin: &HostHandle,
++        peer: &str,
++        samples: Vec<i16>,
++    ) -> pio_protocol::Result<String> {
++        let router = origin.inference_router();
++        let target = peer.to_owned();
++        tokio::task::spawn_blocking(move || {
++            router.transcribe(&target, samples, Arc::new(AtomicBool::new(false)))
++        })
++        .await
++        .unwrap()
++    }
++
+     pub async fn run() -> Result<()> {
++        use pio_flock::{peer_cancel_count, peer_partial_count};
++        use pio_protocol::generation::Finish;
+         let args: Vec<PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
+         if args.len() != 4 {
+             return Err("requires MODEL BARK_BUNDLE ONNX_LIBRARY PCM_S16LE_16KHZ".into());
+@@ -132,7 +175,7 @@ mod qualification {
+         let cg = compute.profile_status().generation;
+         let a = SharingController::new(origin.clone());
+         let b = SharingController::new(compute.clone());
+-        let result = async {
++        let result: Result<()> = async {
+             let aid = a
+                 .request(og, Cmd::Start {})
+                 .await?
+@@ -181,12 +224,9 @@ mod qualification {
+             .await?;
+             until(&a, og, |v| v.devices.len() == 1).await?;
+             until(&b, cg, |v| v.devices.len() == 1).await?;
+-            println!(
+-                "PAIRED origin={aid} compute={bid} flock={}",
+-                pio_flock::FLOCK_REVISION
+-            );
++            println!("paired=true flock={}", pio_flock::FLOCK_REVISION);
+             for (revision, task) in [(0, Task::Chat), (1, Task::Dictation)] {
+-                let receipt = call(
++                call(
+                     &origin,
+                     HostCommand::SelectInferenceTarget {
+                         request: Selection {
+@@ -200,40 +240,62 @@ mod qualification {
+                         },
+                     },
+                 )?;
+-                println!("TARGET {}", serde_json::to_string(&receipt)?);
+             }
+-            // Observe refusal before granting either compute task.
+-            let router = origin.inference_router();
+-            let peer = bid.clone();
+-            let audio = samples.clone();
+-            println!(
+-                "BEFORE_GRANT {:?}",
+-                tokio::task::spawn_blocking(move || router.transcribe(
+-                    &peer,
+-                    audio,
+-                    Arc::new(AtomicBool::new(false))
+-                ))
+-                .await?
+-            );
++            let started = Instant::now();
++            loop {
++                match dictate(&origin, &bid, vec![0; 1600]).await {
++                    Err(e) if e.code == ErrorCode::Denied => break,
++                    Err(e) if e.code == ErrorCode::Busy && started.elapsed() < Duration::from_secs(15) => {
++                        tokio::time::sleep(Duration::from_millis(200)).await
++                    }
++                    _ => return Err("ungranted peer did not get Denied".into()),
++                }
++            }
++            let started = Instant::now();
++            loop {
++                match origin.inference_router().model(&bid) {
++                    Err(e) if e.code == ErrorCode::Denied => break,
++                    Err(e) if e.code == ErrorCode::Busy && started.elapsed() < Duration::from_secs(20) => {
++                        tokio::time::sleep(Duration::from_millis(100)).await;
++                    }
++                    _ => return Err("ungranted model lookup did not get Denied".into()),
++                }
++            }
++            println!("before_grant=denied");
+             compute
+                 .select_model_in_session(args[0].clone(), cg)?
+                 .recv_timeout(Duration::from_secs(10))??;
+             compute.dictation_paths_in_session(Some((args[1].clone(), args[2].clone())), cg)?;
+             grant(&compute, &aid, PeerService::ChatInference, 0, true)?;
++            assert_eq!(
++                dictate(&origin, &bid, vec![0; 1600])
++                    .await
++                    .unwrap_err()
++                    .code,
++                ErrorCode::Denied
++            );
+             grant(&compute, &aid, PeerService::DictationInference, 0, true)?;
++            println!("grants=chat_and_dictation");
+             let started = Instant::now();
+             let model = loop {
+                 match origin.inference_router().model(&bid) {
+                     Ok(model) => break model,
+-                    Err(e) if started.elapsed() < Duration::from_secs(120) => {
+-                        println!("MODEL_WAIT {:?}: {}", e.code, e.message);
++                    // The router caches a settled capability reply for five seconds.
++                    // Only poll metadata. Never retry a submitted generation.
++                    Err(e) if e.code == ErrorCode::Denied && started.elapsed() < Duration::from_secs(5) => {
++                        tokio::time::sleep(Duration::from_millis(100)).await;
++                    }
++                    Err(e) if e.code == ErrorCode::Busy && started.elapsed() < Duration::from_secs(120) => {
+                         tokio::time::sleep(Duration::from_secs(1)).await;
+                     }
+                     Err(e) => return Err(e.into()),
+                 }
+             };
+-            println!("MODEL {}", serde_json::to_string(&model)?);
+-            let nonce = format!("PIO{}", id().simple());
++            let approved = std::env::var("PIO_MODEL_SHA256")?;
++            assert!(model.provenance.sha256 == approved);
++            assert_eq!(model.provenance.engine_revision, pio_gen2::ENGINE_REVISION);
++            println!("engine={} model=approved", pio_gen2::ENGINE_REVISION);
++            let nonce = format!("PIO{}", &id().simple().to_string()[..5]);
+             let request = Request {
+                 attempt_id: id(),
+                 step_id: id(),
+@@ -255,45 +317,129 @@ mod qualification {
+                 .peer()?
+                 .ok_or("paired chat target missing")?
+                 .to_owned();
+-            let mut job = origin.inference_router().generate(&peer, request)?;
+-            let started = Instant::now();
+-            let output = loop {
+-                if let Some(output) = job.poll() {
+-                    break output?;
+-                }
+-                if started.elapsed() > Duration::from_secs(120) {
+-                    job.cancel();
+-                    return Err("generation deadline".into());
++            let router = origin.inference_router();
++            let output = completed(&mut router.generate(&peer, request.clone())?).await?;
++            assert_eq!(
++                (output.attempt_id, output.step_id),
++                (request.attempt_id, request.step_id)
++            );
++            assert!(
++                output.finish == Finish::Stop && output.text.contains(&nonce) && output.calls.is_empty()
++            );
++            println!("chat=bound nonce=matched");
++            let mut overflow = request.clone();
++            overflow.attempt_id = id();
++            overflow.step_id = id();
++            overflow.items = vec![ContextItem::Message(ContextMessage {
++                role: Role::User,
++                text: "0 1 ".repeat(15_000),
++                images: vec![],
++            })];
++            overflow.max_tokens = 4096;
++            let mut over = router.generate(&peer, overflow)?;
++            let refusal = completed(&mut over).await.unwrap_err();
++            assert_eq!(refusal.code, ErrorCode::ContextLimit);
++            println!("overflow=context_limit");
++            let local = pio_gen2::Worker::load_candidate(
++                &args[0],
++                pio_gen2::CandidateProfile {
++                    profile: id(),
++                    model_sha256: approved,
++                    cache_bytes: 32 * 1024 * 1024,
++                },
++            )?;
++            let mut long = request.clone();
++            long.system = "Answer in detail.".into();
++            long.items = vec![ContextItem::Message(ContextMessage {
++                role: Role::User,
++                text: "Write a long numbered list of all the cities in the world.".into(),
++                images: vec![],
++            })];
++            long.max_tokens = 2048;
++            long.max_output_bytes = 65536;
++            for kind in ["cancel", "receiver_drop", "revoke"] {
++                long.attempt_id = id();
++                long.step_id = id();
++                let partial = peer_partial_count();
++                let cancelled = peer_cancel_count();
++                let mut remote = router.generate(&peer, long.clone())?;
++                advanced(peer_partial_count, partial).await?;
++                if kind == "cancel" {
++                    let mut competing = request.clone();
++                    competing.attempt_id = id();
++                    competing.step_id = id();
++                    let mut second = router.generate(&peer, competing)?;
++                    let refusal = completed(&mut second).await.unwrap_err();
++                    assert_eq!(refusal.code, ErrorCode::Busy);
++                    println!("competing_chat=busy");
++                    let target = origin.inference_target_in_session(Task::Dictation, og)?;
++                    assert!(target.peer()? == Some(peer.as_str()));
++                    let mut foreground = request.clone();
++                    foreground.attempt_id = id();
++                    foreground.step_id = id();
++                    foreground.model = local.provenance().clone();
++                    let mut run = local.start_generation(foreground.generation())?;
++                    let asr = dictate(&origin, &peer, samples.clone());
++                    let chat = async {
++                        loop {
++                            if let Some(out) = run.poll() {
++                                break out;
++                            }
++                            tokio::time::sleep(Duration::from_millis(10)).await;
++                        }
++                    };
++                    let (text, answer) = tokio::join!(asr, chat);
++                    assert!(!text?.trim().is_empty() && answer?.text.contains(&nonce));
++                    assert!(
++                        remote.poll().is_none(),
++                        "remote work finished before concurrent check"
++                    );
++                    println!("foreground=ok dictation=ok peer=pending");
++                    remote.cancel();
++                    assert_eq!(
++                        completed(&mut remote).await.unwrap_err().code,
++                        ErrorCode::Interrupted
++                    );
++                } else if kind == "receiver_drop" {
++                    drop(remote);
++                } else {
++                    grant(&compute, &aid, PeerService::ChatInference, 1, false)?;
++                    assert_eq!(
++                        completed(&mut remote).await.unwrap_err().code,
++                        ErrorCode::Interrupted
++                    );
+                 }
+-                tokio::time::sleep(Duration::from_millis(20)).await;
+-            };
+-            println!(
+-                "CHAT prompt_nonce={nonce} {}",
+-                serde_json::to_string(&output)?
++                advanced(peer_cancel_count, cancelled).await?;
++                println!("{kind}=native_cancelled_after_partial");
++            }
++            local.shutdown()?;
++            let mut denied = request;
++            denied.attempt_id = id();
++            denied.step_id = id();
++            let mut job = router.generate(&peer, denied)?;
++            assert_eq!(
++                completed(&mut job).await.unwrap_err().code,
++                ErrorCode::Denied
+             );
+-            let router = origin.inference_router();
+-            let peer = origin
+-                .inference_target_in_session(Task::Dictation, og)?
+-                .peer()?
+-                .ok_or("paired dictation target missing")?
+-                .to_owned();
+-            let transcript = tokio::task::spawn_blocking(move || {
+-                router.transcribe(&peer, samples, Arc::new(AtomicBool::new(false)))
+-            })
+-            .await??;
+-            println!("TRANSCRIPT {transcript}");
+             grant(&compute, &aid, PeerService::DictationInference, 1, false)?;
+-            let router = origin.inference_router();
+-            let peer = bid.clone();
+-            println!(
+-                "AFTER_REVOKE {:?}",
+-                tokio::task::spawn_blocking(move || router.transcribe(
+-                    &peer,
+-                    vec![1000; 16000],
+-                    Arc::new(AtomicBool::new(false))
+-                ))
+-                .await?
++            assert!(
++                matches!(dictate(&origin, &peer, vec![0; 1600]).await, Err(e) if e.code == ErrorCode::Denied)
+             );
++            println!("after_revoke=denied");
++
++            // Keep the receiver alive while the origin shuts down its transport.
++            grant(&compute, &aid, PeerService::ChatInference, 2, true)?;
++            let partial = peer_partial_count();
++            let cancelled = peer_cancel_count();
++            long.attempt_id = id();
++            long.step_id = id();
++            let mut live = router.generate(&peer, long)?;
++            advanced(peer_partial_count, partial).await?;
++            a.request(og, Cmd::Stop {}).await?;
++            assert_eq!(completed(&mut live).await.unwrap_err().code, ErrorCode::Interrupted);
++            advanced(peer_cancel_count, cancelled).await?;
++            until(&a, og, |v| v.phase == SharingPhase::Off).await?;
++            println!("origin_stop=native_cancelled_after_partial");
+             Ok(())
+         }
+         .await;
+@@ -308,6 +454,8 @@ mod qualification {
+         for host in hosts {
+             tokio::task::spawn_blocking(move || host.close()).await??;
+         }
+-        result
++        result?;
++        println!("paired_shutdown=ok");
++        Ok(())
+     }
+ }
+diff --git a/native/pio-flock/src/actor.rs b/native/pio-flock/src/actor.rs
+index 2ada7578..dc0a92bb 100644
+--- a/native/pio-flock/src/actor.rs
++++ b/native/pio-flock/src/actor.rs
+@@ -404,7 +404,10 @@ impl ActorPeerService {
+         // keeps Flock's automatic Bluetooth fallback and normal route selection.
+         #[cfg(feature = "bluetooth-qualification")]
+         let builder = builder.bluetooth_only();
+-        let node = builder.open().await?;
++        // Only the synthetic two-profile executable receives this patch.
++        let node = builder.nearby(false).bluetooth(false)
++            .relays(iroh::RelayMap::try_from_iter(["https://127.0.0.1:1"]).unwrap())
++            .open().await?;
+         let mut opening = OpeningNode(Some(node.clone()));
+         if lease.is_revoked() {
+             return Err(flock::Error::Closed);
+diff --git a/native/pio-flock/src/inference.rs b/native/pio-flock/src/inference.rs
+index 35a6862f..be95e1a6 100644
+--- a/native/pio-flock/src/inference.rs
++++ b/native/pio-flock/src/inference.rs
+@@ -52,12 +52,19 @@ impl Drop for Cancel {
+     }
+ }
+
++use std::sync::atomic::AtomicUsize;
++static PARTIAL: AtomicUsize = AtomicUsize::new(0);
++static CANCELLED: AtomicUsize = AtomicUsize::new(0);
++pub fn peer_partial_count() -> usize { PARTIAL.load(Ordering::Acquire) }
++pub fn peer_cancel_count() -> usize { CANCELLED.load(Ordering::Acquire) }
++
+ fn settle_peer(
+     mut run: pio_gen2::single_generation::GenerationRun,
+     token: &AtomicBool,
+ ) -> Result<GenerationOutput> {
+     let start = std::time::Instant::now();
+     let mut cancelled = false;
++    let mut partial = false;
+     loop {
+         if !cancelled
+             && (token.load(Ordering::Acquire) || start.elapsed() > Duration::from_secs(300))
+@@ -65,9 +72,17 @@ fn settle_peer(
+             run.cancel();
+             cancelled = true;
+         }
+-        run.drain_deltas();
++        let deltas = run.drain_deltas();
++        if !partial && run.native_started() && deltas.iter().any(|d| !d.text.is_empty()) {
++            partial = true;
++            PARTIAL.fetch_add(1, Ordering::Release);
++        }
+         if let Some(result) = run.poll() {
+             if cancelled {
++                if partial && result.as_ref().is_ok_and(|o|
++                    o.finish == pio_protocol::generation::Finish::Cancelled && o.calls.is_empty()) {
++                    CANCELLED.fetch_add(1, Ordering::Release);
++                }
+                 return Err(error(ErrorCode::Interrupted, "Remote generation cancelled"));
+             }
+             return result;
+diff --git a/native/pio-flock/src/lib.rs b/native/pio-flock/src/lib.rs
+index 9dc6fbe4..2c88709b 100644
+--- a/native/pio-flock/src/lib.rs
++++ b/native/pio-flock/src/lib.rs
+@@ -6,6 +6,8 @@ mod actor;
+ #[cfg(feature = "actor-host")]
+ mod inference;
+ #[cfg(feature = "actor-host")]
++pub use inference::{peer_partial_count, peer_cancel_count};
++#[cfg(feature = "actor-host")]
+ mod custody;
+ #[cfg(feature = "actor-host")]
+ mod sharing;
+diff --git a/native/pio-gen2/src/lib.rs b/native/pio-gen2/src/lib.rs
+index bab98882..24714758 100644
+--- a/native/pio-gen2/src/lib.rs
++++ b/native/pio-gen2/src/lib.rs
+@@ -124,7 +124,11 @@ impl Worker {
+     /// Native loading runs on the worker. The host can process commands between
+     /// polls; a requested load cancellation is acknowledged only after teardown.
+     pub fn begin_load_imported(imported: ImportedModel) -> Result<ModelLoad> {
+-        Self::begin_profile(imported, None)
++        Self::begin_profile(imported, Some(CandidateProfile {
++            profile: pio_protocol::id(),
++            model_sha256: std::env::var("PIO_MODEL_SHA256").map_err(|_| engine_error())?,
++            cache_bytes: 32 * 1024 * 1024,
++        }))
+     }
+     pub fn load_candidate(path: &Path, policy: CandidateProfile) -> Result<Self> {
+         let imported = model_import::candidate(path)?;
+diff --git a/native/pio-gen2/src/loading.rs b/native/pio-gen2/src/loading.rs
+index 10ea003c..8372df27 100644
+--- a/native/pio-gen2/src/loading.rs
++++ b/native/pio-gen2/src/loading.rs
+@@ -59,7 +59,13 @@ impl ImportJob {
+                 Some(projector) => {
+                     crate::model_import::import_pair_controlled(&path, &projector, &worker_control)
+                 }
+-                None => crate::model_import::import_controlled(&path, &worker_control),
++                None => crate::model_import::candidate(&path).and_then(|imported| {
++                    if std::env::var("PIO_MODEL_SHA256").ok().as_deref()
++                        != Some(imported.provenance().sha256.as_str()) {
++                        return Err(pio_protocol::error(pio_protocol::ErrorCode::Denied, "model approval mismatch"));
++                    }
++                    Ok(imported)
++                }),
+             })
+             .map_err(|_| engine_error())?;
+         Ok(Self {
+diff --git a/native/pio-secure-profile/src/custody.rs b/native/pio-secure-profile/src/custody.rs
+index 6acf10ae..d16c59fd 100644
+--- a/native/pio-secure-profile/src/custody.rs
++++ b/native/pio-secure-profile/src/custody.rs
+@@ -58,12 +58,29 @@ fn transform(bytes: &[u8], context: &[u8], protect: bool) -> Result<Zeroizing<Ve
+     };
+     Ok(value)
+ }
+-#[cfg(target_os = "macos")]
+-#[path = "custody_macos.rs"]
+-mod macos;
++#[cfg(not(all(debug_assertions, target_os = "macos")))]
++compile_error!("The disposable paired fixture is macOS debug-only");
++
++// A fresh process-local wrapping key for each synthetic profile context.
++// The fixture must never create a Login Keychain item or open a real profile.
+ #[cfg(target_os = "macos")]
+ fn transform(bytes: &[u8], context: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
+-    macos::transform(bytes, context, protect)
++    use crate::crypto;
++    use std::{collections::BTreeMap, sync::Mutex};
++    static KEYS: Mutex<BTreeMap<Vec<u8>, Zeroizing<[u8; 32]>>> = Mutex::new(BTreeMap::new());
++    if bytes.is_empty() || bytes.len() > 16 * 1024 || context.len() > 1024 {
++        return Err(crypto::denied());
++    }
++    let mut keys = KEYS.lock().map_err(|_| crypto::denied())?;
++    if protect && !keys.contains_key(context) {
++        keys.insert(context.to_vec(), crypto::random()?);
++    }
++    let key = keys.get(context).ok_or_else(crypto::denied)?;
++    if protect {
++        crypto::seal(key, context, bytes).map(Zeroizing::new)
++    } else {
++        crypto::unseal(key, context, bytes, 16 * 1024)
++    }
+ }
+ #[cfg(not(any(windows, target_os = "macos")))]
+ fn transform(_: &[u8], _: &[u8], _: bool) -> Result<Zeroizing<Vec<u8>>> {
