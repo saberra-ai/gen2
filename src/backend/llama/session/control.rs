@@ -257,3 +257,106 @@ fn paired_greedy_sampling() {
     drop(guard);
     engine.end_session(session.id).unwrap();
 }
+
+#[test]
+#[ignore = "paired grammar sampling on a real logit row, requires PIO_TEST_MODEL"]
+fn paired_grammar_candidates() {
+    use crate::backend::{common::grammar::GrammarSpec, llama::puller::grammar_candidates};
+    use llama_cpp_2::token::{LlamaToken, data::LlamaTokenData, data_array::LlamaTokenDataArray};
+    use std::hint::black_box;
+
+    const CALLS: usize = 32;
+    let engine = Engine::new();
+    let mut settings = control_settings();
+    settings.sampling.penalty_last_n = Some(64);
+    settings.sampling.penalty_freq = Some(0.8);
+    engine.upload_settings(settings.clone()).unwrap();
+    engine
+        .load_model(LoadRequest {
+            model_path: std::env::var_os("PIO_TEST_MODEL").unwrap().into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let session = engine
+        .start_session(SessionSpec {
+            messages: vec![Message::user("Choose a color. Green, blue or red?")],
+            thinking: ThinkingMode::Off,
+            ..Default::default()
+        })
+        .unwrap();
+    let bundle = &session.bundle;
+    let matcher = || {
+        bundle
+            .grammar
+            .matcher(
+                || super::grammar_vocab_from_model(&bundle.model),
+                GrammarSpec::Regex("(green|blue|red)".into()),
+            )
+            .unwrap()
+    };
+    let mut reference = matcher();
+    let mut candidate = matcher();
+    let guard = session.state.lock();
+    let state = guard.as_ref().unwrap();
+    let logits = state
+        .ctx_cell
+        .with_dependent(|_, ctx| ctx.get_logits_ith(state.logits_i).to_vec());
+    let mut chain = Session::sampler_from_settings_antiloop(&settings, bundle);
+    let mut dense = || {
+        let mut copy = black_box(&logits).clone();
+        reference.apply_mask(&mut copy).unwrap();
+        LlamaTokenDataArray::from_iter(
+            copy.iter()
+                .enumerate()
+                .map(|(i, &x)| LlamaTokenData::new(LlamaToken(i as i32), x, 0.0)),
+            false,
+        )
+    };
+    let mut sparse = || grammar_candidates(&mut candidate, black_box(&logits), true).unwrap();
+    let size = sparse().data.len();
+    assert!((2..logits.len() / 8).contains(&size));
+    // Hold the matcher at the first choice. Exercise accepted-token penalties
+    // before comparing the same sampler state in both timed calls.
+    let mut selected = None;
+    for _ in 0..8 {
+        let mut a = dense();
+        let mut b = sparse();
+        chain.apply(&mut a);
+        chain.apply(&mut b);
+        let token = a.selected_token().unwrap();
+        assert_eq!(b.selected_token(), Some(token));
+        chain.accept(token);
+        selected = Some(token);
+    }
+    let mut expected = dense();
+    chain.apply(&mut expected);
+    let expected = expected.selected_token().unwrap();
+    let mut measure = |compact: bool| {
+        let start = Instant::now();
+        for _ in 0..CALLS {
+            let mut data = if compact { sparse() } else { dense() };
+            chain.apply(&mut data);
+            assert_eq!(black_box(data.selected_token()), Some(expected));
+        }
+        start.elapsed().as_nanos()
+    };
+    measure(false);
+    measure(true);
+    let pairs=(0..30).map(|i| {
+        let compact_first=i%2==1;
+        let a=measure(compact_first);
+        let b=measure(!compact_first);
+        let (dense_ns,sparse_ns)=if compact_first {(b,a)}else{(a,b)};
+        serde_json::json!({"compact_first":compact_first,"dense_ns":dense_ns,"sparse_ns":sparse_ns})
+    }).collect::<Vec<_>>();
+    println!(
+        "GRAMMAR_PROBE {}",
+        serde_json::json!({
+            "vocab":logits.len(),"compact":size,"calls":CALLS,"pairs":pairs,
+            "optimized":!cfg!(debug_assertions),"native":env!("GEN2_LLAMA_REVISION"),
+            "expected":expected.0,"last_accepted":selected.unwrap().0
+        })
+    );
+    drop(guard);
+    engine.end_session(session.id).unwrap();
+}

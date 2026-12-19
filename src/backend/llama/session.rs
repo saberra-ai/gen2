@@ -803,7 +803,11 @@ impl Session {
                 // content ids and a count-proportional penalty poisons them
                 // (see GRAMMAR_ANTILOOP_PENALTIES).
                 let sampler = Self::sampler_from_settings_antiloop(settings, bundle);
-                Ok(Sampler::Grammar(sampler, Box::new(matcher)))
+                Ok(Sampler::Grammar {
+                    sampler,
+                    grammar: Box::new(matcher),
+                    compact: Self::compact_grammar_candidates(settings),
+                })
             }
             Err(e) => {
                 if gen_spec.require_full_context {
@@ -823,6 +827,18 @@ impl Session {
                 )))
             }
         }
+    }
+
+    fn compact_grammar_candidates(settings: &Settings) -> bool {
+        // GenSpec can override engine defaults after validation. A negative
+        // repeat penalty can turn an excluded token's -inf into +inf.
+        let sampling = &settings.sampling;
+        sampling.temperature == Some(0.0)
+            && sampling
+                .penalty_repeat
+                .is_none_or(|p| p.is_finite() && p > 0.0)
+            && sampling.penalty_freq.is_none_or(f32::is_finite)
+            && sampling.penalty_present.is_none_or(f32::is_finite)
     }
 
     /// Grammar-path antiloop penalty parameters:
@@ -2380,6 +2396,29 @@ mod tests {
         let fingerprint =
             |id| transcript_sha256(&messages, None, [0; 32], &[LlamaToken(id)]).unwrap();
         assert_ne!(fingerprint(11), fingerprint(12));
+    }
+
+    #[test]
+    fn grammar_compaction_uses_the_effective_penalties() {
+        let mut settings = Settings::default();
+        settings.sampling.penalty_last_n = Some(16);
+        let compact = |temperature, repeat, freq, present| {
+            let request = GenSpec {
+                temperature: Some(temperature),
+                penalty_repeat: Some(repeat),
+                penalty_freq: Some(freq),
+                penalty_present: Some(present),
+                ..Default::default()
+            };
+            Session::compact_grammar_candidates(&settings.with_gen_spec_overrides(&request))
+        };
+        assert!(compact(0.0, 1.1, 0.8, 0.5));
+        assert!(!compact(0.5, 1.1, 0.8, 0.5));
+        for invalid in [-1.0, 0.0, f32::NAN, f32::INFINITY] {
+            assert!(!compact(0.0, invalid, 0.8, 0.5));
+        }
+        assert!(!compact(0.0, 1.1, f32::NAN, 0.0));
+        assert!(!compact(0.0, 1.1, 0.0, f32::INFINITY));
     }
 
     /// Regression pin for R09 §5.2: the grammar-path antiloop sampler must

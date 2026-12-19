@@ -170,6 +170,27 @@ pub struct GrammarMatcher {
     _vocabulary: Arc<PreparedVocabulary>,
 }
 
+pub(crate) struct GrammarMask {
+    allowed: toktrie::SimpleVob,
+    vocab_size: usize,
+}
+
+impl GrammarMask {
+    pub(crate) fn masked_logit(&self, id: usize, logit: f32) -> f32 {
+        if id < self.vocab_size && !self.allowed.is_allowed(id as u32) {
+            f32::NEG_INFINITY
+        } else {
+            logit
+        }
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) fn allowed_for_row(&self, len: usize) -> Option<(&toktrie::SimpleVob, usize)> {
+        (len == self.vocab_size && len == self.allowed.len())
+            .then(|| (&self.allowed, self.allowed.num_set()))
+    }
+}
+
 impl GrammarMatcher {
     /// Build a matcher that constrains output to `spec` over the tokens
     /// of `tokenizer`. Convenience wrapper over [`Self::from_vocab`] for
@@ -216,6 +237,14 @@ impl GrammarMatcher {
     /// calling into the matcher directly, but for the common case of
     /// "force schema compliance" hard is what callers want.
     pub fn apply_mask(&mut self, logits: &mut [f32]) -> Result<()> {
+        let mask = self.compute_mask()?;
+        for (id, logit) in logits.iter_mut().enumerate() {
+            *logit = mask.masked_logit(id, *logit);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn compute_mask(&mut self) -> Result<GrammarMask> {
         // `compute_mask_or_eos` (vs plain `compute_mask`) is the canonical
         // llguidance call: when the grammar has just *completed* (parser
         // stopped) it returns an EOS-only mask instead of erroring, so the
@@ -225,13 +254,10 @@ impl GrammarMatcher {
             .matcher
             .compute_mask_or_eos()
             .context("compute grammar mask")?;
-        let n = logits.len().min(self.vocab_size);
-        for (i, logit) in logits.iter_mut().enumerate().take(n) {
-            if !mask.is_allowed(i as u32) {
-                *logit = f32::NEG_INFINITY;
-            }
-        }
-        Ok(())
+        Ok(GrammarMask {
+            allowed: mask,
+            vocab_size: self.vocab_size,
+        })
     }
 
     /// Advance the matcher state with a sampled token. Must be called

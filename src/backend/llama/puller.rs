@@ -7,8 +7,6 @@ use llama_cpp_2::model::AddBos;
 use llama_cpp_2::mtmd::{MtmdAudioOutputMode, MtmdPcmChunk};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
-use llama_cpp_2::token::data::LlamaTokenData;
-use llama_cpp_2::token::data_array::LlamaTokenDataArray;
 
 use super::bundle::ModelBundle;
 use super::session::{DecodeState, SessionCtxCell};
@@ -118,12 +116,18 @@ impl ReplyDecoder {
     }
 }
 
+mod grammar;
 pub(super) mod greedy;
+pub(super) use grammar::grammar_candidates;
 
 pub(crate) enum Sampler {
     Greedy,
     Native(LlamaSampler),
-    Grammar(LlamaSampler, Box<GrammarMatcher>),
+    Grammar {
+        sampler: LlamaSampler,
+        grammar: Box<GrammarMatcher>,
+        compact: bool,
+    },
 }
 
 pub struct TokenPuller {
@@ -309,32 +313,24 @@ impl TokenPuller {
             Sampler::Greedy => {
                 Ok(ctx_ref.with_dependent(|_, ctx| LlamaSampler::greedy().sample(ctx, logits_i)))
             }
-            Sampler::Grammar(sampler, grammar) => {
-                // `apply_mask` uses llguidance's `compute_mask_or_eos`, so a
-                // completed grammar yields an EOS-only mask here — the base
-                // chain then samples EOS and the caller's `is_eog_token`
-                // check finalizes the stream. No special-casing needed.
+            Sampler::Grammar {
+                sampler,
+                grammar,
+                compact,
+            } => {
                 let token = ctx_ref.with_dependent(|_, ctx| -> Result<LlamaToken, ExecError> {
-                    let mut logits = ctx.get_logits_ith(logits_i).to_vec();
-                    grammar.apply_mask(&mut logits).map_err(|error| {
-                        if self.request_context.is_some() {
-                            ExecError::Coded {
-                                code: "strict_grammar_mask_failed".into(),
-                                message: "strict grammar mask failed".into(),
-                            }
-                        } else {
-                            ExecError::Other(error)
-                        }
-                    })?;
-                    let mut data = LlamaTokenDataArray::from_iter(
-                        logits
-                            .iter()
-                            .enumerate()
-                            .map(|(id, &l)| LlamaTokenData::new(LlamaToken(id as i32), l, 0.0)),
-                        false,
-                    );
-                    // Base chain (penalties / top-k / min-p / temp / dist)
-                    // applied to grammar-valid candidates only.
+                    let mut data =
+                        grammar_candidates(grammar, ctx.get_logits_ith(logits_i), *compact)
+                            .map_err(|error| {
+                                if self.request_context.is_some() {
+                                    ExecError::Coded {
+                                        code: "strict_grammar_mask_failed".into(),
+                                        message: "strict grammar mask failed".into(),
+                                    }
+                                } else {
+                                    ExecError::Other(error)
+                                }
+                            })?;
                     sampler.apply(&mut data);
                     Ok(data
                         .selected_token()
