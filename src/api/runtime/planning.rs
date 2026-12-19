@@ -1,4 +1,5 @@
 mod calibration;
+mod eviction;
 mod recovery;
 use super::{
     Engine, Error, Loaded, Model, ModelId, ModelSourceKind, Result, Runtime, RuntimeBuilder,
@@ -11,6 +12,7 @@ use crate::planning::{
 };
 use crate::residency_policy::ModelMemoryPlan;
 pub use calibration::CalibrationScope;
+pub use eviction::IdleRelease;
 pub use recovery::{Degradation, DegradationPolicy, LoadAttempt, LoadReport, LoadStatus};
 use std::{
     collections::BTreeMap,
@@ -277,6 +279,8 @@ pub struct LoadPlan {
     origin: Weak<RuntimeInner>,
     explanation: Explanation,
     selected: Selection,
+    action: Option<Degradation>,
+    policy: DegradationPolicy,
 }
 
 impl LoadPlan {
@@ -368,12 +372,14 @@ impl Runtime {
 
     pub fn load_plan(&self, plan: &LoadPlan) -> Result<Model> {
         let mut commits = Vec::new();
-        let mut model = self.commit_plan(plan, &DegradationPolicy::default(), 1, &mut commits)?;
+        let mut released = Vec::new();
+        let mut model = self.commit_plan(plan, 1, &mut commits, &mut released)?;
         if let Some(history) = &self.inner.history {
             model.handle_load_trace = Some(history.trace(
                 vec![LoadAttempt {
                     attempt: 1,
-                    action: None,
+                    action: plan.action,
+                    released,
                     explanation: plan.explanation.clone(),
                     status: LoadStatus::Loaded,
                 }],
@@ -386,9 +392,9 @@ impl Runtime {
     fn commit_plan(
         &self,
         plan: &LoadPlan,
-        policy: &DegradationPolicy,
         attempt: u8,
         commits: &mut Vec<crate::planning::LoadCommit>,
+        released: &mut Vec<IdleRelease>,
     ) -> Result<Model> {
         let start = self
             .inner
@@ -396,7 +402,7 @@ impl Runtime {
             .as_ref()
             .map(|_| std::time::Instant::now());
         let mut admission = None;
-        let result = self.admit_plan(plan, policy, &mut admission);
+        let result = self.admit_plan(plan, &mut admission, released);
         if let (Some(start), Some(admission)) = (start, admission) {
             commits.push(crate::planning::LoadCommit {
                 attempt,
@@ -410,8 +416,8 @@ impl Runtime {
     fn admit_plan(
         &self,
         plan: &LoadPlan,
-        policy: &DegradationPolicy,
         admission: &mut Option<crate::planning::LoadPreview>,
+        released: &mut Vec<IdleRelease>,
     ) -> Result<Model> {
         if !Weak::ptr_eq(&Arc::downgrade(&self.inner), &plan.origin) {
             return Err(Error::InvalidRequest(
@@ -423,7 +429,7 @@ impl Runtime {
             .admission
             .lock()
             .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        policy.check()?;
+        plan.policy.check()?;
         let key = &plan.selected.binding;
         key.check_artifacts()?;
         let existing = self.matching(key)?;
@@ -451,12 +457,21 @@ impl Runtime {
         snapshot.quota_mb = snapshot.quota_mb.min(cap);
         snapshot.already_resident = existing.as_ref().is_some_and(|(_, m)| m.is_resident());
         let checked = admission.insert(snapshot.into());
+        if checked.decision != Decision::Eligible && plan.action == Some(Degradation::EvictIdle) {
+            self.release_idle(
+                plan,
+                existing.as_ref().map(|(id, _)| *id),
+                checked,
+                released,
+            )?;
+            key.check_artifacts()?;
+        }
         if checked.decision != Decision::Eligible {
             return Err(Error::ResourceLimit {
                 requested_mb: key.charge,
             });
         }
-        policy.check()?;
+        plan.policy.check()?;
         if let Some((id, loaded)) = existing {
             self.restore_locked(id, &loaded)?;
             key.verify_capabilities(&loaded.engine)?;
@@ -594,6 +609,8 @@ impl Request {
             origin: Arc::downgrade(&self.runtime.inner),
             explanation: observation.explanation.clone(),
             selected,
+            action: None,
+            policy: DegradationPolicy::default(),
         })
     }
 
@@ -618,6 +635,11 @@ impl Request {
         if let Some(o) = self.frozen.get() {
             return Ok(o);
         }
+        let observation = self.evaluate_catalog(None)?;
+        Ok(self.frozen.get_or_init(|| observation))
+    }
+
+    fn evaluate_catalog(&self, reclaim: Option<&Explanation>) -> Result<Observation> {
         let mut catalog: Vec<_> = self.candidates.iter().collect();
         catalog.sort_by_key(|c| &c.id);
         if catalog.len() > 256
@@ -671,14 +693,24 @@ impl Request {
                 draft_width: None,
                 reasons: vec![],
                 outranked_by: None,
+                idle_releases: Vec::new(),
             };
-            match self.prepare(candidate, &mut a, &ledger, &governor) {
+            let context = reclaim.and_then(|prior| {
+                let old = prior.candidates.iter().find(|v| v.id == a.id)?;
+                Some(old.admission.as_ref()?.snapshot.memory.context_tokens)
+            });
+            match self.prepare(candidate, &mut a, &ledger, &governor, context) {
                 Ok(selection) => {
                     selections.insert(a.id.clone(), selection);
                 }
                 Err(reason) => a.reasons.push(reason),
             }
             a.evaluate(req);
+            if reclaim.is_some()
+                && let Some(selection) = selections.get(&a.id)
+            {
+                self.runtime.project_idle(&mut a, &selection.binding)?;
+            }
             candidates.push(a);
         }
         let mut explanation = Explanation {
@@ -694,10 +726,10 @@ impl Request {
         }
         explanation.explain_ranking();
         let selected = explanation.selected().and_then(|id| selections.remove(id));
-        Ok(self.frozen.get_or_init(|| Observation {
+        Ok(Observation {
             explanation,
             selected,
-        }))
+        })
     }
 
     fn variant_settings(&self, a: &Alternative) -> Settings {
@@ -722,6 +754,7 @@ impl Request {
         a: &mut Alternative,
         ledger: &super::AdmissionLedger,
         governor: &crate::memory::MemoryGovernor,
+        frozen_context: Option<u32>,
     ) -> std::result::Result<Selection, Reason> {
         let model = Artifact::read(&c.path).ok_or(Reason::MissingArtifact)?;
         if Some(&model) != c.approved.as_ref() {
@@ -751,7 +784,11 @@ impl Request {
         let inner = &self.runtime.inner;
         let mut settings = self.variant_settings(a);
         let system = &mut settings.system;
-        system.ctx_size = req.context.or(system.ctx_size).or(req.context_at_least);
+        system.ctx_size = req
+            .context
+            .or(frozen_context)
+            .or(system.ctx_size)
+            .or(req.context_at_least);
         if let Some(reservation) = req.reservation
             && reservation
                 .total()

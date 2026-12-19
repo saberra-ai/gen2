@@ -470,3 +470,234 @@ fn a_conversation_rebuilt_after_capacity_eviction_keeps_its_tools_and_thinking()
     let seen = script.seen();
     assert_eq!(&seen[seen.len() - 3..], ["one", "ok", "two"], "{seen:?}");
 }
+
+#[cfg(feature = "backend-llamacpp")]
+mod idle_recovery {
+    use super::*;
+    use crate::planning::{Degradation, DegradationPolicy, LoadStatus, Reason};
+
+    fn setup() -> (Runtime, tempfile::TempDir, std::path::PathBuf, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::test_support::local_gguf::hybrid_header(dir.path());
+        let rt = Runtime::builder()
+            .resident_memory_budget_mb(8192)
+            .max_active_sessions(1)
+            .build()
+            .unwrap();
+        let charge = rt
+            .load_with(&path)
+            .context(2048)
+            .explain()
+            .unwrap()
+            .candidates[0]
+            .admission
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .memory
+            .total_mb;
+        (rt, dir, path, charge)
+    }
+
+    #[test]
+    fn preview_names_only_enough_idle_charges_and_a_new_pin_blocks_commit() {
+        let (rt, _dir, path, charge) = setup();
+        let scripts = [Script::new(), Script::new(), Script::new()];
+        let models = scripts.clone().map(|s| rt.scripted_in(s, 100));
+        let req = rt
+            .load_with(&path)
+            .context(2048)
+            .memory_budget_mb(charge + 100);
+        let policy = DegradationPolicy::new([Degradation::EvictIdle]);
+        assert_eq!(
+            req.explain().unwrap().candidates[0].reasons,
+            [Reason::MemoryLimit]
+        );
+        assert!(req.recovery_plan(&Default::default()).unwrap().is_none());
+        let plan = req.recovery_plan(&policy).unwrap().unwrap();
+        let preview = &plan.explanation().candidates[0];
+        assert_eq!(
+            preview
+                .idle_releases
+                .iter()
+                .map(|r| r.model_id)
+                .collect::<Vec<_>>(),
+            [models[0].id(), models[1].id()]
+        );
+        assert_eq!(
+            preview.admission.as_ref().unwrap().snapshot.committed_mb,
+            Some(100)
+        );
+        assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(300));
+        let _pin = models[1].loaded().pin().unwrap();
+        assert!(matches!(
+            plan.load(),
+            Err(crate::Error::ResourceLimit { .. })
+        ));
+        assert!(scripts.iter().all(|s| s.count("unload_model") == 0));
+        let fresh = req.recovery_plan(&policy).unwrap().unwrap();
+        assert_eq!(
+            fresh.explanation().candidates[0].idle_releases[1].model_id,
+            models[2].id()
+        );
+        assert_eq!(rt.stats().evictions, 0);
+    }
+
+    #[test]
+    fn insufficient_or_stale_release_authority_never_unloads_a_victim() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (rt, _dir, path, charge) = setup();
+        let script = Script::new();
+        let victim = rt.scripted_in(script.clone(), 100);
+        let req = |cap| rt.load_with(&path).context(2048).memory_budget_mb(cap);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let policy = DegradationPolicy::new([Degradation::EvictIdle]).cancel_when(cancel.clone());
+        assert!(req(charge - 1).recovery_plan(&policy).unwrap().is_none());
+        let plan = req(charge).recovery_plan(&policy).unwrap().unwrap();
+        victim.loaded().touch();
+        assert!(matches!(
+            plan.load(),
+            Err(crate::Error::ResourceLimit { .. })
+        ));
+        let plan = req(charge).recovery_plan(&policy).unwrap().unwrap();
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(plan.load(), Err(crate::Error::LoadCancelled)));
+        assert_eq!(script.count("unload_model"), 0);
+    }
+
+    #[test]
+    fn report_keeps_actual_releases_even_if_the_native_load_fails() {
+        let (rt, _dir, path, charge) = setup();
+        let script = Script::new();
+        let victim = rt.scripted_in(script.clone(), 100);
+        let req = rt.load_with(&path).context(2048).memory_budget_mb(charge);
+        let report = req.load_with_policy(&DegradationPolicy::new([Degradation::EvictIdle]));
+        assert!(report.result.is_err());
+        assert_eq!(report.attempts.len(), 2);
+        assert_eq!(report.attempts[0].status, LoadStatus::Denied);
+        assert_eq!(report.attempts[1].status, LoadStatus::Failed);
+        assert_eq!(report.attempts[1].released[0].model_id, victim.id());
+        assert_eq!(script.count("unload_model"), 1);
+        assert_eq!(rt.stats().evictions, 1);
+        assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(0));
+    }
+
+    #[test]
+    fn eviction_does_not_reselect_a_smaller_automatic_context() {
+        let (rt, _dir, path, _) = setup();
+        let cost = rt.load_with(&path).explain().unwrap().candidates[0]
+            .admission
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .memory
+            .total_mb;
+        let request = rt.load_with(&path).memory_budget_mb(cost);
+        let preview = request.plan().unwrap();
+        let memory = &preview.explanation().candidates[0]
+            .admission
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .memory;
+        assert_eq!(memory.context_tokens, 4096);
+        let _victim = rt.scripted_in(Script::new(), 100);
+        let report = request.load_with_policy(&DegradationPolicy::new([Degradation::EvictIdle]));
+        assert_eq!(report.attempts.len(), 2);
+        let retry = &report.attempts[1].explanation.candidates[0];
+        assert_eq!(
+            retry
+                .admission
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .memory
+                .context_tokens,
+            4096
+        );
+        assert_eq!(report.attempts[1].released.len(), 1);
+    }
+
+    #[test]
+    fn recovery_obeys_action_order_and_never_erases_quality_or_pressure_refusals() {
+        use crate::planning::{Candidate, HostSignals, Pressure, Task};
+        let (rt, _dir, path, charge) = setup();
+        let cap = rt
+            .load_with(&path)
+            .context(32768)
+            .explain()
+            .unwrap()
+            .candidates[0]
+            .admission
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .memory
+            .total_mb;
+        assert!(cap > charge);
+        let script = Script::new();
+        let _victim = rt.scripted_in(script.clone(), 1);
+        let preferred = rt
+            .load_with(&path)
+            .context_window(32768, 1536, 512)
+            .memory_budget_mb(cap);
+        let evict = Degradation::EvictIdle;
+        let reduce = Degradation::ReduceContext;
+        let eviction = DegradationPolicy::new([evict, reduce]);
+        let first = preferred.recovery_plan(&eviction).unwrap().unwrap();
+        assert_eq!(first.explanation().requirements.context, Some(32768));
+        assert_eq!(first.explanation().candidates[0].idle_releases.len(), 1);
+        let second = preferred
+            .recovery_plan(&DegradationPolicy::new([reduce, evict]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.explanation().requirements.context, Some(2048));
+        assert!(second.explanation().candidates[0].idle_releases.is_empty());
+        let unqualified = rt
+            .auto()
+            .task(Task::Assistant)
+            .min_quality(90)
+            .candidates([Candidate::local("unqualified", &path)])
+            .context(2048)
+            .memory_budget_mb(charge);
+        assert!(unqualified.recovery_plan(&eviction).unwrap().is_none());
+        let mut host = HostSignals::at(std::time::Instant::now());
+        host.pressure = Some(Pressure::Severe);
+        assert!(rt.update_host_signals(host));
+        assert!(first.load().is_err());
+        assert!(preferred.recovery_plan(&eviction).unwrap().is_none());
+        assert_eq!(script.count("unload_model"), 0);
+    }
+
+    #[test]
+    fn pending_teardown_stays_charged_and_cancellation_stops_the_next_release() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (rt, _dir, path, charge) = setup();
+        let gate = crate::test_support::Gate::new();
+        let a = Script::new();
+        a.block_next_unload(gate.clone());
+        let first = rt.scripted_in(a.clone(), 100);
+        let b = Script::new();
+        let second = rt.scripted_in(b.clone(), 100);
+        let request = rt.load_with(&path).context(2048).memory_budget_mb(charge);
+        let flag = Arc::new(AtomicBool::new(false));
+        let policy = DegradationPolicy::new([Degradation::EvictIdle]).cancel_when(flag.clone());
+        let worker = std::thread::spawn(move || request.load_with_policy(&policy));
+        assert!(gate.wait_until_reached());
+        let during = rt.admission_ledger().unwrap().total_mb;
+        flag.store(true, Ordering::Release);
+        gate.open();
+        let report = worker.join().unwrap();
+        assert_eq!(during, Some(200));
+        assert!(matches!(report.result, Err(crate::Error::LoadCancelled)));
+        let retry = &report.attempts[1];
+        assert_eq!(retry.status, LoadStatus::Cancelled);
+        assert_eq!(retry.explanation.candidates[0].idle_releases.len(), 2);
+        assert_eq!(retry.released.len(), 1);
+        assert_eq!(retry.released[0].model_id, first.id());
+        assert_eq!(a.count("unload_model"), 1);
+        assert_eq!(b.count("unload_model"), 0);
+        assert!(rt.residency().is_resident(second.id()));
+        assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(100));
+    }
+}

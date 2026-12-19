@@ -1295,3 +1295,102 @@ fn unknown_comparison_ids_do_not_enter_diagnostics() {
             .contains("secret")
     );
 }
+
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn idle_recovery_preserves_exact_context_and_tracks_releases_across_a_race() {
+    use gen2::planning::{Decision, Degradation, DegradationPolicy, LoadStatus};
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let rt = Runtime::builder()
+        .max_active_sessions(1)
+        .execution_history(3)
+        .resident_memory_budget_mb(8192)
+        .build()
+        .unwrap();
+    let request = |ctx| rt.load_with(&path).gpu_layers(0).context(ctx);
+    let cap = request(4096).explain().unwrap().candidates[0]
+        .admission
+        .as_ref()
+        .unwrap()
+        .snapshot
+        .memory
+        .total_mb;
+    let late = request(4096).memory_budget_mb(cap);
+    let preview = late.explain().unwrap();
+    assert!(preview.selected().is_some());
+    let first = request(2048).load().unwrap();
+    let charge = first.memory_plan().unwrap().total_mb;
+    let greedy = |model: &gen2::Model| {
+        model
+            .generate("Give one example of a tree.")
+            .greedy()
+            .reasoning(gen2::model::ThinkingMode::Off)
+            .max_tokens(8)
+            .run()
+            .unwrap()
+    };
+    let original = greedy(&first);
+    assert!(!original.text().is_empty());
+    let policy = DegradationPolicy::new([Degradation::EvictIdle]);
+    let denied = request(4096).memory_budget_mb(cap);
+    let plan = denied.recovery_plan(&policy).unwrap().unwrap();
+    assert!(plan.explanation().to_string().contains("Would release"));
+    assert!(denied.load().is_err());
+    assert!(late.load().is_err());
+    assert_eq!(rt.stats().evictions, 0);
+    assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(charge));
+    let report = late.load_with_policy(&policy);
+    let model = report.result.unwrap();
+    assert_eq!(model.memory_plan().unwrap().context_tokens, 4096);
+    assert_eq!(report.attempts.len(), 2);
+    assert_eq!(report.attempts[0].status, LoadStatus::Denied);
+    assert_eq!(report.attempts[1].action, Some(Degradation::EvictIdle));
+    assert_eq!(report.attempts[1].status, LoadStatus::Loaded);
+    let released = &report.attempts[1].released;
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].model_id, first.id());
+    assert_eq!(released[0].charge_mb, charge);
+    assert_eq!(
+        released,
+        &report.attempts[1].explanation.candidates[0].idle_releases
+    );
+    assert_eq!(late.explain().unwrap(), preview);
+    assert_eq!(rt.stats().evictions, 1);
+    assert!(!rt.residency().is_resident(first.id()));
+    assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(cap));
+    let reply = greedy(&model);
+    let analysis = rt
+        .explain_analyze(reply.execution_report().unwrap().request_id)
+        .unwrap();
+    assert!(analysis.to_string().contains("Released model-"));
+    assert!(
+        !serde_json::to_string(&analysis)
+            .unwrap()
+            .contains(path.to_str().unwrap())
+    );
+    let trace = analysis.load.unwrap();
+    assert_eq!(trace.attempts, report.attempts);
+    assert_eq!(trace.commits.len(), 2);
+    assert_eq!(
+        trace.commits[0].admission.snapshot.committed_mb,
+        Some(charge)
+    );
+    assert_eq!(trace.commits[1].admission.snapshot.committed_mb, Some(0));
+    assert_eq!(trace.commits[1].admission.decision, Decision::Eligible);
+    let already = plan.load().unwrap();
+    assert_eq!(already.id(), model.id());
+    let analysis = rt
+        .explain_analyze(greedy(&already).execution_report().unwrap().request_id)
+        .unwrap();
+    assert!(analysis.load.unwrap().attempts[0].released.is_empty());
+    rt.evict(&model).unwrap();
+    assert_eq!(greedy(&first).text(), original.text());
+    assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(charge));
+    let early = denied.load_with_policy(&policy);
+    let second = early.result.unwrap();
+    assert_eq!(second.id(), model.id());
+    assert_eq!(early.attempts[1].released[0].model_id, first.id());
+    assert_eq!(rt.stats().evictions, 2);
+    rt.evict(&second).unwrap();
+    assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(0));
+}

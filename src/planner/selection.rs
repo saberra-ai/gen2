@@ -98,6 +98,8 @@ pub struct Alternative {
     pub draft_width: Option<usize>,
     pub reasons: Vec<Reason>,
     pub outranked_by: Option<Preference>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub idle_releases: Vec<super::IdleRelease>,
 }
 
 /// First ranking field on which another eligible option won.
@@ -272,6 +274,13 @@ impl fmt::Display for Explanation {
                 "{}  llama.cpp  {:?}  {:?}  {:?}",
                 a.id, a.quantization, a.speculation, a.reasons
             )?;
+            for release in &a.idle_releases {
+                writeln!(
+                    f,
+                    "Would release {} ({} MiB)",
+                    release.model_id, release.charge_mb
+                )?;
+            }
             if let Some(field) = a.outranked_by {
                 writeln!(f, "Outranked on {field:?}")?;
             }

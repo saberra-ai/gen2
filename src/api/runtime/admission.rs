@@ -263,6 +263,28 @@ mod tests {
         (builder.build().unwrap(), starts)
     }
 
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn idle_recovery_never_treats_a_ledger_charge_as_free_process_memory() {
+        use crate::planning::{Degradation, DegradationPolicy, Reason};
+        let root = tempfile::tempdir().unwrap();
+        let path = hybrid_header(root.path());
+        let (runtime, starts) = fixture(1210, 1310, 100, MemoryPressureLevel::Normal, Some(1024));
+        let script = crate::test_support::Script::new();
+        let _victim = runtime.scripted_in(script.clone(), 200);
+        let request = runtime.load_with(&path);
+        let preview = request.explain().unwrap();
+        assert_eq!(
+            preview.candidates[0].reasons,
+            [Reason::MemoryLimit, Reason::ProcessLimit]
+        );
+        let policy = DegradationPolicy::new([Degradation::EvictIdle]);
+        assert!(request.recovery_plan(&policy).unwrap().is_none());
+        assert!(request.load_with_policy(&policy).result.is_err());
+        assert_eq!(script.count("unload_model"), 0);
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn all_policy_failures_are_visible_without_starting_a_backend() {
         use MemoryPressureLevel::{Normal, Severe};

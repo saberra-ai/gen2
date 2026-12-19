@@ -187,6 +187,7 @@ pub type CallLog = Vec<String>;
 struct Inner {
     calls: CallLog,
     start_gate: Option<Arc<Gate>>,
+    unload_gate: Option<Arc<Gate>>,
     prefill_gate: Option<Arc<Gate>>,
     pull_gate: Option<Arc<Gate>>,
     on_gpu: bool,
@@ -419,6 +420,11 @@ impl Script {
         self
     }
 
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) fn block_next_unload(&self, gate: Arc<Gate>) {
+        self.inner.lock().unwrap().unload_gate = Some(gate);
+    }
+
     pub(crate) fn block_next_start(&self, gate: Arc<Gate>) {
         self.inner.lock().unwrap().start_gate = Some(gate);
     }
@@ -504,6 +510,10 @@ impl Backend for FakeBackend {
 
     fn unload_model(&self) {
         self.script.record("unload_model");
+        let gate = self.script.inner.lock().unwrap().unload_gate.take();
+        if let Some(gate) = gate {
+            gate.hold();
+        }
         self.script.loaded.store(false, Ordering::SeqCst);
     }
 

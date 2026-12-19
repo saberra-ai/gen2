@@ -1425,6 +1425,10 @@ impl Runtime {
 
     /// Unload one model's weights. Called with the admission lock held.
     fn unload(loaded: &Arc<Loaded>) -> Result<()> {
+        Self::unload_if(loaded, || true)
+    }
+
+    fn unload_if(loaded: &Arc<Loaded>, allowed: impl FnOnce() -> bool) -> Result<()> {
         if !loaded.source.is_local() || !loaded.is_resident() {
             return Ok(());
         }
@@ -1432,7 +1436,11 @@ impl Runtime {
             .active_turns
             .compare_exchange(0, u64::MAX, Ordering::Acquire, Ordering::Relaxed)
             .map_err(|_| Error::Busy)?;
-        let result = loaded.engine.unload_model();
+        let result = if allowed() {
+            loaded.engine.unload_model()
+        } else {
+            Err(Error::Busy)
+        };
         if result.is_ok() {
             loaded.set_resident(false);
         }

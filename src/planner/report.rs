@@ -151,6 +151,13 @@ impl fmt::Display for ExecutionAnalysis {
                     write!(f, "   {action:?}")?;
                 }
                 writeln!(f)?;
+                for release in &attempt.released {
+                    writeln!(
+                        f,
+                        "Released {} ({} MiB)",
+                        release.model_id, release.charge_mb
+                    )?;
+                }
                 writeln!(f, "Frozen preview")?;
                 write!(f, "{}", attempt.explanation)?;
                 if let Some(commit) = load.commits.iter().find(|c| c.attempt == attempt.attempt) {

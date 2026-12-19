@@ -14,6 +14,7 @@ pub enum Degradation {
     DisableSpeculation,
     SmallerModel,
     ReduceContext,
+    EvictIdle,
 }
 
 /// A single invocation can make at most one additional load, before any generation.
@@ -89,6 +90,8 @@ pub struct LoadAttempt {
     pub action: Option<Degradation>,
     pub explanation: Explanation,
     pub status: LoadStatus,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub released: Vec<super::IdleRelease>,
 }
 
 pub struct LoadReport {
@@ -117,7 +120,7 @@ impl Request {
     ) -> Result<Model> {
         policy.check()?;
         let explanation = self.explain()?;
-        let primary = match self.plan() {
+        let mut primary = match self.plan() {
             Ok(plan) => plan,
             Err(error) => {
                 attempts.push(LoadAttempt {
@@ -125,30 +128,41 @@ impl Request {
                     action: None,
                     explanation,
                     status: LoadStatus::Denied,
+                    released: Vec::new(),
                 });
                 if let Some(plan) = self.recovery_plan(policy)? {
-                    return self.retry(plan, Degradation::ReduceContext, policy, attempts, commits);
+                    return self.retry(plan, attempts, commits);
                 }
                 return Err(error);
             }
         };
-        let result = self.runtime.commit_plan(&primary, policy, 1, commits);
+        primary.policy = policy.clone();
+        let mut released = Vec::new();
+        let result = self
+            .runtime
+            .commit_plan(&primary, 1, commits, &mut released);
         let status = LoadStatus::classify(&result);
         attempts.push(LoadAttempt {
             attempt: 1,
             action: None,
             explanation,
             status,
+            released,
         });
         if !matches!(status, LoadStatus::Denied | LoadStatus::AllocationFailed) {
             return result;
         }
         for &action in &policy.actions {
             policy.check()?;
-            let Some(plan) = self.alternative(action, &primary)? else {
+            if action == Degradation::EvictIdle && status != LoadStatus::Denied {
+                continue;
+            }
+            let Some(mut plan) = self.alternative(action, &primary)? else {
                 continue;
             };
-            return self.retry(plan, action, policy, attempts, commits);
+            plan.action = Some(action);
+            plan.policy = policy.clone();
+            return self.retry(plan, attempts, commits);
         }
         result
     }
@@ -156,45 +170,75 @@ impl Request {
     fn retry(
         &self,
         plan: LoadPlan,
-        action: Degradation,
-        policy: &DegradationPolicy,
         attempts: &mut Vec<LoadAttempt>,
         commits: &mut Vec<crate::planning::LoadCommit>,
     ) -> Result<Model> {
-        let next = self.runtime.commit_plan(&plan, policy, 2, commits);
+        let mut released = Vec::new();
+        let next = self.runtime.commit_plan(&plan, 2, commits, &mut released);
         attempts.push(LoadAttempt {
             attempt: 2,
-            action: Some(action),
+            action: plan.action,
+            released,
             explanation: plan.explanation,
             status: LoadStatus::classify(&next),
         });
         next
     }
 
-    /// Preview a smaller window after a memory refusal, without loading or
-    /// reserving anything. A still-eligible primary plan takes precedence.
+    /// Preview the first permitted recovery after an admission refusal.
+    /// A returned plan retains the original start deadline and cancellation flag.
     pub fn recovery_plan(&self, policy: &DegradationPolicy) -> Result<Option<LoadPlan>> {
         use crate::planning::Reason;
         policy.check()?;
-        if !policy.actions.contains(&Degradation::ReduceContext) {
-            return Ok(None);
-        }
         let primary = self.observe()?;
         if primary.selected.is_some() {
             return Ok(None);
         }
-        self.reduced_window(|candidate| {
-            primary.explanation.candidates.iter().any(|a| {
-                a.id == candidate.id
-                    && !a.reasons.is_empty()
-                    && a.reasons.iter().all(|reason| {
-                        matches!(
-                            reason,
-                            Reason::MemoryLimit | Reason::ProcessLimit | Reason::MemoryPressure
-                        )
-                    })
-            })
-        })
+        for &action in &policy.actions {
+            policy.check()?;
+            let eligible = |candidate: &super::Candidate| {
+                primary.explanation.candidates.iter().any(|a| {
+                    a.id == candidate.id
+                        && !a.reasons.is_empty()
+                        && a.reasons.iter().all(|reason| {
+                            matches!(reason, Reason::MemoryLimit)
+                                || (action == Degradation::ReduceContext
+                                    && matches!(
+                                        reason,
+                                        Reason::ProcessLimit | Reason::MemoryPressure
+                                    ))
+                        })
+                })
+            };
+            let proposed = match action {
+                Degradation::ReduceContext => self.reduced_window(eligible)?,
+                Degradation::EvictIdle => self.eviction_plan(&primary.explanation, eligible)?,
+                _ => continue,
+            };
+            if let Some(mut plan) = proposed {
+                plan.action = Some(action);
+                plan.policy = policy.clone();
+                return Ok(Some(plan));
+            }
+        }
+        Ok(None)
+    }
+
+    fn eviction_plan(
+        &self,
+        primary: &Explanation,
+        eligible: impl Fn(&super::Candidate) -> bool,
+    ) -> Result<Option<LoadPlan>> {
+        let mut next = self.fresh_request();
+        next.candidates.retain(eligible);
+        let observation = next.evaluate_catalog(Some(primary))?;
+        Ok(observation.selected.map(|selected| LoadPlan {
+            selected,
+            origin: Arc::downgrade(&self.runtime.inner),
+            explanation: observation.explanation,
+            action: None,
+            policy: DegradationPolicy::default(),
+        }))
     }
 
     fn reduced_window(
@@ -234,6 +278,10 @@ impl Request {
 
     fn alternative(&self, action: Degradation, primary: &LoadPlan) -> Result<Option<LoadPlan>> {
         let binding = &primary.selected.binding;
+        if action == Degradation::EvictIdle {
+            let selected = primary.explanation.selected();
+            return self.eviction_plan(&primary.explanation, |c| Some(c.id.as_str()) == selected);
+        }
         if action == Degradation::ReduceContext {
             return self.reduced_window(|c| Some(c.id.as_str()) == primary.explanation.selected());
         }

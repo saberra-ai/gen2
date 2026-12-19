@@ -236,7 +236,7 @@ impl std::fmt::Debug for Model {
 }
 
 /// Identifies a model within its [`Runtime`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 pub struct ModelId(pub(crate) u64);
 
 impl std::fmt::Display for ModelId {

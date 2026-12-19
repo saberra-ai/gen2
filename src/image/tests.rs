@@ -393,3 +393,51 @@ fn a_chat_only_build_reports_the_missing_image_backend_before_reading_files() {
     assert_eq!(error.code(), Some("image_backend_unavailable"));
     assert!(runtime.models().is_empty());
 }
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+fn idle_recovery_skips_active_image_work_and_allows_an_idle_context_to_restore() {
+    use crate::planning::{Degradation, DegradationPolicy};
+    let root = tempfile::tempdir().unwrap();
+    let path = crate::test_support::local_gguf::hybrid_header(root.path());
+    let rt = Runtime::builder()
+        .resident_memory_budget_mb(8192)
+        .max_active_sessions(1)
+        .build()
+        .unwrap();
+    let text = rt.load_with(&path).context(2048);
+    let cap = text.explain().unwrap().candidates[0]
+        .admission
+        .as_ref()
+        .unwrap()
+        .snapshot
+        .memory
+        .total_mb;
+    let (state, started) = blocking();
+    let image = rt.scripted_image_in(plan(600), factory(&state)).unwrap();
+    let req = text.memory_budget_mb(cap);
+    let policy = DegradationPolicy::new([Degradation::EvictIdle]);
+    let frozen = req.recovery_plan(&policy).unwrap().unwrap();
+    assert_eq!(
+        frozen.explanation().candidates[0].idle_releases[0].model_id,
+        image.id()
+    );
+    let stream = image.generate("a cup").size(32, 32).stream().unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let denied = frozen.load();
+    let fallback = req.recovery_plan(&policy);
+    stream.canceller().cancel();
+    release(&state);
+    assert_eq!(stream.finish().unwrap_err().code(), Some("image_cancelled"));
+    assert!(matches!(denied, Err(crate::Error::ResourceLimit { .. })));
+    assert!(fallback.unwrap().is_none());
+    assert!(image.is_resident());
+    let retry = req.load_with_policy(&policy);
+    assert!(retry.result.is_err());
+    assert_eq!(retry.attempts[1].released[0].model_id, image.id());
+    assert_eq!(state.drops.load(Ordering::SeqCst), 1);
+    assert_eq!(rt.stats().image_reserved_mb, 0);
+    assert!(image.generate("a cup").size(32, 32).run().is_ok());
+    assert_eq!(state.loads.load(Ordering::SeqCst), 2);
+    assert_eq!(rt.stats().image_reserved_mb, 600);
+}
