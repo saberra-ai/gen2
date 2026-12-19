@@ -123,8 +123,61 @@ def history(rows, trials):
         require(receipt["trial"] == trial and isinstance(matches, list)
                 and len(matches) == 2 and all(match is True for match in matches),
                 "retained output differs from cold reference")
-    return {name: dict(median_us=median_low(times), p95_us=p95(times))
-            for name, times in visible.items()}
+    summary = {name: dict(median_us=median_low(times), p95_us=p95(times))
+               for name, times in visible.items()}
+    if any(row.get("profile") is not None for row in rows[3::4]):
+        require(isinstance(rows[3].get("profile"), dict), "missing history profile")
+        profiled_history(rows, rows[3]["profile"], summary)
+    return summary
+
+
+def profiled_history(rows, profile, summary):
+    """Verify the pinned 2K + 32 fixture and the caller's complete turn clock."""
+    pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
+    require(profile["attention"] in ("auto", "disabled") and profile["history"] == 2048
+            and profile["addition"] == 32, "wrong attention or history shape")
+    require(profile["sha256"] == pins[profile["model"]]["sha256"]
+            and profile["offload"]["backend"] == "MTL" and positive(profile["offload"]["layers"])
+            and re.fullmatch("[0-9a-f]{40}", profile["native"]) and profile["debug"] is False,
+            "expected pinned release Metal history")
+    for i, row in enumerate(rows):
+        if i % 4 == 3:
+            require(row.get("profile") == profile, "mixed history profiles")
+            continue
+        r, steps, controller = row["report"], row["prefill"], row["controller"]
+        require(r["prompt_tokens"] == 2090 and r["plan"]["max_tokens"] == 4
+                and r["plan"]["load"]["snapshot"]["memory"]["concurrent_sessions"] == 3
+                and r["plan"]["active_messages"] == 2 and r["plan"]["staged_messages"] == 1,
+                "unexpected templated history")
+        require(type(row["correct"]) is bool and positive(r["completion_tokens"])
+                and r["completion_tokens"] <= 4, "missing answer check")
+        require(positive(controller["slot_released_us"]) and positive(r["backend_first_token_us"])
+                and r["first_visible_us"] <= row["caller_visible_us"] <= row["caller_complete_us"]
+                <= row["caller_release_us"] and r["elapsed_us"] <= row["caller_complete_us"],
+                "history clock")
+        pull = row["decode"]
+        require(positive(pull["pulls"]) and positive(pull["first_us"])
+                and pull["first_us"] <= pull["max_us"] <= pull["total_us"] <= row["caller_complete_us"]
+                and pull["first_us"] <= r["backend_first_token_us"], "invalid backend pull")
+        adaptive_steps(steps, 0)
+        require(steps["steps"] == controller["cooperative_steps"]
+                and steps["first_text_requests"] == steps["measured_steps"] == 0,
+                "unexpected history scheduling")
+        if row["case"] != "rebuilt":
+            tokens = r["prompt_tokens"] - r["kv_reuse"]["WarmAppend"]
+            require(steps["steps"] == 1 and steps["max_adaptive_tokens"] == tokens,
+                    "wrong retained work")
+    for case, metrics in summary.items():
+        samples = [s for s in rows if s.get("case") == case and s["trial"] > 0]
+        metrics.update(
+            complete_p95_us=p95([s["caller_complete_us"] for s in samples]),
+            released_p95_us=p95([s["caller_release_us"] for s in samples]),
+            backend_first_p95_us=p95([s["report"]["backend_first_token_us"] for s in samples]),
+            first_pull_p95_us=p95([s["decode"]["first_us"] for s in samples]),
+            median_pull_share=median(s["decode"]["first_us"] / s["caller_visible_us"] for s in samples),
+            under_100ms=sum(s["caller_visible_us"] < 100_000 for s in samples),
+            correct=sum(s["correct"] and s["report"]["outcome"] == "Stop" for s in samples),
+        )
 
 
 def adaptive_steps(stats, limited):

@@ -38,6 +38,35 @@ The retained and rebuilt cases alternate order. The third case uses a second ret
 
 Each row covers 20 measured groups. Every reply emitted one completion token. All 80 comparisons agreed. Five tokens of the Qwen seed changed when rendering the next turn. The backend recomputed them. Qwen met the 100 ms goal here and Llama missed it. The small apparent Qwen improvement under contention could be noise. Neither workload exercises peer transport. The summary uses nearest rank for both p50 and p95.
 
+## Attention and warm inference
+
+How close does a new turn get to 100 ms after the app keeps a long session alive? This [release test](../../../../tests/warm_history.rs) uses the same 2,048-token history workload as the earlier run. Each new request repeats “apple” 32 times. The template brings the prompt to 2,090 tokens. The ordinary scheduler processed 47 remaining tokens on Qwen and 42 on Llama in one batch. The app streamed the answer, then waited for completion and controller release. Every answer was a single token. Rebuilding the prompt still used resident weights.
+
+Times are in milliseconds. The first four timings use a retained session with no competing turns. The last two give first text after a full rebuild and with two background turns active on the retained path. Each row contains 20 groups after one excluded warmup.
+
+| Model and attention | First text p50 | First text p95 | Complete p95 | Release observed p95 | First text <100 ms | Rebuild p95 | Busy p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Qwen auto](qwen-history-auto.jsonl) | 27.265 | 58.295 | 67.213 | 67.214 | 20/20 | 3000.882 | 52.951 |
+| [Qwen disabled](qwen-history-disabled.jsonl) | 29.153 | 34.107 | 40.422 | 40.422 | 20/20 | 1355.886 | 33.851 |
+| [Llama auto](llama-history-auto.jsonl) | 96.606 | 111.537 | 125.578 | 125.579 | 11/20 | 5876.965 | 141.227 |
+| [Llama disabled](llama-history-disabled.jsonl) | 100.910 | 113.624 | 128.855 | 128.856 | 9/20 | 5102.307 | 138.667 |
+
+All 240 measured answers named the correct fruit. All 160 comparisons of retained and contended output to rebuilt output matched. These results apply to this short answer. See the separate [16 and 64 token measurements](../decode/README.md) for longer generation.
+
+With automatic attention, Llama spent a median 92% of the wait for first text inside the first backend iterator call. That call alone reached 100.795 ms p95. It can wait on work submitted during the last prompt batch. These clocks cannot isolate a Metal kernel or attribute all of this time to decoding. Disabling flash attention did not get Llama below the 100 ms p95 target. Auto leaves the decision to llama.cpp. The runtime default remains auto.
+
+The release executable built for the code in `710bf0ff` used native revision `8642541b255bfb5dc39cd351a178be09013a55d6` on an Apple M4 Pro with 64 GB, macOS 26.3 and 29 layers on Metal. Its SHA-256 was `c6e4123e7d9581fa0d43b4e9562cf97289e5123275d58c79e1bd1362b784f379`. After separate smoke tests, the four launches ran serially in this order. Qwen auto, Llama disabled, Llama auto, then Qwen disabled. Within each group the first two routes alternated order across trials. Contended ran last. Other host activity varied throughout. One launch per mode is insufficient to infer a speed advantage.
+
+To repeat one launch, set `PIO_TEST_MODEL` to the corresponding [pinned file](../../../fixtures/embedded/models.json) and use a new output path. For Llama use `llama-3.2-3b-instruct`. Set `GEN2_WARM_ATTENTION=disabled` for the other policy.
+
+```sh
+GEN2_WARM_ATTENTION=auto GEN2_FIRST_TEXT_MODEL=qwen3-0.6b \
+GEN2_LATENCY_OUTPUT=history.jsonl PIO_SCHEDULER_TRIALS=20 \
+cargo test --release --offline --locked --features validation \
+  --test warm_history -- --ignored --test-threads=1
+python3 -B benches/responsiveness.py history.jsonl
+```
+
 ## Repeat a launch
 
 Set `PIO_TEST_MODEL` to one local GGUF. Use a fresh output directory per model and per launch. Each probe refuses to overwrite an existing file. Run the same build on the same host in each comparison. To repeat the historical baseline, apply the probe from `6e12de82` to `8e8d346f` without later runtime changes.

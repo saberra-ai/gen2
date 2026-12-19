@@ -304,6 +304,33 @@ class ResponsivenessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different rendered"):
             responsiveness.history(rows, 20)
 
+    def test_pinned_history_checks_layout_work_and_task_completion(self):
+        rows = records("qwen-history-auto.jsonl")
+        summary = responsiveness.history(rows, 20)
+        self.assertEqual(summary["retained"]["correct"], 20)
+        self.assertEqual(summary["retained"]["under_100ms"], 20)
+        self.assertEqual(summary["rebuilt"]["under_100ms"], 0)
+        for record, key, bad, expected in (
+            (rows[3]["profile"], "attention", "unknown", "attention"),
+            (rows[7]["profile"], "model", "different", "mixed"),
+            (rows[5]["prefill"], "max_adaptive_tokens", 17, "retained work"),
+            (rows[5], "caller_release_us", 1, "clock"),
+            (rows[5]["decode"], "first_us", 0, "backend pull"),
+            (rows[5]["decode"], "total_us", 10**12, "backend pull"),
+            (rows[5], "correct", None, "answer"),
+            (rows[5]["controller"], "slot_released_us", None, "clock"),
+        ):
+            with self.subTest(field=key):
+                original = record[key]
+                record[key] = bad
+                try:
+                    with self.assertRaisesRegex(ValueError, expected):
+                        responsiveness.history(rows, 20)
+                finally:
+                    record[key] = original
+        rows[5]["correct"] = False
+        self.assertEqual(responsiveness.history(rows, 20)["retained"]["correct"], 19)
+
     def test_delivered_text_reuses_history(self):
         rows = records("qwen-history.jsonl")
         metrics = responsiveness.history(rows, 20)
