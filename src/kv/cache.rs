@@ -18,6 +18,12 @@ use crate::api::runtime::host::Signals;
 #[cfg(test)]
 mod interruptions;
 mod prewarm;
+#[cfg(feature = "backend-llamacpp")]
+mod prompt;
+#[cfg(feature = "backend-llamacpp")]
+pub(crate) use prompt::PromptRequest;
+#[cfg(feature = "backend-llamacpp")]
+pub use prompt::{PromptReport, PromptStats, PromptStatus};
 #[cfg(all(test, feature = "backend-llamacpp"))]
 mod qualification;
 pub use prewarm::{Prewarm, PrewarmPlan, PrewarmReport, PrewarmStats, PrewarmStatus};
@@ -182,6 +188,7 @@ pub(crate) struct PromptCache {
     cache: Cache,
     generation: u64,
     pub(crate) identity: Sha256,
+    pub(crate) prepared_tokens: Option<usize>,
 }
 
 #[cfg(feature = "backend-llamacpp")]
@@ -197,6 +204,20 @@ impl PromptCache {
         let mut state = self.cache.state.lock();
         if state.generation != self.generation {
             return false;
+        }
+        if let Some((bytes, tokens)) = state.take_prompt(key) {
+            let start = Instant::now();
+            let loaded = load(&bytes);
+            state.stats.copy_time += start.elapsed();
+            let stats = &mut state.stats.prompt;
+            stats.offered += 1;
+            if loaded {
+                stats.skipped_tokens += tokens;
+            } else {
+                stats.unused_tokens += tokens;
+                state.miss(KvMiss::Corrupt);
+            }
+            return loaded;
         }
         let Some(i) = state.entries.iter().position(|e| e.0 == key) else {
             return false;
@@ -266,6 +287,14 @@ impl Cache {
         Some(PromptCache {
             cache: self.clone(),
             generation: state.generation,
+            prepared_tokens: state.prepared.as_ref().and_then(|checkpoint| {
+                match checkpoint.source {
+                    prewarm::Source::Prompt { tokens } if !checkpoint.expired() => {
+                        usize::try_from(tokens).ok()
+                    }
+                    _ => None,
+                }
+            }),
             identity: Sha256::new()
                 .chain_update(b"gen2-prompt-v1")
                 .chain_update(model)

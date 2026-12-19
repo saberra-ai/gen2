@@ -74,15 +74,25 @@ pub struct Prewarm {
     revoked: Arc<AtomicBool>,
 }
 
+pub(super) enum Source {
+    Disk {
+        stored: u64,
+    },
+    #[cfg(feature = "backend-llamacpp")]
+    Prompt {
+        tokens: u64,
+    },
+}
+
 pub(super) struct Prepared {
     pub(super) key: Key,
-    owner: Arc<AtomicBool>,
-    interrupts: Arc<std::sync::atomic::AtomicU64>,
-    started_at: u64,
-    bytes: Bytes,
-    stored: u64,
-    since: Instant,
-    remaining: Duration,
+    pub(super) owner: Arc<AtomicBool>,
+    pub(super) interrupts: Arc<std::sync::atomic::AtomicU64>,
+    pub(super) started_at: u64,
+    pub(super) bytes: Bytes,
+    pub(super) source: Source,
+    pub(super) since: Instant,
+    pub(super) remaining: Duration,
 }
 
 impl Prepared {
@@ -142,7 +152,7 @@ impl State {
             .find(|o| o.key == key && o.since.elapsed() < o.remaining)
     }
 
-    fn available(&self) -> u64 {
+    pub(super) fn available(&self) -> u64 {
         let expired = self
             .prepared
             .as_ref()
@@ -179,7 +189,7 @@ impl State {
             .map(|e| e.2.len() as u64)
             .or_else(|| {
                 prepared
-                    .filter(|p| p.key == key)
+                    .filter(|p| p.key == key && matches!(p.source, Source::Disk { .. }))
                     .map(|p| p.bytes.len() as u64)
             });
         let status = match permission {
@@ -205,14 +215,25 @@ impl State {
     pub(super) fn release_prepared(&mut self) {
         if let Some(p) = self.prepared.take() {
             self.stats.memory_bytes -= p.bytes.len() as u64;
-            let stats = &mut self.stats.prewarm;
-            stats.discarded += 1;
-            stats.unused_bytes = stats.unused_bytes.saturating_add(p.stored);
+            match p.source {
+                Source::Disk { stored } => {
+                    let stats = &mut self.stats.prewarm;
+                    stats.discarded += 1;
+                    stats.unused_bytes = stats.unused_bytes.saturating_add(stored);
+                }
+                #[cfg(feature = "backend-llamacpp")]
+                Source::Prompt { tokens } => {
+                    self.stats.prompt.discarded += 1;
+                    self.stats.prompt.unused_tokens += tokens;
+                }
+            }
         }
     }
 
     pub(super) fn take_prepared(&mut self, key: Key) -> Option<Bytes> {
-        if self.prepared.as_ref()?.key != key {
+        if self.prepared.as_ref()?.key != key
+            || !matches!(self.prepared.as_ref()?.source, Source::Disk { .. })
+        {
             return None;
         }
         if self.prepared.as_ref()?.expired() {
@@ -335,7 +356,7 @@ impl Prewarm {
             return Err(PrewarmStatus::Resident);
         }
         if let Some(p) = state.prepared.as_ref().filter(|p| !p.expired()) {
-            return Err(if p.key == key {
+            return Err(if p.key == key && matches!(p.source, Source::Disk { .. }) {
                 PrewarmStatus::Resident
             } else {
                 PrewarmStatus::CacheBusy
@@ -553,7 +574,7 @@ impl Prewarm {
             interrupts: self.cache.interrupts.clone(),
             started_at,
             bytes,
-            stored,
+            source: Source::Disk { stored },
             since,
             remaining,
         });

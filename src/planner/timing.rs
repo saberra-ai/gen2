@@ -47,6 +47,8 @@ pub struct ControllerClock {
     pub(crate) yields: OnceLock<YieldStats>,
     pub(crate) priority: OnceLock<super::PriorityHandle>,
     pub(crate) refused_start: OnceLock<()>,
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) prompt: OnceLock<Arc<crate::kv::PromptRequest>>,
     pub(crate) resume: OnceLock<Box<super::ResumeRequest>>,
     pub(crate) dispatch: OnceLock<Instant>,
     pub(crate) queue_delay: OnceLock<u64>,
@@ -163,6 +165,11 @@ impl Slot {
 
     pub(crate) fn priority(&self) -> Option<crate::Priority> {
         self.clock.priority.get().map(super::PriorityHandle::get)
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) fn prompt(&self) -> Option<&Arc<crate::kv::PromptRequest>> {
+        self.clock.prompt.get()
     }
 
     pub(crate) fn resume(&self) -> Option<&super::ResumeRequest> {

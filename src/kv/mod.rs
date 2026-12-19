@@ -16,11 +16,13 @@ pub use types::{KvLoadSpec, KvMeta, KvSaveSpec, KvSnapshot};
 
 mod cache;
 pub(crate) use cache::Cache;
-#[cfg(feature = "backend-llamacpp")]
-pub(crate) use cache::PromptCache;
 pub use cache::{
     Prewarm, PrewarmPlan, PrewarmReport, PrewarmStats, PrewarmStatus, SnapshotRelease,
 };
+#[cfg(feature = "backend-llamacpp")]
+pub(crate) use cache::{PromptCache, PromptRequest};
+#[cfg(feature = "backend-llamacpp")]
+pub use cache::{PromptReport, PromptStats, PromptStatus};
 pub use types::{KvCachePolicy, KvCacheStats, KvMiss, KvReuse};
 
 #[cfg(feature = "backend-llamacpp")]

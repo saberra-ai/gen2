@@ -338,7 +338,15 @@ impl TextPrefill {
         let start = Instant::now();
         ctx.with_dependent_mut(|_, ctx| {
             ctx.decode(&mut self.batch, cancel, "prefill")?;
-            if metal && end < self.tokens.len() {
+            // Bound speculative work between yields. Ordinary aligned capture
+            // needs one synchronization to measure the complete prefix.
+            if metal
+                && end < self.tokens.len()
+                && self
+                    .capture
+                    .as_ref()
+                    .is_none_or(|capture| capture.preparing() || end == boundary)
+            {
                 super::timed("prefill_wait", || ctx.synchronize());
                 ExecError::check_cancelled(cancel)?;
             }
@@ -559,8 +567,9 @@ impl Session {
         let Some(prompt) = state.prefill.as_mut() else {
             return Ok((Poll::Ready(()), None));
         };
-        let metal = batch != Batch::Fixed
-            && !prompt.aligned_batches
+        // Capture time must include GPU execution even for fixed aligned batches.
+        let metal = (prompt.capture.is_some()
+            || (batch != Batch::Fixed && !prompt.aligned_batches))
             && state.ctx_cell.borrow_owner().offload.backend.as_deref() == Some("MTL");
         let batch = batch.resolve(prompt.aligned_batches, metal);
         let count = match prompt.step(&mut state.ctx_cell, state.cur_pos, cancel, batch, metal) {

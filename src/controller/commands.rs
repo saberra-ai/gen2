@@ -1804,7 +1804,12 @@ pub(super) fn tick_active_chats(
                     if let (Some(slot), Some(start)) = (&mut chat.slot, start) {
                         slot.step(start, plan, progress.as_ref().ok().and_then(|(_, n)| *n));
                     }
-                    if progress?.0.is_pending() {
+                    let pending = progress?.0.is_pending();
+                    #[cfg(feature = "backend-llamacpp")]
+                    if chat.prompt().is_some() {
+                        return Ok(!pending);
+                    }
+                    if pending {
                         return Ok(false);
                     }
                     let spec = chat.last_gen_spec.clone();
@@ -1816,6 +1821,13 @@ pub(super) fn tick_active_chats(
                         "prompt preparation panicked".into(),
                     ))
                 });
+                #[cfg(feature = "backend-llamacpp")]
+                if let Some(request) = chat.prompt() {
+                    if super::prompt::finished(request, matches!(step, Ok(false))) {
+                        to_remove.push(id);
+                    }
+                    continue;
+                }
                 match step {
                     Ok(false) => chat.last_used = Instant::now(),
                     Ok(true) => {

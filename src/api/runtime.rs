@@ -2274,6 +2274,81 @@ mod tests {
         assert_eq!(session.len(), 4);
     }
 
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn foreground_reclaims_the_only_queue_slot_from_a_hint_waiting_for_gpu() {
+        use crate::controller::ControllerCmd;
+        use crate::kv::{Cache, KvCachePolicy, PromptStatus};
+        use crate::test_support::Gate;
+        use std::sync::{OnceLock, mpsc};
+        use std::time::Duration;
+
+        let rt = Runtime::builder()
+            .queue_limits(1, 4096)
+            .shared_gpu_permit(true)
+            .build()
+            .unwrap();
+        let gate = Gate::new();
+        let owner = Script::new().on_gpu().say(["first"]);
+        owner.block_next_prefill(gate.clone());
+        let first = rt.scripted_in(owner, 0);
+        let model = rt.scripted_in(Script::new().on_gpu().say(["next"]), 0);
+        let running = first.generate("occupy").stream().unwrap();
+        assert!(gate.wait_until_reached());
+
+        let cache = Cache::for_runtime(
+            Some(KvCachePolicy::memory("hint", 4096).with_shared_prompts()),
+            Arc::default(),
+        )
+        .unwrap();
+        let request = cache.prompt_request();
+        let clock = Arc::new(crate::planning::ControllerClock::default());
+        clock.dispatch.set(Instant::now()).unwrap();
+        clock.prompt.set(request.clone()).unwrap();
+        let receiver = Arc::new(OnceLock::new());
+        let (tx, rx) = mpsc::sync_channel(1);
+        model
+            .engine()
+            .send(ControllerCmd::RunTurn {
+                priority: crate::Priority::Background,
+                start_before: None,
+                clock: Some(clock),
+                receiver: Arc::downgrade(&receiver),
+                chat_id: "hint".into(),
+                messages: vec![crate::types::message::Message::user("hello")],
+                transcript: None,
+                gen_spec: Default::default(),
+                thinking: Default::default(),
+                tools: None,
+                tx,
+                cancel: request.cancel(),
+            })
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        while rt.gpu_permit_stats().unwrap().waiters == 0 {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(matches!(
+            model.generate("x".repeat(4097)).stream(),
+            Err(crate::Error::Busy)
+        ));
+        assert!(request.report().is_none());
+        let next = model.generate("replacement").stream().unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert_eq!(request.report().unwrap().status, PromptStatus::Busy);
+        assert!(matches!(
+            model.generate("overflow").stream(),
+            Err(crate::Error::Busy)
+        ));
+        gate.open();
+        assert_eq!(running.finish().unwrap().text(), "first");
+        assert_eq!(next.finish().unwrap().text(), "next");
+    }
+
     #[test]
     fn dropping_a_queued_stream_releases_capacity_before_the_gpu_permit() {
         use crate::{Session, test_support::Gate};

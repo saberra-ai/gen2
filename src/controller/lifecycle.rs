@@ -48,6 +48,15 @@ pub(super) fn finalize_runtime_session(
     metrics: &metrics::ControllerMetrics,
     terminal_event: Option<ControllerEvent>,
 ) {
+    #[cfg(feature = "backend-llamacpp")]
+    let terminal_event = if let Some(request) = chat.prompt() {
+        if request.report().is_none() {
+            request.finish(crate::kv::PromptStatus::Revoked);
+        }
+        None
+    } else {
+        terminal_event
+    };
     let sid = chat.session.id();
     chat.session.stop();
     deregister_and_end_session(engine, sid);

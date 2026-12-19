@@ -618,6 +618,33 @@ impl Engine {
         Ok(Arc::new(Session(inner)))
     }
 
+    #[cfg(feature = "backend-llamacpp")]
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub(crate) fn begin_prompt_preparation(
+        &self,
+        spec: SessionSpec,
+        cancel: &AtomicBool,
+        cache: crate::kv::PromptCache,
+        request: Arc<crate::kv::PromptRequest>,
+    ) -> Result<Arc<Session>, ExecError> {
+        ExecError::check_cancelled(cancel)?;
+        if let Self::LlamaCpp(engine) = self
+            && spec.strict_request.is_none()
+            && spec.cache.is_none()
+            && spec.tools.is_none()
+            && spec.attachments.is_empty()
+            && crate::session_rt::media_util::media_parts(&spec.messages)
+                .next()
+                .is_none()
+        {
+            let session = engine.start_with_cancel(spec, cancel, true, None)?;
+            session.prepare_shared_prompt(cache, Some(request));
+            return Ok(Arc::new(Session(session)));
+        }
+        request.finish(crate::kv::PromptStatus::Ineligible);
+        Err(ExecError::FeatureUnsupported("prompt preparation"))
+    }
+
     #[allow(clippy::arc_with_non_send_sync)]
     pub(crate) fn begin_cached_session(
         &self,
@@ -639,7 +666,7 @@ impl Engine {
                 }
                 crate::kv::Restore::Prompt(cache) => {
                     let session = engine.start_with_cancel(spec, cancel, true, None)?;
-                    session.prepare_shared_prompt(cache);
+                    session.prepare_shared_prompt(cache, None);
                     session
                 }
             };

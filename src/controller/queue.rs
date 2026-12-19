@@ -45,6 +45,18 @@ impl Scheduling {
 struct Usage {
     jobs: usize,
     bytes: usize,
+    #[cfg(feature = "backend-llamacpp")]
+    hint: Hint,
+}
+
+#[cfg(feature = "backend-llamacpp")]
+#[derive(Default)]
+enum Hint {
+    #[default]
+    Empty,
+    Waiting(Arc<crate::kv::PromptRequest>, Vec<Message>),
+    // Keep a single placeholder until the controller drops the old envelope.
+    Cancelled,
 }
 
 #[derive(Clone)]
@@ -71,15 +83,45 @@ impl Queue {
     }
 
     pub(super) fn enqueue(&self, cmd: ControllerCmd) -> crate::Result<Envelope> {
+        #[cfg(feature = "backend-llamacpp")]
+        let mut cmd = cmd;
         let reservation = if let Some(bytes) = job_bytes(&cmd) {
             let mut used = self.usage.lock().unwrap();
+            if self.policy.max_jobs == 0 || bytes > self.policy.max_bytes {
+                return Err(crate::Error::Busy);
+            }
+            #[cfg(feature = "backend-llamacpp")]
+            let hint = if let ControllerCmd::RunTurn {
+                messages,
+                clock: Some(clock),
+                ..
+            } = &mut cmd
+                && let Some(request) = clock.prompt.get()
+            {
+                if used.jobs != 0 || !matches!(used.hint, Hint::Empty) {
+                    return Err(crate::Error::Busy);
+                }
+                used.hint = Hint::Waiting(request.clone(), std::mem::take(messages));
+                true
+            } else {
+                if let Hint::Waiting(request, _) = &used.hint {
+                    request.finish(crate::kv::PromptStatus::Busy);
+                    used.hint = Hint::Cancelled;
+                    // A waiting hint always owns the queue exclusively.
+                    used.jobs = 0;
+                    used.bytes = 0;
+                }
+                false
+            };
             if used.jobs >= self.policy.max_jobs || bytes > self.policy.max_bytes - used.bytes {
                 return Err(crate::Error::Busy);
             }
             used.jobs += 1;
             used.bytes += bytes;
             Some(Reservation {
-                usage: self.usage.clone(),
+                usage: Some(self.usage.clone()),
+                #[cfg(feature = "backend-llamacpp")]
+                hint,
                 bytes,
                 enqueued: Instant::now(),
             })
@@ -91,16 +133,38 @@ impl Queue {
 }
 
 struct Reservation {
-    usage: Arc<Mutex<Usage>>,
+    usage: Option<Arc<Mutex<Usage>>>,
+    #[cfg(feature = "backend-llamacpp")]
+    hint: bool,
     bytes: usize,
     enqueued: Instant,
 }
 
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        let mut used = self.usage.lock().unwrap();
+impl Reservation {
+    fn release(&mut self) -> Option<Vec<Message>> {
+        let usage = self.usage.take()?;
+        let mut used = usage.lock().unwrap();
+        #[cfg(feature = "backend-llamacpp")]
+        let payload = if self.hint {
+            match std::mem::take(&mut used.hint) {
+                Hint::Cancelled => return None,
+                Hint::Waiting(_, messages) => Some(messages),
+                Hint::Empty => unreachable!(),
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "backend-llamacpp"))]
+        let payload = None;
         used.jobs -= 1;
         used.bytes -= self.bytes;
+        payload
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -206,8 +270,13 @@ impl Envelope {
         matches
     }
 
-    pub fn dequeue(self) -> ControllerCmd {
-        if let Some(r) = self.reservation {
+    pub fn dequeue(mut self) -> ControllerCmd {
+        if let Some(mut r) = self.reservation {
+            if let Some(payload) = r.release()
+                && let ControllerCmd::RunTurn { messages, .. } = &mut self.cmd
+            {
+                *messages = payload;
+            }
             if let ControllerCmd::RunTurn {
                 clock: Some(clock), ..
             } = &self.cmd

@@ -1,67 +1,126 @@
 use super::{BackendSession, KvReuse, Session, SessionCtxCell};
-use crate::kv::PromptCache;
+use crate::kv::{PromptCache, PromptRequest, PromptStatus};
 use sha2::Digest;
+use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Debug)]
 pub(super) struct Capture {
     cache: PromptCache,
+    request: Option<Arc<PromptRequest>>,
     key: [u8; 32],
     pub(super) boundary: usize,
     pub(super) elapsed: Duration,
 }
 
+impl std::fmt::Debug for Capture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Capture")
+            .field("boundary", &self.boundary)
+            .field("elapsed", &self.elapsed)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Capture {
+    pub(super) fn preparing(&self) -> bool {
+        self.request.is_some()
+    }
+
     pub(super) fn save(self, cell: &SessionCtxCell) {
         cell.with_dependent(|_, ctx| {
             if ctx.kv_cache_seq_pos_max(0) != self.boundary as i32 - 1 {
+                if let Some(request) = self.request {
+                    request.finish(PromptStatus::Failed);
+                }
                 return;
             }
             let size = ctx.get_state_size();
-            self.cache.capture(self.key, size, self.elapsed, |buf| {
+            let write = |buf: &mut [u8]| {
                 // SAFETY: the same locked context supplied the buffer size.
                 unsafe { ctx.copy_state_data(buf.as_mut_ptr()) }
-            });
+            };
+            if let Some(request) = self.request {
+                self.cache
+                    .prepare(&request, self.key, self.boundary, size, self.elapsed, write);
+            } else {
+                self.cache.capture(self.key, size, self.elapsed, write);
+            }
         });
     }
 }
 
+// Each ordinary cold capture has a power-of-two key. A prepared history
+// can end at any full batch. Probe both in descending order, once per key.
+fn boundaries(mut power: usize, mut prepared: Option<usize>) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        let count = power.max(prepared.unwrap_or(0));
+        if count == 0 {
+            return None;
+        }
+        if count == power {
+            power /= 2;
+        }
+        if Some(count) == prepared {
+            prepared = None;
+        }
+        Some(count)
+    })
+}
+
 impl Session {
-    pub(crate) fn prepare_shared_prompt(&self, mut cache: PromptCache) {
+    pub(crate) fn prepare_shared_prompt(
+        &self,
+        cache: PromptCache,
+        request: Option<Arc<PromptRequest>>,
+    ) {
+        if let Err(status) = self.configure_prefix(cache, request.as_ref())
+            && let Some(request) = request
+        {
+            request.finish(status);
+        }
+    }
+
+    fn configure_prefix(
+        &self,
+        mut cache: PromptCache,
+        request: Option<&Arc<PromptRequest>>,
+    ) -> Result<(), PromptStatus> {
         if self.as_kv_snapshot().is_none()
             || self.initial_messages_dropped != 0
             || self.enabled_tool_names.is_some()
             || self.settings.system.dflash2.is_some()
             || self.kv_reuse() != KvReuse::Cold
         {
-            return;
+            return Err(PromptStatus::Ineligible);
         }
         let mut state = self.state.lock();
-        let Some(state) = state.as_mut() else { return };
+        let Some(state) = state.as_mut() else {
+            return Err(PromptStatus::Ineligible);
+        };
         let Some(prompt) = state.prefill.as_mut() else {
-            return;
+            return Err(PromptStatus::Ineligible);
         };
         if state.cur_pos != 0 || prompt.cursor != 0 || state.microphone.is_some() {
-            return;
+            return Err(PromptStatus::Ineligible);
         }
         // Always decode the final input token to regenerate the logits.
         const MIN: usize = 32;
         if prompt.tokens.len() <= MIN {
-            return;
+            return Err(PromptStatus::Ineligible);
         }
         let messages = self.messages.read();
         if messages.iter().any(|m| {
             !matches!(m.role.as_str(), "user" | "system" | "assistant")
                 || matches!(m.body, crate::types::message::MessageBody::Tool { .. })
         }) {
-            return;
+            return Err(PromptStatus::Ineligible);
         }
         let systems = messages
             .iter()
             .filter(|m| m.role == "system")
             .collect::<Vec<_>>();
         let Ok(identity) = serde_json::to_vec(&(&self.settings.system, systems)) else {
-            return;
+            return Err(PromptStatus::Ineligible);
         };
         // Quantized CPU kernels can round differently for different batch
         // shapes. Reproduce cold batch boundaries on every restored suffix.
@@ -69,16 +128,52 @@ impl Session {
         prompt.limit = 1usize << prompt.capacity.min(MIN).ilog2();
         cache.identity.update(self.execution);
         cache.identity.update(sha2::Sha256::digest(identity));
-        let boundary = 1usize << (prompt.tokens.len() - 1).ilog2();
-        let mut count = boundary;
-        let mut capture_key = None;
-        while count >= MIN {
+        let mut available = prompt.tokens.len() - 1;
+        if request.is_some() {
+            // The next user turn replaces the generation suffix. Compare tokens
+            // after rendering both ways because a merge can straddle that edge.
+            let history = self
+                .chat_template
+                .apply_with_options(messages.clone(), None, Some(self.enable_thinking), false)
+                .map_err(|_| PromptStatus::Ineligible)?;
+            let tokens = super::tokenize_chat_prompt(&self.bundle.model, &history)
+                .map_err(|_| PromptStatus::Ineligible)?;
+            available = prompt
+                .tokens
+                .iter()
+                .zip(&tokens)
+                .take(available)
+                .take_while(|(a, b)| a == b)
+                .count();
+            if available < MIN {
+                return Err(PromptStatus::Ineligible);
+            }
+        }
+        let boundary = if request.is_some() {
+            available - available % prompt.limit
+        } else {
+            1usize << available.ilog2()
+        };
+        let key_at = |count| {
             let mut hash = cache.identity.clone();
             for token in &prompt.tokens[..count] {
                 hash.update(token.0.to_le_bytes());
             }
-            let key = hash.finalize().into();
-            capture_key.get_or_insert(key);
+            hash.finalize().into()
+        };
+        let capture_key = key_at(boundary);
+        if request.is_some() && cache.resident(capture_key) {
+            return Err(PromptStatus::Resident);
+        }
+        let prepared = cache
+            .prepared_tokens
+            .filter(|&n| n <= available && n.is_multiple_of(prompt.limit));
+        for count in boundaries(boundary, prepared).take_while(|&n| request.is_none() && n >= MIN) {
+            let key = if count == boundary {
+                capture_key
+            } else {
+                key_at(count)
+            };
             if cache.restore(key, |bytes| {
                 state.ctx_cell.with_dependent_mut(|_, ctx| {
                     // SAFETY: only in-process full-state copies from an identical
@@ -95,15 +190,28 @@ impl Session {
                 state.cur_pos = count as i32;
                 prompt.cursor = count;
                 *self.reuse.lock() = KvReuse::SharedPrompt(count);
-                return;
+                return Ok(());
             }
-            count /= 2;
         }
         prompt.capture = Some(Box::new(Capture {
             cache,
-            key: capture_key.unwrap(),
+            request: request.cloned(),
+            key: capture_key,
             boundary,
             elapsed: Duration::ZERO,
         }));
+        Ok(())
     }
+}
+
+#[test]
+fn prepared_boundary_interleaves_with_ordinary_checkpoints() {
+    let keys = |n| {
+        boundaries(256, n)
+            .take_while(|&c| c >= 32)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(Some(384)), [384, 256, 128, 64, 32]);
+    assert_eq!(keys(Some(192)), [256, 192, 128, 64, 32]);
+    assert_eq!(keys(Some(128)), keys(None));
 }

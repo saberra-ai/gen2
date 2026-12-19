@@ -164,6 +164,8 @@ pub enum KvMiss {
 #[non_exhaustive]
 pub struct KvCacheStats {
     pub prewarm: super::PrewarmStats,
+    #[cfg(feature = "backend-llamacpp")]
+    pub prompt: super::PromptStats,
     pub enabled: bool,
     pub suspended: bool,
     pub memory_bytes: u64,

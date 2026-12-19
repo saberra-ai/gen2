@@ -7,6 +7,12 @@ use std::fmt;
 pub use crate::kv::{
     Prewarm, PrewarmPlan, PrewarmReport, PrewarmStats, PrewarmStatus, SnapshotRelease,
 };
+#[cfg(feature = "backend-llamacpp")]
+mod prompt;
+#[cfg(feature = "backend-llamacpp")]
+pub use crate::kv::{PromptReport, PromptStats, PromptStatus};
+#[cfg(feature = "backend-llamacpp")]
+pub use prompt::PromptHint;
 mod calibration;
 pub(crate) use calibration::Pair;
 pub use calibration::{

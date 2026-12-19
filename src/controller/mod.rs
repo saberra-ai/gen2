@@ -1,6 +1,8 @@
 //! Gen2 inference controller (session runtimes, dispatch, delivery).
 mod commands;
 mod compute;
+#[cfg(feature = "backend-llamacpp")]
+mod prompt;
 mod queue;
 pub(crate) use queue::Scheduling;
 mod config;
@@ -1243,11 +1245,23 @@ impl ChatRuntime {
 
 /// Reclaim disconnected invocations before admission, even when background
 /// work is suspended or the GPU belongs to another controller.
-fn refresh_active_turns(state: &mut ControllerState) {
+fn refresh_active_turns(state: &mut ControllerState, _queued: bool) {
     let timeout = state.generation_timeout();
     for (_, chat) in state.chats.extract_if(|id, chat| {
         if !chat.should_tick() {
             return false;
+        }
+        #[cfg(feature = "backend-llamacpp")]
+        if matches!(chat.state, ChatRunState::Preparing { .. })
+            && let Some(request) = chat.prompt()
+        {
+            if prompt::finished(request, true) {
+                return true;
+            }
+            if _queued {
+                request.finish(crate::kv::PromptStatus::Busy);
+                return true;
+            }
         }
         if let Some(priority) = chat.slot.as_ref().and_then(crate::planning::Slot::priority) {
             chat.workload = priority.into();
@@ -1433,10 +1447,23 @@ fn run_loop_with_engine(
         }
 
         // Hold priorities stable from permit eligibility through selection.
-        for job in &mut pending {
+        #[cfg(feature = "backend-llamacpp")]
+        let competing = pending.len() > 1;
+        pending.retain_mut(|job| {
+            #[cfg(feature = "backend-llamacpp")]
+            if let Some(request) = job.cmd.prompt() {
+                if prompt::finished(request, true) {
+                    return false;
+                }
+                if competing || state.chats.values().any(|chat| chat.state.is_in_flight()) {
+                    request.finish(crate::kv::PromptStatus::Busy);
+                    return false;
+                }
+            }
             job.refresh_priority();
-        }
-        refresh_active_turns(&mut state);
+            true
+        });
+        refresh_active_turns(&mut state, !pending.is_empty());
         let mut plan = policy.signals.schedule();
         let background = plan.background_allowed;
         let mut permit = None;
@@ -1490,11 +1517,17 @@ fn run_loop_with_engine(
         if let Some(mut job) = first.and_then(|i| pending.remove(i)) {
             job.recheck_draft(plan.host);
             record_yields(&mut state, background, SchedulingStep::Dispatch);
+            #[cfg(feature = "backend-llamacpp")]
+            if let Some(request) = job.cmd.prompt().cloned() {
+                prompt::start(&mut state, job.dequeue(), request);
+                // Check the queue again before spending a batch on the hint.
+                continue;
+            }
             if let ControlFlow::Break = commands::dispatch_cmd(job.dequeue(), &mut state) {
                 break;
             }
             // Session setup can block. Honor changes before the first batch.
-            refresh_active_turns(&mut state);
+            refresh_active_turns(&mut state, !pending.is_empty());
             plan = policy.signals.schedule();
         }
         if policy.prefill_policy == crate::planning::PrefillPolicy::FirstText {
