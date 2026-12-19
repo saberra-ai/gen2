@@ -542,6 +542,7 @@ impl Request {
                 verified_sha256: candidate.digest.map(hex::encode),
                 quality: req.task.and_then(|t| candidate.scores.get(&t).copied()),
                 costs: candidate.costs,
+                validation: Duration::ZERO,
                 quantization: None,
                 gpu_layers: req.gpu_layers.or(inner.settings.system.gpu_layers),
                 kv_type: req.kv_type,

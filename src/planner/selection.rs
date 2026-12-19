@@ -87,6 +87,7 @@ pub struct Alternative {
     pub verified_sha256: Option<String>,
     pub quality: Option<u8>,
     pub costs: Option<Costs>,
+    pub validation: Duration,
     pub quantization: Option<String>,
     pub gpu_layers: Option<u32>,
     pub kv_type: Option<KvType>,
@@ -142,12 +143,17 @@ impl Rank<'_> {
     }
 }
 
+impl Costs {
+    pub(super) fn completion(self, tokens: u32, validation: Duration) -> Option<Duration> {
+        self.first_visible
+            .checked_add(self.per_token.checked_mul(tokens.saturating_sub(1))?)?
+            .checked_add(validation)
+    }
+}
+
 impl Alternative {
     pub fn expected_duration(&self, tokens: u32) -> Option<Duration> {
-        let costs = self.costs?;
-        costs
-            .first_visible
-            .checked_add(costs.per_token.checked_mul(tokens.saturating_sub(1))?)
+        self.costs?.completion(tokens, self.validation)
     }
 
     pub(crate) fn evaluate(&mut self, req: &Requirements) {

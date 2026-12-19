@@ -100,11 +100,19 @@ impl Measurement {
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 pub struct Estimate {
     pub costs: Costs,
+    pub validation: Duration,
     pub p95_us: u64,
     pub peak_bytes: u64,
     pub successes: usize,
     pub failures: usize,
     pub cancellations: usize,
+}
+
+impl Estimate {
+    /// Time through usable output, including one terminal validation.
+    pub fn expected_duration(&self, tokens: u32) -> Option<Duration> {
+        self.costs.completion(tokens, self.validation)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -230,6 +238,7 @@ impl Calibration {
                 per_token,
                 energy_microjoules: mean_energy(&samples),
             },
+            validation: Duration::from_micros(percentile(&samples, |s| s.validation_us, 50)),
             p95_us,
             peak_bytes: samples.iter().map(|s| s.peak_bytes).max()?,
             successes: samples.len(),
@@ -407,11 +416,13 @@ impl Pair {
             && let (Some(left), Some(right)) = (review.control, review.challenger)
         {
             for variant in plan.candidates.iter_mut().filter(|a| a.reasons.is_empty()) {
-                variant.costs = Some(if variant.id == review.control_id {
-                    left.costs
+                let estimate = if variant.id == review.control_id {
+                    left
                 } else {
-                    right.costs
-                });
+                    right
+                };
+                variant.costs = Some(estimate.costs);
+                variant.validation = estimate.validation;
             }
             review.applied = true;
         }

@@ -76,3 +76,84 @@ fn missed_tasks_and_cost_regressions_veto_switches() {
         assert_eq!((estimate.failures, estimate.cancellations), (1, 1));
     }
 }
+
+#[test]
+fn validation_is_charged_once_to_completion_and_never_to_first_visible() {
+    let mut table = Calibration::new(1);
+    let Measurement::Success(mut observation) = sample(11300 + 127 * 300, None) else {
+        unreachable!()
+    };
+    observation.validation_us = 7_500;
+    table
+        .record(key(0), Measurement::Success(observation))
+        .unwrap();
+    let estimate = table.estimate(key(0)).unwrap();
+    assert_eq!(estimate.costs.first_visible.as_micros(), 11_300);
+    assert_eq!(estimate.expected_duration(128).unwrap().as_micros(), 56_900);
+    assert_eq!(estimate.expected_duration(1).unwrap().as_micros(), 18_800);
+    assert_eq!(estimate.p95_us, 56_900);
+}
+
+#[test]
+fn decode_forecast_is_frozen_before_the_last_measured_launch() {
+    for (index, data) in [
+        include_str!("../benches/results/embedded/qwen-series.json"),
+        include_str!("../benches/results/embedded/llama-series.json"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run: serde_json::Value = serde_json::from_str(data).unwrap();
+        let launches = run["launches"].as_array().unwrap();
+        let (last, training) = launches.split_last().unwrap();
+        let mut table = Calibration::new(1);
+        let mut profile = key(index as u8);
+        profile.context_tokens = 2048;
+        hex::decode_to_slice(run["artifact"].as_str().unwrap(), &mut profile.variant).unwrap();
+        let decode = |m: &serde_json::Value| {
+            assert_eq!(m["decode_intervals"], 127);
+            m["embedded_us"].as_u64().filter(|n| *n > 0).unwrap()
+        };
+        for launch in training {
+            for row in launch.as_array().unwrap() {
+                table
+                    .record(
+                        profile,
+                        Measurement::Success(CostSample {
+                            setup_us: 0,
+                            queue_us: 0,
+                            first_visible_us: 0,
+                            remaining_decode_us: decode(row),
+                            decode_intervals: 127,
+                            validation_us: 0,
+                            peak_bytes: 0,
+                            energy_microjoules: None,
+                        }),
+                    )
+                    .unwrap();
+            }
+        }
+        let estimate = table.estimate(profile).unwrap();
+        assert_eq!(estimate.successes, 60);
+        let predicted = estimate.expected_duration(128).unwrap().as_micros() as u64;
+        let mut errors: Vec<f64> = last
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let actual = decode(row);
+                100.0 * actual.abs_diff(predicted) as f64 / actual as f64
+            })
+            .collect();
+        errors.sort_by(f64::total_cmp);
+        assert_eq!(errors.len(), 34);
+        let median = (errors[16] + errors[17]) / 2.0;
+        let (expected, error) = [(475234, 7.23), (1790827, 9.10)][index];
+        assert_eq!(predicted, expected);
+        assert!((median - error).abs() < 0.005);
+        println!(
+            "{} predicted {predicted} us, median absolute percentage error {median:.2}% (34/34)",
+            run["artifact"]
+        );
+    }
+}

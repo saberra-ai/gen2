@@ -70,13 +70,24 @@ Only Qwen met the foreground deadline in the follow-up. These were single launch
 
 The [Qwen smoke run](qwen-control.json) measured 213.57 native and 204.31 embedded tokens/s, a 4.33% penalty. [Llama](llama-control.json) measured 79.80 and 79.90 tokens/s, a difference of −0.12%. Each recording has only two measured pairs in one launch. Neither establishes the overhead target. The same native sampler and weights produce 128 tokens on each side. The runner checks output, prompt length and offload, alternates order and compares median rates over 127 decode intervals. It excludes first-token latency. Execution history is disabled.
 
-The [Qwen series](qwen-series.json) covered 102 measured pairs in three launches. The median rates were 273.31 tokens/s native and 275.60 embedded. The −0.84% point estimate is within the 3% overhead target on this run. Other compilation jobs ran concurrently. Treat this as preliminary evidence on one shared host. No speedup is inferred.
+The [Qwen series](qwen-series.json) covered 102 measured pairs in three launches. The median rates were 273.31 tokens/s native and 275.60 embedded. The −0.84% point estimate is within the 3% overhead target on this run. The [Llama series](llama-series.json) also covered 102 pairs in three launches, with median rates of 76.10 native and 76.18 embedded tokens/s (−0.11%). Other compilation jobs ran concurrently. Treat this as preliminary evidence on one shared host. No speedup is inferred.
 
 Run from the repository root on an otherwise idle device. Choose a fresh destination for each model.
 
 ```sh
 python3 -B benches/sampled_run.py "$PIO_TEST_MODEL" new-results.json --launches 3 --pairs 34 --require-target
 ```
+
+### Check a frozen forecast
+
+Use `cargo test --locked --test calibration decode_forecast -- --nocapture` to replay the two optimized series. The runtime keeps the most recent 60 observations from launches one and two. It freezes one prediction per model for the 127 decode intervals, then compares it to each of the 34 observations in launch three.
+
+| Model | Predicted decode time | Median absolute percentage error | Coverage |
+| --- | --- | --- | --- |
+| Qwen3 0.6B | 475,234 µs | 7.23% | 34/34 |
+| Llama 3.2 3B | 1,790,827 µs | 9.10% | 34/34 |
+
+This holds out a process launch with a repeated prompt. The numbers exclude setup, first visible latency, validation, failures and cancellation. No unseen prompt family, new device or alternative policy was tested. Both recordings lack energy samples and cannot promote a configuration.
 
 ## Quality fixture
 
