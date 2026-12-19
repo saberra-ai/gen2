@@ -22,11 +22,8 @@ pub struct KvMeta {
     /// can't take the prefill-skipping restore path.
     #[serde(default)]
     pub kv_token_count: u64,
-    /// Hash of the session transcript the KV covers (roles + bodies,
-    /// after meta/persona injection). Restore requires an exact match on
-    /// the new session's transcript prefix — the KV holds SAMPLED
-    /// assistant tokens that a re-render can't reproduce (task #91
-    /// drift), so state is resumed exactly or not at all.
+    /// The llama.cpp backend binds the scoped transcript to the exact input
+    /// token IDs. A restore discards any unverified generated suffix.
     #[serde(default)]
     pub transcript_sha256: [u8; 32],
 }

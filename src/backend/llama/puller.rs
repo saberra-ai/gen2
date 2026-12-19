@@ -83,6 +83,7 @@ pub struct TokenPuller {
 
     batch: LlamaBatch<'static>,
     prompt_tokens: usize,
+    generated: Vec<LlamaToken>,
     cur_pos: i32,
     logits_i: i32,
     produced: usize,
@@ -142,6 +143,7 @@ impl TokenPuller {
             grammar,
             batch,
             prompt_tokens,
+            generated: Vec::new(),
             cur_pos,
             logits_i: initial_logits_i,
             produced: 0,
@@ -415,6 +417,7 @@ impl TokenPuller {
             self.dflash.failed = true;
         }
         result?;
+        self.generated.push(token);
         self.cur_pos += 1;
         self.logits_i = 0;
         Ok(())
@@ -627,6 +630,7 @@ impl TokenPuller {
             sampler: Some(sampler),
             grammar,
             batch,
+            generated: state.generated,
             prompt_tokens: state.cur_pos.max(0) as usize,
             cur_pos: state.cur_pos,
             logits_i: state.logits_i,
@@ -672,12 +676,10 @@ impl Drop for TokenPuller {
             && let (Some(ctx_cell), Some(_sampler)) = (self.ctx_cell.take(), self.sampler.take())
         {
             let mut g = slot.lock();
-            *g = Some(DecodeState::ready(
-                ctx_cell,
-                self.cur_pos,
-                self.logits_i,
-                self.start_us,
-            ));
+            let mut state =
+                DecodeState::ready(ctx_cell, self.cur_pos, self.logits_i, self.start_us);
+            state.generated = std::mem::take(&mut self.generated);
+            *g = Some(state);
         }
     }
 }

@@ -204,34 +204,54 @@ pub struct Session {
     /// Tool names enabled for this session — arms the output parser's
     /// name-gate on every pull (rehearsal text stays text).
     enabled_tool_names: Option<std::collections::HashSet<String>>,
-    tool_prompt: Option<ToolPrompt>,
+    text_prompt: Option<TextPrompt>,
     /// The chat template's `enable_thinking`, pinned when the session
-    /// started. Every later render — the continuation delta, the overflow
-    /// probe — passes the same value, so a follow-up turn is prompted the
-    /// way the first one was: a Qwen3 continuation rendered without it
-    /// fell back to the template's default and started thinking.
+    /// started. Every subsequent render must preserve that choice.
     enable_thinking: bool,
     strict_request: Option<GenSpec>,
     request_context: Option<crate::types::RequestContext>,
     prepared_sampling: Mutex<Option<(LlamaSampler, Option<GrammarMatcher>)>>,
 }
 
-struct ToolPrompt {
-    tools: (Vec<crate::types::message::ToolSpec>, String),
+type PromptTools = (Vec<crate::types::message::ToolSpec>, String);
+
+struct TextPrompt {
+    tools: Option<PromptTools>,
     prefilled: Mutex<Vec<LlamaToken>>,
 }
 
-impl ToolPrompt {
+impl TextPrompt {
+    fn matching_prefix(
+        previous: &[LlamaToken],
+        generated: &[LlamaToken],
+        position: usize,
+        next: &[LlamaToken],
+    ) -> usize {
+        if previous.is_empty() || previous.len() > position {
+            return 0;
+        }
+        let tail = if position - previous.len() == generated.len() {
+            generated
+        } else {
+            &[]
+        };
+        previous
+            .iter()
+            .chain(tail)
+            .zip(next)
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(next.len().saturating_sub(1))
+    }
+
     fn retain_prefix(&self, state: &mut DecodeState, tokens: Vec<LlamaToken>) -> Vec<LlamaToken> {
         let mut previous = self.prefilled.lock();
-        let matched = previous
-            .iter()
-            .zip(&tokens)
-            .take_while(|(a, b)| a == b)
-            .count();
-        let limit = matched
-            .min(tokens.len().saturating_sub(1))
-            .min(state.cur_pos.max(0) as usize);
+        let limit = Self::matching_prefix(
+            &previous,
+            &state.generated,
+            state.cur_pos.max(0) as usize,
+            &tokens,
+        );
         let kept = state.ctx_cell.with_dependent_mut(|_, ctx| {
             #[cfg(feature = "llama-dflash2")]
             if matches!(ctx, DepCtx::DFlash2(_)) {
@@ -240,7 +260,8 @@ impl ToolPrompt {
             }
             let plain = ctx.deref_mut();
             if limit > 0
-                && plain.kv_cache_seq_rm(0, Some(limit as u32), None).is_ok()
+                && (limit == state.cur_pos as usize
+                    || plain.kv_cache_seq_rm(0, Some(limit as u32), None).is_ok())
                 && plain.kv_cache_seq_pos_max(0) == limit as i32 - 1
             {
                 return limit;
@@ -248,6 +269,7 @@ impl ToolPrompt {
             ctx.clear_kv_cache();
             0
         });
+        state.generated.clear();
         state.cur_pos = kept as i32;
         *previous = tokens;
         previous[kept..].to_vec()
@@ -327,6 +349,7 @@ impl TextPrefill {
 pub(crate) struct DecodeState {
     pub ctx_cell: SessionCtxCell,
     pub cur_pos: i32,
+    pub(super) generated: Vec<LlamaToken>,
     pub logits_i: i32,
     microphone: Option<MicrophoneCapture>,
     prefill: Option<TextPrefill>,
@@ -346,6 +369,7 @@ impl DecodeState {
             cur_pos,
             logits_i,
             prefill_start_us,
+            generated: Vec::new(),
             microphone: None,
             prefill: None,
         }
@@ -819,7 +843,16 @@ impl Session {
                 "native KV position mismatch".into(),
             ));
         }
-        meta.transcript_sha256 = transcript_sha256(&self.messages.read(), reply, scope)?;
+        let prompt = self
+            .text_prompt
+            .as_ref()
+            .ok_or(ExecError::FeatureUnsupported("media snapshot"))?;
+        let prefilled = prompt.prefilled.lock();
+        if prefilled.is_empty() || prefilled.len() > tokens_covered {
+            return Err(ExecError::KvIncompatible("unknown token prefix".into()));
+        }
+        meta.transcript_sha256 =
+            transcript_sha256(&self.messages.read(), reply, scope, &prefilled)?;
         let blob = build_blob(meta.clone(), &buf).map_err(ExecError::Other)?;
 
         match dst {
@@ -909,8 +942,9 @@ impl Session {
         let read = state
             .ctx_cell
             .with_dependent_mut(|_, ctx| unsafe { ctx.set_state_data(payload) });
-        if let Some(prompt) = &self.tool_prompt {
+        if let Some(prompt) = &self.text_prompt {
             prompt.prefilled.lock().clear();
+            state.generated.clear();
         }
         if read != payload.len() {
             return Err(ExecError::KvCorrupt("incomplete native restore".into()));
@@ -953,10 +987,16 @@ fn transcript_sha256(
     messages: &[Message],
     reply: Option<&Message>,
     scope: [u8; 32],
+    prefilled: &[LlamaToken],
 ) -> Result<[u8; 32], ExecError> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
+    hash.update(b"gen2/kv/prefix/v1");
     hash.update(scope);
+    hash.update((prefilled.len() as u64).to_le_bytes());
+    for token in prefilled {
+        hash.update(token.0.to_le_bytes());
+    }
     for message in messages.iter().chain(reply) {
         let body = serde_json::to_vec(message).map_err(|e| ExecError::Other(e.into()))?;
         hash.update((body.len() as u64).to_le_bytes());
@@ -1145,16 +1185,8 @@ impl Session {
 }
 
 impl Session {
-    /// Keepwarm restore: rebuild a session from a saved KV blob, skipping
-    /// the prefill of everything the blob covers. Returns `Ok(None)` on a
-    /// lenient miss (caller falls through to the cold path); `Err` only
-    /// for strict-mode mismatches or real failures after commit.
-    ///
-    /// Semantics are exact-state resumption: the blob's transcript hash
-    /// must equal the new transcript minus its final (delta) message.
-    /// There is no token-prefix LCP on purpose — KV holds SAMPLED
-    /// assistant tokens that a re-render can't reproduce (task #91), so
-    /// partial matches against a fresh render would lie about KV contents.
+    /// Verify the transcript and the original prefill before restoring KV.
+    /// The snapshot has no sampled token IDs, so replay the assistant suffix.
     #[allow(clippy::too_many_arguments, clippy::arc_with_non_send_sync)]
     fn try_restore(
         enabled_tool_names: &Option<std::collections::HashSet<String>>,
@@ -1165,6 +1197,7 @@ impl Session {
         hooks: &Arc<HookBus>,
         settings: &Settings,
         chat_template: &ChatTemplate,
+        tools: &Option<PromptTools>,
         messages: &[Message],
         spec: Option<&KvLoadSpec>,
         snapshot: Option<(&[u8], [u8; 32])>,
@@ -1215,63 +1248,46 @@ impl Session {
         if messages.len() < 2 {
             miss!("transcript too short for resume".to_string());
         }
-        // Two valid split points: the blob was saved either after the
-        // reply was appended to the transcript (delta = [user]) or right
-        // after generation, before the continuation append (delta =
-        // [assistant, user]) — the sampled assistant tokens are already
-        // IN the KV, and assistant turns never re-render (same invariant
-        // as the live append path).
-        let mut split = None;
-        for k in [messages.len() - 1, messages.len().saturating_sub(2)] {
-            if k == 0 || (snapshot.is_some() && k != messages.len() - 1) {
-                continue;
-            }
-            if k == messages.len().saturating_sub(2) && messages[k].role != "assistant" {
-                continue;
-            }
-            if transcript_sha256(&messages[..k], None, scope)? == hdr.meta.transcript_sha256 {
-                split = Some(k);
-                break;
-            }
-        }
-        let Some(k) = split else {
-            miss!("transcript divergence".to_string());
-        };
-        let delta = &messages[k..];
-        // Delta renders like the warm append path: assistant turns are
-        // already in KV as sampled tokens and never re-render.
-        let delta_msgs: Vec<Message> = delta
-            .iter()
-            .filter(|m| m.role != "assistant")
-            .cloned()
-            .collect();
-        if delta_msgs.is_empty() {
-            miss!("empty delta after restore".to_string());
-        }
-        let delta_prompt = chat_template
-            .apply(delta_msgs, None, Some(enable_thinking))
-            .map_err(ExecError::Other)?;
-        let delta_tokens = tokenize_chat_prompt(&bundle.model, &delta_prompt)?;
-        ExecError::check_cancelled(cancel)?;
-        if delta_tokens.is_empty() {
-            miss!("delta rendered to zero tokens".to_string());
-        }
-
-        // `kv_token_count` comes off the blob header. It is inside the header
-        // digest now, so it is no longer attacker-chosen, but a wrong number
-        // here should decline the cache rather than wrap and silently accept a
-        // state that does not fit.
         let Ok(restored_n) = usize::try_from(hdr.meta.kv_token_count) else {
             miss!("KV token count out of range".into());
         };
-        let needed = restored_n
-            .saturating_add(delta_tokens.len())
-            .saturating_add(64);
-        if needed >= ctx_size as usize {
-            miss!(format!(
-                "restored state ({restored_n} tokens) + delta ({}) won't fit ctx {ctx_size}",
-                delta_tokens.len()
-            ));
+        if restored_n > ctx_size as usize || messages.last().unwrap().role == "assistant" {
+            miss!("invalid KV position or missing user addition".into());
+        }
+        let saved = &messages[..messages.len() - 1];
+        let before_reply = if saved.last().unwrap().role == "assistant" {
+            &saved[..saved.len() - 1]
+        } else {
+            saved
+        };
+        if before_reply.is_empty() {
+            miss!("no previous prompt".into());
+        }
+        let render = |history: &[Message]| {
+            let text = chat_template
+                .apply(history.to_vec(), tools.clone(), Some(enable_thinking))
+                .map_err(ExecError::Other)?;
+            tokenize_chat_prompt(&bundle.model, &text)
+        };
+        let previous = render(before_reply)?;
+        if previous.is_empty()
+            || previous.len() > restored_n
+            || (transcript_sha256(saved, None, scope, &previous)? != hdr.meta.transcript_sha256
+                && (snapshot.is_some()
+                    || before_reply.len() == saved.len()
+                    || transcript_sha256(before_reply, None, scope, &previous)?
+                        != hdr.meta.transcript_sha256))
+        {
+            miss!("transcript or token prefix divergence".into());
+        }
+        ExecError::check_cancelled(cancel)?;
+        let full = render(messages)?;
+        let reserve = crate::session_rt::prompt::generation_reserve(
+            ctx_size as usize,
+            settings.stopping.max_tokens,
+        );
+        if full.len().saturating_add(reserve) > ctx_size as usize {
+            miss!("rendered conversation exceeds the context budget".into());
         }
 
         let batch_size = settings.system.batch_size.unwrap_or(DEFAULT_BATCH_SIZE);
@@ -1313,10 +1329,19 @@ impl Session {
         }
 
         let mut state = DecodeState::ready(ctx_cell, restored_n as i32, -1, 0);
-        state.queue_text(id, hooks, delta_tokens, batch_size);
+        let prompt = TextPrompt {
+            tools: tools.clone(),
+            prefilled: Mutex::new(previous),
+        };
+        let suffix = prompt.retain_prefix(&mut state, full);
+        let retained = state.cur_pos as usize;
+        if retained == 0 {
+            miss!("cannot retain a verified token prefix".into());
+        }
+        state.queue_text(id, hooks, suffix, batch_size);
         tracing::info!(
             target: "pio::gen2::kv::keepwarm",
-            restored_tokens = restored_n,
+            restored_tokens = retained,
             "session restored from saved KV"
         );
 
@@ -1331,11 +1356,11 @@ impl Session {
             state: Arc::new(Mutex::new(Some(state))),
             messages: RwLock::new(messages.to_vec()),
             execution,
-            reuse: Mutex::new(KvReuse::ExactRestore(restored_n)),
+            reuse: Mutex::new(KvReuse::ExactRestore(retained)),
             initial_messages_dropped: 0,
             ctx_size,
             enabled_tool_names: enabled_tool_names.clone(),
-            tool_prompt: None,
+            text_prompt: Some(prompt),
             enable_thinking,
             strict_request: None,
             request_context: None,
@@ -1548,6 +1573,7 @@ impl Session {
                 &hooks,
                 &settings,
                 &chat_template,
+                &tools,
                 &messages,
                 cache.as_ref(),
                 snapshot,
@@ -1668,14 +1694,7 @@ impl Session {
                 .as_deref()
                 .unwrap_or(mtmd_default_marker());
             let prompt = super::media::tokenize(mtmd_ctx, prompt, marker, &messages, true)?;
-            let mut state = DecodeState {
-                ctx_cell,
-                cur_pos: 0,
-                logits_i: -1,
-                microphone: None,
-                prefill: None,
-                prefill_start_us: llama_cpp_2::ggml_time_us() as u64,
-            };
+            let mut state = DecodeState::ready(ctx_cell, 0, -1, llama_cpp_2::ggml_time_us() as u64);
             let prompt_tokens = state.prefill_media(prompt, batch_size)?;
             if state.microphone.is_none() {
                 hooks.emit(HookEvent::SessionPrefillStart {
@@ -1701,7 +1720,7 @@ impl Session {
                 initial_messages_dropped: 0, // MTMD path has no truncation
                 ctx_size,
                 enabled_tool_names,
-                tool_prompt: None,
+                text_prompt: None,
                 enable_thinking,
                 strict_request: None,
                 request_context: None,
@@ -1712,7 +1731,7 @@ impl Session {
         }
 
         let mut state = DecodeState::ready(ctx_cell, 0, -1, 0);
-        let tool_prompt = tools.map(|tools| ToolPrompt {
+        let text_prompt = Some(TextPrompt {
             tools,
             prefilled: Mutex::new(tokens_list.clone()),
         });
@@ -1731,7 +1750,7 @@ impl Session {
             messages: RwLock::new(messages),
             ctx_size,
             enabled_tool_names,
-            tool_prompt,
+            text_prompt,
             enable_thinking,
             strict_request,
             request_context,
@@ -1841,24 +1860,8 @@ impl Session {
         Ok(0)
     }
 
-    /// Append new messages and prefill only the delta into the KV.
-    /// Returns the number of old messages dropped due to context overflow (0 = no truncation).
-    ///
-    /// **KV continuation semantics**: the model's prior-turn assistant
-    /// reply is already in KV as *sampled* tokens, which may include
-    /// special tokens (`<|eot_id|>` on Llama, `<|im_end|>` on Qwen) that
-    /// the chat template wouldn't emit if we re-rendered the assistant
-    /// turn from text. So we NEVER re-tokenize the full conversation
-    /// and diff against cur_pos — the template-rendered token stream
-    /// and the sampled token stream diverge at the assistant boundary,
-    /// and the diff arithmetic breaks silently (cur_pos > full_tokens.len()
-    /// → empty delta → `prompt_tokens: 0` → immediate EOS, the exact
-    /// symptom on Llama-3.2-3B GGUF multi-turn before this fix).
-    ///
-    /// Instead we render ONLY the *new* non-assistant messages (user,
-    /// system) through the template, strip any leading BOS, prepend a
-    /// turn-boundary token if the last sampled token wasn't an EOT, and
-    /// prefill that delta. Mirrors the MLX path in `mlx/session.rs`.
+    /// Return the number of old messages dropped during context compaction.
+    /// A template may change earlier tokens when a new user message arrives.
     pub fn append_messages(&self, new_messages: Vec<Message>) -> Result<usize, ExecError> {
         self.append_messages_cancellable(new_messages, &self.stopped)
     }
@@ -1886,9 +1889,6 @@ impl Session {
             return self.append_lfm3_omni(new_messages);
         }
 
-        // 1) Extend the transcript so future calls (and the compaction
-        //    path below) see the full history. Assistant messages are
-        //    kept here for bookkeeping even though they don't re-render.
         {
             let mut msgs = self.messages.write();
             msgs.extend(new_messages.clone());
@@ -1896,12 +1896,11 @@ impl Session {
 
         let tpl = &self.chat_template;
 
-        // 2) Context overflow probe. We still need to know the FULL
-        //    token count to decide whether to compact; overflow handling
-        //    resets KV and re-prefills from scratch, so the drift between
-        //    sampled and re-rendered tokens doesn't matter there.
         let all_messages = self.messages.read().clone();
-        let tools = self.tool_prompt.as_ref().map(|prompt| prompt.tools.clone());
+        let tools = self
+            .text_prompt
+            .as_ref()
+            .and_then(|prompt| prompt.tools.clone());
         let full_prompt = tpl
             .apply(all_messages, tools.clone(), Some(self.enable_thinking))
             .map_err(ExecError::Other)?;
@@ -1938,6 +1937,7 @@ impl Session {
             st.ctx_cell
                 .with_dependent_mut(|_, ctx| ctx.clear_kv_cache());
             st.cur_pos = 0;
+            st.generated.clear();
 
             let mut msgs = self.messages.write();
 
@@ -1966,7 +1966,7 @@ impl Session {
             *msgs = working;
             drop(msgs);
 
-            if let Some(prompt) = &self.tool_prompt {
+            if let Some(prompt) = &self.text_prompt {
                 *prompt.prefilled.lock() = remaining.clone();
             }
             st.queue_text(
@@ -1981,12 +1981,14 @@ impl Session {
             return Ok(dropped);
         }
 
-        if let Some(prompt) = &self.tool_prompt
+        if let Some(prompt) = &self.text_prompt
             && new_messages.iter().any(|m| m.role != "assistant")
         {
             let suffix = prompt.retain_prefix(st, full_tokens);
             if st.cur_pos > 0 {
                 *self.reuse.lock() = KvReuse::WarmAppend(st.cur_pos as usize);
+            } else {
+                *self.reuse.lock() = KvReuse::Miss(KvMiss::Incompatible);
             }
             st.queue_text(
                 self.id,
@@ -2168,6 +2170,26 @@ mod tests {
     use super::*;
     use llama_cpp_2::model::params::LlamaModelParams;
     use std::path::PathBuf;
+
+    #[test]
+    fn match_actual_kv_tokens_and_keep_a_final_logits_input() {
+        let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(LlamaToken);
+        let prefix = TextPrompt::matching_prefix;
+        assert_eq!(prefix(&[a, b, c], &[d], 4, &[a, b, e, d, e]), 2);
+        assert_eq!(prefix(&[a, b, c], &[d], 4, &[a, b, c, d, e]), 4);
+        assert_eq!(prefix(&[a, b, c], &[d], 4, &[a, b, c, d]), 3);
+        assert_eq!(prefix(&[a, b, c], &[d], 5, &[a, b, c, d, e]), 3);
+        assert_eq!(prefix(&[a, b, c], &[d], 2, &[a, b, c, d, e]), 0);
+        assert_eq!(prefix(&[], &[a], 1, &[a, b]), 0);
+    }
+
+    #[test]
+    fn same_text_with_different_prefill_tokens_cannot_restore() {
+        let messages = [Message::user("hello")];
+        let fingerprint =
+            |id| transcript_sha256(&messages, None, [0; 32], &[LlamaToken(id)]).unwrap();
+        assert_ne!(fingerprint(11), fingerprint(12));
+    }
 
     /// Regression pin for R09 §5.2: the grammar-path antiloop sampler must
     /// NOT apply a frequency penalty. Grammar-constrained JSON legitimately
