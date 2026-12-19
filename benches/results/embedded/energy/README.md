@@ -1,5 +1,9 @@
 # Process energy for checked extraction
 
+For the same model on two backends, the [CPU and Metal placement experiment](placement.md) measures the static and calibrated choices through the public runtime. The comparison below varies the model and keeps both on CPU.
+
+## Two models on CPU
+
 The static planner selected Qwen3 0.6B. After 60 paired observations the planner kept that choice in both launches. **The calibration data supports retaining the default for this fixture.** This comparison establishes no advantage for learned routing. It covers one shared Mac, two CPU configurations and a constrained task.
 
 Both policies choosing Qwen share the same measured answers. The fixed Llama 3.2 3B baseline gives the other eligible configuration. The two archives contain the [Llama-first run](llama-first.json) and [Qwen-first run](qwen-first.json). Rows below cover the unseen receipts only.
@@ -33,7 +37,7 @@ for first in llama qwen; do
 done
 ```
 
-Replay the two committed runs with the llama.cpp backend and validation enabled. The collector checks exact strings live and keeps only the verdicts. Replay can recount those verdicts but cannot rescore the answers. It checks the model order and energy conversion, rebuilds the table from training alone and compares the recommendation and estimates with the saved planner review. It requires neither the GGUFs nor Apple process counters.
+Replay the two CPU runs and the same-model placement comparison with the llama.cpp backend and validation enabled. The collector checks exact strings live and keeps only the verdicts. Replay can recount those verdicts but cannot rescore the answers. It checks the model order and energy conversion, rebuilds the table from training alone and compares the recommendation and estimates with the saved planner review. It requires neither the GGUFs nor Apple process counters.
 
 ```sh
 cargo test --locked --offline --features validation --test calibration_matrix replay_process_energy

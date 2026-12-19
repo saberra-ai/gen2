@@ -135,10 +135,14 @@ const UNSEEN: [&str; 10] = [
 ];
 
 fn fixtures() -> (Runtime, [Candidate; 2]) {
+    pinned_fixtures(IDS, FILES)
+}
+
+fn pinned_fixtures(ids: [&str; 2], files: [(&str, &str); 2]) -> (Runtime, [Candidate; 2]) {
     let candidates = [0, 1].map(|i| {
-        let (var, digest) = FILES[i];
+        let (var, digest) = files[i];
         Candidate::verified_local(
-            IDS[i],
+            ids[i],
             env::var_os(var).unwrap(),
             hex::decode(digest).unwrap().try_into().unwrap(),
         )

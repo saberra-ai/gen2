@@ -735,6 +735,12 @@ cargo test --locked --test latency_forecast -- native_sampled_memory --ignored -
 cargo test --locked --lib -- snapshot_tracks_released_pages --ignored --test-threads=1
 ```
 
+## Calibrated placement through a complete reply
+
+At `b1604ff5`, a qualified balanced pair ranks by measured completion p95 for every matched output bucket after first-visible lateness and quality. [Verified planner tests](../../tests/verified_calibration.rs) cover a case where a linear estimate and p95 prefer different variants, a binding first-text target, quality, power saving and a changed output length. Qualification checks two windows separately, then the planner ranks using the pooled 60 observations. Static requests keep their supplied costs.
+
+On a shared M4 Pro, [two fresh processes](../../benches/results/embedded/energy/placement.md) loaded Qwen3 0.6B Q4_K_M on CPU and Metal, imported verified evidence from prior launches and executed the catalog choice on 30 packing lists each. The static policy chose CPU. Calibrated planning chose Metal. P95 time through the correct checked result fell from 113.14 to 81.65 ms and from 114.85 to 81.30 ms. All 120 values were correct. Both linear and p95 forecasts preferred Metal, so the speedup measures calibration against static placement. The task used warm weights, a ten-choice JSON field and repeated inputs across launches. Whole-device energy, cold placement and other device profiles remain open.
+
 ## One-token completion
 
 The [whole-turn forecast](../embedded-runtime.md#forecast-a-complete-reply) includes work after a one-token answer. For a qualified pair in balanced mode, the planner ranks one-token completion by measured p95 after first-visible lateness and quality. A [verified catalog test](../../tests/verified_calibration.rs) checks the selected plan, the first-text override, power saving and EXPLAIN using synthetic measurements.

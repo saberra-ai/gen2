@@ -836,6 +836,8 @@ For a qualified pair in balanced mode, Gen2 breaks ties on first-text lateness a
 
 The bucket describes the expected workload. Individual outputs can vary in length. A change to `expected_output_tokens` requires a matching profile. For extrapolation to an arbitrary length, `Alternative::expected_duration` still combines median first text, average cost per remaining token and median validation. It can miss slow turns. Power saving compares energy. Without a qualified comparison the planner keeps the static cost model.
 
+See the [warm placement comparison](../benches/results/embedded/energy/placement.md) for a measured example that includes catalog selection and execution.
+
 For example, suppose the baseline reaches first text at 100 ms p95 and the alternative at 110 ms p95. The baseline wins at a 100 ms target even if the alternative usually finishes faster. At a 110 ms target both qualify on latency, so the planner can choose the faster reply at equal quality. Without matched evidence, the planner keeps the existing static estimates. A target guides selection and cannot guarantee a delivery deadline.
 
 ### Keep measured memory within the request budget
