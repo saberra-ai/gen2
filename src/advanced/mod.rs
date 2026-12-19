@@ -38,9 +38,9 @@ pub mod runtime {
         RuntimeBuilder, RuntimeStats, WorkingMemoryReservation,
     };
     pub use crate::hardware::{GpuBackend, HardwareProfile};
-    #[cfg(feature = "snapshot-compression")]
-    pub use crate::kv::KvCompression;
     pub use crate::kv::{KvCachePolicy, KvCacheStats, KvMiss, KvReuse};
+    #[cfg(feature = "snapshot-compression")]
+    pub use crate::kv::{KvCompression, KvCompressionDecision, KvCompressionReport};
     /// Memory governance the residency decisions are made against.
     pub use crate::memory::{
         DesktopMemoryPolicy, DesktopMemoryStatus, MachineMemoryTier, MemoryBudgets, MemoryGovernor,

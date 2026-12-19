@@ -143,6 +143,7 @@ pub(super) enum ChatRunState {
         receiver: Option<std::sync::Weak<std::sync::OnceLock<crate::kv::KvReuse>>>,
         delivered: Option<usize>,
         dropped: usize,
+        disk_miss: Option<crate::kv::KvMiss>,
     },
     CapturingMicrophone,
     Generating {
@@ -1177,6 +1178,7 @@ impl ChatRuntime {
         &mut self,
         delivered: Option<usize>,
         dropped: usize,
+        disk_miss: Option<crate::kv::KvMiss>,
         receiver: Option<std::sync::Weak<std::sync::OnceLock<crate::kv::KvReuse>>>,
     ) {
         self.last_used = Instant::now();
@@ -1185,6 +1187,7 @@ impl ChatRuntime {
             receiver,
             delivered,
             dropped,
+            disk_miss,
         };
     }
 }

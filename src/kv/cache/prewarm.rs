@@ -380,6 +380,7 @@ fn disabling_between_file_read_and_expansion_cannot_reclaim_released_budget() {
         estimated_savings_percent: 50,
     }
     .pack(&vec![7; 4 * mib as usize], 8 * mib)
+    .1
     .unwrap();
     let size = packed.len() as u64;
     let charge = hint.stage(size, 0).unwrap();
@@ -391,4 +392,50 @@ fn disabling_between_file_read_and_expansion_cannot_reclaim_released_budget() {
     drop(charge);
     assert_eq!(cache.reserved_mb(), 0);
     assert_eq!(cache.stats().memory_bytes, 0);
+}
+
+#[cfg(all(test, feature = "snapshot-compression"))]
+#[test]
+fn a_staged_read_cannot_lend_its_last_byte_to_the_encoder() {
+    use crate::kv::{KvCachePolicy, KvCompression, KvCompressionDecision};
+    let costs = KvCompression {
+        codec_us_per_mib: 100,
+        storage_us_per_mib: 1000,
+        estimated_savings_percent: 50,
+    };
+    let raw = Bytes::from(vec![7; 1024 * 1024]);
+    let n = raw.len() as u64;
+    let scratch = costs.explain(n, u64::MAX).scratch_bytes.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let policy = KvCachePolicy::memory("scope", n + scratch)
+        .with_disk(root.path(), 2 * n)
+        .with_compression(costs);
+    let key = Cache::key(&policy, [5; 32], "writer");
+    let file = Directory::snapshot(root.path(), "scope", &key);
+    let cache = Cache::new(Some(policy)).unwrap();
+    let hint = Prewarm::new(
+        Runtime::new().unwrap(),
+        cache.clone(),
+        Some([5; 32]),
+        "reader",
+    );
+    let read = hint.stage(1, 0).unwrap();
+    let save = || cache.save([5; 32], "writer", 0, raw.len(), |_| Some(raw.clone()));
+    save();
+    let refused = cache.stats();
+    assert_eq!(refused.memory_bytes, n + 1);
+    let report = refused.last_compression.unwrap();
+    assert_eq!(report, costs.explain(n, scratch - 1));
+    assert_eq!(report.decision, KvCompressionDecision::InsufficientMemory);
+    assert_eq!(std::fs::read(&file).unwrap(), raw);
+    drop(read);
+    save();
+    let accepted = cache.stats();
+    assert_eq!(accepted.memory_bytes, n);
+    let report = accepted.last_compression.unwrap();
+    assert_eq!(report.decision, KvCompressionDecision::UseCompressed);
+    assert_eq!(report.available_scratch_bytes, scratch);
+    let stored = std::fs::metadata(&file).unwrap().len();
+    assert_eq!(report.encoded_bytes, Some(stored));
+    assert_eq!(accepted.compressed_bytes_saved, n - stored);
 }

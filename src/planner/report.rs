@@ -82,6 +82,9 @@ impl fmt::Display for ExecutionReport {
         if let Some(tokens) = self.completion_tokens {
             write!(f, "   Output {tokens} tokens")?;
         }
+        if let Some(reuse) = self.kv_reuse {
+            write!(f, "   KV reuse {reuse:?}")?;
+        }
         Ok(())
     }
 }

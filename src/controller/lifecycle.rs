@@ -224,7 +224,7 @@ pub(super) fn start_ephemeral(
                 health: Default::default(),
             };
             if runtime.session.has_pending_prefill() {
-                runtime.queue_prefill(None, 0, None);
+                runtime.queue_prefill(None, 0, None, None);
             } else {
                 match runtime.session.pull(gen_spec.clone()) {
                     Ok(puller) => attach_generating_puller(&mut runtime, puller, gen_spec),

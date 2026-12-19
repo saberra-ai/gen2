@@ -165,6 +165,9 @@ pub struct KvCacheStats {
     pub saves: u64,
     pub bytes_saved: u64,
     pub compressed_bytes_saved: u64,
+    /// Latest compression decision on a disk save, even if the write later failed.
+    #[cfg(feature = "snapshot-compression")]
+    pub last_compression: Option<super::KvCompressionReport>,
     pub copy_time: std::time::Duration,
     pub evictions: u64,
     pub misses: u64,

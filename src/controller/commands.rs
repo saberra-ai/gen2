@@ -977,7 +977,7 @@ fn handle_chat_command(
             let model_key = state.cache_model.filter(|_| cooperative && tools.is_none());
             #[cfg(feature = "backend-llamacpp")]
             let prompts = model_key.and_then(|key| state.cache.prompts(key));
-            let session = state.cache.restore(model_key, &chat_id, |_snapshot| {
+            let (session, disk_miss) = state.cache.restore(model_key, &chat_id, |_snapshot| {
                 #[cfg(feature = "backend-llamacpp")]
                 let restore = match _snapshot {
                     Some((bytes, key)) => Some(crate::kv::Restore::Exact(bytes, key)),
@@ -1041,7 +1041,7 @@ fn handle_chat_command(
                         health: Default::default(),
                     };
                     if runtime.session.has_pending_prefill() {
-                        runtime.queue_prefill(Some(delivered_count), dropped, receiver);
+                        runtime.queue_prefill(Some(delivered_count), dropped, disk_miss, receiver);
                         state.chats.insert(chat_id, runtime);
                         return ControlFlow::Continue;
                     }
@@ -1056,9 +1056,11 @@ fn handle_chat_command(
                             );
                         }
                         Ok(()) => {
-                            state
-                                .cache
-                                .record(runtime.session.0.kv_reuse(), receiver.as_ref());
+                            state.cache.record(
+                                runtime.session.0.kv_reuse(),
+                                disk_miss,
+                                receiver.as_ref(),
+                            );
                             // The caller can now record what the engine holds.
                             let ack = emit_must_deliver(
                                 state.metrics.as_ref(),
@@ -1155,7 +1157,7 @@ fn handle_chat_command(
                     .and_then(|dropped| {
                         if chat.session.has_pending_prefill() {
                             chat.last_gen_spec = spec;
-                            chat.queue_prefill(Some(appended), dropped, receiver.clone());
+                            chat.queue_prefill(Some(appended), dropped, None, receiver.clone());
                             return Ok(());
                         }
                         if dropped > 0 {
@@ -1175,7 +1177,7 @@ fn handle_chat_command(
                     Ok(()) => {
                         state
                             .cache
-                            .record(chat.session.0.kv_reuse(), receiver.as_ref());
+                            .record(chat.session.0.kv_reuse(), None, receiver.as_ref());
                         let ack = emit_must_deliver(
                             state.metrics.as_ref(),
                             &chat.tx,
@@ -1655,6 +1657,7 @@ pub(super) fn tick_active_chats(
             if let ChatRunState::Preparing {
                 delivered,
                 dropped,
+                disk_miss,
                 ref receiver,
                 ..
             } = chat.state
@@ -1690,9 +1693,11 @@ pub(super) fn tick_active_chats(
                     Ok(false) => chat.last_used = Instant::now(),
                     Ok(true) => {
                         if delivered.is_some() {
-                            state
-                                .cache
-                                .record(chat.session.0.kv_reuse(), receiver.as_ref());
+                            state.cache.record(
+                                chat.session.0.kv_reuse(),
+                                disk_miss,
+                                receiver.as_ref(),
+                            );
                         }
                         if dropped > 0 {
                             emit_must_deliver(

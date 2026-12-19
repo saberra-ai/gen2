@@ -54,7 +54,6 @@ impl State {
             .checked_sub(self.staging)
             .and_then(|n| n.checked_sub(bytes))
         else {
-            self.miss(KvMiss::Budget);
             return false;
         };
         if self.stats.memory_bytes > free || self.prepared.as_ref().is_some_and(|p| p.expired()) {
@@ -69,6 +68,49 @@ impl State {
             self.discard(0);
         }
         true
+    }
+
+    fn load_disk(&mut self, policy: &KvCachePolicy, key: &Key) -> Result<Option<Bytes>, KvMiss> {
+        use KvMiss::{Budget, Corrupt, Expired, Storage};
+        let Some((root, limit)) = &policy.disk else {
+            return Ok(None);
+        };
+        let dir = Directory::lock(root, &policy.namespace).map_err(|_| Storage)?;
+        let path = dir.path(key);
+        let (evicted, reason) = dir
+            .trim(*limit, policy.retention, Some(&path))
+            .map_err(|_| Storage)?;
+        self.stats.evictions += evicted;
+        if let Some(miss) = reason {
+            return Err(miss);
+        }
+        if !path.try_exists().map_err(|_| Storage)? {
+            return Ok(None);
+        }
+        let size = path.metadata().map_err(|_| Storage)?.len();
+        if !self.make_room(size, policy) {
+            return Err(Budget);
+        }
+        let bytes = codec::read_limited(&path, size).map_err(|_| Storage)?;
+        let validate = || {
+            #[cfg(feature = "snapshot-compression")]
+            let bytes = super::compression::unpack(bytes, |peak| self.make_room(peak, policy))?;
+            let (header, _) = codec::parse_blob(&bytes).map_err(|_| Corrupt)?;
+            let age = chrono::Utc::now()
+                .timestamp_micros()
+                .checked_sub(header.meta.created_at_us)
+                .and_then(|us| u64::try_from(us).ok())
+                .ok_or(Corrupt)?;
+            if u128::from(age) >= policy.retention.as_micros() {
+                return Err(Expired);
+            }
+            Ok(Some(bytes))
+        };
+        let result = validate();
+        if matches!(result, Err(Corrupt | Expired)) {
+            std::fs::remove_file(path).map_err(|_| Storage)?;
+        }
+        result
     }
 }
 
@@ -125,7 +167,11 @@ impl PromptCache {
         }
         let policy = state.policy.clone().unwrap();
         state.make_room(0, &policy);
-        if state.entries.iter().any(|e| e.0 == key) || !state.make_room(size as u64, &policy) {
+        if state.entries.iter().any(|e| e.0 == key) {
+            return;
+        }
+        if !state.make_room(size as u64, &policy) {
+            state.miss(KvMiss::Budget);
             return;
         }
         let start = Instant::now();
@@ -254,7 +300,7 @@ impl Cache {
         if let Some(policy) = &state.policy
             && let Some((dir, _)) = &policy.disk
         {
-            Directory::lock(dir, &policy.namespace)?.trim(0, policy.retention)?;
+            Directory::lock(dir, &policy.namespace)?.trim(0, policy.retention, None)?;
         }
         Ok(())
     }
@@ -262,10 +308,15 @@ impl Cache {
     pub(crate) fn record(
         &self,
         reuse: KvReuse,
+        disk_miss: Option<KvMiss>,
         receiver: Option<&std::sync::Weak<std::sync::OnceLock<KvReuse>>>,
     ) {
         if let Some(receipt) = receiver.and_then(std::sync::Weak::upgrade) {
-            let _ = receipt.set(reuse);
+            let observed = match (reuse, disk_miss) {
+                (KvReuse::Cold, Some(reason)) => KvReuse::Miss(reason),
+                _ => reuse,
+            };
+            let _ = receipt.set(observed);
         }
         let mut state = self.state.lock();
         let stats = &mut state.stats;
@@ -341,6 +392,7 @@ impl Cache {
             .saturating_mul(2)
             .saturating_add(codec::FRAME_LIMIT as u64);
         if !state.make_room(peak, &policy) {
+            state.miss(KvMiss::Budget);
             return;
         }
         let key = Self::key(&policy, model, id);
@@ -367,7 +419,9 @@ impl Cache {
                     .checked_sub(state.stats.memory_bytes)?
                     .checked_sub(state.staging)?
                     .checked_sub(size)?;
-                costs.pack(stored, available)
+                let (report, packed) = costs.pack(stored, available);
+                state.stats.last_compression = Some(report);
+                packed
             });
             #[cfg(feature = "snapshot-compression")]
             let stored = packed.as_deref().unwrap_or(stored);
@@ -375,7 +429,7 @@ impl Cache {
             if let Some(space) = limit.checked_sub(stored_size) {
                 let write = || -> anyhow::Result<u64> {
                     let dir = Directory::lock(root, &policy.namespace)?;
-                    let evicted = dir.trim(space, policy.retention)?;
+                    let (evicted, _) = dir.trim(space, policy.retention, None)?;
                     codec::write_to_path(&dir.path(&key), stored)?;
                     Ok(evicted)
                 };
@@ -410,14 +464,14 @@ impl Cache {
         model: Option<Key>,
         id: &str,
         start: impl FnOnce(Option<(&[u8], Key)>) -> (T, bool),
-    ) -> T {
+    ) -> (T, Option<KvMiss>) {
         let Some(model) = model else {
-            return start(None).0;
+            return (start(None).0, None);
         };
         let mut state = self.state.lock();
         let Some(policy) = state.policy.clone().filter(|p| !p.disabled) else {
             drop(state);
-            return start(None).0;
+            return (start(None).0, None);
         };
         let key = Self::key(&policy, model, id);
         state.make_room(0, &policy);
@@ -428,58 +482,20 @@ impl Cache {
             .iter()
             .find(|e| e.0 == key)
             .map(|e| e.2.clone());
-        let bytes = memory.or(prepared).or_else(|| {
-            let (root, limit) = policy.disk.as_ref()?;
-            let mut load = || -> anyhow::Result<Option<Bytes>> {
-                let dir = Directory::lock(root, &policy.namespace)?;
-                let path = dir.path(&key);
-                let existed = path.try_exists()?;
-                state.stats.evictions += dir.trim(*limit, policy.retention)?;
-                if !path.try_exists()? {
-                    if existed {
-                        state.miss(KvMiss::Expired);
-                    }
-                    return Ok(None);
+        let candidate = match memory.or(prepared) {
+            Some(bytes) => Ok(Some(bytes)),
+            None => state.load_disk(&policy, &key),
+        };
+        let bytes = match candidate {
+            Ok(Some(bytes)) => bytes,
+            other => {
+                let miss = other.err();
+                if let Some(reason) = miss {
+                    state.miss(reason);
                 }
-                let size = path.metadata()?.len();
-                if !state.make_room(size, &policy) {
-                    return Ok(None);
-                }
-                let bytes = codec::read_limited(&path, size)?;
-                #[cfg(feature = "snapshot-compression")]
-                let bytes = match super::compression::unpack(bytes, |peak| {
-                    peak <= policy.memory && state.make_room(peak, &policy)
-                }) {
-                    Ok(raw) => raw,
-                    Err(reason) => {
-                        state.miss(reason);
-                        if reason == KvMiss::Corrupt {
-                            std::fs::remove_file(path)?;
-                        }
-                        return Ok(None);
-                    }
-                };
-                let valid = codec::parse_blob(&bytes).ok().is_some_and(|(header, _)| {
-                    let age = chrono::Utc::now()
-                        .timestamp_micros()
-                        .checked_sub(header.meta.created_at_us);
-                    age.is_some_and(|us| us >= 0 && (us as u128) < policy.retention.as_micros())
-                });
-                if valid {
-                    return Ok(Some(bytes));
-                }
-                state.miss(KvMiss::Corrupt);
-                std::fs::remove_file(path)?;
-                Ok(None)
-            };
-            load().unwrap_or_else(|_| {
-                state.miss(KvMiss::Storage);
-                None
-            })
-        });
-        let Some(bytes) = bytes else {
-            drop(state);
-            return start(None).0;
+                drop(state);
+                return (start(None).0, miss);
+            }
         };
         let started = Instant::now();
         let (result, stale) = start(Some((&bytes, key)));
@@ -500,7 +516,7 @@ impl Cache {
                 }
             }
         }
-        result
+        (result, None)
     }
 }
 
@@ -598,10 +614,90 @@ mod tests {
         assert_eq!(other.prepare().status, Revoked);
     }
 
+    #[test]
+    fn disk_miss_is_bound_to_the_cold_turn_and_does_not_mask_a_shared_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = KvCachePolicy::memory("scope", 4096).with_disk(dir.path(), 65536);
+        let model = [5; 32];
+        let cache = Cache::new(Some(policy.clone())).unwrap();
+        let lookup = |id: &str| {
+            let ((), miss) = cache.restore(Some(model), id, |candidate| {
+                assert!(candidate.is_none());
+                ((), false)
+            });
+            miss
+        };
+        let path = |id: &str| {
+            let key = Cache::key(&policy, model, id);
+            Directory::lock(dir.path(), "scope").unwrap().path(&key)
+        };
+        fs::write(path("large"), snapshot()).unwrap();
+        fs::write(path("broken"), b"broken").unwrap();
+        let large = lookup("large");
+        let broken = lookup("broken");
+        let absent = lookup("absent");
+        assert_eq!(large, Some(KvMiss::Budget));
+        assert_eq!(broken, Some(KvMiss::Corrupt));
+        assert!(absent.is_none());
+        assert!(path("large").exists());
+        assert!(!path("broken").exists());
+
+        let finish = |actual, miss| {
+            let receipt = Arc::new(std::sync::OnceLock::new());
+            cache.record(actual, miss, Some(&Arc::downgrade(&receipt)));
+            *receipt.get().unwrap()
+        };
+        assert_eq!(finish(KvReuse::Cold, absent), KvReuse::Cold);
+        assert_eq!(
+            finish(KvReuse::SharedPrompt(8), broken),
+            KvReuse::SharedPrompt(8)
+        );
+        assert_eq!(finish(KvReuse::Cold, large), KvReuse::Miss(KvMiss::Budget));
+        let stats = cache.stats();
+        assert_eq!(stats.misses, 2);
+        assert_eq!(stats.cold_starts, 2);
+        assert_eq!(stats.tokens_skipped, 8);
+    }
+
+    #[test]
+    fn a_smaller_disk_budget_does_not_turn_a_fresh_entry_into_an_expired_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = snapshot();
+        let model = [5; 32];
+        let policy = KvCachePolicy::memory("user", 128 * 1024);
+        let write = || {
+            let cache = Cache::new(Some(policy.clone().with_disk(dir.path(), 65536))).unwrap();
+            cache.save(model, "id", 0, 4096, |_| Some(blob.clone()));
+            assert_eq!(cache.stats().saves, 1);
+        };
+        write();
+        let path = Directory::snapshot(dir.path(), "user", &Cache::key(&policy, model, "id"));
+        let reader = Cache::new(Some(
+            policy.clone().with_disk(dir.path(), blob.len() as u64 - 1),
+        ))
+        .unwrap();
+        let reason = || reader.restore(Some(model), "id", |v| (v.is_none(), false));
+        assert_eq!(reason(), (true, Some(KvMiss::Budget)));
+        assert!(!path.exists());
+        write();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(reason(), (true, Some(KvMiss::Expired)));
+        assert_eq!(reason(), (true, None));
+        assert_eq!(reader.stats().evictions, 2);
+        assert_eq!(reader.stats().misses, 2);
+    }
+
     fn read(cache: &Cache, id: &str) -> Option<Vec<u8>> {
-        cache.restore(Some([5; 32]), id, |candidate| {
-            (candidate.map(|(bytes, _)| bytes.to_vec()), false)
-        })
+        cache
+            .restore(Some([5; 32]), id, |candidate| {
+                (candidate.map(|(bytes, _)| bytes.to_vec()), false)
+            })
+            .0
     }
 
     #[cfg(feature = "backend-llamacpp")]
@@ -708,7 +804,7 @@ mod tests {
         let a = open("../a");
         assert_eq!(read(&a, "id").as_deref(), Some(blob.as_ref()));
         assert!(read(&open("../A"), "id").is_none());
-        assert!(a.restore(Some([6; 32]), "id", |v| (v.is_none(), false)));
+        assert!(a.restore(Some([6; 32]), "id", |v| (v.is_none(), false)).0);
         open("../A").clear().unwrap();
         let key = Cache::key(&policy("../a"), [5; 32], "id");
         let path = Directory::lock(root.path(), "../a").unwrap().path(&key);
@@ -726,7 +822,11 @@ mod tests {
         let policy = KvCachePolicy::memory("a", 128 * 1024).with_disk(root.path(), 65536);
         let cache = Cache::new(Some(policy.clone())).unwrap();
         cache.save([5; 32], "bad", 0, 4096, |_| Some(snapshot()));
-        assert!(cache.restore(Some([5; 32]), "bad", |v| (v.is_some(), true)));
+        assert!(
+            cache
+                .restore(Some([5; 32]), "bad", |v| (v.is_some(), true))
+                .0
+        );
         assert!(read(&cache, "bad").is_none());
         assert!(read(&Cache::new(Some(policy)).unwrap(), "bad").is_none());
     }

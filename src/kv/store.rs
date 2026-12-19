@@ -157,7 +157,9 @@ impl Directory {
         &self,
         remaining: u64,
         retention: std::time::Duration,
-    ) -> std::io::Result<u64> {
+        target: Option<&Path>,
+    ) -> std::io::Result<(u64, Option<super::KvMiss>)> {
+        let mut reason = None;
         let mut files = Vec::new();
         let mut evicted = 0;
         for entry in std::fs::read_dir(&self.root)? {
@@ -168,8 +170,16 @@ impl Directory {
             } else if path.extension().is_some_and(|e| e == "piokv") {
                 let meta = entry.metadata()?;
                 let modified = meta.modified()?;
-                if !modified.elapsed().is_ok_and(|age| age < retention) || remaining == 0 {
-                    std::fs::remove_file(path)?;
+                let expired = !modified.elapsed().is_ok_and(|age| age < retention);
+                if expired || remaining == 0 {
+                    std::fs::remove_file(&path)?;
+                    if target == Some(path.as_path()) {
+                        reason = Some(if expired {
+                            super::KvMiss::Expired
+                        } else {
+                            super::KvMiss::Budget
+                        });
+                    }
                     evicted += 1;
                 } else {
                     files.push((modified, meta.len(), path));
@@ -182,11 +192,14 @@ impl Directory {
             if let Some(left) = space.checked_sub(bytes) {
                 space = left;
             } else {
-                std::fs::remove_file(path)?;
+                std::fs::remove_file(&path)?;
+                if target == Some(path.as_path()) {
+                    reason = Some(super::KvMiss::Budget);
+                }
                 evicted += 1;
             }
         }
-        Ok(evicted)
+        Ok((evicted, reason))
     }
 }
 

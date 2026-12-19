@@ -259,3 +259,34 @@ fn scoped_prompt_checkpoint_matches_cold_forks() {
     assert_eq!(run(chat.fork()), expected);
     assert_eq!(runtime.kv_cache_stats().shared_prompts, 2);
 }
+
+#[cfg(feature = "snapshot-compression")]
+#[test]
+fn compression_preview_checks_both_cost_and_exact_scratch_before_encoding() {
+    use gen2::advanced::runtime::{KvCompression, KvCompressionDecision::*};
+    let costs = KvCompression {
+        codec_us_per_mib: 10,
+        storage_us_per_mib: 25,
+        estimated_savings_percent: 41,
+    };
+    let plan = costs.explain(MIB, u64::MAX);
+    assert_eq!(plan.decision, TryEncoding);
+    assert_eq!(plan.encoded_bytes, None);
+    assert_eq!(plan.encode_time, Duration::ZERO);
+    let required = plan.scratch_bytes.unwrap();
+    assert!(required > MIB);
+    assert_eq!(costs.explain(MIB, required).decision, TryEncoding);
+    assert_eq!(
+        costs.explain(MIB, required - 1).decision,
+        InsufficientMemory
+    );
+    assert_eq!(costs.explain(u64::MAX, u64::MAX).decision, UnsupportedSize);
+    assert_eq!(costs.explain(0, u64::MAX).decision, UnsupportedSize);
+    for savings in [0, 40, 100, 255] {
+        let other = KvCompression {
+            estimated_savings_percent: savings,
+            ..costs
+        };
+        assert_eq!(other.explain(MIB, required).decision, PredictedCost);
+    }
+}
