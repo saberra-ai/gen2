@@ -80,12 +80,13 @@ enum LoadAttemptError {
 }
 
 impl LoadAttemptError {
-    fn into_planned(self) -> crate::Error {
+    fn into_planned(self, message: impl FnOnce(&ExecError) -> String) -> crate::Error {
         match self {
             Self::Plan(error) => error,
             Self::Denied { requested_mb, .. } => crate::Error::ResourceLimit { requested_mb },
             Self::Backend(ExecError::OutOfMemory(_)) => crate::Error::BackendCapacity,
-            Self::Backend(error) => crate::Error::Load(format!("{error:?}")),
+            Self::Backend(ExecError::Cancelled) => crate::Error::LoadCancelled,
+            Self::Backend(error) => crate::Error::Load(message(&error)),
         }
     }
 
@@ -523,7 +524,7 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
             let result = attempt_load(
                 state, model_path, None, settings, None, None, None, true, &mut bytes,
             )
-            .map_err(LoadAttemptError::into_planned);
+            .map_err(|err| err.into_planned(|error| format!("{error:?}")));
             if result.is_ok() {
                 finish_model_load(state, bytes);
             }
@@ -792,7 +793,8 @@ fn handle_status_command(state: &mut ControllerState, cmd: ControllerCmd) -> Con
             ControlFlow::Continue
         }
         ControllerCmd::ReloadPlannedModel { resp } => {
-            let result = reload_with_admission(state).map_err(LoadAttemptError::into_planned);
+            let result =
+                reload_with_admission(state).map_err(|err| err.into_planned(ToString::to_string));
             let _ = resp.send(result);
             ControlFlow::Continue
         }
