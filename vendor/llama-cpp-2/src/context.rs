@@ -105,6 +105,11 @@ impl<'model> LlamaContext<'model> {
         unsafe { llama_cpp_sys_2::llama_n_ctx(self.context.as_ptr()) }
     }
 
+    /// Wait for outstanding work on this context to finish.
+    pub fn synchronize(&mut self) {
+        unsafe { llama_cpp_sys_2::llama_synchronize(self.context.as_ptr()) }
+    }
+
     /// Decodes the batch.
     ///
     /// # Errors

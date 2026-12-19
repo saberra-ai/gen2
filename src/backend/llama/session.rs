@@ -306,9 +306,10 @@ impl TextPrefill {
         adaptive: bool,
     ) -> Result<i32, ExecError> {
         let adaptive = adaptive && !self.aligned_batches;
-        const SINGLE_BATCH_TOKENS: usize = 32;
+        let metal = adaptive && ctx.borrow_owner().offload.backend.as_deref() == Some("MTL");
+        let single_batch = if metal && pos > 0 { 64 } else { 32 };
         const PROBE_TOKENS: usize = 8;
-        if adaptive && self.cursor == 0 && self.tokens.len() > SINGLE_BATCH_TOKENS {
+        if adaptive && self.cursor == 0 && self.tokens.len() > single_batch {
             self.limit = self.limit.min(PROBE_TOKENS);
         }
         let boundary = self
@@ -324,7 +325,14 @@ impl TextPrefill {
                 .map_err(|err| ExecError::Other(err.into()))?;
         }
         let start = Instant::now();
-        ctx.with_dependent_mut(|_, ctx| ctx.decode(&mut self.batch, cancel, "prefill"))?;
+        ctx.with_dependent_mut(|_, ctx| {
+            ctx.decode(&mut self.batch, cancel, "prefill")?;
+            if metal && end < self.tokens.len() {
+                super::timed("prefill_wait", || ctx.synchronize());
+                ExecError::check_cancelled(cancel)?;
+            }
+            Ok::<_, ExecError>(())
+        })?;
         let elapsed = start.elapsed().as_micros().max(1);
         let count = end - self.cursor;
         self.cursor = end;
@@ -339,6 +347,9 @@ impl TextPrefill {
         }
         if adaptive && end < self.tokens.len() {
             self.limit = prefill::next_limit(count, elapsed, self.capacity);
+            if metal {
+                self.limit = self.limit.max(PROBE_TOKENS.min(self.capacity));
+            }
         }
         tracing::debug!(target: "gen2::llama::prefill", batch_tokens = count, elapsed_us = elapsed as u64, processed = end, total = self.tokens.len(), next_limit = self.limit);
         Ok(count as i32)
