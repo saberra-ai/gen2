@@ -18,13 +18,19 @@ use crate::types::message::Message;
 pub(crate) struct LlamaSessionTokenizer {
     pub(crate) bundle: Arc<ModelBundle>,
     pub(crate) chat_template: ChatTemplate,
+    pub(super) tools: Option<super::session::PromptTools>,
+    pub(super) enable_thinking: bool,
 }
 
 impl SessionTokenizer for LlamaSessionTokenizer {
     fn count_tokens(&self, messages: &[Message]) -> Result<usize, ExecError> {
         let prompt = self
             .chat_template
-            .apply(messages.to_vec(), None, None)
+            .apply(
+                messages.to_vec(),
+                self.tools.clone(),
+                Some(self.enable_thinking),
+            )
             .map_err(ExecError::Other)?;
         Ok(tokenize_chat_prompt(&self.bundle.model, &prompt)?.len())
     }

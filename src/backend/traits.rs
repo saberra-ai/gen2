@@ -166,6 +166,21 @@ pub trait BackendSession: std::fmt::Debug {
         self.append_messages(new_messages)
     }
 
+    /// Reserve output space for this turn only when budgeting warm history.
+    fn append_turn(
+        &self,
+        messages: Vec<Message>,
+        cancel: &AtomicBool,
+        cooperative: bool,
+        _max_tokens: Option<usize>,
+    ) -> Result<usize, ExecError> {
+        if cooperative {
+            self.begin_append(messages, cancel)
+        } else {
+            self.append_messages_cancellable(messages, cancel)
+        }
+    }
+
     /// Begin a warm append. Return the number of messages dropped.
     fn begin_append(
         &self,

@@ -388,7 +388,7 @@ pub struct Session {
     _owner: crate::advanced::ownership::Owner,
 }
 
-type PromptTools = (Vec<crate::types::message::ToolSpec>, String);
+pub(super) type PromptTools = (Vec<crate::types::message::ToolSpec>, String);
 
 struct TextPrompt {
     tools: Option<PromptTools>,
@@ -1555,6 +1555,7 @@ impl Session {
         snapshot: Option<(&[u8], [u8; 32])>,
         execution: [u8; 32],
         ctx_size: u32,
+        ctx_limit: usize,
         cancel: &AtomicBool,
     ) -> Result<Option<Self>, ExecError> {
         let strict = matches!(spec, Some(KvLoadSpec::Strict(_)));
@@ -1637,11 +1638,7 @@ impl Session {
         }
         ExecError::check_cancelled(cancel)?;
         let full = render(messages)?;
-        let reserve = crate::session_rt::prompt::generation_reserve(
-            ctx_size as usize,
-            settings.stopping.max_tokens,
-        );
-        if full.len().saturating_add(reserve) > ctx_size as usize {
+        if full.len() > ctx_limit {
             miss!("rendered conversation exceeds the context budget".into());
         }
 
@@ -1724,6 +1721,7 @@ impl Session {
         tools: Option<(Vec<crate::types::message::ToolSpec>, String)>,
         thinking: crate::generation::ThinkingMode,
         strict_request: Option<GenSpec>,
+        max_tokens: Option<usize>,
         snapshot: Option<(&[u8], [u8; 32])>,
         spare: Option<SpareContext>,
         cancel: &AtomicBool,
@@ -1850,6 +1848,8 @@ impl Session {
         }
 
         let ctx_size = context_size(&bundle, &settings);
+        let reserve = crate::session_rt::prompt::generation_reserve(ctx_size as usize, max_tokens);
+        let ctx_limit = (ctx_size as usize).saturating_sub(reserve);
 
         let execution = {
             use sha2::{Digest, Sha256};
@@ -1895,6 +1895,7 @@ impl Session {
                 snapshot,
                 execution,
                 ctx_size,
+                ctx_limit,
                 cancel,
             ) {
                 Ok(Some(session)) => return Ok(session),
@@ -1930,17 +1931,18 @@ impl Session {
         // Context overflow: truncate old messages until conversation fits.
         // Generic driver in session_rt::truncate — Phase 3 refactor.
         let original_message_count = messages.len();
-        if strict_request.is_none() && !has_microphone {
+        if strict_request.is_none()
+            && !has_microphone
+            && (has_media || tokens_list.len() > ctx_limit)
+        {
             let tokenizer = Arc::new(super::tokenizer_adapter::LlamaSessionTokenizer {
                 bundle: bundle.clone(),
                 chat_template: chat_template.clone(),
+                tools: tools.clone(),
+                enable_thinking,
             }) as Arc<dyn crate::backend::traits::SessionTokenizer>;
-            let outcome = crate::session_rt::ColdStart::apply(
-                tokenizer,
-                &settings,
-                ctx_size as usize,
-                messages,
-            )?;
+            let outcome =
+                crate::session_rt::ColdStart::apply_with_limit(tokenizer, ctx_limit, messages)?;
             messages = outcome.messages;
             // Only re-tokenize if truncation actually dropped something; otherwise
             // `tokens_list` from the initial tokenization above is still valid.
@@ -2175,6 +2177,7 @@ impl Session {
         &self,
         new_messages: Vec<Message>,
         cancel: &AtomicBool,
+        max_tokens: Option<usize>,
     ) -> Result<usize, ExecError> {
         self.require_ready()?;
         ExecError::check_cancelled(cancel)?;
@@ -2211,14 +2214,10 @@ impl Session {
             .map_err(ExecError::Other)?;
         let full_tokens = tokenize_chat_prompt(&self.bundle.model, &full_prompt)?;
 
-        let ctx_size = self
-            .settings
-            .system
-            .ctx_size
-            .unwrap_or(self.bundle.meta.n_ctx.max(128)) as usize;
+        let ctx_size = context_size(&self.bundle, &self.settings) as usize;
         let gen_reserve = crate::session_rt::prompt::generation_reserve(
             ctx_size,
-            self.settings.stopping.max_tokens,
+            max_tokens.or(self.settings.stopping.max_tokens),
         );
         let ctx_limit = ctx_size.saturating_sub(gen_reserve);
 
@@ -2250,13 +2249,11 @@ impl Session {
             let tokenizer = Arc::new(super::tokenizer_adapter::LlamaSessionTokenizer {
                 bundle: self.bundle.clone(),
                 chat_template: tpl.clone(),
+                tools: tools.clone(),
+                enable_thinking: self.enable_thinking,
             }) as Arc<dyn crate::backend::traits::SessionTokenizer>;
-            let outcome = crate::session_rt::WarmStart::apply(
-                tokenizer,
-                &self.settings,
-                ctx_size,
-                msgs.clone(),
-            )?;
+            let outcome =
+                crate::session_rt::WarmStart::apply_with_limit(tokenizer, ctx_limit, msgs.clone())?;
             let working = outcome.messages;
             let dropped = outcome.dropped;
 
@@ -2377,8 +2374,19 @@ impl BackendSession for Session {
         new_messages: Vec<Message>,
         cancel: &AtomicBool,
     ) -> Result<usize, ExecError> {
-        let dropped = self.queue_append(new_messages, cancel)?;
-        self.finish_prefill(cancel)?;
+        self.append_turn(new_messages, cancel, false, None)
+    }
+    fn append_turn(
+        &self,
+        messages: Vec<Message>,
+        cancel: &AtomicBool,
+        cooperative: bool,
+        max_tokens: Option<usize>,
+    ) -> Result<usize, ExecError> {
+        let dropped = self.queue_append(messages, cancel, max_tokens)?;
+        if !cooperative {
+            self.finish_prefill(cancel)?;
+        }
         Ok(dropped)
     }
     fn begin_append(
@@ -2386,7 +2394,7 @@ impl BackendSession for Session {
         messages: Vec<Message>,
         cancel: &AtomicBool,
     ) -> Result<usize, ExecError> {
-        self.queue_append(messages, cancel)
+        self.queue_append(messages, cancel, None)
     }
     fn kv_reuse(&self) -> KvReuse {
         *self.reuse.lock()

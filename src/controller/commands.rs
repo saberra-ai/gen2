@@ -1305,6 +1305,7 @@ fn handle_chat_command(
                     },
                     &cancel,
                     cooperative,
+                    pull_spec.max_tokens,
                     #[cfg(feature = "backend-llamacpp")]
                     restore,
                     #[cfg(feature = "backend-llamacpp")]
@@ -1463,7 +1464,7 @@ fn handle_chat_command(
                 let cooperative = state.engine.can_yield_prefill(&spec, &new_messages);
                 let prepared = chat
                     .session
-                    .begin_append(new_messages, &chat.cancel, cooperative)
+                    .begin_append(new_messages, &chat.cancel, cooperative, spec.max_tokens)
                     .and_then(|dropped| {
                         if chat.session.has_pending_prefill() {
                             chat.last_gen_spec = spec;

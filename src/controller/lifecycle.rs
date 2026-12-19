@@ -207,7 +207,7 @@ pub(super) fn start_ephemeral(
 
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cooperative = engine.can_yield_prefill(&gen_spec, &messages);
-    match engine.begin_session(
+    match engine.begin_cached_session(
         SessionSpec {
             strict_request: gen_spec.require_full_context.then(|| gen_spec.clone()),
             messages,
@@ -216,6 +216,11 @@ pub(super) fn start_ephemeral(
         },
         &cancel,
         cooperative,
+        gen_spec.max_tokens,
+        #[cfg(feature = "backend-llamacpp")]
+        None,
+        #[cfg(feature = "backend-llamacpp")]
+        None,
     ) {
         Err(e) => {
             metrics::emit_must_deliver(metrics.as_ref(), &tx, super::backend_failure(e));

@@ -651,41 +651,39 @@ impl Engine {
         spec: SessionSpec,
         cancel: &AtomicBool,
         cooperative: bool,
+        _max_tokens: Option<usize>,
         #[cfg(feature = "backend-llamacpp")] restore: Option<crate::kv::Restore<'_>>,
         #[cfg(feature = "backend-llamacpp")] spare: Option<super::llama::SpareContext>,
     ) -> Result<Arc<Session>, ExecError> {
         #[cfg(feature = "backend-llamacpp")]
-        if let Some(spare) = spare
-            && let Self::LlamaCpp(engine) = self
-            && cooperative
-            && restore.is_none()
-            && spec.cache.is_none()
-            && spec.strict_request.is_none()
-            && spec.overrides.is_none()
-            && spec.tools.is_none()
-            && spec.attachments.is_empty()
-        {
-            ExecError::check_cancelled(cancel)?;
-            let session = engine.start_with_context(spec, cancel, true, None, Some(spare))?;
-            return Ok(Arc::new(Session(session)));
-        }
-        #[cfg(feature = "backend-llamacpp")]
         if let Self::LlamaCpp(engine) = self
-            && let Some(restore) = restore
-            && cooperative
             && spec.strict_request.is_none()
         {
             ExecError::check_cancelled(cancel)?;
-            let session = match restore {
-                crate::kv::Restore::Exact(bytes, key) => {
-                    engine.start_with_cancel(spec, cancel, true, Some((bytes, key)))?
-                }
-                crate::kv::Restore::Prompt(cache) => {
-                    let session = engine.start_with_cancel(spec, cancel, true, None)?;
-                    session.prepare_shared_prompt(cache, None);
-                    session
-                }
+            let spare = spare.filter(|_| {
+                cooperative
+                    && restore.is_none()
+                    && spec.cache.is_none()
+                    && spec.overrides.is_none()
+                    && spec.tools.is_none()
+                    && spec.attachments.is_empty()
+            });
+            let (snapshot, prompt) = match restore.filter(|_| cooperative) {
+                Some(crate::kv::Restore::Exact(bytes, key)) => (Some((bytes, key)), None),
+                Some(crate::kv::Restore::Prompt(cache)) => (None, Some(cache)),
+                None => (None, None),
             };
+            let session = engine.start_with_context(
+                spec,
+                cancel,
+                cooperative,
+                snapshot,
+                spare,
+                _max_tokens,
+            )?;
+            if let Some(cache) = prompt {
+                session.prepare_shared_prompt(cache, None);
+            }
             return Ok(Arc::new(Session(session)));
         }
         self.begin_session(spec, cancel, cooperative)
@@ -887,13 +885,11 @@ impl Session {
         messages: Vec<Message>,
         cancel: &AtomicBool,
         cooperative: bool,
+        max_tokens: Option<usize>,
     ) -> Result<usize, ExecError> {
         ExecError::check_cancelled(cancel)?;
-        if cooperative {
-            self.0.begin_append(messages, cancel)
-        } else {
-            self.0.append_messages_cancellable(messages, cancel)
-        }
+        self.0
+            .append_turn(messages, cancel, cooperative, max_tokens)
     }
 
     pub(crate) fn has_pending_prefill(&self) -> bool {

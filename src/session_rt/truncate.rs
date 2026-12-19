@@ -52,11 +52,18 @@ impl ColdStart {
         tokenizer: Arc<dyn SessionTokenizer>,
         settings: &Settings,
         ctx_size: usize,
+        messages: Vec<Message>,
+    ) -> Result<TruncationOutcome, ExecError> {
+        let reserve = generation_reserve(ctx_size, settings.stopping.max_tokens);
+        Self::apply_with_limit(tokenizer, ctx_size.saturating_sub(reserve), messages)
+    }
+
+    pub(crate) fn apply_with_limit(
+        tokenizer: Arc<dyn SessionTokenizer>,
+        ctx_limit: usize,
         mut messages: Vec<Message>,
     ) -> Result<TruncationOutcome, ExecError> {
         let original = messages.len();
-        let gen_reserve = generation_reserve(ctx_size, settings.stopping.max_tokens);
-        let ctx_limit = ctx_size.saturating_sub(gen_reserve);
 
         let mut token_count = tokenizer.count_tokens(&messages)?;
 
@@ -114,8 +121,15 @@ impl WarmStart {
         ctx_size: usize,
         messages: Vec<Message>,
     ) -> Result<TruncationOutcome, ExecError> {
-        let gen_reserve = generation_reserve(ctx_size, settings.stopping.max_tokens);
-        let ctx_limit = ctx_size.saturating_sub(gen_reserve);
+        let reserve = generation_reserve(ctx_size, settings.stopping.max_tokens);
+        Self::apply_with_limit(tokenizer, ctx_size.saturating_sub(reserve), messages)
+    }
+
+    pub(crate) fn apply_with_limit(
+        tokenizer: Arc<dyn SessionTokenizer>,
+        ctx_limit: usize,
+        messages: Vec<Message>,
+    ) -> Result<TruncationOutcome, ExecError> {
         let keep_recent = super::compaction::DEFAULT_KEEP_RECENT;
 
         let mut working = messages;
@@ -158,8 +172,8 @@ impl WarmStart {
         let final_count = tokenizer.count_tokens(&working)?;
         if final_count > ctx_limit {
             return Err(ExecError::Other(anyhow::anyhow!(
-                "conversation too long even after compaction (ctx_size={})",
-                ctx_size
+                "conversation too long even after compaction (ctx_limit={})",
+                ctx_limit
             )));
         }
 

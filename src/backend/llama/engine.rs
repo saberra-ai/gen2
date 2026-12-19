@@ -190,7 +190,7 @@ impl Engine {
         cooperative: bool,
         snapshot: Option<(&[u8], [u8; 32])>,
     ) -> Result<Arc<Session>, ExecError> {
-        self.start_with_context(spec, cancel, cooperative, snapshot, None)
+        self.start_with_context(spec, cancel, cooperative, snapshot, None, None)
     }
 
     pub(crate) fn start_with_context(
@@ -200,6 +200,7 @@ impl Engine {
         cooperative: bool,
         snapshot: Option<(&[u8], [u8; 32])>,
         spare: Option<super::SpareContext>,
+        max_tokens: Option<usize>,
     ) -> Result<Arc<Session>, ExecError> {
         let bundle = self.bundle.load_full().ok_or(ExecError::ModelNotLoaded)?;
         let backend = get_backend()?;
@@ -236,6 +237,7 @@ impl Engine {
             spec.tools.clone(),
             spec.thinking,
             spec.strict_request,
+            max_tokens.or(settings.stopping.max_tokens),
             snapshot,
             spare,
             cancel,
@@ -660,6 +662,61 @@ mod tests {
             assert!(session.pull(GenSpec::default()).is_err());
             let fresh = engine.start_session(first.clone()).unwrap();
             assert_eq!(fresh.append_messages(suffix).unwrap() > 0, truncate);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local GGUF in PIO_TEST_MODEL"]
+    fn turn_reserve_follows_each_cold_and_warm_cap() {
+        let engine = Engine::new();
+        let mut settings = Settings::default();
+        settings.system.ctx_size = Some(512);
+        settings.stopping.max_tokens = Some(128);
+        settings.prompt.include_meta = Some(false);
+        engine.upload_settings(settings).unwrap();
+        engine
+            .load_model(LoadRequest {
+                model_path: test_model_path().expect("PIO_TEST_MODEL"),
+                ..Default::default()
+            })
+            .unwrap();
+        let engine = crate::backend::facade::Engine::LlamaCpp(engine);
+        let cancel = AtomicBool::new(false);
+        let start = |messages, cap| {
+            engine
+                .begin_cached_session(
+                    SessionSpec {
+                        messages,
+                        ..Default::default()
+                    },
+                    &cancel,
+                    false,
+                    cap,
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        let suffix = || {
+            vec![
+                Message::assistant_structured("ok", None),
+                Message::user("next"),
+            ]
+        };
+        for (n, cap, drops) in [
+            (380, Some(32), false),
+            (380, None, true),
+            (300, Some(224), true),
+            (300, None, false),
+        ] {
+            let first = vec![Message::user(" apple".repeat(n))];
+            let mut all = first.clone();
+            all.extend(suffix());
+            let cold = start(all, cap);
+            assert_eq!(cold.initial_messages_dropped() > 0, drops, "{n} {cap:?}");
+            let warm = start(first, Some(32));
+            let dropped = warm.begin_append(suffix(), &cancel, false, cap).unwrap();
+            assert_eq!(dropped > 0, drops, "{n} {cap:?}");
         }
     }
 
