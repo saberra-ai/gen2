@@ -712,22 +712,29 @@ fn expired_background_jobs_cannot_starve_a_foreground_decode() {
     }
 }
 
+fn wait_for_gpu(condition: impl Fn() -> bool) -> bool {
+    use std::time::Instant;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    true
+}
+
 #[test]
 fn shared_gpu_serves_a_ready_primary_before_an_earlier_background_controller() {
-    use crate::{Priority, Runtime, Session};
-    use std::time::Instant;
+    let observed = (0..4).find_map(|_| first_gpu_grant_before_aging());
+    assert!(
+        observed.expect("every staged waiter aged before the grant"),
+        "background prefill ran before ready primary"
+    );
+}
 
-    fn wait_until(condition: impl Fn() -> bool) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !condition() {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::yield_now();
-        }
-        true
-    }
-
+fn first_gpu_grant_before_aging() -> Option<bool> {
+    use crate::{Priority, Runtime, Session, controller::scheduler::BACKGROUND_AGE};
     let rt = Runtime::builder().shared_gpu_permit(true).build().unwrap();
     let model = |reply| {
         let gate = Gate::new();
@@ -748,13 +755,14 @@ fn shared_gpu_serves_a_ready_primary_before_an_earlier_background_controller() {
         .priority(Priority::Background)
         .stream()
         .unwrap();
-    let queued_first = wait_until(|| rt.gpu_permit_stats().unwrap().waiters == 1);
+    let queued_first = wait_for_gpu(|| rt.gpu_permit_stats().unwrap().waiters == 1);
     let later = primary.generate("chat").stream().unwrap();
-    let both_queued = wait_until(|| rt.gpu_permit_stats().unwrap().waiters == 2);
+    let both_queued = wait_for_gpu(|| rt.gpu_permit_stats().unwrap().waiters == 2);
 
     held.open();
-    let started = wait_until(|| primary_started.is_reached() || background_started.is_reached());
+    let started = wait_for_gpu(|| primary_started.is_reached() || background_started.is_reached());
     let primary_first = primary_started.is_reached() && !background_started.is_reached();
+    let elapsed = rt.gpu_permit_stats().unwrap().max_wait_us;
     primary_started.open();
     background_started.open();
 
@@ -763,8 +771,63 @@ fn shared_gpu_serves_a_ready_primary_before_an_earlier_background_controller() {
         "failed to stage contention"
     );
     assert!(started, "neither waiting controller began prefill");
-    assert!(primary_first, "background prefill ran before ready primary");
     assert_eq!(later.finish().unwrap().text(), "primary");
     assert_eq!(earlier.finish().unwrap().text(), "background");
     assert_eq!(owner.finish().unwrap().text(), "holder");
+    (Duration::from_micros(elapsed) < BACKGROUND_AGE).then_some(primary_first)
+}
+
+#[test]
+fn cancelled_background_releases_its_slot_while_another_controller_holds_the_gpu() {
+    use crate::{Priority, Runtime, Session, output::FinishReason};
+    let rt = Runtime::builder()
+        .execution_history(4)
+        .shared_gpu_permit(true)
+        .build()
+        .unwrap();
+    let first_token = Gate::new();
+    let held = Gate::new();
+    let background = rt.scripted_in(
+        Script::new().on_gpu().program([
+            Step::Hold(first_token.clone()),
+            Step::token("partial"),
+            Step::token("unwanted"),
+            Step::eos(),
+        ]),
+        0,
+    );
+    let foreground = Script::new().on_gpu().say(["primary"]);
+    foreground.block_next_prefill(held.clone());
+    let primary = rt.scripted_in(foreground, 0);
+    let mut session = Session::new();
+    let peer = background
+        .turn(&mut session)
+        .user("index")
+        .priority(Priority::Background)
+        .stream()
+        .unwrap();
+    let active = first_token.wait_until_reached();
+    let request = primary.generate("answer").stream().unwrap();
+    let waiting = wait_for_gpu(|| rt.gpu_permit_stats().unwrap().waiters == 1);
+    first_token.open();
+    let acquired = held.wait_until_reached();
+    let queued = wait_for_gpu(|| rt.gpu_permit_stats().unwrap().waiters == 1);
+    let stop = peer.canceller();
+    let before = rt.gpu_permit_stats().unwrap();
+    stop.cancel();
+    let released = wait_for_gpu(|| {
+        let stats = rt.gpu_permit_stats().unwrap();
+        stats.busy
+            && stats.waiters == 0
+            && stats.grants == before.grants
+            && stats.withdrawals == before.withdrawals + 1
+            && stop.controller_timing().unwrap().slot_released_us.is_some()
+    });
+    held.open();
+    assert!(active && waiting && acquired && queued);
+    assert!(released, "cancelled peer waited for a compute grant");
+    let reply = peer.finish().unwrap();
+    assert_eq!(reply.finish_reason(), &FinishReason::Cancelled);
+    assert_eq!(reply.text(), "partial");
+    assert_eq!(request.finish().unwrap().text(), "primary");
 }

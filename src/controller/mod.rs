@@ -1431,11 +1431,27 @@ fn run_loop_with_engine(
         let background = plan.background_allowed;
         let mut permit = None;
         if let Some(client) = &mut client {
-            if (pending.iter().any(|job| job.ready(background))
-                || state.chats.values().any(|chat| chat.can_tick(background)))
+            let foreground = pending
+                .iter()
+                .filter(|job| job.ready(background))
+                .map(|job| !job.background())
+                .chain(
+                    state
+                        .chats
+                        .values()
+                        .filter(|chat| chat.can_tick(background))
+                        .map(|chat| matches!(chat.workload, WorkloadKind::PrimaryChat)),
+                )
+                .max();
+            if let Some(foreground) = foreground
                 && state.engine.gpu_offload().is_some_and(|gpu| gpu.on_gpu())
             {
-                permit = client.try_acquire();
+                let priority = if foreground {
+                    Priority::Foreground
+                } else {
+                    Priority::Background
+                };
+                permit = client.try_acquire(priority);
                 if permit.is_none() {
                     record_yields(&mut state, background, SchedulingStep::AwaitPermit);
                     // A new command and a permit release both unpark us.

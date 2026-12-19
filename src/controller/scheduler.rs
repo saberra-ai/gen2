@@ -56,7 +56,7 @@ pub(super) fn pick_eviction_target(views: &HashMap<String, ScheduleView>) -> Opt
         .map(|(k, _)| k.clone())
 }
 
-const BACKGROUND_AGE: std::time::Duration = std::time::Duration::from_millis(64);
+pub(super) const BACKGROUND_AGE: std::time::Duration = std::time::Duration::from_millis(64);
 
 fn rank<'a>(
     now: Instant,

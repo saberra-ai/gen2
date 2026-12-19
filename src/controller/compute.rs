@@ -1,3 +1,4 @@
+use super::{Priority, scheduler::BACKGROUND_AGE};
 use crate::planning::GpuPermitStats;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,14 @@ pub(super) struct Device(Mutex<State>);
 #[derive(Default, Debug)]
 struct State {
     stats: GpuPermitStats,
-    waiters: VecDeque<Thread>,
+    waiters: VecDeque<Waiter>,
+}
+
+#[derive(Debug)]
+struct Waiter {
+    thread: Thread,
+    priority: Priority,
+    since: Instant,
 }
 
 impl Device {
@@ -24,11 +32,21 @@ impl Device {
 }
 
 impl State {
+    fn next(&self, now: Instant) -> Option<usize> {
+        self.waiters
+            .iter()
+            .position(|waiter| {
+                waiter.priority == Priority::Foreground
+                    || now.duration_since(waiter.since) >= BACKGROUND_AGE
+            })
+            .or_else(|| (!self.waiters.is_empty()).then_some(0))
+    }
+
     fn wake_next(&self) {
         if !self.stats.busy
-            && let Some(thread) = self.waiters.front()
+            && let Some(index) = self.next(Instant::now())
         {
-            thread.unpark();
+            self.waiters[index].thread.unpark();
         }
     }
 }
@@ -36,7 +54,7 @@ impl State {
 pub(super) struct Client {
     device: Arc<Device>,
     thread: Thread,
-    waiting: Option<Instant>,
+    waiting: bool,
 }
 
 impl Client {
@@ -44,31 +62,45 @@ impl Client {
         Self {
             device,
             thread: thread::current(),
-            waiting: None,
+            waiting: false,
         }
     }
 
-    pub fn try_acquire(&mut self) -> Option<Permit> {
+    pub fn try_acquire(&mut self, priority: Priority) -> Option<Permit> {
+        self.acquire_at(priority, Instant::now)
+    }
+
+    fn acquire_at(&mut self, priority: Priority, now: impl FnOnce() -> Instant) -> Option<Permit> {
         let mut state = self.device.0.lock().unwrap();
-        if state.stats.busy
-            || state
-                .waiters
-                .front()
-                .is_some_and(|thread| thread.id() != self.thread.id())
-        {
-            if self.waiting.is_none() {
-                self.waiting = Some(Instant::now());
-                state.waiters.push_back(self.thread.clone());
+        let started = now();
+        let mut waited_since = None;
+        if state.stats.busy || !state.waiters.is_empty() {
+            let index = if self.waiting {
+                let index = self.index(&state);
+                state.waiters[index].priority = priority;
+                index
+            } else {
+                state.waiters.push_back(Waiter {
+                    thread: self.thread.clone(),
+                    priority,
+                    since: started,
+                });
+                state.waiters.len() - 1
+            };
+            if state.stats.busy || state.next(started) != Some(index) {
+                self.waiting = true;
                 state.stats.peak_waiters = state.stats.peak_waiters.max(state.waiters.len());
+                state.wake_next();
+                return None;
             }
-            return None;
+            let waiter = state.waiters.remove(index).unwrap();
+            waited_since = self.waiting.then_some(waiter.since);
+            self.waiting = false;
         }
-        state.waiters.pop_front();
-        let started = Instant::now();
         let stats = &mut state.stats;
         stats.busy = true;
         stats.grants += 1;
-        let wait_us = self.waiting.take().map_or(0, |since| {
+        let wait_us = waited_since.map_or(0, |since| {
             let delay = started.duration_since(since).as_micros() as u64;
             stats.contended_grants += 1;
             stats.wait_us = stats.wait_us.saturating_add(delay);
@@ -83,12 +115,20 @@ impl Client {
         })
     }
 
+    fn index(&self, state: &State) -> usize {
+        state
+            .waiters
+            .iter()
+            .position(|waiter| waiter.thread.id() == self.thread.id())
+            .unwrap()
+    }
+
     pub fn withdraw(&mut self) {
-        if let Some(since) = self.waiting.take() {
+        if self.waiting {
             let mut state = self.device.0.lock().unwrap();
-            state
-                .waiters
-                .retain(|thread| thread.id() != self.thread.id());
+            let index = self.index(&state);
+            let since = state.waiters.remove(index).unwrap().since;
+            self.waiting = false;
             state.stats.withdrawals += 1;
             state.stats.withdrawn_wait_us = state
                 .stats
@@ -128,12 +168,12 @@ impl Drop for Permit {
 fn repeated_permit_polls_count_one_wait_and_separate_abandonment_from_service() {
     let device = Arc::new(Device::default());
     let mut owner = Client::new(device.clone());
-    let active = owner.try_acquire().unwrap();
+    let active = owner.try_acquire(Priority::Foreground).unwrap();
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let mut peer = Client::new(device.clone());
             for _ in 0..5 {
-                assert!(peer.try_acquire().is_none());
+                assert!(peer.try_acquire(Priority::Foreground).is_none());
             }
             let stats = device.stats();
             assert!(stats.busy);
@@ -145,9 +185,9 @@ fn repeated_permit_polls_count_one_wait_and_separate_abandonment_from_service() 
                 (stats.withdrawals, stats.waiters, stats.contended_grants),
                 (1, 0, 0)
             );
-            assert!(peer.try_acquire().is_none());
+            assert!(peer.try_acquire(Priority::Foreground).is_none());
             drop(active);
-            let next = peer.try_acquire().unwrap();
+            let next = peer.try_acquire(Priority::Foreground).unwrap();
             assert_eq!(device.stats().contended_grants, 1);
             drop(next);
         });
@@ -159,4 +199,91 @@ fn repeated_permit_polls_count_one_wait_and_separate_abandonment_from_service() 
     assert!(!done.busy);
     assert_eq!(done.wait_us, done.max_wait_us);
     assert!(done.held_us >= done.max_held_us);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Priority::{Background, Foreground};
+    use super::*;
+    use std::time::Duration;
+
+    fn client_with_distinct_thread_id(device: &Arc<Device>) -> Client {
+        let device = device.clone();
+        thread::spawn(move || Client::new(device)).join().unwrap()
+    }
+
+    #[test]
+    fn foreground_reacquires_until_background_reaches_its_original_age_limit() {
+        let device = Arc::new(Device::default());
+        let mut owner = Client::new(device.clone());
+        let mut background = client_with_distinct_thread_id(&device);
+        let start = Instant::now();
+        let before = start + BACKGROUND_AGE - Duration::from_nanos(1);
+        let active = owner.acquire_at(Foreground, || start).unwrap();
+        assert!(background.acquire_at(Background, || start).is_none());
+        drop(active);
+        let again = owner.acquire_at(Foreground, || before).unwrap();
+        let stats = device.stats();
+        assert_eq!(
+            (stats.waiters, stats.peak_waiters, stats.contended_grants),
+            (1, 1, 0)
+        );
+        assert!(background.acquire_at(Background, || before).is_none());
+        drop(again);
+        let aged = start + BACKGROUND_AGE;
+        assert!(owner.acquire_at(Foreground, || aged).is_none());
+        let served = background.acquire_at(Background, || aged).unwrap();
+        assert_eq!(device.stats().wait_us, BACKGROUND_AGE.as_micros() as u64);
+        drop(served);
+        assert!(owner.acquire_at(Foreground, || aged).is_some());
+    }
+
+    #[test]
+    fn refreshed_priorities_preserve_fifo_and_withdrawal_releases_the_next_waiter() {
+        for priority in [Foreground, Background] {
+            let device = Arc::new(Device::default());
+            let mut owner = Client::new(device.clone());
+            let mut first = client_with_distinct_thread_id(&device);
+            let mut second = client_with_distinct_thread_id(&device);
+            let now = Instant::now();
+            let active = owner.acquire_at(Foreground, || now).unwrap();
+            assert!(first.acquire_at(Background, || now).is_none());
+            assert!(second.acquire_at(priority, || now).is_none());
+            assert!(first.acquire_at(priority, || now).is_none());
+            drop(active);
+            assert!(second.acquire_at(priority, || now).is_none());
+            first.withdraw();
+            assert!(second.acquire_at(priority, || now).is_some());
+            assert_eq!(device.stats().waiters, 0);
+        }
+    }
+
+    #[test]
+    fn demoted_waiter_yields_an_idle_device_to_the_remaining_foreground() {
+        let device = Arc::new(Device::default());
+        let mut owner = Client::new(device.clone());
+        let mut first = client_with_distinct_thread_id(&device);
+        let now = Instant::now();
+        let active = owner.acquire_at(Foreground, || now).unwrap();
+        assert!(first.acquire_at(Foreground, || now).is_none());
+        thread::scope(|scope| {
+            let (queued, ready) = std::sync::mpsc::channel();
+            let (acquired, done) = std::sync::mpsc::channel();
+            let shared = device.clone();
+            scope.spawn(move || {
+                let mut second = Client::new(shared);
+                assert!(second.acquire_at(Foreground, || now).is_none());
+                queued.send(()).unwrap();
+                thread::park_timeout(Duration::from_secs(5));
+                acquired
+                    .send(second.acquire_at(Foreground, || now).is_some())
+                    .unwrap();
+            });
+            ready.recv().unwrap();
+            drop(active);
+            assert!(first.acquire_at(Background, || now).is_none());
+            assert!(done.recv_timeout(Duration::from_secs(2)).unwrap());
+        });
+        assert!(first.acquire_at(Background, || now).is_some());
+    }
 }
