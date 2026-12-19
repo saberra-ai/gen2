@@ -15,6 +15,8 @@ pub struct DraftCosts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub enum DraftReason {
+    /// Explicit comparison arm without a forecast.
+    Trial,
     NoPair,
     ExplicitOff,
     Incompatible,
@@ -33,12 +35,63 @@ pub enum DraftReason {
 pub struct DraftPlan {
     pub choice: Speculation,
     pub reason: DraftReason,
+    /// Trials use zero for unknown timings and expected length. The cap is in `output_tokens`.
     pub costs: DraftCosts,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<DraftReview>,
     pub output_tokens: u32,
     pub ordinary_time: Option<Duration>,
     pub drafted_time: Option<Duration>,
+}
+
+fn host_veto(host: HostState) -> bool {
+    host.paused
+        || host.foreground == Some(false)
+        || host.thermal >= Some(Thermal::Serious)
+        || host.pressure >= Some(Pressure::Constrained)
+}
+
+impl DraftPlan {
+    pub(crate) fn trial(
+        choice: Speculation,
+        host: HostState,
+        cap: Option<usize>,
+        refusal: Option<DraftReason>,
+    ) -> Self {
+        let output_tokens = cap.and_then(|n| u32::try_from(n).ok()).unwrap_or_default();
+        let reason = refusal.unwrap_or_else(|| {
+            if output_tokens == 0 {
+                DraftReason::Incompatible
+            } else if host_veto(host) {
+                DraftReason::HostPressure
+            } else {
+                DraftReason::Trial
+            }
+        });
+        let unknown = Costs {
+            first_visible: Duration::ZERO,
+            per_token: Duration::ZERO,
+            energy_microjoules: None,
+        };
+        Self {
+            choice: if reason == DraftReason::Trial {
+                choice
+            } else {
+                Speculation::Off
+            },
+            reason,
+            costs: DraftCosts {
+                ordinary: unknown,
+                drafted: unknown,
+                expected_output_tokens: 0,
+                first_visible_target: None,
+            },
+            review: None,
+            output_tokens,
+            ordinary_time: None,
+            drafted_time: None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -59,6 +112,12 @@ impl DraftRequest {
     pub(crate) fn recheck(&self, host: HostState) -> bool {
         if self.initial.choice == Speculation::Off {
             return false;
+        }
+        if self.initial.reason == DraftReason::Trial {
+            if host_veto(host) {
+                let _ = self.veto.set(DraftReason::HostPressure);
+            }
+            return self.veto.get().is_some();
         }
         let current = self.initial.costs.plan(
             host,
@@ -107,11 +166,7 @@ impl DraftCosts {
         let drafted_time = estimate(self.drafted);
         let (enable, reason) = if let Some(reason) = refusal {
             (false, reason)
-        } else if host.paused
-            || host.foreground == Some(false)
-            || host.thermal >= Some(Thermal::Serious)
-            || host.pressure >= Some(Pressure::Constrained)
-        {
+        } else if host_veto(host) {
             (false, HostPressure)
         } else if review.is_some_and(|r| {
             r.recommendation != Recommendation::Candidate

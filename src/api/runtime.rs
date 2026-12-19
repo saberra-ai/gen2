@@ -2000,7 +2000,49 @@ mod tests {
             first_visible_target: None,
         };
         let mut session = Session::new();
-        let inherited = model.turn(&mut session).user("hi").draft_costs(profile);
+        for cap in [None, Some(0)] {
+            let turn = model.turn(&mut session).draft_trial(Speculation::DFlash2);
+            let turn = match cap {
+                Some(n) => turn.max_tokens(n),
+                None => turn,
+            };
+            assert_eq!(
+                turn.explain_draft().unwrap().reason,
+                DraftReason::Incompatible
+            );
+        }
+        for arm in [Speculation::Off, Speculation::DFlash2] {
+            let mut fresh = Session::new();
+            let turn = model
+                .turn(&mut fresh)
+                .user("hi")
+                .max_tokens(4)
+                .greedy()
+                .draft_costs(profile)
+                .draft_trial(arm);
+            let id = turn.request_id().unwrap();
+            let plan = turn.explain_draft().unwrap();
+            assert_eq!((plan.choice, plan.reason), (arm, DraftReason::Trial));
+            assert_eq!(plan.output_tokens, 4);
+            assert_eq!(plan.costs.expected_output_tokens, 0);
+            assert_eq!(
+                (plan.ordinary_time, plan.drafted_time, plan.review),
+                (None, None, None)
+            );
+            turn.run().unwrap();
+            let analysis = rt.explain_analyze(id).unwrap();
+            assert_eq!(analysis.draft_at_dispatch, Some(plan));
+            assert_eq!(analysis.draft, Some(plan));
+            assert_eq!(
+                script.specs_seen().pop().unwrap().speculative == Some(SpeculativeMode::Off),
+                arm == Speculation::Off
+            );
+        }
+        let inherited = model
+            .turn(&mut session)
+            .user("hi")
+            .draft_trial(Speculation::DFlash2)
+            .draft_costs(profile);
         let preview = inherited.explain_draft().unwrap();
         assert_eq!(preview.output_tokens, 4);
         assert_eq!(preview.reason, DraftReason::Completion);
@@ -2196,6 +2238,16 @@ mod tests {
         model.loaded().engine.unload_model().unwrap();
         assert!(model.loaded().is_resident());
         assert!(turn.explain().requires_restore);
+        let mut other = Session::new();
+        let trial = model
+            .turn(&mut other)
+            .greedy()
+            .max_tokens(4)
+            .draft_trial(Speculation::DFlash2);
+        assert_eq!(
+            trial.explain_draft().unwrap().reason,
+            DraftReason::Incompatible
+        );
         let preview = turn.explain_draft().unwrap();
         assert_eq!(preview.choice, Speculation::Off);
         assert_eq!(preview.reason, DraftReason::Incompatible);
@@ -2214,6 +2266,12 @@ mod tests {
 
     #[test]
     fn resident_drafting_stops_when_pressure_arrives_behind_a_permit() {
+        for trial in [false, true] {
+            check_pressure_behind_permit(trial);
+        }
+    }
+
+    fn check_pressure_behind_permit(trial: bool) {
         use crate::backend::common::speculative::SpeculativeMode;
         use crate::{
             Session,
@@ -2243,21 +2301,26 @@ mod tests {
         let held = first.generate("hold").stream().unwrap();
         assert!(gate.wait_until_reached());
         let mut session = Session::new();
-        let costs = |ms| Costs {
-            first_visible: Duration::from_millis(5),
-            per_token: Duration::from_millis(ms),
-            energy_microjoules: None,
-        };
         let turn = model
             .turn(&mut session)
             .user("next")
             .greedy()
-            .draft_costs(DraftCosts {
+            .max_tokens(50);
+        let turn = if trial {
+            turn.draft_trial(Speculation::DFlash2)
+        } else {
+            let costs = |ms| Costs {
+                first_visible: Duration::from_millis(5),
+                per_token: Duration::from_millis(ms),
+                energy_microjoules: None,
+            };
+            turn.draft_costs(DraftCosts {
                 ordinary: costs(10),
                 drafted: costs(5),
                 expected_output_tokens: 50,
                 first_visible_target: None,
-            });
+            })
+        };
         let id = turn.request_id().unwrap();
         assert_eq!(turn.explain_draft().unwrap().choice, Speculation::DFlash2);
         let stream = turn.stream().unwrap();

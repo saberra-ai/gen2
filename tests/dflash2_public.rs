@@ -192,11 +192,7 @@ mod live {
         let mut calibration = DraftCalibration::new(&model, 64).unwrap();
         let mut ordinary = None;
         let mut reference = None;
-        for (forecast, choice) in [
-            (Some(4), Speculation::Off),
-            (Some(64), Speculation::DFlash2),
-            (None, Speculation::Off),
-        ] {
+        for trial in [Some(Speculation::Off), Some(Speculation::DFlash2), None] {
             let mut session = Session::new();
             let turn = model
                 .turn(&mut session)
@@ -204,13 +200,16 @@ mod live {
                 .greedy()
                 .reasoning(ThinkingMode::Off)
                 .max_tokens(64);
-            let turn = match forecast {
-                Some(tokens) => turn.draft_costs(resident_profile(tokens)),
+            let choice = trial.unwrap_or(Speculation::Off);
+            let turn = match trial {
+                Some(arm) => turn.draft_trial(arm),
                 None => turn.calibrated_draft(&calibration, None),
             };
             let preview = turn.explain_draft().unwrap();
             assert_eq!(preview.choice, choice);
-            if forecast.is_none() {
+            if trial.is_some() {
+                assert_eq!(preview.reason, DraftReason::Trial);
+            } else {
                 assert_eq!(preview.reason, DraftReason::Unqualified);
                 assert_eq!(preview.review, Some(calibration.review()));
             }
@@ -367,23 +366,6 @@ mod live {
 }
 
 #[cfg(feature = "backend-llamacpp")]
-fn resident_profile(expected_output_tokens: u32) -> gen2::planning::DraftCosts {
-    use gen2::planning::{Costs, DraftCosts};
-    use std::time::Duration;
-    let timing = |first, per| Costs {
-        first_visible: Duration::from_millis(first),
-        per_token: Duration::from_millis(per),
-        energy_microjoules: None,
-    };
-    DraftCosts {
-        ordinary: timing(20, 10),
-        drafted: timing(40, 5),
-        expected_output_tokens,
-        first_visible_target: None,
-    }
-}
-
-#[cfg(feature = "backend-llamacpp")]
 #[test]
 #[ignore = "requires PIO_TEST_MODEL"]
 fn native_ordinary_turn_records_why_drafting_stayed_off() {
@@ -404,7 +386,7 @@ fn native_ordinary_turn_records_why_drafting_stayed_off() {
         .greedy()
         .reasoning(ThinkingMode::Off)
         .max_tokens(8)
-        .draft_costs(resident_profile(128))
+        .draft_trial(Speculation::DFlash2)
         .calibrated_draft(&calibration, None);
     let preview = turn.explain_draft().unwrap();
     assert_eq!(preview.review, Some(calibration.review()));

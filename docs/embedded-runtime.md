@@ -548,7 +548,7 @@ The planner resolves temperature and output limits from the turn and runtime def
 
 If you already run matched evaluations, Gen2 can use the measurements from those turns. Enable `execution_history` with space for both reports and any intervening requests. Keep one `DraftCalibration` per model handle, workload and power mode. The profile holds at most 60 pairs in memory. It never generates a trial or saves data to disk.
 
-Run the same prompt on fresh sessions with identical settings, alternating which arm goes first. Use the [manual comparison](#choose-whether-to-draft-on-a-loaded-pair) to exercise both choices, then check the final decisions. Wait for both controller slots to be released. The host checks output equivalence, task quality and memory use. Record each pair once, in request order, before either report expires.
+Run the same prompt on fresh sessions with identical settings, alternating which arm goes first. Request one evaluation turn with `draft_trial(Speculation::Off)` and one with `draft_trial(Speculation::DFlash2)`. Each trial goes through the planner. Check the final choice because host pressure can still disable proposals. Wait for both controller slots to be released. The host checks output equivalence, task quality and memory use. Record each pair once, in request order, before either report expires.
 
 ```rust
 use gen2::planning::DraftCalibration;
@@ -574,7 +574,7 @@ This comparison covers visible text with one token per delivery. Both arms must 
 
 Each window of 30 pairs must include accepted draft tokens. The same metric must improve by at least 10% in both windows, with the other no more than 5% worse. The metrics are p95 completion time and mean energy per task. Missing energy prevents promotion. Proposal and verification times already contribute to completion time.
 
-`calibrated_draft` snapshots the review for one turn. A missing qualification, different model or power mode, changed cap, or drafted p95 time to first text above the target keeps proposals off. The planner still checks ordinary completion cost, power preference and host pressure. The last call to `draft_costs` or `calibrated_draft` supplies the policy. Inspect `DraftPlan.review` for the evidence behind the choice and `explain_analyze` for the work the backend performed.
+`calibrated_draft` snapshots the review for one turn. A missing qualification, different model or power mode, required reload, changed cap, or drafted p95 time to first text above the target keeps proposals off. The planner still checks ordinary completion cost, power preference and host pressure. The last call to `draft_trial`, `draft_costs` or `calibrated_draft` supplies the policy. Inspect `DraftPlan.review` for the evidence behind the choice and `explain_analyze` for the work the backend performed. The [resident comparison test](../tests/dflash2_public.rs) shows how to collect a pair and inspect its block counters.
 
 ## Estimate reply length for planning
 

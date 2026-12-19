@@ -712,14 +712,14 @@ mod resident_tests {
     use crate::{
         Model, Runtime, Session,
         planning::{
-            ControllerClock, Costs, DraftCalibration, DraftCosts, DraftReason, DraftRequest,
-            DraftStats, HostState, Recommendation, Speculation,
+            ControllerClock, Costs, DraftCalibration, DraftCosts, DraftPlan, DraftReason,
+            DraftRequest, DraftStats, HostState, Recommendation, Speculation,
         },
         test_support::Script,
     };
     use std::time::Duration;
 
-    fn trial(model: &Model, accepted: Option<u64>, first: u64) -> RequestId {
+    fn trial(model: &Model, decision: DraftPlan, accepted: Option<u64>, first: u64) -> RequestId {
         let history = model.history().unwrap();
         let id = history.next();
         let plan = model.turn(&mut Session::new()).max_tokens(4).explain();
@@ -727,19 +727,7 @@ mod resident_tests {
         let mut recording = Recording::start(history.clone(), id, plan, None, clock.clone());
         let host = HostState::default();
         clock.schedule.set(host.schedule()).unwrap();
-        let timing = |us| Costs {
-            first_visible: Duration::from_micros(us),
-            per_token: Duration::ZERO,
-            energy_microjoules: None,
-        };
         let drafted = accepted.is_some();
-        let costs = DraftCosts {
-            ordinary: timing(100),
-            drafted: timing(if drafted { 70 } else { 130 }),
-            expected_output_tokens: 4,
-            first_visible_target: None,
-        };
-        let decision = costs.plan(host, Some(4), None, None);
         clock
             .draft
             .set(Box::new(DraftRequest::new(decision)))
@@ -774,6 +762,34 @@ mod resident_tests {
         id
     }
 
+    fn arm(choice: Speculation) -> DraftPlan {
+        DraftPlan::trial(choice, HostState::default(), Some(4), None)
+    }
+
+    #[test]
+    fn resident_profile_rejects_mixed_manual_and_trial_arms() {
+        let rt = Runtime::builder().execution_history(2).build().unwrap();
+        let model = rt.scripted_in(Script::new(), 0);
+        let mut profile = DraftCalibration::new(&model, 4).unwrap();
+        let timing = |us| Costs {
+            first_visible: Duration::from_micros(us),
+            per_token: Duration::ZERO,
+            energy_microjoules: None,
+        };
+        let costs = DraftCosts {
+            ordinary: timing(100),
+            drafted: timing(130),
+            expected_output_tokens: 4,
+            first_visible_target: None,
+        };
+        let manual = costs.plan(HostState::default(), Some(4), None, None);
+        assert_eq!(manual.choice, Speculation::Off);
+        let a = trial(&model, manual, None, 10);
+        let b = trial(&model, arm(Speculation::DFlash2), Some(2), 10);
+        assert!(profile.record_pair(a, b, true, None).is_err());
+        assert_eq!(profile.review().pairs, 0);
+    }
+
     #[test]
     fn resident_profile_requires_two_productive_windows_and_preserves_vetoes() {
         let rt = Runtime::builder().execution_history(2).build().unwrap();
@@ -782,8 +798,8 @@ mod resident_tests {
         let mut profile = DraftCalibration::new(&model, 4).unwrap();
         let pair = |accepted, first| {
             (
-                trial(&model, None, 10),
-                trial(&model, Some(accepted), first),
+                trial(&model, arm(Speculation::Off), None, 10),
+                trial(&model, arm(Speculation::DFlash2), Some(accepted), first),
             )
         };
         let (a, b) = pair(4, 10);

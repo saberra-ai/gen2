@@ -126,6 +126,8 @@ impl DraftCalibration {
             .ok_or_else(invalid)?;
         let scope = (prompt, a.report.kv_reuse);
         if self.workload.is_some_and(|w| w != scope)
+            || (a.draft.ok_or_else(invalid)?.reason == DraftReason::Trial)
+                != (b.draft.ok_or_else(invalid)?.reason == DraftReason::Trial)
             || a.report.outcome != b.report.outcome
             || b.report.prompt_tokens != Some(prompt)
             || b.report.kv_reuse != scope.1
@@ -182,7 +184,10 @@ impl DraftCalibration {
             || plan.choice != choice
             || !matches!(
                 plan.reason,
-                DraftReason::Completion | DraftReason::Energy | DraftReason::FirstVisibleTarget
+                DraftReason::Trial
+                    | DraftReason::Completion
+                    | DraftReason::Energy
+                    | DraftReason::FirstVisibleTarget
             )
             || host.power_saving != self.power_saving
             || r.plan.requires_restore

@@ -210,9 +210,12 @@ impl GenerationOptions {
     }
 }
 
-struct DraftPolicy {
-    costs: crate::planning::DraftCosts,
-    review: Option<Box<crate::planning::DraftReview>>,
+enum DraftPolicy {
+    Trial(crate::planning::Speculation),
+    Estimated {
+        costs: crate::planning::DraftCosts,
+        review: Option<Box<crate::planning::DraftReview>>,
+    },
 }
 
 /// One invocation of a model against a session, being configured.
@@ -291,10 +294,18 @@ impl<'a> Turn<'a> {
         self
     }
 
+    /// Run one arm of a held-out comparison on a resident pair without forecasts.
+    /// Use greedy text with an explicit positive token cap. Host pressure can
+    /// veto drafting. The last draft policy set on the turn wins.
+    pub fn draft_trial(mut self, choice: crate::planning::Speculation) -> Self {
+        self.draft_policy = Some(DraftPolicy::Trial(choice));
+        self
+    }
+
     /// Compare ordinary and drafted pulls on the same qualified pair.
     /// This changes neither model residency nor the sampling temperature.
     pub fn draft_costs(mut self, costs: crate::planning::DraftCosts) -> Self {
-        self.draft_policy = Some(DraftPolicy {
+        self.draft_policy = Some(DraftPolicy::Estimated {
             costs,
             review: None,
         });
@@ -310,7 +321,7 @@ impl<'a> Turn<'a> {
         first_visible_target: Option<std::time::Duration>,
     ) -> Self {
         let (costs, review) = profile.snapshot(self.model, first_visible_target);
-        self.draft_policy = Some(DraftPolicy {
+        self.draft_policy = Some(DraftPolicy::Estimated {
             costs,
             review: Some(Box::new(review)),
         });
@@ -394,7 +405,7 @@ impl<'a> Turn<'a> {
             Some(DraftReason::ExplicitOff)
         } else if microphone
             || !self.ordinary_text(spec)
-            || (policy.review.is_some() && requires_restore)
+            || (requires_restore && !matches!(policy, DraftPolicy::Estimated { review: None, .. }))
         {
             Some(DraftReason::Incompatible)
         } else if spec.temperature != Some(0.0) {
@@ -402,12 +413,14 @@ impl<'a> Turn<'a> {
         } else {
             None
         };
-        Some(policy.costs.plan(
-            host,
-            spec.max_tokens,
-            refusal,
-            policy.review.as_deref().copied(),
-        ))
+        Some(match policy {
+            DraftPolicy::Trial(choice) => {
+                crate::planning::DraftPlan::trial(*choice, host, self.options.max_tokens, refusal)
+            }
+            DraftPolicy::Estimated { costs, review } => {
+                costs.plan(host, spec.max_tokens, refusal, review.as_deref().copied())
+            }
+        })
     }
 
     /// Lookup key for this invocation when the runtime collects reports.
