@@ -396,6 +396,8 @@ mod tests {
             .get_controller_runtime_snapshot()
             .unwrap();
         let mut analysis = rt.explain_analyze(id).unwrap();
+        analysis.yields = Some(crate::planning::YieldStats::default());
+        analysis.report.text_events = 2;
         analysis.report.completion_tokens = Some(2);
         analysis.report.queue_delay_us = Some(3);
         analysis.report.first_visible_us = Some(11);
@@ -411,8 +413,9 @@ mod tests {
         let released = a.controller.slot_released_us.take().unwrap();
         assert_eq!(assess(&a), Pending);
         a.controller.slot_released_us = Some(released);
-        let Recorded(Measurement::Success(sample)) = assess(&a) else {
-            panic!("expected clean turn")
+        let result = assess(&a);
+        let Recorded(Measurement::Success(sample)) = result else {
+            panic!("expected clean turn, got {result:?}")
         };
         assert_eq!(
             (
@@ -450,6 +453,9 @@ mod tests {
         use TrialOutcome::Skipped;
         let (trial, mut a) = fixture();
         let assess = |a: &_| trial.assess(a, true, None);
+        a.report.text_events = 1;
+        assert_eq!(assess(&a), Skipped(TrialSkip::Unsupported));
+        a.report.text_events = 2;
         a.report.plan.grammar = true;
         assert_eq!(assess(&a), Skipped(TrialSkip::Unsupported));
         a.report.plan.grammar = false;
