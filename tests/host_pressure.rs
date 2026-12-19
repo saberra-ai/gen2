@@ -69,6 +69,15 @@ fn utility_denial_and_failed_load_do_not_leave_reservations() {
 }
 
 #[cfg(feature = "backend-llamacpp")]
+fn publish_host_sample(runtime: &Runtime, sample: HostSignals) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !runtime.update_host_signals(sample) {
+        assert!(Instant::now() < deadline, "host sample never accepted");
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(feature = "backend-llamacpp")]
 #[test]
 #[ignore = "requires local GEN2_TEST_EMBEDDER and GEN2_TEST_RERANKER GGUFs"]
 fn native_utilities_share_one_charge_per_engine_until_the_last_handle_drops() {
@@ -145,7 +154,7 @@ fn native_pressure_limits_adaptive_prefill_on_cold_and_warm_inputs() {
             if limited {
                 sample.thermal = Some(Thermal::Serious);
             }
-            assert!(rt.update_host_signals(sample));
+            publish_host_sample(&rt, sample);
             let prompt = format!(
                 "{}\nWhat is the code word? One word only.",
                 "The code word is river. ".repeat(if warm { 28 } else { 64 })
@@ -250,14 +259,9 @@ fn native_priority_updates_resume_a_deferred_prompt_while_paused() {
         );
         std::thread::sleep(Duration::from_micros(200));
     }
-    loop {
-        let mut sample = HostSignals::at(Instant::now());
-        sample.paused = true;
-        if rt.update_host_signals(sample) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "could not publish pause");
-    }
+    let mut sample = HostSignals::at(Instant::now());
+    sample.paused = true;
+    publish_host_sample(&rt, sample);
     let mut local = Session::new();
     let mut foreground = || {
         let response = model
@@ -309,7 +313,7 @@ fn native_priority_updates_resume_a_deferred_prompt_while_paused() {
         .run()
         .unwrap();
     assert!(!next.text().trim().is_empty());
-    assert!(rt.update_host_signals(HostSignals::at(Instant::now())));
+    publish_host_sample(&rt, HostSignals::at(Instant::now()));
     let control = model
         .generate(prompt)
         .reasoning(ThinkingMode::Off)

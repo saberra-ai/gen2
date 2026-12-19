@@ -760,6 +760,37 @@ fn has_microphone(messages: &[Message]) -> bool {
     })
 }
 
+/// A fresh turn acknowledges the full prompt. Continuations acknowledge
+/// only the newly appended messages. Stop immediately on a disconnected
+/// channel so teardown cannot count the same failed delivery twice.
+fn acknowledge_prompt(
+    metrics: &super::metrics::ControllerMetrics,
+    chat: &mut ChatRuntime,
+    dropped: usize,
+    delivered: Option<usize>,
+) -> bool {
+    let send = |event| emit_must_deliver(metrics, &chat.tx, event);
+    let result = if dropped > 0
+        && matches!(
+            send(ControllerEvent::ContextTruncated(dropped)),
+            EmitResult::Disconnected
+        ) {
+        EmitResult::Disconnected
+    } else if let Some(delivered) = delivered {
+        send(ControllerEvent::Accepted { delivered })
+    } else {
+        return true;
+    };
+    match result {
+        EmitResult::Sent => true,
+        EmitResult::Full => !chat.state.is_capturing_microphone(),
+        EmitResult::Disconnected => {
+            chat.state = ChatRunState::Completed(CompletionReason::ReceiverDropped);
+            false
+        }
+    }
+}
+
 fn attach_user_turn(
     chat: &mut ChatRuntime,
     spec: GenSpec,
@@ -1005,13 +1036,6 @@ fn handle_chat_command(
                     // Every backend exposes initial_messages_dropped() via trait default 0 —
                     // no need to gate on backend-specific caps flag.
                     let dropped = session.initial_messages_dropped();
-                    if !session.has_pending_prefill() && dropped > 0 {
-                        emit_must_deliver(
-                            state.metrics.as_ref(),
-                            &tx,
-                            ControllerEvent::ContextTruncated(dropped),
-                        );
-                    }
                     let sid = session.id();
                     state.engine.hooks().register_with_id(
                         sid,
@@ -1054,15 +1078,12 @@ fn handle_chat_command(
                                 disk_miss,
                                 runtime.receiver.as_ref(),
                             );
-                            // The caller can now record what the engine holds.
-                            let ack = emit_must_deliver(
-                                state.metrics.as_ref(),
-                                &runtime.tx,
-                                ControllerEvent::Accepted {
-                                    delivered: delivered_count,
-                                },
-                            );
-                            if microphone && !matches!(ack, EmitResult::Sent) {
+                            if !acknowledge_prompt(
+                                &state.metrics,
+                                &mut runtime,
+                                dropped,
+                                Some(delivered_count),
+                            ) {
                                 terminate_runtime_owned(
                                     &state.engine,
                                     runtime,
@@ -1153,37 +1174,20 @@ fn handle_chat_command(
                         if chat.session.has_pending_prefill() {
                             chat.last_gen_spec = spec;
                             chat.queue_prefill(Some(appended), dropped, None);
-                            return Ok(());
+                            return Ok(None);
                         }
-                        if dropped > 0 {
-                            emit_must_deliver(
-                                state.metrics.as_ref(),
-                                &tx,
-                                ControllerEvent::ContextTruncated(dropped),
-                            );
-                        }
-                        attach_user_turn(chat, spec, microphone)
+                        attach_user_turn(chat, spec, microphone).map(|()| Some(dropped))
                     });
                 if prepared.is_ok() {
                     chat.slot = slot;
                 }
                 match prepared {
-                    Ok(()) if matches!(chat.state, ChatRunState::Preparing { .. }) => {}
-                    Ok(()) => {
+                    Ok(None) => {}
+                    Ok(Some(dropped)) => {
                         state
                             .cache
                             .record(chat.session.0.kv_reuse(), None, chat.receiver.as_ref());
-                        let ack = emit_must_deliver(
-                            state.metrics.as_ref(),
-                            &chat.tx,
-                            ControllerEvent::Accepted {
-                                // A continuation adds to what the runtime
-                                // already had; the facade tracks the total, so
-                                // it adds this to its own count.
-                                delivered: appended,
-                            },
-                        );
-                        if microphone && !matches!(ack, EmitResult::Sent) {
+                        if !acknowledge_prompt(&state.metrics, chat, dropped, Some(appended)) {
                             terminate_runtime(
                                 &state.engine,
                                 &mut state.chats,
@@ -1691,18 +1695,7 @@ pub(super) fn tick_active_chats(
                                 chat.receiver.as_ref(),
                             );
                         }
-                        let disconnected = |event| {
-                            matches!(
-                                emit_must_deliver(metrics_ref, &chat.tx, event),
-                                EmitResult::Disconnected
-                            )
-                        };
-                        if (dropped > 0 && disconnected(ControllerEvent::ContextTruncated(dropped)))
-                            || delivered.is_some_and(|delivered| {
-                                disconnected(ControllerEvent::Accepted { delivered })
-                            })
-                        {
-                            chat.state = ChatRunState::Completed(CompletionReason::ReceiverDropped);
+                        if !acknowledge_prompt(metrics_ref, chat, dropped, delivered) {
                             to_remove.push(id);
                         }
                     }

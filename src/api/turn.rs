@@ -1706,6 +1706,15 @@ mod tests {
         assert_eq!(waits.host_us + waits.gpu_permit_us, 0);
     }
 
+    fn publish_host_sample(runtime: &Runtime, sample: crate::planning::HostSignals) {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !runtime.update_host_signals(sample) {
+            assert!(Instant::now() < deadline, "host sample never accepted");
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn host_pause_defers_live_background_tokens_without_blocking_foreground_or_cancel() {
         use crate::planning::HostSignals;
@@ -1736,7 +1745,7 @@ mod tests {
             assert!(gate.wait_until_reached());
             let mut pause = HostSignals::at(std::time::Instant::now());
             pause.paused = true;
-            assert!(runtime.update_host_signals(pause));
+            publish_host_sample(&runtime, pause);
             gate.open();
             let mut local = Session::new();
             let response = model.turn(&mut local).user("now").run().unwrap();
@@ -1747,7 +1756,7 @@ mod tests {
                 background.finish().unwrap();
                 assert!(!after_pause.is_reached());
             } else {
-                assert!(runtime.update_host_signals(HostSignals::at(std::time::Instant::now())));
+                publish_host_sample(&runtime, HostSignals::at(std::time::Instant::now()));
                 assert!(after_pause.wait_until_reached());
                 after_pause.open();
                 assert_eq!(background.finish().unwrap().text(), "onetwo");
@@ -1837,7 +1846,7 @@ mod tests {
         wait_for(1);
         let mut sample = HostSignals::at(Instant::now());
         sample.paused = true;
-        assert!(runtime.update_host_signals(sample));
+        publish_host_sample(&runtime, sample);
         priority.set(Priority::Background);
         wait_for(0);
         priority.set(Priority::Foreground);
@@ -1885,7 +1894,7 @@ mod tests {
         assert!(first.wait_until_reached());
         let mut pause = HostSignals::at(std::time::Instant::now());
         pause.paused = true;
-        assert!(runtime.update_host_signals(pause));
+        publish_host_sample(&runtime, pause);
         control.set(Priority::Background);
         first.open();
         assert_eq!(model.generate("urgent").text().unwrap(), "local");
@@ -1920,7 +1929,7 @@ mod tests {
         assert!(start.wait_until_reached());
         let mut pause = HostSignals::at(std::time::Instant::now());
         pause.paused = true;
-        assert!(runtime.update_host_signals(pause));
+        publish_host_sample(&runtime, pause);
         control.set(Priority::Background);
         start.open();
         // The controller answers the snapshot after its dispatch/tick cycle.
@@ -1954,7 +1963,7 @@ mod tests {
         assert!(first.wait_until_reached());
         let mut pause = HostSignals::at(std::time::Instant::now());
         pause.paused = true;
-        assert!(runtime.update_host_signals(pause));
+        publish_host_sample(&runtime, pause);
         control.set(Priority::Background);
         first.open();
         model.info();
@@ -1989,7 +1998,7 @@ mod tests {
             assert!(gate.wait_until_reached());
             let mut sample = HostSignals::at(Instant::now());
             sample.thermal = Some(Thermal::Serious);
-            assert!(runtime.update_host_signals(sample));
+            publish_host_sample(&runtime, sample);
             gate.open();
             let response = stream.finish().unwrap();
             assert_eq!(response.text(), "ok");
@@ -2021,7 +2030,7 @@ mod tests {
             assert_eq!(turn.explain_schedule().host.thermal, Some(Thermal::Serious));
             let stream = turn.stream().unwrap();
             assert!(gate.wait_until_reached());
-            assert!(runtime.update_host_signals(HostSignals::at(Instant::now())));
+            publish_host_sample(&runtime, HostSignals::at(Instant::now()));
             gate.open();
             assert_eq!(stream.finish().unwrap().text(), "ok");
             assert_eq!(script.count("append_messages"), 1);
@@ -2069,32 +2078,52 @@ mod tests {
 
     #[test]
     fn dropping_during_final_prefill_counts_one_disconnect_and_releases_the_slot() {
-        let gate = Gate::new();
-        let batch = Gate::new();
-        batch.open();
-        let script = Script::new().turns([
-            vec![Step::token("abandoned"), Step::eos()],
-            vec![Step::token("next"), Step::eos()],
-        ]);
-        script.block_next_prefill(batch);
-        script.block_next_pull(gate.clone());
-        let runtime = Runtime::builder().max_active_sessions(1).build().unwrap();
-        let model = runtime.scripted_in(script.clone(), 1);
-        let mut session = Session::new();
-        let stream = model.turn(&mut session).user("start").stream().unwrap();
-        assert!(gate.wait_until_reached());
-        drop(stream);
-        gate.open();
-        let metrics = model
-            .engine()
-            .controller()
-            .get_controller_metrics()
-            .unwrap();
-        assert_eq!(script.count("prompt_batch"), 2);
-        assert_eq!(script.live_sessions(), 0);
-        assert_eq!(metrics.receiver_disconnects, 1);
-        assert_eq!(model.generate("again").text().unwrap(), "next");
-        assert_eq!(session.len(), 1);
+        for (warm, cooperative) in [(false, true), (false, false), (true, false), (true, true)] {
+            let gate = Gate::new();
+            let mut turns = Vec::new();
+            if warm {
+                turns.push(vec![Step::token("prior"), Step::eos()]);
+            }
+            turns.push(vec![Step::token("abandoned"), Step::eos()]);
+            turns.push(vec![Step::token("next"), Step::eos()]);
+            let script = Script::new().turns(turns);
+            let runtime = Runtime::builder().max_active_sessions(1).build().unwrap();
+            let model = runtime.scripted_in(script.clone(), 1);
+            let mut session = Session::new();
+            if warm {
+                assert_eq!(
+                    model.turn(&mut session).user("seed").run().unwrap().text(),
+                    "prior"
+                );
+            }
+            if cooperative {
+                let batch = Gate::new();
+                batch.open();
+                script.block_next_prefill(batch);
+            }
+            script.block_next_pull(gate.clone());
+            let stream = model.turn(&mut session).user("start").stream().unwrap();
+            assert!(gate.wait_until_reached());
+            drop(stream);
+            gate.open();
+            let metrics = model
+                .engine()
+                .controller()
+                .get_controller_metrics()
+                .unwrap();
+            assert_eq!(
+                script.count("prompt_batch"),
+                if cooperative { 2 } else { 0 }
+            );
+            assert_eq!(script.count("append_messages"), usize::from(warm));
+            assert_eq!(script.live_sessions(), 0);
+            assert_eq!(
+                metrics.receiver_disconnects, 1,
+                "warm={warm} cooperative={cooperative}"
+            );
+            assert_eq!(model.generate("again").text().unwrap(), "next");
+            assert_eq!(session.len(), if warm { 3 } else { 1 });
+        }
     }
 
     #[test]
