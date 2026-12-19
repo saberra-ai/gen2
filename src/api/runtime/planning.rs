@@ -84,6 +84,7 @@ struct DraftArtifact {
 pub struct Candidate {
     id: String,
     path: PathBuf,
+    shared_path: bool,
     approved: Option<Artifact>,
     header: Arc<OnceLock<crate::api::fit::ModelInfo>>,
     digest: Option<[u8; 32]>,
@@ -99,6 +100,7 @@ impl Candidate {
         Self {
             id: id.into(),
             path: path.as_ref().to_owned(),
+            shared_path: false,
             approved: Artifact::read(path.as_ref()),
             header: Arc::default(),
             digest: None,
@@ -292,6 +294,25 @@ struct Selection {
     settings: Settings,
 }
 
+// Scope observations to one evaluation. Distinct symlink names can be
+// retargeted independently, even when their approved headers are shared.
+#[derive(Default)]
+struct ObservedFiles<'a>(BTreeMap<&'a std::ffi::OsStr, Option<Artifact>>);
+
+impl<'a> ObservedFiles<'a> {
+    fn read(&mut self, candidate: &'a Candidate) -> std::result::Result<Artifact, Reason> {
+        let path = &candidate.path;
+        if !candidate.shared_path {
+            return Artifact::read(path).ok_or(Reason::MissingArtifact);
+        }
+        self.0
+            .entry(path.as_os_str())
+            .or_insert_with(|| Artifact::read(path))
+            .clone()
+            .ok_or(Reason::MissingArtifact)
+    }
+}
+
 struct Observation {
     explanation: Explanation,
     selected: Option<Selection>,
@@ -337,16 +358,16 @@ impl fmt::Debug for LoadPlan {
 
 pub struct Request {
     runtime: Runtime,
-    candidates: Vec<Candidate>,
+    candidates: Arc<Vec<Candidate>>,
     pinned: bool,
     requirements: Requirements,
     frozen: OnceLock<Observation>,
     calibration: Option<crate::planning::Pair>,
 }
 
-fn collect_catalog(candidates: impl IntoIterator<Item = Candidate>) -> Vec<Candidate> {
+fn collect_catalog(candidates: impl IntoIterator<Item = Candidate>) -> Arc<Vec<Candidate>> {
     let mut headers = BTreeMap::new();
-    candidates
+    let mut entries: Vec<_> = candidates
         .into_iter()
         .take(257)
         .map(|mut candidate| {
@@ -358,7 +379,16 @@ fn collect_catalog(candidates: impl IntoIterator<Item = Candidate>) -> Vec<Candi
             }
             candidate
         })
-        .collect()
+        .collect();
+    entries.sort_unstable_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
+    for group in entries.chunk_by_mut(|a, b| a.path.as_os_str() == b.path.as_os_str()) {
+        let shared = group.len() > 1;
+        for candidate in group {
+            candidate.shared_path = shared;
+        }
+    }
+    entries.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    Arc::new(entries)
 }
 
 impl RuntimeBuilder {
@@ -383,7 +413,7 @@ impl Runtime {
     /// Pin a local text model. Acquisition is always a separate operation.
     pub fn load_with(&self, path: impl AsRef<Path>) -> Request {
         Request {
-            candidates: vec![Candidate::local("pinned", path)],
+            candidates: Arc::new(vec![Candidate::local("pinned", path)]),
             pinned: true,
             ..self.auto()
         }
@@ -700,8 +730,7 @@ impl Request {
         reclaim: Option<(Degradation, &Explanation)>,
         backend: &crate::hardware::GpuBackend,
     ) -> Result<Observation> {
-        let mut catalog: Vec<_> = self.candidates.iter().collect();
-        catalog.sort_by_key(|c| &c.id);
+        let catalog = self.candidates.as_slice();
         if catalog.len() > 256
             || catalog.windows(2).any(|p| p[0].id == p[1].id)
             || catalog.iter().any(|c| {
@@ -734,8 +763,9 @@ impl Request {
             .map_err(|_| Error::Load("admission lock poisoned".into()))?;
         let governor = inner.governor();
         let ledger = self.runtime.admission_ledger()?;
-        let mut candidates = Vec::new();
+        let mut candidates = Vec::with_capacity(catalog.len());
         let mut selections = BTreeMap::new();
+        let mut files = ObservedFiles::default();
         let gpu = req.gpu_layers.or(inner.settings.system.gpu_layers);
         let kv = req
             .kv_type
@@ -781,7 +811,7 @@ impl Request {
                 let old = prior.candidates.iter().find(|v| v.id == a.id)?;
                 Some(old.admission.as_ref()?.snapshot.memory.context_tokens)
             });
-            match self.prepare(candidate, &mut a, &ledger, &governor, context) {
+            match self.prepare(candidate, &mut a, &ledger, &governor, context, &mut files) {
                 Ok(selection) => {
                     selections.insert(a.id.clone(), selection);
                 }
@@ -831,15 +861,16 @@ impl Request {
         settings
     }
 
-    fn prepare(
+    fn prepare<'a>(
         &self,
-        c: &Candidate,
+        c: &'a Candidate,
         a: &mut Alternative,
         ledger: &super::AdmissionLedger,
         governor: &crate::memory::MemoryGovernor,
         frozen_context: Option<u32>,
+        files: &mut ObservedFiles<'a>,
     ) -> std::result::Result<Selection, Reason> {
-        let model = Artifact::read(&c.path).ok_or(Reason::MissingArtifact)?;
+        let model = files.read(c)?;
         if Some(&model) != c.approved.as_ref() {
             return Err(Reason::StaleEvidence);
         }

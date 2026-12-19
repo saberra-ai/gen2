@@ -103,6 +103,49 @@ env -u PIO_TEST_MODEL cargo test --locked --features "$features" --test selectio
 PIO_TEST_MODEL=/path/to/Qwen3-0.6B-Q4_K_M.gguf cargo test --locked --features "$features" --test selection warm_catalog_latency -- --ignored --nocapture
 ```
 
+### Release catalog measurements
+
+The runtime sorts the catalog once and shares it across requests. Recovery
+copies it only when filtering candidates. Registration marks repeated input
+paths. A fresh evaluation reads each repeated target path once and compares
+that observation with each variant’s approval. Different symlink paths get
+independent checks even when they originally pointed to the same file.
+Draft files keep their own checks. Admission rechecks the selected canonical
+artifact.
+
+In [16 release launches](../../benches/results/embedded/warm-catalog.csv)
+on the same M4 Pro, planning for 32 aliases of one Qwen file took 62 µs
+at p95 on the updated build and 196 µs on the earlier build. For separate
+files the ranges overlap. Both updated 32-entry fixtures stayed below
+1 ms at p95 in each process. This measures planning before loading weights
+or running inference.
+
+Each cell reports microseconds. The two statistics are the median of the
+four process medians and the median of the four process p95s. Parentheses
+give the range of those p95s. Each process measured 500 fresh requests per
+size after the first plan.
+
+| Catalog | IDs | Earlier median | Earlier p95 (range) | Updated median | Updated p95 (range) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen aliases | 32 | 180.9 | 195.8 (191.5–203.1) | 54.2 | 61.8 (58.0–82.8) |
+| Qwen aliases | 128 | 723.6 | 778.9 (772.1–816.8) | 202.6 | 225.0 (215.8–239.6) |
+| Sparse files | 32 | 337.9 | 361.8 (353.2–674.8) | 334.7 | 365.1 (354.2–371.6) |
+| Sparse files | 128 | 1354.5 | 1449.1 (1439.6–1490.5) | 1337.0 | 1428.3 (1419.8–1443.5) |
+
+For each fixture the process order was A, B, B, A, B, A, A, B. A used a
+saved release test executable from before catalog sharing. B also includes
+other changes to planning and reporting. The comparison cannot isolate a
+single change. The CSV records the executable hashes and first-plan timings.
+These fixtures exercise approvals and ranking without loading models.
+The first command after the export uses sparse files. The second uses
+Qwen aliases.
+
+```sh
+export GEN2_PLANNER_TRIALS=500
+env -u PIO_TEST_MODEL cargo test --release --offline --locked --features validation --test selection warm_catalog_latency -- --ignored --nocapture --test-threads=1
+PIO_TEST_MODEL=/path/to/Qwen3-0.6B-Q4_K_M.gguf cargo test --release --offline --locked --features validation --test selection warm_catalog_latency -- --ignored --nocapture --test-threads=1
+```
+
 ## Mobile text hosts
 
 The [mobile examples](../../examples/embedded-mobile/) share ABI v1. On macOS the Swift actor and the Java 21 JNI probe ran Qwen3 0.6B Q4_K_M. Both checked embedded NUL rejection, a plan, streamed text, a report and cancellation. The SwiftUI app also passed the Swift probe inside a fresh iPhone 16 simulator running iOS 26.5. This included direct calls to suspend, resume and signal a memory warning. The test launched the installed app with a local GGUF. It did not drive the UI or provoke OS memory pressure.

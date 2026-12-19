@@ -314,3 +314,67 @@ fn runtime_defaults_constrain_variants_and_explain_inherited_layouts() {
             .memory
     );
 }
+
+#[test]
+fn each_registration_checks_its_own_approval_for_a_shared_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(directory.path());
+    let before = Candidate::local("before", &path).quality(Task::Assistant, 99);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+    let after = Candidate::local("after", &path).quality(Task::Assistant, 80);
+    let rt = Runtime::builder().catalog([before, after]).build().unwrap();
+    let preview = rt
+        .auto()
+        .task(Task::Assistant)
+        .context(CONTEXT)
+        .explain()
+        .unwrap();
+    assert_eq!(preview.selected(), Some("after"));
+    let prior = preview
+        .candidates
+        .iter()
+        .find(|v| v.id == "before")
+        .unwrap();
+    assert_eq!(prior.reasons, [gen2::planning::Reason::StaleEvidence]);
+    assert!(prior.admission.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn retargeting_one_alias_does_not_refresh_the_other_registered_path() {
+    use std::os::unix::fs::symlink;
+    let directory = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(directory.path());
+    let other = tempfile::tempdir().unwrap();
+    let second = fixtures::hybrid_header(other.path());
+    let link = directory.path().join("preferred.gguf");
+    symlink(&path, &link).unwrap();
+    let rt = Runtime::builder()
+        .catalog([
+            Candidate::local("linked", &link).quality(Task::Assistant, 95),
+            Candidate::local("direct", &path).quality(Task::Assistant, 90),
+        ])
+        .build()
+        .unwrap();
+    let request = || rt.auto().task(Task::Assistant).context(CONTEXT);
+    let frozen = request();
+    assert_eq!(frozen.explain().unwrap().selected(), Some("linked"));
+    std::fs::remove_file(&link).unwrap();
+    symlink(second, &link).unwrap();
+    assert_eq!(frozen.explain().unwrap().selected(), Some("linked"));
+    let preview = request().explain().unwrap();
+    assert_eq!(preview.selected(), Some("direct"));
+    let linked = preview
+        .candidates
+        .iter()
+        .find(|v| v.id == "linked")
+        .unwrap();
+    assert_eq!(linked.reasons, [gen2::planning::Reason::StaleEvidence]);
+    assert!(linked.admission.is_none());
+    assert!(rt.models().is_empty());
+}

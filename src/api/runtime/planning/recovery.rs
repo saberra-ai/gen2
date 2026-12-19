@@ -273,7 +273,7 @@ impl Request {
         eligible: impl Fn(&super::Candidate) -> bool,
     ) -> Result<Option<LoadPlan>> {
         let mut next = self.fresh_request();
-        next.candidates.retain(eligible);
+        next.retain_candidates(eligible);
         let observation = next.evaluate_catalog(Some((action, primary)))?;
         Ok(observation.selected.map(|selected| LoadPlan {
             selected,
@@ -297,7 +297,7 @@ impl Request {
             return Ok(None);
         }
         let mut next = self.fresh_request();
-        next.candidates.retain(eligible);
+        next.retain_candidates(eligible);
         if next.candidates.is_empty() {
             return Ok(None);
         }
@@ -306,6 +306,12 @@ impl Request {
             return Ok(None);
         }
         next.plan().map(Some)
+    }
+
+    fn retain_candidates(&mut self, eligible: impl Fn(&super::Candidate) -> bool) {
+        self.frozen.take();
+        self.calibration = None;
+        Arc::make_mut(&mut self.candidates).retain(eligible);
     }
 
     fn fresh_request(&self) -> Self {
@@ -339,7 +345,7 @@ impl Request {
             .iter()
             .filter(|a| a.reasons.contains(&super::Reason::MeasuredMemoryLimit))
         {
-            next.candidates.retain(|c| c.id != veto.id);
+            next.retain_candidates(|c| c.id != veto.id);
         }
         let ordinary = |c: &super::Candidate| {
             c.approved.as_ref() == Some(&binding.model)
@@ -348,8 +354,7 @@ impl Request {
         };
         match action {
             Degradation::Cpu if binding.gpu.is_none() => {
-                next.candidates
-                    .retain(|c| Some(c.id.as_str()) == primary.explanation.selected());
+                next.retain_candidates(|c| Some(c.id.as_str()) == primary.explanation.selected());
                 next.requirements.gpu_layers = Some(0);
             }
             Degradation::Cpu
@@ -359,15 +364,14 @@ impl Request {
                     && binding.draft.is_none() =>
             {
                 // A GPU-specific score cannot be used for a CPU retry.
-                next.candidates
-                    .retain(|c| ordinary(c) && c.gpu_layers == Some(0));
+                next.retain_candidates(|c| ordinary(c) && c.gpu_layers == Some(0));
                 next.requirements.gpu_layers = Some(0);
                 next.requirements.kv_type = binding.kv;
             }
             Degradation::DisableSpeculation
                 if binding.draft.is_some() && next.requirements.speculation.is_none() =>
             {
-                next.candidates.retain(|c| {
+                next.retain_candidates(|c| {
                     ordinary(c) && c.gpu_layers.is_none_or(|gpu| Some(gpu) == binding.gpu)
                 });
                 next.requirements.speculation = Some(Speculation::Off);
@@ -375,15 +379,14 @@ impl Request {
                 next.requirements.kv_type = binding.kv;
             }
             Degradation::SmallerModel if !self.pinned => {
-                next.candidates
-                    .retain(|c| c.approved.as_ref() != Some(&binding.model));
+                next.retain_candidates(|c| c.approved.as_ref() != Some(&binding.model));
             }
             _ => return Ok(None),
         }
         next.requirements.context = Some(binding.context);
         if action == Degradation::SmallerModel {
             let preview = next.explain()?;
-            next.candidates.retain(|candidate| {
+            next.retain_candidates(|candidate| {
                 preview.candidates.iter().any(|a| {
                     a.id == candidate.id
                         && a.reasons.is_empty()
@@ -392,7 +395,6 @@ impl Request {
                             .is_some_and(|p| p.snapshot.memory.total_mb < binding.charge)
                 })
             });
-            next.frozen.take();
         }
         if next.observe()?.selected.is_none() {
             return Ok(None);

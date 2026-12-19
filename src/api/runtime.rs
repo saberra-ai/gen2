@@ -93,7 +93,7 @@ pub struct Runtime {
 pub(crate) struct RuntimeInner {
     scheduler: crate::controller::Scheduling,
     kv_cache: crate::kv::Cache,
-    catalog: Vec<planning::Candidate>,
+    catalog: Arc<Vec<planning::Candidate>>,
     pub(crate) history: Option<Arc<crate::planning::History>>,
     config: ControllerConfig,
     settings: Settings,
@@ -1718,7 +1718,7 @@ impl std::fmt::Debug for Runtime {
 pub struct RuntimeBuilder {
     scheduler: crate::controller::Scheduling,
     kv_cache: Option<crate::kv::KvCachePolicy>,
-    catalog: Vec<planning::Candidate>,
+    catalog: Arc<Vec<planning::Candidate>>,
     history_capacity: usize,
     config: ControllerConfig,
     settings: Option<Settings>,
