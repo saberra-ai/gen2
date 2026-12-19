@@ -1036,8 +1036,9 @@ impl Runtime {
         mmproj: Option<PathBuf>,
         source: ModelSourceKind,
         mut settings: Settings,
-        binding: Option<planning::Binding>,
+        plan: Option<&planning::LoadPlan>,
     ) -> Result<Model> {
+        let binding = plan.map(planning::LoadPlan::binding);
         let weight_mb = crate::residency_policy::estimate_resident_mb_for_path_offloaded(
             path,
             settings.system.gpu_layers,
@@ -1090,10 +1091,16 @@ impl Runtime {
             if let Some(mmproj) = mmproj {
                 builder = builder.mmproj(mmproj);
             }
-            builder.build()?
+            builder.build()
         };
-        if let Some(key) = &binding {
-            key.verify(&engine, memory_plan.as_ref())?;
+        if let Some(plan) = plan {
+            plan.check_cancelled()?;
+        }
+        let engine = engine?;
+        if let Some(plan) = plan {
+            let verified = plan.binding().verify(&engine, memory_plan.as_ref());
+            plan.check_cancelled()?;
+            verified?;
         }
         let header = fit::ModelInfo::read(path).ok();
         let name = path
@@ -1106,8 +1113,11 @@ impl Runtime {
             crate::planning::LoadSnapshot::capture(plan.clone(), &ledger, &governor).into()
         });
         loaded.draft_configured = draft_configured;
-        loaded.binding = binding;
+        loaded.binding = binding.cloned();
         loaded.memory_plan = memory_plan;
+        if let Some(plan) = plan {
+            plan.check_cancelled()?;
+        }
         let model = self.register(loaded);
         model.loaded().touch();
         Ok(model)
@@ -1327,7 +1337,7 @@ impl Runtime {
             .admission
             .lock()
             .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        self.restore_locked(id, loaded, reason)
+        self.restore_locked(id, loaded, reason, None)
     }
 
     fn restore_locked(
@@ -1335,9 +1345,18 @@ impl Runtime {
         id: ModelId,
         loaded: &Arc<Loaded>,
         reason: RestoreReason,
+        plan: Option<&planning::LoadPlan>,
     ) -> Result<()> {
+        let verify_request = || {
+            if let Some(plan) = plan {
+                let verified = plan.binding().verify_capabilities(&loaded.engine);
+                plan.check_cancelled()?;
+                verified?;
+            }
+            Ok(())
+        };
         if loaded.is_resident() && loaded.engine.is_model_loaded() {
-            return Ok(());
+            return verify_request();
         }
         loaded.set_resident(false);
         if matches!(reason, RestoreReason::Preload) && !self.host_state().schedule().prewarm_allowed
@@ -1350,11 +1369,24 @@ impl Runtime {
             self.make_room(loaded.estimated_mb, Some(id));
         }
         self.require_admission(loaded.estimated_mb)?;
-        loaded.engine.reload_model()?;
-        if let Some(key) = &loaded.binding
-            && let Err(err) = key.verify(&loaded.engine, loaded.memory_plan.as_ref())
-        {
+        let reload = loaded.engine.reload_model();
+        let cancelled = plan.map_or(Ok(()), planning::LoadPlan::check_cancelled);
+        if reload.is_err() {
+            return cancelled.and(reload);
+        }
+        let verified = cancelled
+            .and_then(|()| {
+                if let Some(key) = &loaded.binding {
+                    key.verify(&loaded.engine, loaded.memory_plan.as_ref())?;
+                }
+                Ok(())
+            })
+            .and_then(|()| verify_request());
+        if let Err(err) = verified {
             loaded.engine.unload_model()?;
+            if let Some(plan) = plan {
+                plan.check_cancelled()?;
+            }
             return Err(err);
         }
         loaded.set_resident(true);

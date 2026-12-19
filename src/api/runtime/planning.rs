@@ -219,7 +219,7 @@ impl Binding {
             && self.charge == other.charge
     }
 
-    fn verify_capabilities(&self, engine: &Engine) -> Result<()> {
+    pub(super) fn verify_capabilities(&self, engine: &Engine) -> Result<()> {
         if self.required.is_empty() {
             return Ok(());
         }
@@ -290,6 +290,14 @@ pub struct LoadPlan {
 }
 
 impl LoadPlan {
+    pub(super) fn binding(&self) -> &Binding {
+        &self.selected.binding
+    }
+
+    pub(super) fn check_cancelled(&self) -> Result<()> {
+        self.policy.check_cancelled()
+    }
+
     pub fn explanation(&self) -> &Explanation {
         &self.explanation
     }
@@ -488,8 +496,7 @@ impl Runtime {
         }
         plan.policy.check()?;
         if let Some((id, loaded)) = existing {
-            self.restore_locked(id, &loaded, super::RestoreReason::OnDemand)?;
-            key.verify_capabilities(&loaded.engine)?;
+            self.restore_locked(id, &loaded, super::RestoreReason::OnDemand, Some(plan))?;
             loaded.touch();
             return Ok(Model::new(self.inner.clone(), id, loaded));
         }
@@ -498,7 +505,7 @@ impl Runtime {
             None,
             ModelSourceKind::LocalFile,
             plan.selected.settings.clone(),
-            Some(key.clone()),
+            Some(plan),
         )
     }
 }

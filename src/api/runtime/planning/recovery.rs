@@ -53,7 +53,7 @@ impl DegradationPolicy {
         self
     }
 
-    pub(super) fn check(&self) -> Result<()> {
+    pub(super) fn check_cancelled(&self) -> Result<()> {
         if self
             .cancel
             .as_ref()
@@ -61,6 +61,11 @@ impl DegradationPolicy {
         {
             return Err(Error::LoadCancelled);
         }
+        Ok(())
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        self.check_cancelled()?;
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(Error::DeadlineExceeded);
         }
