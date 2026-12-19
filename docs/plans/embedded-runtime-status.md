@@ -292,6 +292,14 @@ Two more debug processes used the same host, models, budget and instrumentation 
 
 A [longer Qwen run](../../benches/results/embedded/soak/cb300f02-qwen-120s.jsonl) completed 136 timed cycles in 120.702 seconds. Over the last 95 checkpoints, starting 40 seconds into the run, idle RSS stayed between 180336 and 180640 KiB. All 25 checkpoints from 100 seconds onward measured 180640 KiB. Teardown RSS was 17936 KiB above the warmed baseline. All tracked owners balanced, descriptors returned to eight and threads fell from six to five. These observations cover two minutes on one host. They cannot establish the cause of retained memory or rule out slower leaks.
 
+### Five-minute Llama run at 5a86cbd0
+
+The [Llama 3.2 3B log](../../benches/results/embedded/soak/5a86cbd0-llama-300s.jsonl) contains 148 timed cycles over 301.695 seconds on the same shared Mac. The debug build used `--no-default-features --features backend-llamacpp,resource-audit` and the same model digest. Other builds were active. The runtime charged at most 3,771 MiB against 4,096 MiB. Each idle checkpoint recorded zero managed charges and zero cached KV bytes. Excluding warmup, 444 native contexts and 296 model bundles were released. All ten tracked owner types balanced after teardown. Descriptors returned to eight and threads fell from six to five.
+
+The warmed baseline was 175,408 KiB of process RSS. Idle readings ranged from 177,808 to 187,664 KiB. Each of the 67 checkpoints from 180 seconds onward measured 187,584 KiB. Teardown RSS was 187,360 KiB, or 11,952 KiB above baseline. No further growth appeared in those final two minutes. The reason for the retained memory remains unknown.
+
+The [checker](../../benches/soak/README.md) accepted this run as a smoke test and rejected it under both `--require-24h` and `--require-72h`. A separate synthetic boundary test accepts exactly one continuous audited day for the pilot and rejects a log one millisecond short. The duration checks require one run ID with a warmed baseline and final teardown.
+
 ## Tool checks at 042421a7
 
 Before the fix, six of 35 live tests failed when LFM2.5 1.2B Q4_K_M was the tool fixture. One answer contained a literal `<|tool_call_start|>` command that the tool handler never received. The planner chose that same GGUF over Qwen for a native-tool requirement. Its template lists the available tools but omits the assistant's prior calls. The [planner and loaded model](../embedded-runtime.md) now check for references to both declarations and call history. The broad compatibility summary still reports tools for that file. This filter can exclude custom templates and cannot prove correct dispatch.
