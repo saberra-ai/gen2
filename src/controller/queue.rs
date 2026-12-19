@@ -111,6 +111,13 @@ impl Envelope {
         )
     }
 
+    pub(super) fn start_deadline(&self) -> Option<Instant> {
+        match &self.cmd {
+            ControllerCmd::RunTurn { start_before, .. } => *start_before,
+            _ => None,
+        }
+    }
+
     pub fn ready(&self, background_allowed: bool) -> bool {
         background_allowed
             || !self.background()

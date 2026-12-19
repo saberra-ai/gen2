@@ -274,7 +274,11 @@ impl StreamCore {
                 Some(Err(e)) => {
                     self.done = true;
                     if let Some(mut recording) = self.recording.take() {
-                        recording.end(crate::planning::Outcome::Failed);
+                        recording.end(if matches!(e, Error::DeadlineExceeded) {
+                            crate::planning::Outcome::Refused
+                        } else {
+                            crate::planning::Outcome::Failed
+                        });
                     }
                     self.pin.take();
                     self.failed = Some(StreamFailure {

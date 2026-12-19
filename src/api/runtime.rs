@@ -1796,6 +1796,64 @@ mod tests {
     use crate::types::message::{FunctionDefinition, ToolSpec};
 
     #[test]
+    fn a_queued_deadline_can_expire_while_another_controller_holds_the_gpu() {
+        use crate::{Session, test_support::Gate};
+        use std::time::Duration;
+        let rt = Runtime::builder()
+            .queue_limits(1, 4096)
+            .execution_history(4)
+            .shared_gpu_permit(true)
+            .build()
+            .unwrap();
+        let gate = Gate::new();
+        let owner = Script::new().on_gpu().say(["first"]);
+        owner.block_next_prefill(gate.clone());
+        let first = rt.scripted_in(owner, 0);
+        let peer = Script::new().on_gpu().say(["next"]);
+        let second = rt.scripted_in(peer.clone(), 0);
+        let mut active = Session::new();
+        let running = first.turn(&mut active).user("occupy").stream().unwrap();
+        assert!(gate.wait_until_reached());
+        let mut waiting = Session::new();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let turn = second
+            .turn(&mut waiting)
+            .user("queued")
+            .start_before(deadline);
+        let id = turn.request_id().unwrap();
+        let stream = turn.stream().unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let ended = stream.finish();
+                let _ = done.send((Instant::now(), ended));
+            });
+            let observed = result.recv_timeout(Duration::from_secs(2));
+            gate.open();
+            let (when, ended) =
+                observed.expect("deadline waited for another controller's GPU permit");
+            assert!(when >= deadline);
+            assert!(matches!(ended, Err(Error::DeadlineExceeded)));
+        });
+        let report = rt.execution_report(id).unwrap();
+        assert_eq!(report.outcome, crate::planning::Outcome::Refused);
+        assert!(report.queue_delay_us.is_some());
+        assert_eq!(rt.controller_timing(id).unwrap().started_us, None);
+        assert_eq!(peer.count("start_session"), 0);
+        assert_eq!(running.finish().unwrap().text(), "first");
+        assert_eq!(
+            second
+                .turn(&mut waiting)
+                .user("retry")
+                .run()
+                .unwrap()
+                .text(),
+            "next"
+        );
+        assert_eq!(peer.count("start_session"), 1);
+    }
+
+    #[test]
     fn host_limits_busy_and_start_deadlines_are_checked_before_inference() {
         use crate::{Priority, Session};
         let rt = Runtime::builder()

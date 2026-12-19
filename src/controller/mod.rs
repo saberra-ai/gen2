@@ -1213,6 +1213,24 @@ fn run_loop_with_engine(
 
     state.cache = cache;
     loop {
+        let next = pending
+            .iter()
+            .enumerate()
+            .filter_map(|(i, job)| job.start_deadline().map(|deadline| (deadline, i)))
+            .min();
+        if let Some((deadline, index)) = next
+            && Instant::now() >= deadline
+            && let Some(expired) = pending.remove(index)
+        {
+            // RunTurn checks stop and expiry before acquiring a slot or touching the backend.
+            commands::dispatch_cmd(expired.dequeue(), &mut state);
+        }
+        let idle = state.tick_idle();
+        let idle_wait = || {
+            next.map_or(idle, |(deadline, _)| {
+                idle.min(deadline.saturating_duration_since(Instant::now()))
+            })
+        };
         let background = policy.signals.allows_background();
         let runnable = state.chats.values().any(|chat| chat.can_tick(background));
         let admitted = pending.iter().any(|job| job.ready(background));
@@ -1223,13 +1241,13 @@ fn run_loop_with_engine(
             client.withdraw();
         }
         let received = if !runnable && !admitted && !pending.is_empty() {
-            rx.recv_timeout(state.tick_idle())
+            rx.recv_timeout(idle_wait())
         } else if !runnable
             && pending
                 .front()
                 .is_some_and(|job| job.background() && !job.foreground_head_start_elapsed())
         {
-            rx.recv_timeout(state.tick_idle().min(Duration::from_millis(2)))
+            rx.recv_timeout(idle_wait().min(Duration::from_millis(2)))
         } else if runnable || admitted {
             rx.try_recv().map_err(|e| match e {
                 std::sync::mpsc::TryRecvError::Empty => RecvTimeoutError::Timeout,
@@ -1238,7 +1256,7 @@ fn run_loop_with_engine(
         } else if state.chats.is_empty() {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
-            rx.recv_timeout(state.tick_idle())
+            rx.recv_timeout(idle_wait())
         };
         let drained = received.is_err();
         match received {
@@ -1294,7 +1312,7 @@ fn run_loop_with_engine(
                     // A new command and a permit release both unpark us.
                     // Drain commands first, since unpark tokens coalesce.
                     if drained {
-                        thread::park_timeout(state.tick_idle());
+                        thread::park_timeout(idle_wait());
                     }
                     continue;
                 }
