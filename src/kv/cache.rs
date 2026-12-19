@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
 use super::store::Directory;
+use super::types::CacheMode;
 use super::{KvCachePolicy, KvCacheStats, KvMiss, KvReuse, codec, store};
 
 #[cfg(test)]
@@ -56,6 +57,18 @@ impl KvCachePolicy {
 }
 
 impl State {
+    fn active(&self) -> Option<&KvCachePolicy> {
+        self.policy
+            .as_ref()
+            .filter(|p| p.mode == CacheMode::Enabled)
+    }
+
+    fn suspended(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|p| p.mode == CacheMode::Suspended)
+    }
+
     fn miss(&mut self, reason: KvMiss) {
         self.stats.misses += 1;
         self.stats.last_miss = Some(reason);
@@ -224,10 +237,7 @@ impl Cache {
     #[cfg(feature = "backend-llamacpp")]
     pub(crate) fn prompts(&self, model: Key) -> Option<PromptCache> {
         let state = self.state.lock();
-        let p = state
-            .policy
-            .as_ref()
-            .filter(|p| p.shared_prompts && !p.disabled)?;
+        let p = state.active().filter(|p| p.shared_prompts)?;
         Some(PromptCache {
             cache: self.clone(),
             generation: state.generation,
@@ -240,7 +250,7 @@ impl Cache {
 
     pub(crate) fn new(policy: Option<KvCachePolicy>) -> crate::Result<Self> {
         if let Some(p) = &policy
-            && !p.disabled
+            && p.mode == CacheMode::Enabled
             && (p.namespace.is_empty()
                 || p.memory == 0
                 || p.retention.is_zero()
@@ -267,19 +277,13 @@ impl Cache {
 
     pub(crate) fn generation(&self) -> Option<u64> {
         let state = self.state.lock();
-        state
-            .policy
-            .as_ref()
-            .filter(|p| !p.disabled)
-            .map(|_| state.generation)
+        state.active().map(|_| state.generation)
     }
 
     pub(crate) fn reserved_mb(&self) -> u64 {
         let state = self.state.lock();
         state
-            .policy
-            .as_ref()
-            .filter(|p| !p.disabled)
+            .active()
             .map_or(state.staging, |p| p.memory)
             .div_ceil(1024 * 1024)
     }
@@ -294,32 +298,55 @@ impl Cache {
         stats.enabled = state
             .policy
             .as_ref()
-            .map_or_else(store::keepwarm_enabled, |p| !p.disabled);
+            .map_or_else(store::keepwarm_enabled, |p| p.mode == CacheMode::Enabled);
+        stats.suspended = state.suspended();
         stats
+    }
+
+    fn reset_memory(&self, state: &mut State) {
+        state.generation += 1;
+        self.interrupt_prewarm();
+        state.release_prepared();
+        state.observations.clear();
+        state.entries.clear();
+        state.stats.memory_bytes = 0;
+    }
+
+    pub(crate) fn suspend(&self) {
+        let mut state = self.state.lock();
+        if state.active().is_some() {
+            self.reset_memory(&mut state);
+            state.policy.as_mut().unwrap().mode = CacheMode::Suspended;
+        }
+    }
+
+    pub(crate) fn resume_charge_mb(&self) -> Option<u64> {
+        let state = self.state.lock();
+        let p = state.policy.as_ref()?;
+        (state.suspended() && state.reading.is_none()).then(|| p.memory.div_ceil(1024 * 1024))
+    }
+
+    pub(crate) fn resume(&self) -> bool {
+        let mut state = self.state.lock();
+        if !state.suspended() || state.reading.is_some() {
+            return false;
+        }
+        state.policy.as_mut().unwrap().mode = CacheMode::Enabled;
+        true
     }
 
     pub(crate) fn disable(&self) {
         let mut state = self.state.lock();
-        state.release_prepared();
-        state.observations.clear();
-        state.entries.clear();
-        state.stats.memory_bytes = 0;
-        state.generation += 1;
-        self.interrupt_prewarm();
+        self.reset_memory(&mut state);
         state
             .policy
             .get_or_insert_with(KvCachePolicy::disabled)
-            .disabled = true;
+            .mode = CacheMode::Disabled;
     }
 
     pub(crate) fn clear(&self) -> std::io::Result<()> {
         let mut state = self.state.lock();
-        state.generation += 1;
-        self.interrupt_prewarm();
-        state.release_prepared();
-        state.observations.clear();
-        state.entries.clear();
-        state.stats.memory_bytes = 0;
+        self.reset_memory(&mut state);
         if let Some(policy) = &state.policy
             && let Some((dir, _)) = &policy.disk
         {
@@ -379,10 +406,15 @@ impl Cache {
     /// Hash the actual artifact once for an explicitly managed controller.
     /// The inexpensive legacy model UUID alone cannot identify same-size weights.
     pub(crate) fn model_key(&self, path: &Path) -> Option<Key> {
-        let key = self
-            .generation()
-            .filter(|_| path.is_file())
-            .and_then(|_| crate::planning::artifact_digest(path).ok());
+        let managed = self
+            .state
+            .lock()
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.mode != CacheMode::Disabled);
+        let key = (managed && path.is_file())
+            .then(|| crate::planning::artifact_digest(path).ok())
+            .flatten();
         *self.model.lock() = key;
         key
     }
@@ -405,7 +437,7 @@ impl Cache {
         capture: impl FnOnce(Key) -> Option<Bytes>,
     ) {
         let mut state = self.state.lock();
-        let Some(policy) = state.policy.clone().filter(|p| !p.disabled) else {
+        let Some(policy) = state.active().cloned() else {
             return;
         };
         if state.generation != generation {
@@ -510,7 +542,7 @@ impl Cache {
             return (start(None).0, None);
         };
         let mut state = self.state.lock();
-        let Some(policy) = state.policy.clone().filter(|p| !p.disabled) else {
+        let Some(policy) = state.active().cloned() else {
             drop(state);
             return (start(None).0, None);
         };

@@ -169,3 +169,46 @@ fn waiting_for_the_publication_lock_cannot_extend_retention() {
     assert_eq!(stats.prewarm.prepared, 0);
     assert_eq!(stats.prewarm.unused_bytes, blob.len() as u64);
 }
+
+#[test]
+fn cache_suspension_keeps_a_blocked_reader_charged_and_fences_old_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = [7; 32];
+    let policy = KvCachePolicy::memory("scope", 4 << 20).with_disk(dir.path(), 4 << 20);
+    let path = Directory::lock(dir.path(), "scope")
+        .unwrap()
+        .path(&Cache::key(&policy, model, "chat"));
+    let blob = super::tests::snapshot_with_size(800_000);
+    std::fs::write(&path, &blob).unwrap();
+    let cache = Cache::new(Some(policy)).unwrap();
+    let writer = cache.generation().unwrap();
+    let hint = Prewarm::new(Runtime::new().unwrap(), cache.clone(), Some(model), "chat");
+    let report = during_read(&hint, |_| {
+        cache.suspend();
+        assert_eq!(cache.reserved_mb(), 1);
+        assert_eq!(cache.stats().memory_bytes, blob.len() as u64);
+        assert!(cache.stats().suspended);
+        assert!(cache.resume_charge_mb().is_none());
+        assert!(!cache.resume());
+        assert!(cache.generation().is_none());
+        let (found, _) = cache.restore(Some(model), "chat", None, |v| (v.is_some(), false));
+        assert!(!found);
+    });
+    assert_eq!(report.status, PrewarmStatus::Revoked);
+    assert_eq!(cache.reserved_mb(), 0);
+    assert_eq!(cache.resume_charge_mb(), Some(4));
+    assert!(cache.resume());
+    assert_eq!(cache.reserved_mb(), 4);
+    assert_eq!(hint.prepare().status, PrewarmStatus::Revoked);
+    cache.save(model, "chat", writer, 10, |_| panic!("stale save"));
+    let (restored, _) = cache.restore(Some(model), "chat", None, |v| {
+        (v.map(|s| s.0 == blob), false)
+    });
+    assert_eq!(restored, Some(true));
+    cache.suspend();
+    cache.clear().unwrap();
+    assert!(!path.exists());
+    assert!(cache.stats().suspended);
+    cache.disable();
+    assert!(!cache.resume());
+}

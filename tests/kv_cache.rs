@@ -379,3 +379,35 @@ fn compression_preview_checks_both_cost_and_exact_scratch_before_encoding() {
         assert_eq!(other.explain(MIB, required).decision, PredictedCost);
     }
 }
+
+#[test]
+fn host_pressure_releases_cache_capacity_without_permanently_disabling_it() {
+    use gen2::planning::{HostSignals, Pressure};
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(64)
+        .kv_cache(KvCachePolicy::memory("paused", 8 * MIB + 1))
+        .build()
+        .unwrap();
+    assert!(!runtime.resume_kv_cache().unwrap());
+    assert_eq!(runtime.trim_idle().unwrap(), 0);
+    assert_eq!(runtime.working_memory_reserved_mb(), 9);
+    let mut signal = HostSignals::at(std::time::Instant::now());
+    signal.pressure = Some(Pressure::Constrained);
+    assert!(runtime.update_host_signals(signal));
+    assert_eq!(runtime.trim_idle().unwrap(), 0);
+    assert!(runtime.kv_cache_stats().suspended);
+    assert!(!runtime.kv_cache_stats().enabled);
+    assert_eq!(runtime.working_memory_reserved_mb(), 0);
+    let work = runtime.reserve_working_memory(64).unwrap();
+    assert!(!runtime.resume_kv_cache().unwrap());
+    drop(work);
+    signal.observed_at = std::time::Instant::now();
+    signal.pressure = Some(Pressure::Normal);
+    assert!(runtime.update_host_signals(signal));
+    assert!(runtime.host_state().cooling_down);
+    assert!(!runtime.resume_kv_cache().unwrap());
+    assert_eq!(runtime.working_memory_reserved_mb(), 0);
+    runtime.disable_kv_cache();
+    assert!(!runtime.kv_cache_stats().suspended);
+    assert!(!runtime.resume_kv_cache().unwrap());
+}

@@ -55,6 +55,13 @@ pub struct KvLoadReport {
     pub tokens_covered: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CacheMode {
+    Enabled,
+    Suspended,
+    Disabled,
+}
+
 /// Optional snapshot storage. Live inference contexts have a separate limit.
 ///
 /// The memory budget covers idle snapshots and temporary copies together.
@@ -65,7 +72,7 @@ pub struct KvCachePolicy {
     pub(crate) memory: u64,
     pub(crate) disk: Option<(std::path::PathBuf, u64)>,
     pub(crate) retention: std::time::Duration,
-    pub(crate) disabled: bool,
+    pub(super) mode: CacheMode,
     pub(crate) shared_prompts: bool,
     #[cfg(feature = "snapshot-compression")]
     pub(crate) compression: Option<super::KvCompression>,
@@ -75,7 +82,7 @@ impl KvCachePolicy {
     /// Override environment settings and prevent automatic snapshot I/O.
     pub fn disabled() -> Self {
         Self {
-            disabled: true,
+            mode: CacheMode::Disabled,
             ..Self::memory("", 0)
         }
     }
@@ -87,7 +94,7 @@ impl KvCachePolicy {
             memory: max_bytes,
             disk: None,
             retention: std::time::Duration::from_secs(3600),
-            disabled: false,
+            mode: CacheMode::Enabled,
             shared_prompts: false,
             #[cfg(feature = "snapshot-compression")]
             compression: None,
@@ -158,6 +165,7 @@ pub enum KvMiss {
 pub struct KvCacheStats {
     pub prewarm: super::PrewarmStats,
     pub enabled: bool,
+    pub suspended: bool,
     pub memory_bytes: u64,
     pub cold_starts: u64,
     pub warm_appends: u64,

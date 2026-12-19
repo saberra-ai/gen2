@@ -169,14 +169,42 @@ impl Runtime {
         self.inner.scheduler.signals.state(Instant::now())
     }
 
-    /// Release idle weights on a worker thread after a severe host memory notification.
+    /// Re-admit a suspended snapshot cache without evicting models. Returns false
+    /// if already active, disabled, still draining or deferred by host pressure.
+    pub fn resume_kv_cache(&self) -> Result<bool> {
+        let _lock = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
+        let Some(requested_mb) = self.inner.kv_cache.resume_charge_mb() else {
+            return Ok(false);
+        };
+        let governor = self.inner.governor();
+        if governor.pressure() >= Pressure::Constrained
+            || !self.host_state().schedule().prewarm_allowed
+        {
+            return Ok(false);
+        }
+        if !Self::check_admission(&self.admission_ledger()?, requested_mb, &governor).allows() {
+            return Err(Error::ResourceLimit { requested_mb });
+        }
+        Ok(self.inner.kv_cache.resume())
+    }
+
+    /// Suspend scoped snapshots under constrained pressure. Under severe pressure
+    /// also unload idle models. Call from a worker. Returns the model count.
     pub fn trim_idle(&self) -> Result<usize> {
         let _lock = self
             .inner
             .admission
             .lock()
             .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        if self.inner.governor().pressure() < Pressure::Severe {
+        let pressure = self.inner.governor().pressure();
+        if pressure >= Pressure::Constrained {
+            self.inner.kv_cache.suspend();
+        }
+        if pressure < Pressure::Severe {
             return Ok(0);
         }
         let mut count = 0;
@@ -194,6 +222,78 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pressure_trim_preserves_idle_models_until_severe_and_never_evicts_to_resume() {
+        let rt = Runtime::builder()
+            .kv_cache(crate::kv::KvCachePolicy::memory("scope", 8 << 20))
+            .resident_memory_budget_mb(512)
+            .build()
+            .unwrap();
+        let script = crate::test_support::Script::new();
+        let _model = rt.scripted_in(script.clone(), 504);
+        let signals = &rt.inner.scheduler.signals;
+        let then = Instant::now() - Duration::from_secs(10);
+        let mut sample = HostSignals::at(then);
+        sample.pressure = Some(Pressure::Constrained);
+        assert!(signals.update(sample, then));
+        assert_eq!(rt.trim_idle().unwrap(), 0);
+        assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(504));
+        let work = rt.reserve_working_memory(1).unwrap();
+        sample.observed_at = Instant::now();
+        sample.pressure = Some(Pressure::Normal);
+        assert!(rt.update_host_signals(sample));
+        assert!(matches!(
+            rt.resume_kv_cache(),
+            Err(Error::ResourceLimit { requested_mb: 8 })
+        ));
+        assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(505));
+        assert!(rt.kv_cache_stats().suspended);
+        assert_eq!(script.count("unload_model"), 0);
+        drop(work);
+        assert!(rt.resume_kv_cache().unwrap());
+        assert!(!rt.resume_kv_cache().unwrap());
+        assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(512));
+        sample.observed_at = Instant::now();
+        sample.pressure = Some(Pressure::Severe);
+        assert!(rt.update_host_signals(sample));
+        assert_eq!(rt.trim_idle().unwrap(), 1);
+        assert_eq!(rt.trim_idle().unwrap(), 0);
+        assert_eq!(script.count("unload_model"), 1);
+        assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(0));
+    }
+
+    #[test]
+    fn cache_suspension_readmission_and_host_reservation_cannot_both_spend_the_same_capacity() {
+        use std::sync::Barrier;
+        let rt = Runtime::builder()
+            .kv_cache(crate::kv::KvCachePolicy::memory("scope", 8 << 20))
+            .resident_memory_budget_mb(8)
+            .build()
+            .unwrap();
+        for _ in 0..16 {
+            rt.inner.kv_cache.suspend();
+            let start = Barrier::new(2);
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    start.wait();
+                    rt.reserve_working_memory(8)
+                });
+                start.wait();
+                let result = rt.resume_kv_cache();
+                let work = worker.join().unwrap();
+                assert!(matches!(
+                    (&result, &work),
+                    (Ok(true), Err(Error::ResourceLimit { .. }))
+                        | (Err(Error::ResourceLimit { .. }), Ok(_))
+                ));
+                assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(8));
+            });
+        }
+        rt.disable_kv_cache();
+        assert!(!rt.resume_kv_cache().unwrap());
+        assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(0));
+    }
+
     #[test]
     fn repeated_normal_samples_do_not_extend_cooldown() {
         let signals = Signals::default();

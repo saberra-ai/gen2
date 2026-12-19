@@ -148,7 +148,7 @@ impl State {
             .as_ref()
             .filter(|p| p.expired())
             .map_or(0, |p| p.bytes.len() as u64);
-        self.policy.as_ref().filter(|p| !p.disabled).map_or(0, |p| {
+        self.active().map_or(0, |p| {
             p.memory
                 .saturating_sub(self.stats.memory_bytes - expired + self.staging)
         })
@@ -163,7 +163,7 @@ impl State {
     ) -> ResumePlan {
         use PrewarmStatus::*;
         let available = self.available();
-        let (Some(key), Some(policy)) = (key, self.policy.as_ref().filter(|p| !p.disabled)) else {
+        let (Some(key), Some(policy)) = (key, self.active()) else {
             return Snapshot::default().evaluate(
                 costs,
                 lead_us,
@@ -280,7 +280,7 @@ impl Prewarm {
     pub(super) fn new(runtime: Runtime, cache: Cache, model: Option<Key>, id: &str) -> Self {
         let target = model.and_then(|model| {
             let state = cache.state.lock();
-            let policy = state.policy.as_ref().filter(|p| !p.disabled)?;
+            let policy = state.active()?;
             Some((Cache::key(policy, model, id), state.generation))
         });
         Self {
@@ -324,8 +324,7 @@ impl Prewarm {
             return Err(PrewarmStatus::Revoked);
         }
         let policy = state
-            .policy
-            .as_ref()
+            .active()
             .filter(|p| p.disk.is_some())
             .ok_or(PrewarmStatus::Disabled)?;
         if state
@@ -474,7 +473,7 @@ impl Prewarm {
                 denied = reason;
                 return false;
             }
-            let Some(policy) = state.policy.as_ref().filter(|p| !p.disabled) else {
+            let Some(policy) = state.active() else {
                 denied = Revoked;
                 return false;
             };
