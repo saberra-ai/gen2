@@ -158,6 +158,8 @@ pub(crate) struct StreamCore {
     /// Close the conversation once the turn is over: a per-turn prefix
     /// (system or tools override) must not be continued by the next turn.
     close_after: bool,
+    #[cfg(feature = "resource-audit")]
+    _owner: crate::advanced::ownership::Owner,
 }
 
 struct StreamFailure {
@@ -187,6 +189,8 @@ impl StreamCore {
             recording.reuse = Some(Arc::clone(&inner.receiver_lifetime));
         }
         Self {
+            #[cfg(feature = "resource-audit")]
+            _owner: crate::advanced::ownership::Owner::new("streams"),
             inner,
             cache_generation: model.runtime().kv_generation(),
             model,

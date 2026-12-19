@@ -198,6 +198,7 @@ jobs:
       - name: Lint the vendored bindings with their own lint levels
         run: cargo clippy --locked -p gen2-llama-cpp-2 --lib --features mtmd,llguidance
       - run: cargo clippy --no-deps --all-targets -- -D warnings
+      - run: cargo test --locked --features resource-audit --test resource_audit --example embedded_soak
       - run: cargo test
       - run: cargo doc --no-deps
         env:

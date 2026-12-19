@@ -1,58 +1,116 @@
+import json
 import unittest
-from check import Audit
+from check import check, PERSISTENT, TRANSIENT, RELEASE_MS, MAX_GAP_MS
+
+
+def checkpoint(i, *, final=False, audited=True):
+    row = dict(rss_kib=500, peak_rss_kib=600, descriptors=5, threads=4)
+    if i == 0:
+        row.update(baseline=True)
+    elif final:
+        row.update(teardown=True)
+    else:
+        row.update(cycle=i, elapsed_ms=i * MAX_GAP_MS, cancelled=i, recovered=i,
+                   refused=i, reloaded=i, idle_mb=0, active_sessions=0,
+                   resident_models=0, working_mb=0, peak_charge_mb=100, budget_mb=120)
+    if audited:
+        counts = {key: dict(created=1 if i == 0 else 2, released=1 + int(final)) for key in PERSISTENT}
+        counts.update({key: dict(created=i + 1, released=i + 1) for key in TRANSIENT})
+        row.update(run_id="abc", owners=counts, kv_bytes=0)
+    return row
+
+
+def run(rows, release=False):
+    return check(map(json.dumps, rows), release)
 
 
 class Qualification(unittest.TestCase):
-    def fixture(self, duration=2):
-        audit = Audit()
-        for index in range(1, duration + 1):
-            audit.accept(dict(cycle=index, elapsed_ms=index * 1000, cancelled=index,
-                              recovered=index, refused=index, reloaded=index,
-                              rss_kib=500, peak_rss_kib=600, descriptors=5, threads=4,
-                              idle_mb=0, active_sessions=0, resident_models=0,
-                              working_mb=0, peak_charge_mb=100, budget_mb=120))
-        return audit
+    def fixture(self, audited=True):
+        rows = [checkpoint(1, audited=audited), checkpoint(2, audited=audited),
+                checkpoint(2, audited=audited, final=True)]
+        return [checkpoint(0)] + rows if audited else rows
 
     def test_short_and_interrupted_runs_do_not_qualify(self):
-        audit = self.fixture()
-        with self.assertRaises(ValueError):
-            audit.finish(True, True)
-        with self.assertRaises(ValueError):
-            audit.finish(False, False)
-        self.assertEqual(audit.finish(True, False)["status"], "smoke")
+        for audited in (False, True):
+            rows = self.fixture(audited)
+            with self.assertRaises(ValueError):
+                run(rows, True)
+            with self.assertRaises(ValueError):
+                run(rows[:-1])
+            self.assertEqual(run(rows)["status"], "smoke")
+            self.assertIs(run(rows)["owners_checked"], audited)
 
     def test_missing_cycles_or_bad_counters_stop_the_run(self):
         for key, bad in (("cycle", 4), ("cancelled", 1), ("idle_mb", 1),
-                         ("peak_charge_mb", 121), ("elapsed_ms", 400000),
-                         ("working_mb", 1), ("active_sessions", 1)):
-            audit = self.fixture()
-            row = dict(audit.last, cycle=3, elapsed_ms=3000, cancelled=3, recovered=3,
-                       refused=3, reloaded=3)
-            row[key] = bad
+                         ("peak_charge_mb", 121), ("elapsed_ms", 600001),
+                         ("working_mb", 1), ("active_sessions", 1),
+                         ("kv_bytes", 1), ("kv_bytes", False), ("kv_bytes", None)):
+            rows = self.fixture()
+            rows[2][key] = bad
             with self.subTest(key=key), self.assertRaises(ValueError):
-                audit.accept(row)
+                run(rows)
+
+    def test_incomplete_or_spliced_ownership_records(self):
+        for index in range(4):
+            for key, bad in (("run_id", "xyz"), ("owners", {}), ("owners", None)):
+                rows = self.fixture()
+                rows[index][key] = bad
+                with self.subTest(index=index, key=key), self.assertRaises(ValueError):
+                    run(rows)
+
+    def test_leaks_resets_unobserved_activity_and_new_owners_during_drop(self):
+        for index, kind, created, released in (
+                (0, "streams", 0, 0), (0, "reservations", True, True),
+                (0, "llama_sessions", -1, -1), (1, "llama_models", 1, 1),
+                (1, "llama_contexts", 2, 1), (1, "controllers", 3, 2),
+                (1, "llama_pullers", 2, 3), (2, "runtimes", 1, 0),
+                (2, "streams", 4, 4), (2, "model_handles", 3, 3)):
+            rows = self.fixture()
+            rows[index + 1]["owners"][kind] = dict(created=created, released=released)
+            with self.subTest(index=index, kind=kind), self.assertRaises(ValueError):
+                run(rows)
+
+    def test_warmed_baseline_is_required_and_bounds_teardown(self):
+        rows = self.fixture()
+        for bad in [rows[1:], [rows[0]] + rows, rows[:2] + [rows[0]] + rows[2:]]:
+            with self.assertRaisesRegex(ValueError, "baseline"):
+                run(bad)
+        for key in ("threads", "descriptors"):
+            rows = self.fixture()
+            rows[-1][key] += 1
+            with self.assertRaisesRegex(ValueError, "above warmed baseline"):
+                run(rows)
 
     def test_no_records(self):
         with self.assertRaises(ValueError):
-            Audit().finish(True, False)
+            run([])
 
     def test_duration_boundary_and_idle_growth(self):
-        for growing in (False, True):
-            audit = Audit()
-            row = self.fixture().last
-            for index in range(1, 865):
-                audit.accept(dict(row, cycle=index, cancelled=index, recovered=index,
-                                  refused=index, reloaded=index, elapsed_ms=index * 300_000,
-                                  descriptors=5 + (index // 12 if growing else 0)))
-            if growing:
-                with self.assertRaises(ValueError):
-                    audit.finish(True, True)
-            else:
-                self.assertEqual(audit.finish(True, True)["status"], "72h_observed")
+        cycles = RELEASE_MS // MAX_GAP_MS
+        rows = [checkpoint(i) for i in range(cycles + 1)]
+        rows.append(checkpoint(cycles, final=True))
+        self.assertEqual(run(rows, True)["status"], "72h_observed")
+        for row in rows[1:-1]:
+            row["descriptors"] += row["cycle"] // 12
+        with self.assertRaisesRegex(ValueError, "increasing"):
+            run(rows, True)
+
+    def test_slow_descriptor_leak_cannot_qualify(self):
+        cycles = RELEASE_MS // MAX_GAP_MS
+        rows = [checkpoint(i) for i in range(cycles + 1)]
+        rows.append(checkpoint(cycles, final=True))
+        for row in rows[1:]:
+            row["descriptors"] += row.get("cycle", cycles) * MAX_GAP_MS // 7_200_000
+        with self.assertRaisesRegex(ValueError, "above warmed baseline"):
+            run(rows, True)
+
+    def test_duration_alone_cannot_qualify(self):
+        cycles = RELEASE_MS // MAX_GAP_MS
+        rows = [checkpoint(i, audited=False) for i in range(1, cycles + 1)]
+        rows.append(checkpoint(cycles, final=True, audited=False))
+        with self.assertRaisesRegex(ValueError, "resource-audit"):
+            run(rows, True)
 
     def test_concatenation_cannot_extend_a_run(self):
-        import json
-        from check import check
-        end = dict(self.fixture().last, teardown=True)
         with self.assertRaisesRegex(ValueError, "after teardown"):
-            check([json.dumps(end), json.dumps(end)], False)
+            run(self.fixture() * 2)

@@ -17,6 +17,8 @@ pub struct ModelBundle {
     pub mtmd_marker: Option<String>,
     /// Where the weights went, as the load placed them.
     pub offload: GpuOffload,
+    #[cfg(feature = "resource-audit")]
+    pub(crate) _owner: crate::advanced::ownership::Owner,
 }
 
 impl std::fmt::Debug for ModelBundle {

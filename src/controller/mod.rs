@@ -1199,6 +1199,8 @@ fn run_loop_with_engine(
     ready: Arc<AtomicBool>,
 ) {
     use std::sync::atomic::Ordering::Release;
+    #[cfg(feature = "resource-audit")]
+    let _controller = crate::advanced::ownership::Owner::new("controllers");
     let mut client = policy.gpu.map(compute::Client::new);
     let mut pending = std::collections::VecDeque::<queue::Envelope>::new();
     let mut state = match utilities {

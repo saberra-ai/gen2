@@ -52,7 +52,11 @@ pub type SessionId = u64;
 
 // Wrapper so self_cell can accept an ident for the dependent type
 pub enum DepCtx<'a> {
-    Plain(LlamaContext<'a>),
+    Plain {
+        ctx: LlamaContext<'a>,
+        #[cfg(feature = "resource-audit")]
+        _owner: crate::advanced::ownership::Owner,
+    },
     #[cfg(feature = "llama-dflash2")]
     DFlash2(llama_cpp_2::speculative::MtpSpeculative<'a>),
 }
@@ -60,7 +64,7 @@ impl<'a> Deref for DepCtx<'a> {
     type Target = LlamaContext<'a>;
     fn deref(&self) -> &Self::Target {
         match self {
-            Self::Plain(ctx) => ctx,
+            Self::Plain { ctx, .. } => ctx,
             #[cfg(feature = "llama-dflash2")]
             Self::DFlash2(spec) => spec.target_context(),
         }
@@ -69,7 +73,7 @@ impl<'a> Deref for DepCtx<'a> {
 impl<'a> DerefMut for DepCtx<'a> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
-            Self::Plain(ctx) => ctx,
+            Self::Plain { ctx, .. } => ctx,
             #[cfg(feature = "llama-dflash2")]
             Self::DFlash2(spec) => spec.target_context_mut(),
         }
@@ -124,7 +128,11 @@ impl<'a> DepCtx<'a> {
         owner
             .model
             .new_context(backend, params.with_output_limits(1, 1))
-            .map(Self::Plain)
+            .map(|ctx| Self::Plain {
+                ctx,
+                #[cfg(feature = "resource-audit")]
+                _owner: crate::advanced::ownership::Owner::new("llama_contexts"),
+            })
             .map_err(|e| ExecError::Other(e.into()))
     }
 
@@ -211,6 +219,8 @@ pub struct Session {
     strict_request: Option<GenSpec>,
     request_context: Option<crate::types::RequestContext>,
     prepared_sampling: Mutex<Option<(LlamaSampler, Option<GrammarMatcher>)>>,
+    #[cfg(feature = "resource-audit")]
+    _owner: crate::advanced::ownership::Owner,
 }
 
 type PromptTools = (Vec<crate::types::message::ToolSpec>, String);
@@ -1408,6 +1418,8 @@ impl Session {
         );
 
         Ok(Some(Self {
+            #[cfg(feature = "resource-audit")]
+            _owner: crate::advanced::ownership::Owner::new("llama_sessions"),
             id,
             bundle: bundle.clone(),
             hooks: hooks.clone(),
@@ -1770,6 +1782,8 @@ impl Session {
             }
 
             return Ok(Self {
+                #[cfg(feature = "resource-audit")]
+                _owner: crate::advanced::ownership::Owner::new("llama_sessions"),
                 id,
                 bundle,
                 hooks,
@@ -1800,6 +1814,8 @@ impl Session {
         state.queue_text(id, &hooks, tokens_list, batch_size);
 
         Ok(Self {
+            #[cfg(feature = "resource-audit")]
+            _owner: crate::advanced::ownership::Owner::new("llama_sessions"),
             id,
             bundle,
             hooks,

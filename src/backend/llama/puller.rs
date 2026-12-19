@@ -108,6 +108,8 @@ pub struct TokenPuller {
 
     // weak link to Session.state (Mutex<Option<DecodeState>>)
     state_slot: Weak<Mutex<Option<DecodeState>>>,
+    #[cfg(feature = "resource-audit")]
+    _owner: crate::advanced::ownership::Owner,
 }
 
 impl TokenPuller {
@@ -135,6 +137,8 @@ impl TokenPuller {
             StopMatcher::gemma4_chat_defaults()
         };
         Self {
+            #[cfg(feature = "resource-audit")]
+            _owner: crate::advanced::ownership::Owner::new("llama_pullers"),
             session_id,
             hooks,
             bundle,
@@ -623,6 +627,8 @@ impl TokenPuller {
             StopMatcher::gemma4_chat_defaults()
         };
         Self {
+            #[cfg(feature = "resource-audit")]
+            _owner: crate::advanced::ownership::Owner::new("llama_pullers"),
             session_id,
             hooks,
             bundle,

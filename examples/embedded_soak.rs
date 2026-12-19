@@ -43,23 +43,42 @@ fn host() -> Result<(u64, u64, usize, usize)> {
     Ok((rss, peak, descriptors, threads))
 }
 
+fn owners() -> serde_json::Value {
+    #[cfg(feature = "resource-audit")]
+    {
+        json!(gen2::advanced::ownership::snapshot())
+    }
+    #[cfg(not(feature = "resource-audit"))]
+    {
+        serde_json::Value::Null
+    }
+}
+
 fn main() -> Result<()> {
     let seconds: u64 = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "0".into())
         .parse()?;
     let path = std::env::var("PIO_TEST_MODEL")?;
+    let run_id = uuid::Uuid::new_v4();
+    if cfg!(feature = "resource-audit") {
+        exercise(&path, run_id, 0, true)?;
+    }
+    exercise(&path, run_id, seconds, false)
+}
+
+fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Result<()> {
     let runtime = Runtime::builder().resident_memory_budget_mb(4096).build()?;
     let budget = runtime.memory_snapshot().budgets.inference_resident_mb;
     let charge = || -> Result<u64> {
-        let ledger = runtime.inspect_local_admission(&path)?.ledger;
+        let ledger = runtime.inspect_local_admission(path)?.ledger;
         let total = ledger.total_mb.ok_or("charge overflow")?;
         assert_eq!(total, runtime.stats().estimated_resident_mb);
         assert!(total <= budget);
         Ok(total)
     };
     assert_eq!(charge()?, 0);
-    let model = runtime.load(&path)?;
+    let model = runtime.load(path)?;
     let start = Instant::now();
     for cycle in 1u64.. {
         runtime.preload(&model)?;
@@ -127,11 +146,17 @@ fn main() -> Result<()> {
         assert_eq!(stats.resident_models, 0);
         assert_eq!(stats.active_sessions, 0);
         assert_eq!(stats.working_memory_reserved_mb, 0);
+        let kv_bytes = runtime.kv_cache_stats().memory_bytes;
+        assert_eq!(kv_bytes, 0);
+        if warmup {
+            break;
+        }
         let (rss, high, descriptors, threads) = host()?;
         let elapsed = start.elapsed();
         println!(
             "{}",
             json!({
+                "run_id":run_id, "owners":owners(), "kv_bytes":kv_bytes,
                 "cycle":cycle, "elapsed_ms":elapsed.as_millis(), "cancelled":cycle,
                 "recovered":cycle, "refused":cycle, "reloaded":cycle, "rss_kib":rss,
                 "peak_rss_kib":high, "descriptors":descriptors, "threads":threads,
@@ -146,10 +171,13 @@ fn main() -> Result<()> {
     }
     drop(model);
     drop(runtime);
+    #[cfg(feature = "resource-audit")]
+    std::thread::sleep(Duration::from_secs(5));
     let (rss, high, descriptors, threads) = host()?;
+    let phase = if warmup { "baseline" } else { "teardown" };
     println!(
         "{}",
-        json!({"teardown":true, "rss_kib":rss, "peak_rss_kib":high,
+        json!({"run_id":run_id, "owners":owners(), (phase):true, "rss_kib":rss, "peak_rss_kib":high,
                           "descriptors":descriptors, "threads":threads})
     );
     Ok(())

@@ -209,6 +209,8 @@ pub(crate) fn build_bundle(
     }
 
     Ok(ModelBundle {
+        #[cfg(feature = "resource-audit")]
+        _owner: crate::advanced::ownership::Owner::new("llama_models"),
         grammar: crate::backend::common::grammar::GrammarOwner::new(grammar_tracker),
         #[cfg(feature = "llama-dflash2")]
         draft,

@@ -225,6 +225,8 @@ struct Loaded<T> {
 }
 
 fn run(rx: std::sync::mpsc::Receiver<UtilityCmd>, factories: Factories) {
+    #[cfg(feature = "resource-audit")]
+    let _worker = crate::advanced::ownership::Owner::new("utility_workers");
     let mut runtimes = Runtimes::default();
     let factory = factories.embedder;
     let rerank_factory = factories.reranker;

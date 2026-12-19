@@ -7,9 +7,49 @@ RELEASE_MS = 72 * 60 * 60 * 1000
 MAX_GAP_MS = 300_000
 
 
+PERSISTENT = {"runtimes", "model_handles", "controllers", "utility_workers"}
+TRANSIENT = {"reservations", "streams", "llama_models", "llama_contexts",
+             "llama_sessions", "llama_pullers"}
+
+
+def reconcile(previous, row, *, baseline=False, teardown=False):
+    owners = row.get("owners")
+    if not baseline and owners is None and previous.get("owners") is None:
+        return
+    if not baseline and previous.get("owners") is None:
+        raise ValueError("missing baseline")
+    run_id = row.get("run_id")
+    if not isinstance(run_id, str) or not run_id or previous.get("run_id", run_id) != run_id:
+        raise ValueError("missing or changed run ID")
+    if not isinstance(owners, dict) or set(owners) != PERSISTENT | TRANSIENT:
+        raise ValueError("incomplete owner counters")
+    idle = not (baseline or teardown)
+    if idle and (type(row.get("kv_bytes")) is not int or row["kv_bytes"] != 0):
+        raise ValueError("missing or retained KV cache")
+    for name, counts in owners.items():
+        if not isinstance(counts, dict):
+            raise ValueError(f"invalid counts for {name}")
+        created, released = counts.get("created"), counts.get("released")
+        if type(created) is not int or type(released) is not int or released < 0:
+            raise ValueError(f"invalid counts for {name}")
+        live = int(name in PERSISTENT and idle)
+        if created - released != live:
+            raise ValueError(f"unreconciled {name}")
+        prior = 0 if baseline else previous["owners"][name]["created"]
+        if name in PERSISTENT:
+            valid = created == (1 if baseline else 2)
+        elif teardown:
+            valid = created == prior
+        else:
+            valid = created > prior
+        if not valid:
+            raise ValueError(f"unexpected creation count for {name}")
+
+
 class Audit:
     def __init__(self):
         self.last = {"cycle": 0, "elapsed_ms": 0}
+        self.baseline = None
         self.max_charge = 0
         self.max_rss = 0
         self.windows = deque(maxlen=4)
@@ -39,6 +79,7 @@ class Audit:
         host = [row[k] for k in ("rss_kib", "descriptors", "threads")]
         if not all(host) or not row["peak_rss_kib"]:
             raise ValueError("missing host measurements")
+        reconcile(self.last, row)
         self.max_charge = max(self.max_charge, row["peak_charge_mb"])
         self.max_rss = max(self.max_rss, row["peak_rss_kib"])
         hour = row["elapsed_ms"] // 3_600_000
@@ -55,12 +96,20 @@ class Audit:
     def finish(self, teardown, require_72h):
         if not teardown or self.last["cycle"] < 2:
             raise ValueError("incomplete run")
+        reconcile(self.last, teardown, teardown=True)
+        tracked = self.last.get("owners") is not None
+        if tracked:
+            for key in ("descriptors", "threads"):
+                if teardown[key] > self.baseline[key]:
+                    raise ValueError(f"{key} above warmed baseline at teardown")
+        if require_72h and not tracked:
+            raise ValueError("72-hour observations require resource-audit")
         if self.growth:
             raise ValueError("investigate four increasing hourly idle minima")
         if require_72h and self.last["elapsed_ms"] < RELEASE_MS:
             raise ValueError("less than 72 hours of continuous activity")
         return dict(status="72h_observed" if require_72h else "smoke",
-                    cycles=self.last["cycle"], elapsed_ms=self.last["elapsed_ms"],
+                    owners_checked=tracked, cycles=self.last["cycle"], elapsed_ms=self.last["elapsed_ms"],
                     peak_charge_mb=self.max_charge, peak_rss_kib=self.max_rss)
 
 
@@ -71,14 +120,25 @@ def check(lines, require_72h):
         if end is not None:
             raise ValueError("data after teardown")
         row = json.loads(line)
-        if row.get("teardown") is True:
+        if not isinstance(row, dict):
+            raise ValueError("expected a checkpoint object")
+        baseline = row.get("baseline") is True
+        teardown = row.get("teardown") is True
+        if baseline or teardown:
+            if baseline and (teardown or audit.baseline is not None or audit.last["cycle"]):
+                raise ValueError("unexpected baseline")
             for key in ("rss_kib", "peak_rss_kib", "descriptors", "threads"):
                 if type(row.get(key)) is not int or row[key] <= 0:
-                    raise ValueError("missing teardown measurements")
-            end = row
+                    raise ValueError("missing host measurements")
+            if baseline:
+                reconcile(audit.last, row, baseline=True)
+                audit.baseline = row
+                audit.last.update(owners=row["owners"], run_id=row["run_id"])
+            else:
+                end = row
         else:
             audit.accept(row)
-    return audit.finish(end is not None, require_72h)
+    return audit.finish(end, require_72h)
 
 
 if __name__ == "__main__":

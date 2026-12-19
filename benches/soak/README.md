@@ -6,7 +6,7 @@ fixture is Qwen3-0.6B-Q4_K_M. The runtime budget is 4096 MiB.
 
 ```sh
 python3 -B -m unittest discover -s benches/soak
-cargo run --example embedded_soak --no-default-features --features backend-llamacpp -- 0 > smoke.jsonl &&
+cargo run --example embedded_soak --no-default-features --features backend-llamacpp,resource-audit -- 0 > smoke.jsonl &&
   python3 benches/soak/check.py smoke.jsonl
 ```
 
@@ -16,11 +16,14 @@ on an otherwise idle host and retain the log, device, compiler, model
 digest, runtime revision and features together.
 
 ```sh
-cargo run --release --example embedded_soak --no-default-features --features backend-llamacpp -- 259200 > soak.jsonl &&
+cargo run --release --example embedded_soak --no-default-features --features backend-llamacpp,resource-audit -- 259200 > soak.jsonl &&
   python3 benches/soak/check.py --require-72h soak.jsonl
 ```
 
-One process owns one runtime. Each cycle reserves host memory, slows a
+An instrumented process first runs one untimed warmup cycle and drops
+the entire runtime. It samples the host five seconds later to establish
+a baseline after native initialization. The timed cycles share a second
+runtime in that same process. Each cycle reserves host memory, slows a
 stream after its first delta, cancels it, verifies one terminal event,
 removes the partial reply, and reuses the session. It releases the
 reservation, evicts, reloads, and generates again. After another eviction
@@ -31,6 +34,18 @@ RSS, open descriptor count, and thread count. The final record follows
 the drop of both the model and runtime.
 
 Only use logs from a successful process exit. Never concatenate runs.
+The `resource-audit` feature adds process-wide counters at Gen2 ownership
+boundaries. Each idle checkpoint must leave one runtime, one loaded model
+handle, one controller and one utility worker. Every cycle must create and release working
+reservations, stream cores, llama.cpp model bundles, ordinary text contexts,
+backend sessions and token pullers. Moving a context into the puller keeps
+the same owner. At idle the KV cache must hold zero bytes. Teardown must
+release all four remaining owners. After the same five-second wait,
+descriptor and thread counts must be at or below the warmed baseline.
+The checker verifies the same run ID
+and cumulative counters throughout the file. An uninstrumented log is
+accepted only for smoke tests and reports `owners_checked: false`.
+
 The checker rejects gaps over five minutes, incomplete cycles, a missing
 teardown, residual runtime charges or sessions, and four strictly increasing
 hourly idle minima for RSS, descriptors, or threads.
@@ -39,6 +54,7 @@ the 72-hour threshold.
 
 The ledger records predicted managed charges at checkpoints. RSS includes
 process overhead and omits some device allocations. Review the teardown
-and trends separately. This workload cannot certify native object counts,
-GPU memory, internal reservation transitions between samples, or other
+and trends separately. Balanced Rust owners cannot rule out
+leaks inside native code. The probe does not cover GPU memory, internal
+reservation transitions between samples, speculative contexts or other
 backends. A 72-hour result records duration and visible checks only.

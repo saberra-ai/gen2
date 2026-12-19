@@ -218,6 +218,7 @@ name = "bench_table"
 harness = false
 
 [features]
+resource-audit = []
 snapshot-compression = ["dep:lz4_flex"]
 # llama.cpp is the default because GGUF is what most people point this crate
 # at first, and a default that cannot open a `.gguf` fails at

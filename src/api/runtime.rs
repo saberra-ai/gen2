@@ -117,6 +117,8 @@ pub(crate) struct RuntimeInner {
     diarization_reserved_mb: AtomicU64,
     diarization_models: Mutex<Vec<crate::diarization::Monitor>>,
     working_memory_reserved_mb: AtomicU64,
+    #[cfg(feature = "resource-audit")]
+    _owner: crate::advanced::ownership::Owner,
 }
 
 /// Peak working memory for a native host operation sharing this Runtime's ledger.
@@ -126,6 +128,8 @@ pub(crate) struct RuntimeInner {
 pub struct WorkingMemoryReservation {
     inner: Arc<RuntimeInner>,
     mb: u64,
+    #[cfg(feature = "resource-audit")]
+    _owner: crate::advanced::ownership::Owner,
 }
 impl Drop for WorkingMemoryReservation {
     fn drop(&mut self) {
@@ -195,6 +199,8 @@ pub(crate) struct Loaded {
     /// The last turn, generation, or preload — what "least recently used"
     /// orders by. `None` until first use, which sorts before any use.
     last_used: Mutex<Option<Instant>>,
+    #[cfg(feature = "resource-audit")]
+    _owner: crate::advanced::ownership::Owner,
 }
 
 pub(crate) struct ResidencyPin(Arc<Loaded>);
@@ -227,6 +233,8 @@ impl Loaded {
         estimated_mb: u64,
     ) -> Self {
         Self {
+            #[cfg(feature = "resource-audit")]
+            _owner: crate::advanced::ownership::Owner::new("model_handles"),
             session_cache: None,
             binding: None,
             load_preview: None,
@@ -447,6 +455,8 @@ impl Runtime {
             .working_memory_reserved_mb
             .fetch_add(peak_mb, Ordering::SeqCst);
         Ok(WorkingMemoryReservation {
+            #[cfg(feature = "resource-audit")]
+            _owner: crate::advanced::ownership::Owner::new("reservations"),
             inner: self.inner.clone(),
             mb: peak_mb,
         })
@@ -1625,6 +1635,8 @@ impl RuntimeBuilder {
         let reserved = kv_cache.reserved_mb();
         let runtime = Runtime {
             inner: Arc::new(RuntimeInner {
+                #[cfg(feature = "resource-audit")]
+                _owner: crate::advanced::ownership::Owner::new("runtimes"),
                 kv_cache,
                 scheduler: self.scheduler,
                 catalog: self.catalog,

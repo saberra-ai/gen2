@@ -25,6 +25,8 @@
 //!   the crate, wrap it in a [`BackendPlugin`], and register it with
 //!   [`RuntimeBuilder::backend`](runtime::RuntimeBuilder::backend).
 
+#[cfg(feature = "resource-audit")]
+pub mod ownership;
 pub mod plugin;
 
 /// Runtime-level residency and hardware, below the happy path (api_spec.md
