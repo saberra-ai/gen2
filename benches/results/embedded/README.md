@@ -89,6 +89,41 @@ Use `cargo test --locked --test calibration decode_forecast -- --nocapture` to r
 
 This holds out a process launch with a repeated prompt. The numbers exclude setup, first visible latency, validation, failures and cancellation. No unseen prompt family, new device or alternative policy was tested. Both recordings lack energy samples and cannot promote a configuration.
 
+### Forecast unseen text previews
+
+On 2026-12-19 the [preview test](../../../tests/latency_forecast.rs) ran against
+`d6e31508` on the shared M4 Pro with 64 GB, macOS 26.3, Rust 1.98 and Metal
+in the debug test profile. Each model ran in a separate process. The first
+request warmed the resident model. Thirty requests used ten topics across
+three writing styles. A fourth style and ten new topics were withheld until
+the calibration table produced a fixed forecast. The two errors below are
+median absolute percentage errors across all ten held-out requests.
+
+| Local Q4_K_M | Predicted first text | First text error | Predicted finish | Finish error | Completed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Qwen3 0.6B](qwen-preview.json) | 58.50 ms | 5.37% | 119.01 ms | 8.30% | 10/10 |
+| [Llama 3.2 3B](llama-preview.json) | 212.98 ms | 3.33% | 375.13 ms | 3.07% | 10/10 |
+
+Each request started with an empty session and 2,048 tokens of context
+capacity. Timing started before turn construction, included queueing and
+ended at first nonempty text or stream completion. The calibration input
+folds queueing into time to first text. Each preview required 16 visible
+token deliveries, greedy sampling and reasoning disabled. Both runs had
+zero cancellations and zero failures. The test rejects early stops, hidden
+reasoning and mismatched delivery counts. It measures a fixed preview
+length, without inferring when a free-form answer will end. No energy,
+footprint, semantic quality or retained-history measurement entered this
+experiment. No calibration entry was persisted or used to switch models.
+
+Replay both records with `cargo test --locked --test latency_forecast`.
+To capture a new run, set `PIO_TEST_MODEL` and choose a new output path.
+
+```sh
+GEN2_FORECAST_OUTPUT="$(mktemp -d)/preview.json" cargo test --locked \
+  --features snapshot-compression,tokio,validation,backend-external-api \
+  --test latency_forecast -- --ignored --nocapture
+```
+
 ## Quality fixture
 
 Each task has two ranking examples and one held-out example. Each cell gives correct ranking answers out of two, then correct held-out answers out of one. The [fixture](../../fixtures/quality/v1.jsonl) uses greedy decoding, a 2048-token context, 128 output tokens and reasoning disabled. Both models completed all nine cases after the validator accepted nullable numeric annotations. Exact JSON comparisons distinguish omitted keys from nulls.

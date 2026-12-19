@@ -1,0 +1,181 @@
+{
+  "version": 1,
+  "artifact": "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
+  "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
+  "offload": {
+    "layers": 29,
+    "total": 29,
+    "backend": "MTL",
+    "device": "Apple M4 Pro"
+  },
+  "context": 2048,
+  "tokens": 16,
+  "train": [
+    {
+      "visible_us": 54628,
+      "complete_us": 105621
+    },
+    {
+      "visible_us": 52578,
+      "complete_us": 104432
+    },
+    {
+      "visible_us": 56263,
+      "complete_us": 107894
+    },
+    {
+      "visible_us": 55842,
+      "complete_us": 114005
+    },
+    {
+      "visible_us": 57131,
+      "complete_us": 116083
+    },
+    {
+      "visible_us": 58991,
+      "complete_us": 119393
+    },
+    {
+      "visible_us": 56806,
+      "complete_us": 115961
+    },
+    {
+      "visible_us": 55211,
+      "complete_us": 114024
+    },
+    {
+      "visible_us": 55601,
+      "complete_us": 111985
+    },
+    {
+      "visible_us": 54100,
+      "complete_us": 114475
+    },
+    {
+      "visible_us": 61944,
+      "complete_us": 125364
+    },
+    {
+      "visible_us": 60035,
+      "complete_us": 121933
+    },
+    {
+      "visible_us": 59734,
+      "complete_us": 115319
+    },
+    {
+      "visible_us": 58501,
+      "complete_us": 124254
+    },
+    {
+      "visible_us": 53529,
+      "complete_us": 113477
+    },
+    {
+      "visible_us": 62830,
+      "complete_us": 129449
+    },
+    {
+      "visible_us": 54551,
+      "complete_us": 114079
+    },
+    {
+      "visible_us": 57525,
+      "complete_us": 114624
+    },
+    {
+      "visible_us": 54101,
+      "complete_us": 119268
+    },
+    {
+      "visible_us": 56483,
+      "complete_us": 122335
+    },
+    {
+      "visible_us": 62528,
+      "complete_us": 118448
+    },
+    {
+      "visible_us": 62745,
+      "complete_us": 127495
+    },
+    {
+      "visible_us": 60094,
+      "complete_us": 118001
+    },
+    {
+      "visible_us": 66244,
+      "complete_us": 125181
+    },
+    {
+      "visible_us": 60782,
+      "complete_us": 123408
+    },
+    {
+      "visible_us": 58956,
+      "complete_us": 121251
+    },
+    {
+      "visible_us": 64213,
+      "complete_us": 147377
+    },
+    {
+      "visible_us": 71007,
+      "complete_us": 128503
+    },
+    {
+      "visible_us": 65123,
+      "complete_us": 131250
+    },
+    {
+      "visible_us": 64879,
+      "complete_us": 123317
+    }
+  ],
+  "prediction": {
+    "visible_us": 58501,
+    "complete_us": 119011
+  },
+  "test": [
+    {
+      "visible_us": 55123,
+      "complete_us": 120094
+    },
+    {
+      "visible_us": 69647,
+      "complete_us": 142989
+    },
+    {
+      "visible_us": 56179,
+      "complete_us": 122823
+    },
+    {
+      "visible_us": 56621,
+      "complete_us": 131915
+    },
+    {
+      "visible_us": 68509,
+      "complete_us": 127663
+    },
+    {
+      "visible_us": 73563,
+      "complete_us": 139201
+    },
+    {
+      "visible_us": 61331,
+      "complete_us": 138826
+    },
+    {
+      "visible_us": 60231,
+      "complete_us": 127724
+    },
+    {
+      "visible_us": 62329,
+      "complete_us": 141027
+    },
+    {
+      "visible_us": 58898,
+      "complete_us": 125994
+    }
+  ]
+}
