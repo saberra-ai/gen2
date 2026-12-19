@@ -1,0 +1,206 @@
+use super::{Error, Explanation, LoadPlan, Model, Request, Result, Speculation};
+use serde::Serialize;
+use std::{
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum Degradation {
+    Cpu,
+    DisableSpeculation,
+    SmallerModel,
+}
+
+/// A single invocation can make at most one additional load, before any generation.
+#[derive(Clone, Default)]
+pub struct DegradationPolicy {
+    actions: Vec<Degradation>,
+    deadline: Option<Instant>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl DegradationPolicy {
+    pub fn new(actions: impl IntoIterator<Item = Degradation>) -> Self {
+        let mut policy = Self::default();
+        for action in actions {
+            if !policy.actions.contains(&action) {
+                policy.actions.push(action);
+            }
+        }
+        policy
+    }
+
+    pub fn start_before(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    pub fn cancel_when(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(flag);
+        self
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(Error::LoadCancelled);
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Error::DeadlineExceeded);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum LoadStatus {
+    Loaded,
+    Denied,
+    AllocationFailed,
+    Cancelled,
+    Expired,
+    Failed,
+}
+
+impl LoadStatus {
+    fn classify(result: &Result<Model>) -> Self {
+        match result {
+            Ok(_) => Self::Loaded,
+            Err(Error::ResourceLimit { .. }) => Self::Denied,
+            Err(Error::BackendCapacity) => Self::AllocationFailed,
+            Err(Error::LoadCancelled) => Self::Cancelled,
+            Err(Error::DeadlineExceeded) => Self::Expired,
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct LoadAttempt {
+    pub attempt: u8,
+    pub action: Option<Degradation>,
+    pub explanation: Explanation,
+    pub status: LoadStatus,
+}
+
+pub struct LoadReport {
+    pub result: Result<Model>,
+    pub attempts: Vec<LoadAttempt>,
+}
+
+impl Request {
+    /// Honors the frozen primary plan. Only an explicitly authorized alternative
+    /// gets a fresh observation. No turn, tool, or conversation is replayed.
+    pub fn load_with_policy(&self, policy: &DegradationPolicy) -> LoadReport {
+        let mut attempts = Vec::new();
+        let result = self.recover_load(policy, &mut attempts);
+        LoadReport { result, attempts }
+    }
+
+    fn recover_load(
+        &self,
+        policy: &DegradationPolicy,
+        attempts: &mut Vec<LoadAttempt>,
+    ) -> Result<Model> {
+        policy.check()?;
+        let explanation = self.explain()?;
+        let primary = match self.plan() {
+            Ok(plan) => plan,
+            Err(error) => {
+                attempts.push(LoadAttempt {
+                    attempt: 1,
+                    action: None,
+                    explanation,
+                    status: LoadStatus::Denied,
+                });
+                return Err(error);
+            }
+        };
+        let result = self.runtime.commit_plan(&primary, policy);
+        let status = LoadStatus::classify(&result);
+        attempts.push(LoadAttempt {
+            attempt: 1,
+            action: None,
+            explanation,
+            status,
+        });
+        if !matches!(status, LoadStatus::Denied | LoadStatus::AllocationFailed) {
+            return result;
+        }
+        for &action in &policy.actions {
+            policy.check()?;
+            let Some(plan) = self.alternative(action, &primary)? else {
+                continue;
+            };
+            let next = self.runtime.commit_plan(&plan, policy);
+            attempts.push(LoadAttempt {
+                attempt: 2,
+                action: Some(action),
+                explanation: plan.explanation,
+                status: LoadStatus::classify(&next),
+            });
+            return next;
+        }
+        result
+    }
+
+    fn alternative(&self, action: Degradation, primary: &LoadPlan) -> Result<Option<LoadPlan>> {
+        let binding = &primary.selected.binding;
+        let mut next = Self {
+            runtime: self.runtime.clone(),
+            candidates: self.candidates.clone(),
+            pinned: self.pinned,
+            requirements: self.requirements.clone(),
+            frozen: OnceLock::new(),
+            calibration: None,
+        };
+        match action {
+            Degradation::Cpu if binding.gpu.is_none() => {
+                next.candidates
+                    .retain(|c| Some(c.id.as_str()) == primary.explanation.selected());
+                next.requirements.gpu_layers = Some(0);
+            }
+            Degradation::DisableSpeculation
+                if binding.draft.is_some() && next.requirements.speculation.is_none() =>
+            {
+                next.candidates
+                    .retain(|c| c.approved.as_ref() == Some(&binding.model) && c.draft.is_none());
+                next.requirements.speculation = Some(Speculation::Off);
+            }
+            Degradation::SmallerModel if !self.pinned => {
+                next.candidates
+                    .retain(|c| c.approved.as_ref() != Some(&binding.model));
+            }
+            _ => return Ok(None),
+        }
+        next.requirements.context = Some(binding.context);
+        if action == Degradation::SmallerModel {
+            let preview = next.explain()?;
+            next.candidates.retain(|candidate| {
+                preview.candidates.iter().any(|a| {
+                    a.id == candidate.id
+                        && a.reasons.is_empty()
+                        && a.admission
+                            .as_ref()
+                            .is_some_and(|p| p.snapshot.memory.total_mb < binding.charge)
+                })
+            });
+            next.frozen.take();
+        }
+        if next.observe()?.selected.is_none() {
+            return Ok(None);
+        }
+        let plan = next.plan()?;
+        if plan.selected.binding.matches(binding) {
+            return Ok(None);
+        }
+        Ok(Some(plan))
+    }
+}

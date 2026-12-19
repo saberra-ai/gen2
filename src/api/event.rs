@@ -60,21 +60,23 @@ pub enum Event {
     SpeechDelta(crate::generation::SpeechChunk),
     /// A fragment of the reasoning channel.
     ReasoningDelta(String),
-    /// The model began a tool call.
+    /// Provisional. The model began a tool call.
     ToolCallStart {
         /// Stable within the session; the id a result is pushed under.
         id: ToolCallId,
         /// The tool named.
         name: String,
     },
-    /// A fragment of a tool call's arguments, as the model wrote them.
+    /// A provisional fragment of a tool call's arguments.
     ToolCallArgumentsDelta {
         /// The call being argued.
         id: ToolCallId,
         /// Raw argument text.
         delta: String,
     },
-    /// A tool call is complete.
+    /// The assembler finished this provisional call. Validate the terminal
+    /// response (`Response::validate_tools` with the `validation` feature)
+    /// before considering execution.
     ToolCallEnd {
         /// The call, arguments parsed.
         call: ToolCall,
@@ -135,9 +137,13 @@ impl SessionSlot<'_> {
 /// keeps the `&mut Session`: the async surface pulls events here, and writes
 /// the outcome to the session back on the caller's side.
 pub(crate) struct StreamCore {
+    pub(crate) recording: Option<Box<crate::planning::Recording>>,
     inner: TokenStream,
+    pin: Option<super::runtime::ResidencyPin>,
     model: Model,
     assembler: Assembler,
+    #[cfg(feature = "validation")]
+    schema_receipt: Option<super::validated::SchemaReceipt>,
     queue: VecDeque<Event>,
     /// The inner stream has ended, one way or another.
     done: bool,
@@ -147,6 +153,7 @@ pub(crate) struct StreamCore {
     /// error was already yielded.
     failed: Option<StreamFailure>,
     response: Option<Response>,
+    cache_generation: Option<u64>,
     cancel: Arc<AtomicBool>,
     /// Close the conversation once the turn is over: a per-turn prefix
     /// (system or tools override) must not be continued by the next turn.
@@ -160,6 +167,10 @@ struct StreamFailure {
 
 /// What a finished stream leaves behind for the session.
 pub(crate) struct Settled {
+    pub(crate) pin: Option<super::runtime::ResidencyPin>,
+    pub(crate) recording: Option<Box<crate::planning::Recording>>,
+    #[cfg(feature = "validation")]
+    pub(super) schema_receipt: Option<Box<super::validated::SchemaReceipt>>,
     pub(crate) max_tokens: Option<usize>,
     pub(crate) close_after: bool,
 }
@@ -170,11 +181,17 @@ impl StreamCore {
         next_message_id: MessageId,
         model: Model,
         cancel: Arc<AtomicBool>,
-        settled: Settled,
+        mut settled: Settled,
     ) -> Self {
+        if let Some(recording) = &mut settled.recording {
+            recording.reuse = Some(Arc::clone(&inner.receiver_lifetime));
+        }
         Self {
             inner,
+            cache_generation: model.runtime().kv_generation(),
             model,
+            #[cfg(feature = "validation")]
+            schema_receipt: settled.schema_receipt.map(|receipt| *receipt),
             assembler: Assembler::new(CallIds::new(next_message_id), settled.max_tokens),
             queue: VecDeque::new(),
             done: false,
@@ -182,6 +199,8 @@ impl StreamCore {
             failed: None,
             response: None,
             cancel,
+            recording: settled.recording,
+            pin: settled.pin,
             close_after: settled.close_after,
         }
     }
@@ -191,6 +210,7 @@ impl StreamCore {
         next_message_id: MessageId,
         model: Model,
         cancel: Arc<AtomicBool>,
+        recording: Option<Box<crate::planning::Recording>>,
     ) -> Self {
         let (_, rx) = std::sync::mpsc::sync_channel(1);
         let mut core = Self::new(
@@ -199,6 +219,10 @@ impl StreamCore {
             model,
             cancel,
             Settled {
+                pin: None,
+                recording,
+                #[cfg(feature = "validation")]
+                schema_receipt: None,
                 max_tokens: None,
                 close_after: false,
             },
@@ -207,13 +231,25 @@ impl StreamCore {
         core.settled = true;
         core.queue
             .push_back(Event::Finished(FinishReason::Cancelled));
-        core.response = Some(Response::assembled(
+        core.attach_response(Response::assembled(
             AssistantMessage::default(),
             FinishReason::Cancelled,
             GenerationStats::default(),
             None,
         ));
         core
+    }
+
+    fn attach_response(&mut self, mut response: Response) {
+        #[cfg(feature = "validation")]
+        {
+            response.schema_receipt = self.schema_receipt.take();
+        }
+        if let Some(mut recording) = self.recording.take() {
+            response.report = Some(recording.complete(&response));
+        }
+        self.response = Some(response);
+        self.pin.take();
     }
 
     /// The next event while the backend is still producing them.
@@ -233,6 +269,10 @@ impl StreamCore {
                 Some(Ok(event)) => self.queue.extend(self.assembler.push(event)),
                 Some(Err(e)) => {
                     self.done = true;
+                    if let Some(mut recording) = self.recording.take() {
+                        recording.end(crate::planning::Outcome::Failed);
+                    }
+                    self.pin.take();
                     self.failed = Some(StreamFailure {
                         code: e.code().unwrap_or("stream_failed").into(),
                         message: match &e {
@@ -278,13 +318,33 @@ impl StreamCore {
                 .iter()
                 .any(|part| matches!(part, OutputPart::Speech(_)));
         let message_id = worth_recording.then(|| session.push(record_of(&message)));
+        if !cancelled
+            && !self.close_after
+            && shed == 0
+            && let Some(generation) = self.cache_generation
+            && let Some(reply) = session.latest()
+        {
+            let (done, ack) = std::sync::mpsc::channel();
+            if engine
+                .send(crate::controller::ControllerCmd::CheckpointChat {
+                    chat_id: session.id().to_string(),
+                    cancel: self.cancel.clone(),
+                    reply: reply.clone(),
+                    generation,
+                    done,
+                })
+                .is_ok()
+            {
+                let _ = ack.recv();
+            }
+        }
 
         // Stopping evicts the backend's runtime, and a per-turn prefix must
         // not be continued: either way the next turn rebuilds.
         if cancelled || self.close_after {
             session.opened = false;
         }
-        self.response = Some(Response::assembled(
+        self.attach_response(Response::assembled(
             message,
             finish_reason,
             stats,
@@ -314,10 +374,7 @@ impl StreamCore {
                     code: "stream_failed".into(),
                     message: "the stream ended without an outcome".into(),
                 });
-                Err(Error::Generation {
-                    code: failure.code,
-                    message: failure.message,
-                })
+                Err(Error::generation(failure.code, failure.message))
             }
         }
     }
@@ -373,6 +430,9 @@ impl Iterator for EventStream<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if let Some(event) = self.core.pull() {
+                if let (Some(recording), Ok(value)) = (&self.core.recording, &event) {
+                    recording.delivery.observe(value);
+                }
                 return Some(event);
             }
             if self.core.needs_completion() {
@@ -441,7 +501,10 @@ impl Canceller {
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
         // A controller that is gone ends the stream by itself.
-        let _ = self.model.engine().stop(self.chat_id.clone());
+        let _ = self
+            .model
+            .engine()
+            .stop_turn(self.chat_id.clone(), self.flag.clone());
     }
 
     /// Whether [`Canceller::cancel`] has been called.
@@ -578,7 +641,7 @@ impl Assembler {
                     name: call.name,
                     // Kept as a string when it was not JSON: a malformed
                     // call is still visible rather than dropped.
-                    arguments: serde_json::from_str(&call.arguments)
+                    arguments: crate::types::unique_json(&call.arguments)
                         .unwrap_or_else(|_| serde_json::Value::String(call.arguments)),
                 };
                 self.calls.push(call.clone());
@@ -606,26 +669,24 @@ impl Assembler {
             out.push(Event::Usage(usage));
         }
 
-        let reason = if !self.calls.is_empty() && !matches!(finish, Finish::Stopped) {
-            FinishReason::ToolCall
-        } else {
-            match finish {
-                Finish::Eos => {
-                    // The backends report end-of-sequence for both; the
-                    // budget is the only way to tell them apart.
-                    let at_budget = stats.reported()
-                        && self
-                            .max_tokens
-                            .is_some_and(|max| usage.completion_tokens as usize >= max);
-                    if at_budget {
-                        FinishReason::Length
-                    } else {
-                        FinishReason::Stop
-                    }
+        // A provisional call never overrides cancellation or exhaustion.
+        let reason = match finish {
+            Finish::Eos => {
+                // Backends report EOS for both a stop and a token limit.
+                let at_budget = stats.reported()
+                    && self
+                        .max_tokens
+                        .is_some_and(|max| usage.completion_tokens as usize >= max);
+                if at_budget {
+                    FinishReason::Length
+                } else if !self.calls.is_empty() {
+                    FinishReason::ToolCall
+                } else {
+                    FinishReason::Stop
                 }
-                Finish::Stopped => FinishReason::Cancelled,
-                other => FinishReason::Other(format!("{other:?}")),
             }
+            Finish::Stopped => FinishReason::Cancelled,
+            other => FinishReason::Other(format!("{other:?}")),
         };
         out.push(Event::Finished(reason.clone()));
         self.finish_reason = Some(reason);
@@ -1005,6 +1066,37 @@ mod tests {
         // No token count means no grounds to claim the budget was hit.
         let (_, _, reason) = run(&["x"], Finish::Eos);
         assert_eq!(reason, FinishReason::Stop);
+    }
+
+    #[test]
+    fn a_provisional_tool_call_cannot_mask_the_terminal_reason() {
+        for (finish, expected) in [
+            (Finish::Eos, FinishReason::Length),
+            (Finish::Stopped, FinishReason::Cancelled),
+            (
+                Finish::ToolDepthReached,
+                FinishReason::Other("ToolDepthReached".into()),
+            ),
+        ] {
+            let mut a = Assembler::new(CallIds::new(MessageId::for_test(1)), Some(4));
+            a.push(TokenEvent::ToolCall(StreamToolCall {
+                id: None,
+                name: "read".into(),
+                arguments: "{}".into(),
+            }));
+            a.push(TokenEvent::Stats(ExecutionStats {
+                decode_tokens: 4,
+                ..Default::default()
+            }));
+            assert_eq!(
+                a.finish(finish).pop(),
+                Some(Event::Finished(expected.clone()))
+            );
+            let (message, actual, stats, _) = a.take();
+            assert_eq!(actual, expected);
+            assert_eq!(message.tool_calls().len(), 1);
+            assert_eq!(stats.usage().completion_tokens, 4);
+        }
     }
 
     #[test]

@@ -1,0 +1,25 @@
+{
+  "system": "Reply briefly in English. Keep all replies under ten words.",
+  "chat": "Name one river. This is question",
+  "tool": {"id":"fixture","type":"function","function":{"name":"lookup","arguments":"{}"}},
+  "rounds": 20,
+  "max_tokens": 16,
+  "foreground": "Write the numbers one to ten as words.",
+  "deadline_us": 500000,
+  "peer": " Count",
+  "peer_repeat": 1900,
+  "expected": {
+    "retained": ["Stop","Length"],
+    "rebuilt": ["Stop","Length"],
+    "first": ["Stop","Length"],
+    "restored": ["Stop","Length"],
+    "idle": ["Stop","Length"],
+    "foreground": ["Stop","Length"],
+    "peer_cancel": ["Cancelled"],
+    "peer_drop": ["Dropped"],
+    "refusal": ["Refused"],
+    "decode_cancel": ["Cancelled"],
+    "followup": ["Stop","Length"]
+  },
+  "dflash2": {"limits":[16,128,512],"variants":["plain","draft"],"states":["cold","resident","incompatible"],"expected":"equal greedy output on supported pairs"}
+}

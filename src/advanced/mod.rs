@@ -36,6 +36,7 @@ pub mod runtime {
         RuntimeBuilder, RuntimeStats, WorkingMemoryReservation,
     };
     pub use crate::hardware::{GpuBackend, HardwareProfile};
+    pub use crate::kv::{KvCachePolicy, KvCacheStats, KvMiss, KvReuse};
     /// Memory governance the residency decisions are made against.
     pub use crate::memory::{
         DesktopMemoryPolicy, DesktopMemoryStatus, MachineMemoryTier, MemoryBudgets, MemoryGovernor,

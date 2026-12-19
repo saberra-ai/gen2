@@ -1,0 +1,37 @@
+# Pio and Flock candidate smoke
+
+Two offline runs on an Apple M4 Pro with macOS 26.3, Rust 1.95.0 and
+`aarch64-apple-darwin` passed the two Flock inference wire tests and the
+model-backed `inference::candidate::candidate_host` test. The isolated
+consumer used the Pio and Flock revisions in [the replay guide](README.md).
+Cargo resolved the local Gen2 checkout at
+`eddff569028967fd9ea69c483751c99feb3b592c` with uncommitted changes.
+The test used a frozen copy with the identical inventory after the active
+checkout changed during the first build. The executable reported the
+inventory digest below. Cargo enabled `backend-llamacpp`, `asr-dynamic`,
+`backend-asr-onnx` and `onnx-dynamic`. The native package targeted macOS
+14.0 and pinned llama.cpp `8642541b255bfb5dc39cd351a178be09013a55d6`.
+
+| Check | Observed result |
+|---|---|
+| Rebuilt and retained sessions | All 20 greedy reply texts and finish reasons matched. Each path reported 7,686 prompt tokens on the first run and 7,735 on the second. The fixture creates fresh task and tool IDs each run. |
+| Host session reuse | 16 appends. Initial history, a tool result, catalog change and history edit rebuilt the projection. A revision gap also rebuilt, and a different profile was denied. |
+| Peer stream | Text and named, schema-checked proposals returned without tool execution. A second request while occupied received `Busy`. |
+| Cancellation | A partial reply ended `Cancelled` with no calls. Dropping the Flock guard returned `Interrupted`. A dropped receiver released the worker for local chat. |
+| Limits | Prompt overflow returned `ContextLimit` before deltas. The output byte limit returned `Invalid` after deltas. Constrained pressure refused peer work with `Busy` and still admitted local chat. |
+| Speech | Bark returned a nonempty transcript from a synthetic 16 kHz voice fixture while the host exercised the chat worker. |
+
+The scope is in-process post-admission verification. It does not qualify peer
+pairing, network transport, physical mobile devices, latency or KV savings.
+The original Pio and Flock checkouts were untouched.
+
+| Input | SHA-256 |
+|---|---|
+| Gen2 inventory | `f7192936e39e5ef7bb6f0610d2c603bed81b30bdac5dc56059afdf3b058d3f03` |
+| Host patch | `e4ad7357c85e926c8b4cee7c7621a72cf4108868963e61b39e2a611461f93920` |
+| Host lockfile, first run | `dd594fb57bcce383d3190a6a9a38fa2443d3319df23d7243f17ef3ec65bf033f` |
+| Freshly resolved host lockfile, second run | `18296a1c2bec3b0eedf7838014b020c09f44ce463c5558c6aaee578662993633` |
+| Native package manifest | `18d98d65d5a6bd4aba73d7c21000bd5e81bfa2e2925312e5f70fb091b9f658eb` |
+| LFM2.5-1.2B-Instruct Q4_K_M | `856aeee6d85ac684b1db8dee48795b44fc06731ecda03aee36ece682413a9b9a` |
+| Bark ONNX manifest | `8cd94f24f677b74f9e92306039491f23e3e22863205e59a5bdda322026f98f8c` |
+| ONNX Runtime 1.24.4 | `f958c8c8f50a787f64cd13aa5f07710b97075d9869c6983dc0001d2452100eaa` |

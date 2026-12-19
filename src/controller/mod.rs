@@ -3,6 +3,9 @@
 //! Runtime contract (lifecycle, teardown, delivery, snapshots): repository file
 //! `docs/gen2-controller-runtime-contract.md`.
 mod commands;
+mod compute;
+mod queue;
+pub(crate) use queue::Scheduling;
 mod config;
 mod lifecycle;
 pub(crate) mod metrics;
@@ -26,6 +29,7 @@ pub use state::ControllerState;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -76,12 +80,30 @@ impl SystemTask {
     }
 }
 
-/// Primary user chat vs an internal system inference workload.
+/// Scheduling hint for one turn. Background turns share time with system work.
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, serde::Serialize)]
+pub enum Priority {
+    #[default]
+    Foreground,
+    Background,
+}
+
+impl From<Priority> for WorkloadKind {
+    fn from(priority: Priority) -> Self {
+        match priority {
+            Priority::Foreground => Self::PrimaryChat,
+            Priority::Background => Self::BackgroundChat,
+        }
+    }
+}
+
+/// User chat vs an internal system inference workload.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[non_exhaustive]
 pub enum WorkloadKind {
     PrimaryChat,
+    BackgroundChat,
     SystemTask(SystemTask),
 }
 
@@ -116,6 +138,12 @@ pub enum FailureReason {
 pub(super) enum ChatRunState {
     /// Session may exist but no generation is active (reserved for future use).
     Idle,
+    Preparing {
+        started: Instant,
+        receiver: Option<std::sync::Weak<std::sync::OnceLock<crate::kv::KvReuse>>>,
+        delivered: Option<usize>,
+        dropped: usize,
+    },
     CapturingMicrophone,
     Generating {
         puller: crate::generation::TokenPuller,
@@ -139,8 +167,16 @@ impl ChatRunState {
         matches!(self, Self::CapturingMicrophone)
     }
 
+    pub(super) fn abandoned_prefill(&self) -> bool {
+        matches!(self, Self::Preparing { receiver: Some(receiver), .. } if receiver.strong_count() == 0)
+    }
+
+    pub(super) fn is_runnable(&self) -> bool {
+        self.is_generating() || matches!(self, Self::Preparing { .. })
+    }
+
     pub(super) fn is_in_flight(&self) -> bool {
-        self.is_generating() || self.is_capturing_microphone()
+        self.is_runnable() || self.is_capturing_microphone()
     }
 
     pub(super) fn is_paused(&self) -> bool {
@@ -207,6 +243,15 @@ impl SystemTask {
 /// - **Utility** — embeddings, system inference, shutdown
 #[non_exhaustive]
 pub enum ControllerCmd {
+    /// Bind the exact assistant record to the completed native invocation.
+    #[doc(hidden)]
+    CheckpointChat {
+        chat_id: String,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        reply: crate::Message,
+        generation: u64,
+        done: Sender<()>,
+    },
     // ── Model lifecycle ──────────────────────────────────────────────
     /// Load or reload the primary LLM from disk with the given settings.
     LoadModel {
@@ -223,6 +268,11 @@ pub enum ControllerCmd {
         /// outright, so `Ok` on its own cannot say whether the caller got the
         /// vision projector and the GPU offload it asked for.
         resp: Sender<Result<crate::engine::LoadOutcome, String>>,
+    },
+    LoadPlannedModel {
+        model_path: PathBuf,
+        settings: Settings,
+        resp: Sender<crate::Result<()>>,
     },
     /// Apply new sampling/system settings without reloading the model.
     ApplySettings {
@@ -245,6 +295,9 @@ pub enum ControllerCmd {
     /// What the loaded model can accept — text, images, audio.
     GetCapabilities {
         resp: Sender<crate::engine::Capabilities>,
+    },
+    GetRequestCapabilities {
+        resp: Sender<Option<crate::model::RequestCapabilities>>,
     },
     /// Drop the loaded model, freeing its memory. The engine stays up.
     UnloadModel { resp: Sender<()> },
@@ -295,6 +348,25 @@ pub enum ControllerCmd {
     },
 
     // ── Chat operations ──────────────────────────────────────────────
+    RunTurn {
+        priority: Priority,
+        start_before: Option<std::time::Instant>,
+        queue_delay: Option<Arc<std::sync::OnceLock<u64>>>,
+        receiver: std::sync::Weak<std::sync::OnceLock<crate::kv::KvReuse>>,
+        chat_id: String,
+        messages: Vec<Message>,
+        transcript: Option<Vec<Message>>,
+        gen_spec: GenSpec,
+        thinking: crate::generation::ThinkingMode,
+        tools: Option<(Vec<ToolSpec>, String)>,
+        tx: SyncSender<ControllerEvent>,
+        cancel: Arc<AtomicBool>,
+    },
+    /// Clean up only the invocation identified by this turn's stop flag.
+    StopTurn {
+        chat_id: String,
+        cancel: Arc<AtomicBool>,
+    },
     /// Start a new chat session with full message history.
     StartChat {
         chat_id: String,
@@ -468,6 +540,7 @@ pub enum ControllerEvent {
 /// Keep request capacity refusals distinct from transient backend failures.
 fn backend_failure(error: crate::engine::ExecError) -> ControllerEvent {
     let code = match &error {
+        crate::engine::ExecError::Cancelled => return ControllerEvent::Stopped,
         crate::engine::ExecError::ContextOverflow(_) => "context_overflow",
         crate::engine::ExecError::Coded { code, .. } => code.as_str(),
         _ => "generation_error",
@@ -479,14 +552,50 @@ fn backend_failure(error: crate::engine::ExecError) -> ControllerEvent {
 }
 
 #[derive(Clone)]
+enum CommandSender {
+    Local {
+        tx: Sender<queue::Envelope>,
+        queue: queue::Queue,
+        resident: std::sync::Weak<AtomicBool>,
+        wake: Option<thread::Thread>,
+    },
+    Raw(Sender<ControllerCmd>),
+}
+
+#[derive(Clone)]
 pub struct ControllerHandle {
-    tx: Sender<ControllerCmd>,
-    config: ControllerConfig,
+    tx: CommandSender,
+    config: Arc<ControllerConfig>,
 }
 
 impl ControllerHandle {
+    pub(crate) fn model_ready(&self) -> bool {
+        match &self.tx {
+            CommandSender::Local { resident, .. } => resident
+                .upgrade()
+                .is_some_and(|ready| ready.load(std::sync::atomic::Ordering::Acquire)),
+            CommandSender::Raw(_) => false,
+        }
+    }
+
     pub fn send(&self, cmd: ControllerCmd) -> Result<(), String> {
-        self.tx.send(cmd).map_err(|e| e.to_string())
+        self.send_checked(cmd).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn send_checked(&self, cmd: ControllerCmd) -> crate::Result<()> {
+        match &self.tx {
+            CommandSender::Raw(tx) => tx.send(cmd).map_err(|_| crate::Error::ControllerGone),
+            CommandSender::Local {
+                tx, queue, wake, ..
+            } => {
+                tx.send(queue.enqueue(cmd)?)
+                    .map_err(|_| crate::Error::ControllerGone)?;
+                if let Some(thread) = wake {
+                    thread.unpark();
+                }
+                Ok(())
+            }
+        }
     }
 
     /// The controller configuration. Use `config().event_channel_capacity`
@@ -551,7 +660,7 @@ impl ControllerHandle {
     /// Fire-and-forget: pre-load weights for `model_dir` in a background thread.
     /// The next `load_model` call for the same path will skip synchronous I/O.
     pub fn warm_model(&self, model_dir: PathBuf) {
-        let _ = self.tx.send(ControllerCmd::WarmModel { model_dir });
+        let _ = self.send(ControllerCmd::WarmModel { model_dir });
     }
 
     /// Create a `ControllerHandle` from a raw sender. Intended for testing
@@ -559,8 +668,8 @@ impl ControllerHandle {
     #[doc(hidden)]
     pub fn new_for_test(tx: Sender<ControllerCmd>) -> Self {
         Self {
-            tx,
-            config: ControllerConfig::default(),
+            tx: CommandSender::Raw(tx),
+            config: Arc::default(),
         }
     }
 }
@@ -921,7 +1030,7 @@ impl InferenceHandle {
 
 /// Start the inference controller with explicit configuration.
 pub fn start_controller_with_config(config: ControllerConfig) -> ControllerHandle {
-    start_controller_joinable(config).0
+    start_controller_joinable(config, Default::default()).0
 }
 
 /// As [`start_controller_with_config`], but also hands back the loop's
@@ -933,15 +1042,46 @@ pub fn start_controller_with_config(config: ControllerConfig) -> ControllerHandl
 /// not just ask it to stop. `Engine` uses this to join on drop.
 pub(crate) fn start_controller_joinable(
     config: ControllerConfig,
+    cache: crate::kv::Cache,
+) -> (ControllerHandle, thread::JoinHandle<()>) {
+    start_controller_joinable_with_scheduling(config, Scheduling::default(), cache)
+}
+
+pub(crate) fn start_controller_joinable_with_scheduling(
+    config: ControllerConfig,
+    scheduling: Scheduling,
+    cache: crate::kv::Cache,
+) -> (ControllerHandle, thread::JoinHandle<()>) {
+    spawn_controller(config, scheduling, crate::backend::Engine::new, None, cache)
+}
+
+pub(crate) fn spawn_controller(
+    config: ControllerConfig,
+    scheduling: Scheduling,
+    build: impl FnOnce() -> crate::backend::Engine + Send + 'static,
+    utilities: Option<crate::utilities::UtilityWorker>,
+    cache: crate::kv::Cache,
 ) -> (ControllerHandle, thread::JoinHandle<()>) {
     tracing::debug!(?config, "starting inference controller");
-    let (tx, rx): (Sender<ControllerCmd>, Receiver<ControllerCmd>) = channel();
+    let (tx, rx) = channel();
     let handle_config = config.clone();
-    let join = thread::spawn(move || run_loop(rx, config));
+    let policy = scheduling.clone();
+    let ready = Arc::new(AtomicBool::new(false));
+    let resident = Arc::downgrade(&ready);
+    let join = thread::spawn(move || {
+        run_loop_with_engine(rx, config, build(), utilities, cache, policy, ready)
+    });
+    let wake = scheduling.gpu.as_ref().map(|_| join.thread().clone());
+    let tx = CommandSender::Local {
+        tx,
+        queue: queue::Queue::new(scheduling),
+        resident,
+        wake,
+    };
     (
         ControllerHandle {
             tx,
-            config: handle_config,
+            config: Arc::new(handle_config),
         },
         join,
     )
@@ -987,15 +1127,12 @@ pub(crate) fn start_controller_with_engine_and_utilities(
     build: Box<dyn FnOnce() -> crate::backend::Engine + Send>,
     utilities: Option<crate::utilities::UtilityWorker>,
 ) -> (ControllerHandle, thread::JoinHandle<()>) {
-    let (tx, rx): (Sender<ControllerCmd>, Receiver<ControllerCmd>) = channel();
-    let handle_config = config.clone();
-    let join = thread::spawn(move || run_loop_with_engine(rx, config, build(), utilities));
-    (
-        ControllerHandle {
-            tx,
-            config: handle_config,
-        },
-        join,
+    spawn_controller(
+        config,
+        Scheduling::default(),
+        build,
+        utilities,
+        Default::default(),
     )
 }
 
@@ -1011,6 +1148,7 @@ pub(super) struct ChatRuntime {
     pub(super) session: Arc<crate::session_rt::Session>,
     pub(super) tx: SyncSender<ControllerEvent>,
     pub(super) workload: WorkloadKind,
+    pub(super) cancel: Arc<AtomicBool>,
     pub(super) last_used: Instant,
     /// Last spec used for `Session::pull` (Resume / Continue paths).
     pub(super) last_gen_spec: GenSpec,
@@ -1023,71 +1161,163 @@ pub(super) struct ChatRuntime {
 impl ChatRuntime {
     /// `true` when this runtime should receive scheduler ticks.
     pub(super) fn should_tick(&self) -> bool {
-        self.state.is_generating()
+        self.state.is_runnable()
+    }
+
+    fn can_tick(&self, background_allowed: bool) -> bool {
+        self.should_tick()
+            && (background_allowed
+                || matches!(self.workload, WorkloadKind::PrimaryChat)
+                || self.cancel.load(std::sync::atomic::Ordering::Acquire)
+                || self.state.abandoned_prefill())
+    }
+
+    fn queue_prefill(
+        &mut self,
+        delivered: Option<usize>,
+        dropped: usize,
+        receiver: Option<std::sync::Weak<std::sync::OnceLock<crate::kv::KvReuse>>>,
+    ) {
+        self.last_used = Instant::now();
+        self.state = ChatRunState::Preparing {
+            started: self.last_used,
+            receiver,
+            delivered,
+            dropped,
+        };
     }
 }
 
-fn run_loop(rx: Receiver<ControllerCmd>, config: ControllerConfig) {
-    run_loop_with_engine(rx, config, crate::backend::Engine::new(), None)
-}
-
 fn run_loop_with_engine(
-    rx: Receiver<ControllerCmd>,
+    rx: Receiver<queue::Envelope>,
     config: ControllerConfig,
     engine: crate::backend::Engine,
     utilities: Option<crate::utilities::UtilityWorker>,
+    cache: crate::kv::Cache,
+    policy: Scheduling,
+    ready: Arc<AtomicBool>,
 ) {
-    let tick_busy = Duration::from_millis(0);
+    use std::sync::atomic::Ordering::Release;
+    let mut client = policy.gpu.map(compute::Client::new);
+    let mut pending = std::collections::VecDeque::<queue::Envelope>::new();
     let mut state = match utilities {
         Some(utilities) => ControllerState::with_engine_and_utilities(engine, config, utilities),
         None => ControllerState::with_engine(engine, config),
     };
 
-    'outer: loop {
-        if state.chats.is_empty() {
-            match rx.recv() {
-                Err(_) => break,
-                Ok(ControllerCmd::Shutdown) => break,
-                Ok(cmd) => {
-                    if let ControlFlow::Break = commands::dispatch_cmd(cmd, &mut state) {
-                        break;
-                    }
-                }
-            }
-            continue;
+    state.cache = cache;
+    loop {
+        let background = policy.signals.allows_background();
+        let runnable = state.chats.values().any(|chat| chat.can_tick(background));
+        let admitted = pending.iter().any(|job| job.ready(background));
+        if !runnable
+            && !admitted
+            && let Some(client) = &mut client
+        {
+            client.withdraw();
         }
-
-        // Waiting for a command before pulling the next token puts that wait
-        // on every token. At `tick_idle` of 2ms against a model decoding in
-        // 4ms, that was a third of throughput spent idle — measured at 73% of
-        // llama.cpp's own rate on the same file, and back to parity without
-        // it. While something is generating, take whatever command has already
-        // arrived and get on with decoding; the decode itself paces the loop.
-        //
-        // The wait stays for chats that are resident but not generating, which
-        // is what keeps an idle controller off the CPU.
-        let generating = state.chats.values().any(|c| c.state.is_generating());
-        let received = if generating {
+        let received = if !runnable && !admitted && !pending.is_empty() {
+            rx.recv_timeout(state.tick_idle())
+        } else if !runnable
+            && pending
+                .front()
+                .is_some_and(|job| job.background() && !job.foreground_head_start_elapsed())
+        {
+            rx.recv_timeout(state.tick_idle().min(Duration::from_millis(2)))
+        } else if runnable || admitted {
             rx.try_recv().map_err(|e| match e {
                 std::sync::mpsc::TryRecvError::Empty => RecvTimeoutError::Timeout,
                 std::sync::mpsc::TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
             })
+        } else if state.chats.is_empty() {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
             rx.recv_timeout(state.tick_idle())
         };
-
+        let drained = received.is_err();
         match received {
-            Ok(ControllerCmd::Shutdown) => break 'outer,
-            Ok(cmd) => {
-                if let ControlFlow::Break = commands::dispatch_cmd(cmd, &mut state) {
-                    break 'outer;
+            Ok(envelope) if envelope.is_job() => {
+                let background = envelope.background();
+                pending.push_back(envelope);
+                if background && pending.len() < 8 {
+                    continue;
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => break 'outer,
+            Ok(envelope) => {
+                let cmd = envelope.dequeue();
+                let changing_model = matches!(
+                    cmd,
+                    ControllerCmd::Shutdown
+                        | ControllerCmd::LoadPlannedModel { .. }
+                        | ControllerCmd::LoadModel { .. }
+                        | ControllerCmd::UnloadModel { .. }
+                        | ControllerCmd::ReloadModel { .. }
+                );
+                if changing_model {
+                    ready.store(false, Release);
+                    for job in pending.drain(..) {
+                        job.stopped_by(&ControllerCmd::Shutdown);
+                    }
+                }
+                if matches!(
+                    cmd,
+                    ControllerCmd::StopChat { .. } | ControllerCmd::StopTurn { .. }
+                ) {
+                    pending.retain(|job| !job.stopped_by(&cmd));
+                }
+                if let ControlFlow::Break = commands::dispatch_cmd(cmd, &mut state) {
+                    break;
+                }
+                if changing_model {
+                    ready.store(state.engine.is_model_loaded(), Release);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
 
-        commands::tick_active_chats(&mut state, tick_busy);
+        let background = policy.signals.allows_background();
+        let mut permit = None;
+        if let Some(client) = &mut client {
+            if (pending.iter().any(|job| job.ready(background))
+                || state.chats.values().any(|chat| chat.can_tick(background)))
+                && state.engine.gpu_offload().is_some_and(|gpu| gpu.on_gpu())
+            {
+                permit = client.try_acquire();
+                if permit.is_none() {
+                    // A new command and a permit release both unpark us.
+                    // Drain commands first, since unpark tokens coalesce.
+                    if drained {
+                        thread::park_timeout(state.tick_idle());
+                    }
+                    continue;
+                }
+            } else {
+                client.withdraw();
+            }
+        }
+        let first = pending
+            .iter()
+            .position(|job| {
+                job.ready(background) && (!job.background() || job.foreground_head_start_elapsed())
+            })
+            .or_else(|| {
+                (!state.chats.values().any(|chat| {
+                    chat.should_tick() && matches!(chat.workload, WorkloadKind::PrimaryChat)
+                }))
+                .then(|| pending.iter().position(|job| job.ready(background)))
+                .flatten()
+            });
+        if let Some(job) = first.and_then(|i| pending.remove(i))
+            && let ControlFlow::Break = commands::dispatch_cmd(job.dequeue(), &mut state)
+        {
+            break;
+        }
+        commands::tick_active_chats(&mut state, Duration::ZERO, background);
+        if state.idle_unloaded_llm.is_some() {
+            ready.store(false, Release);
+        }
+        drop(permit);
     }
 
     for (_id, chat) in state.chats.drain() {

@@ -13,9 +13,11 @@ use std::time::Instant;
 #[derive(Debug)]
 pub(super) struct ScheduleView {
     pub ephemeral: bool,
-    pub paused: bool,
+    pub background: bool,
     pub finished: bool,
-    pub has_puller: bool,
+    pub idle: bool,
+    pub paused: bool,
+    pub runnable: bool,
     pub last_used: Instant,
 }
 
@@ -24,9 +26,11 @@ impl super::ChatRuntime {
     pub(super) fn schedule_view(&self) -> ScheduleView {
         ScheduleView {
             ephemeral: self.workload.is_system_task(),
-            paused: self.state.is_paused(),
+            background: !matches!(self.workload, super::WorkloadKind::PrimaryChat),
             finished: self.state.is_terminal(),
-            has_puller: self.state.is_generating(),
+            paused: self.state.is_paused(),
+            runnable: self.state.is_runnable(),
+            idle: self.state.is_terminal() || matches!(self.state, super::ChatRunState::Idle),
             last_used: self.last_used,
         }
     }
@@ -43,35 +47,29 @@ pub(super) fn views(chats: &HashMap<String, super::ChatRuntime>) -> HashMap<Stri
 
 /// Pick the eviction target: the chat with the oldest `last_used` timestamp.
 ///
-/// Returns the key of the victim, or `None` if the map is empty.
 pub(super) fn pick_eviction_target(views: &HashMap<String, ScheduleView>) -> Option<String> {
     views
         .iter()
-        .min_by_key(|(_k, v)| v.last_used)
+        .filter(|(_, v)| v.idle)
+        .min_by_key(|(k, v)| (v.last_used, *k))
         .map(|(k, _)| k.clone())
 }
 
-/// Collect chat IDs in tick order: primary (non-ephemeral) chats first,
-/// then ephemeral. Only includes chats that are ready to tick
-/// (not paused, not finished, puller present).
-///
-/// This ensures the active user chat always gets compute first;
-/// title gen and suggestions don't steal ticks from the live chat.
+const BACKGROUND_AGE: std::time::Duration = std::time::Duration::from_millis(64);
+
+fn rank<'a>(now: Instant, id: &'a str, view: &ScheduleView) -> (bool, Instant, &'a str) {
+    let aged = now.duration_since(view.last_used) >= BACKGROUND_AGE;
+    (view.background && !aged, view.last_used, id)
+}
+
 pub(super) fn tick_order(views: &HashMap<String, ScheduleView>) -> Vec<String> {
-    let mut keys = Vec::new();
-    let mut ephemeral_start = 0usize;
-    for (id, v) in views.iter() {
-        if v.paused || v.finished || !v.has_puller {
-            continue;
-        }
-        if !v.ephemeral {
-            keys.insert(ephemeral_start, id.clone());
-            ephemeral_start += 1;
-        } else {
-            keys.push(id.clone());
-        }
-    }
-    keys
+    let now = Instant::now();
+    let mut entries: Vec<_> = views
+        .iter()
+        .filter(|(_, view)| view.runnable && !view.finished && !view.paused)
+        .collect();
+    entries.sort_unstable_by_key(|(id, view)| rank(now, id, view));
+    entries.into_iter().map(|(id, _)| id.clone()).collect()
 }
 
 /// Whether a chat should be auto-cleaned from the map.
@@ -88,14 +86,16 @@ mod tests {
         ephemeral: bool,
         paused: bool,
         finished: bool,
-        has_puller: bool,
+        runnable: bool,
         age_ms: u64,
     ) -> ScheduleView {
         ScheduleView {
             ephemeral,
-            paused,
+            background: ephemeral,
             finished,
-            has_puller,
+            idle: finished,
+            paused,
+            runnable,
             last_used: Instant::now() - Duration::from_millis(age_ms),
         }
     }
@@ -109,22 +109,33 @@ mod tests {
     }
 
     #[test]
-    fn eviction_single_entry() {
+    fn eviction_skips_active_chats() {
         let mut m = HashMap::new();
         m.insert("a".into(), view(false, false, false, true, 100));
-        assert_eq!(pick_eviction_target(&m), Some("a".into()));
+        assert_eq!(pick_eviction_target(&m), None);
     }
 
     #[test]
     fn eviction_picks_oldest() {
         let mut m = HashMap::new();
-        m.insert("new".into(), view(false, false, false, true, 10));
-        m.insert("old".into(), view(false, false, false, true, 1000));
-        m.insert("mid".into(), view(false, false, false, true, 500));
+        m.insert("new".into(), view(false, false, true, false, 10));
+        m.insert("old".into(), view(false, false, true, false, 1000));
+        m.insert("mid".into(), view(false, false, true, false, 500));
         assert_eq!(pick_eviction_target(&m), Some("old".into()));
     }
 
     // ── Tick order ─────────────────────────────────────────────────────
+
+    #[test]
+    fn a_waiting_background_job_ages_into_foreground_service() {
+        let old = view(true, false, false, true, 150);
+        let recent = view(true, false, false, true, 5);
+        let primary = view(false, false, false, true, 0);
+        let now = Instant::now();
+        assert!(rank(now, "old", &old) < rank(now, "primary", &primary));
+        assert!(rank(now, "primary", &primary) < rank(now, "recent", &recent));
+        assert!(rank(now, "a", &primary) < rank(now, "b", &primary));
+    }
 
     #[test]
     fn tick_order_empty() {
@@ -164,7 +175,6 @@ mod tests {
         m.insert("e2".into(), view(true, false, false, true, 0));
         let order = tick_order(&m);
         assert_eq!(order.len(), 4);
-        // First two should be primaries (order among them is HashMap-order, unspecified)
         let primaries: Vec<_> = order.iter().take(2).collect();
         assert!(primaries.iter().all(|k| k.starts_with("p")));
         let ephemerals: Vec<_> = order.iter().skip(2).collect();

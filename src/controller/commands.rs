@@ -2,7 +2,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::engine::{EmbedLoadRequest, ExecError};
@@ -73,6 +73,7 @@ fn load_fallback_rungs(settings: &crate::engine::Settings, has_mmproj: bool) -> 
 }
 
 struct LoadAttemptError {
+    capacity: bool,
     message: String,
     /// Fatal errors abort the ladder: retrying a corrupt file, unsupported
     /// architecture, or a host-level admission denial with a safer config
@@ -110,10 +111,12 @@ fn attempt_load(
 ) -> Result<(), LoadAttemptError> {
     let fatal_str = |message: String| LoadAttemptError {
         message,
+        capacity: false,
         fatal: true,
     };
     let from_exec = |e: crate::engine::ExecError| LoadAttemptError {
         message: format!("{e:?}"),
+        capacity: matches!(e, crate::engine::ExecError::OutOfMemory(_)),
         fatal: load_error_is_fatal(&e),
     };
 
@@ -210,7 +213,7 @@ fn attempt_load(
 /// output in KV that a later transcript cannot reconstruct.
 fn save_all_chat_kv(state: &ControllerState) {
     use crate::kv::store;
-    if !store::keepwarm_enabled() || state.chats.is_empty() {
+    if !state.cache.environment() || state.chats.is_empty() {
         return;
     }
     let dir = store::kv_dir();
@@ -289,8 +292,7 @@ fn run_residency_maintenance(state: &mut ControllerState) {
 /// freeing the memory while the saved state makes the next request a
 /// sub-second resume instead of a cold prefill.
 pub(super) fn maybe_idle_unload_llm(state: &mut ControllerState) {
-    use crate::kv::store;
-    if !store::keepwarm_enabled() || state.residency.llm.is_none() {
+    if !state.cache.environment() || state.residency.llm.is_none() {
         return;
     }
     let Some(timeout) = std::env::var("PIO_LLM_IDLE_UNLOAD_SECS")
@@ -365,6 +367,10 @@ fn reload_with_admission(state: &mut ControllerState) -> Result<(), String> {
     {
         return Err("llm reload admission denied by residency policy".into());
     }
+    state.request_caps = None;
+    state.cache_model = pending
+        .as_ref()
+        .and_then(|(path, _)| state.cache.model_key(std::path::Path::new(path)));
     state.engine.reload_model().map_err(|e| e.to_string())?;
     if let Some((name, mb)) = pending {
         let now = chrono::Utc::now().timestamp();
@@ -410,8 +416,47 @@ mod memory_admission_tests {
     }
 }
 
+fn finish_model_load(state: &mut ControllerState, loaded_file_bytes: Option<u64>) {
+    for (_, chat) in state.chats.drain() {
+        terminate_runtime_owned(
+            &state.engine,
+            chat,
+            RuntimeOutcome::Completed(CompletionReason::ModelReloaded),
+            state.metrics.as_ref(),
+        );
+    }
+    state.engine.hooks().clear();
+    state.caps = state.engine.backend_caps();
+    state.loaded_model_file_bytes = loaded_file_bytes;
+}
+
 fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> ControlFlow {
     match cmd {
+        ControllerCmd::LoadPlannedModel {
+            model_path,
+            settings,
+            resp,
+        } => {
+            state.request_caps = None;
+            save_all_chat_kv(state);
+            state.cache_model = state.cache.model_key(&model_path);
+            let mut bytes = None;
+            let result = attempt_load(
+                state, model_path, None, settings, None, None, None, &mut bytes,
+            )
+            .map_err(|failure| {
+                if failure.capacity {
+                    crate::Error::BackendCapacity
+                } else {
+                    crate::Error::Load(failure.message)
+                }
+            });
+            if result.is_ok() {
+                finish_model_load(state, bytes);
+            }
+            let _ = resp.send(result);
+            ControlFlow::Continue
+        }
         ControllerCmd::LoadModel {
             model_path,
             mmproj_path,
@@ -421,6 +466,7 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
             api_model,
             resp,
         } => {
+            state.request_caps = None;
             // Capture the loaded LLM's whole-model byte size on success so the
             // remote fit gate can source a real footprint (Part A of VRAM-aware
             // routing). Computed from the same path the engine stats at load
@@ -431,6 +477,7 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
             // (swap policy) — persist quiesced chats' KV first so their
             // conversations resume warm if this model comes back.
             save_all_chat_kv(state);
+            state.cache_model = state.cache.model_key(&model_path);
             // Fallback ladder: retry a failed load with progressively safer
             // configs before surfacing an error. Rung 1 drops the mmproj (a
             // broken vision projector shouldn't brick text chat); rung 2 moves
@@ -481,7 +528,7 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
                         r = Ok(());
                         break;
                     }
-                    Err(LoadAttemptError { message, fatal }) => {
+                    Err(LoadAttemptError { message, fatal, .. }) => {
                         rung_history.push(format!("{}: {}", rung.label, message));
                         tracing::warn!(
                             target: "gen2::load_ladder",
@@ -506,19 +553,7 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
                 }
             }
             if r.is_ok() {
-                for (_, chat) in state.chats.drain() {
-                    terminate_runtime_owned(
-                        &state.engine,
-                        chat,
-                        RuntimeOutcome::Completed(CompletionReason::ModelReloaded),
-                        state.metrics.as_ref(),
-                    );
-                }
-                state.engine.hooks().clear();
-                state.caps = state.engine.backend_caps();
-                // Record the freshly-loaded model's file size (replaces any
-                // prior model's size on reload).
-                state.loaded_model_file_bytes = loaded_file_bytes;
+                finish_model_load(state, loaded_file_bytes);
             }
             // Report what the load actually did. A ladder that rescues a
             // failing load is the right instinct, and `Ok(())` alone cannot
@@ -528,6 +563,7 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
             ControlFlow::Continue
         }
         ControllerCmd::ApplySettings { settings, resp } => {
+            state.request_caps = None;
             let active = state
                 .chats
                 .values()
@@ -633,6 +669,15 @@ fn handle_status_command(state: &mut ControllerState, cmd: ControllerCmd) -> Con
             let _ = resp.send(state.engine.is_model_loaded());
             ControlFlow::Continue
         }
+        ControllerCmd::GetRequestCapabilities { resp } => {
+            let caps = state.engine.is_model_loaded().then(|| {
+                *state
+                    .request_caps
+                    .get_or_insert_with(|| state.engine.request_capabilities())
+            });
+            let _ = resp.send(caps);
+            ControlFlow::Continue
+        }
         ControllerCmd::GetCapabilities { resp } => {
             let _ = resp.send(state.engine.capabilities());
             ControlFlow::Continue
@@ -721,6 +766,7 @@ fn attach_user_turn(
     microphone: bool,
 ) -> Result<(), ExecError> {
     if microphone {
+        ExecError::check_cancelled(&chat.cancel)?;
         if !chat.session.is_capturing_microphone() {
             return Err(ExecError::FeatureUnsupported(
                 "incremental microphone input",
@@ -729,7 +775,9 @@ fn attach_user_turn(
         chat.last_gen_spec = spec;
         chat.state = ChatRunState::CapturingMicrophone;
     } else {
-        let puller = chat.session.pull(spec.clone())?;
+        let puller = chat
+            .session
+            .pull_cancellable(spec.clone(), chat.cancel.clone())?;
         attach_generating_puller(chat, puller, spec);
     }
     chat.last_used = Instant::now();
@@ -798,7 +846,55 @@ fn handle_microphone_command<T>(
     }
 }
 
-fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> ControlFlow {
+fn admit_slot(
+    state: &mut ControllerState,
+    tx: &std::sync::mpsc::SyncSender<ControllerEvent>,
+) -> bool {
+    if state.chats.len() < state.max_active_chats() {
+        return true;
+    }
+    if let Some((_k, victim)) = evict_lru(&mut state.chats) {
+        terminate_runtime_owned(
+            &state.engine,
+            victim,
+            RuntimeOutcome::Completed(CompletionReason::Evicted),
+            state.metrics.as_ref(),
+        );
+        return true;
+    }
+    emit_must_deliver(
+        state.metrics.as_ref(),
+        tx,
+        ControllerEvent::Error {
+            code: "busy".into(),
+            message: "all session slots are occupied".into(),
+        },
+    );
+    false
+}
+
+fn handle_chat_command(
+    state: &mut ControllerState,
+    cmd: ControllerCmd,
+    cancel: Arc<AtomicBool>,
+    receiver: Option<std::sync::Weak<std::sync::OnceLock<crate::kv::KvReuse>>>,
+    workload: WorkloadKind,
+) -> ControlFlow {
+    if let ControllerCmd::StartChat { chat_id, .. } | ControllerCmd::ContinueChat { chat_id, .. } =
+        &cmd
+        && state
+            .chats
+            .get(chat_id)
+            .is_some_and(|chat| chat.state.abandoned_prefill())
+    {
+        terminate_runtime(
+            &state.engine,
+            &mut state.chats,
+            chat_id,
+            RuntimeOutcome::Completed(CompletionReason::ReceiverDropped),
+            &state.metrics,
+        );
+    }
     match cmd {
         ControllerCmd::StartChat {
             chat_id,
@@ -847,16 +943,8 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
                     );
                 }
             }
-            let max_active = state.max_active_chats();
-            if state.chats.len() >= max_active
-                && let Some((_k, victim)) = evict_lru(&mut state.chats)
-            {
-                terminate_runtime_owned(
-                    &state.engine,
-                    victim,
-                    RuntimeOutcome::Completed(CompletionReason::Evicted),
-                    state.metrics.as_ref(),
-                );
+            if !admit_slot(state, &tx) {
+                return ControlFlow::Continue;
             }
             // Keepwarm: wake an idle-unloaded model, then a saved KV blob
             // for this chat resumes without re-prefilling the whole
@@ -864,36 +952,59 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
             // falls back to the cold path inside the backend.
             maybe_wake_llm(state);
             let microphone = has_microphone(&messages);
-            let cache = if !microphone
-                && !pull_spec.require_full_context
-                && crate::kv::store::keepwarm_enabled()
-            {
-                let dir = crate::kv::store::kv_dir();
-                let cand = crate::kv::store::candidate_for_chat(&dir, &chat_id);
-                if cand.is_none() {
-                    tracing::info!(
-                        target: "gen2::kv::keepwarm",
-                        chat_id = %chat_id,
-                        "no KV candidate for chat — cold start"
-                    );
-                }
-                cand.map(crate::kv::KvLoadSpec::Lenient)
-            } else {
-                None
-            };
+            let cache =
+                if !microphone && !pull_spec.require_full_context && state.cache.environment() {
+                    let dir = crate::kv::store::kv_dir();
+                    let cand = crate::kv::store::candidate_for_chat(&dir, &chat_id);
+                    if cand.is_none() {
+                        tracing::info!(
+                            target: "gen2::kv::keepwarm",
+                            chat_id = %chat_id,
+                            "no KV candidate for chat — cold start"
+                        );
+                    }
+                    cand.map(crate::kv::KvLoadSpec::Lenient)
+                } else {
+                    None
+                };
             state.last_llm_activity_unix = chrono::Utc::now().timestamp();
             // How much of the caller's conversation this runtime will hold, so
             // the acknowledgement can correct a stale delivered-count rather
             // than leaving the next turn to send a suffix the backend lacks.
             let delivered_count = messages.len();
-            match state.engine.start_session(SessionSpec {
-                strict_request: pull_spec.require_full_context.then(|| pull_spec.clone()),
-                messages,
-                thinking,
-                cache,
-                tools,
-                ..Default::default()
-            }) {
+            let cooperative = state.engine.can_yield_prefill(&pull_spec, &messages);
+            let model_key = state.cache_model.filter(|_| cooperative && tools.is_none());
+            #[cfg(feature = "backend-llamacpp")]
+            let prompts = model_key.and_then(|key| state.cache.prompts(key));
+            let session = state.cache.restore(model_key, &chat_id, |_snapshot| {
+                #[cfg(feature = "backend-llamacpp")]
+                let restore = match _snapshot {
+                    Some((bytes, key)) => Some(crate::kv::Restore::Exact(bytes, key)),
+                    None => prompts.map(crate::kv::Restore::Prompt),
+                };
+                let result = state.engine.begin_cached_session(
+                    SessionSpec {
+                        strict_request: pull_spec.require_full_context.then(|| pull_spec.clone()),
+                        messages,
+                        thinking,
+                        cache,
+                        tools,
+                        ..Default::default()
+                    },
+                    &cancel,
+                    cooperative,
+                    #[cfg(feature = "backend-llamacpp")]
+                    restore,
+                );
+                let stale = result.as_ref().is_ok_and(|session| {
+                    matches!(
+                        session.0.kv_reuse(),
+                        crate::kv::KvReuse::Miss(crate::kv::KvMiss::Incompatible)
+                    )
+                });
+                (result, stale)
+            });
+            match session {
                 Err(e) => {
                     emit_must_deliver(state.metrics.as_ref(), &tx, super::backend_failure(e));
                 }
@@ -901,7 +1012,7 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
                     // Every backend exposes initial_messages_dropped() via trait default 0 —
                     // no need to gate on backend-specific caps flag.
                     let dropped = session.initial_messages_dropped();
-                    if dropped > 0 {
+                    if !session.has_pending_prefill() && dropped > 0 {
                         emit_must_deliver(
                             state.metrics.as_ref(),
                             &tx,
@@ -920,15 +1031,22 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
                     let mut runtime = ChatRuntime {
                         session,
                         tx,
-                        workload: WorkloadKind::PrimaryChat,
+                        workload,
+                        cancel,
                         last_used: Instant::now(),
                         last_gen_spec: pull_spec.clone(),
                         state: ChatRunState::Idle,
                         health: Default::default(),
                     };
+                    if runtime.session.has_pending_prefill() {
+                        runtime.queue_prefill(Some(delivered_count), dropped, receiver);
+                        state.chats.insert(chat_id, runtime);
+                        return ControlFlow::Continue;
+                    }
                     match attach_user_turn(&mut runtime, pull_spec, microphone) {
                         Err(e) => {
                             deregister_and_end_session(&state.engine, sid);
+                            drop(runtime.session);
                             emit_must_deliver(
                                 state.metrics.as_ref(),
                                 &runtime.tx,
@@ -936,6 +1054,9 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
                             );
                         }
                         Ok(()) => {
+                            state
+                                .cache
+                                .record(runtime.session.0.kv_reuse(), receiver.as_ref());
                             // The caller can now record what the engine holds.
                             let ack = emit_must_deliver(
                                 state.metrics.as_ref(),
@@ -1007,6 +1128,8 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
                     );
                     return ControlFlow::Continue;
                 }
+                chat.workload = workload;
+                chat.cancel = cancel;
                 chat.tx = tx.clone();
                 // The stats forwarder was registered with the first turn's
                 // channel; point it at this turn's, or every continuation's
@@ -1022,10 +1145,17 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
                     }),
                 );
                 let appended = new_messages.len();
+                let spec = apply_generation_defaults(&state.engine, gen_spec);
+                let cooperative = state.engine.can_yield_prefill(&spec, &new_messages);
                 let prepared = chat
                     .session
-                    .append_messages(new_messages)
+                    .begin_append(new_messages, &chat.cancel, cooperative)
                     .and_then(|dropped| {
+                        if chat.session.has_pending_prefill() {
+                            chat.last_gen_spec = spec;
+                            chat.queue_prefill(Some(appended), dropped, receiver.clone());
+                            return Ok(());
+                        }
                         if dropped > 0 {
                             emit_must_deliver(
                                 state.metrics.as_ref(),
@@ -1033,11 +1163,14 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
                                 ControllerEvent::ContextTruncated(dropped),
                             );
                         }
-                        let spec = apply_generation_defaults(&state.engine, gen_spec);
                         attach_user_turn(chat, spec, microphone)
                     });
                 match prepared {
+                    Ok(()) if matches!(chat.state, ChatRunState::Preparing { .. }) => {}
                     Ok(()) => {
+                        state
+                            .cache
+                            .record(chat.session.0.kv_reuse(), receiver.as_ref());
                         let ack = emit_must_deliver(
                             state.metrics.as_ref(),
                             &chat.tx,
@@ -1057,6 +1190,15 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
                                 state.metrics.as_ref(),
                             );
                         }
+                    }
+                    Err(ExecError::Cancelled) => {
+                        terminate_runtime(
+                            &state.engine,
+                            &mut state.chats,
+                            &chat_id,
+                            RuntimeOutcome::Completed(CompletionReason::StoppedByUser),
+                            state.metrics.as_ref(),
+                        );
                     }
                     Err(e) => {
                         emit_must_deliver(state.metrics.as_ref(), &tx, super::backend_failure(e));
@@ -1088,7 +1230,8 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
                 // both are pinned when a runtime starts, so a rebuild that
                 // defaulted them would answer without the tools it was
                 // offered, or think when it was told not to.
-                return dispatch_cmd(
+                return handle_chat_command(
+                    state,
                     ControllerCmd::StartChat {
                         chat_id,
                         messages: full,
@@ -1099,7 +1242,9 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
                         tools,
                         tx,
                     },
-                    state,
+                    cancel,
+                    receiver,
+                    workload,
                 );
             }
             ControlFlow::Continue
@@ -1118,7 +1263,9 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
             handle_microphone_command(state, &chat_id, resp, |chat| {
                 let samples = chat.session.commit_microphone()?;
                 let spec = chat.last_gen_spec.clone();
-                let puller = chat.session.pull(spec.clone())?;
+                let puller = chat
+                    .session
+                    .pull_cancellable(spec.clone(), chat.cancel.clone())?;
                 attach_generating_puller(chat, puller, spec);
                 Ok(samples)
             });
@@ -1138,7 +1285,8 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
             if let Some(chat) = state.chats.get_mut(&chat_id) {
                 // These low-level commands have no reply channel. Refuse the
                 // unsupported operation without changing a live strict stream.
-                if chat.state.is_capturing_microphone()
+                if matches!(chat.state, ChatRunState::Preparing { .. })
+                    || chat.state.is_capturing_microphone()
                     || chat.last_gen_spec.require_full_context
                     || chat.last_gen_spec.output_mode != crate::generation::OutputMode::Text
                 {
@@ -1165,7 +1313,8 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
             if let Some(chat) = state.chats.get_mut(&chat_id) {
                 // These low-level commands have no reply channel. Refuse the
                 // unsupported operation without changing a live strict stream.
-                if chat.state.is_capturing_microphone()
+                if matches!(chat.state, ChatRunState::Preparing { .. })
+                    || chat.state.is_capturing_microphone()
                     || chat.last_gen_spec.require_full_context
                     || chat.last_gen_spec.output_mode != crate::generation::OutputMode::Text
                 {
@@ -1178,7 +1327,10 @@ fn handle_chat_command(state: &mut ControllerState, cmd: ControllerCmd) -> Contr
                         ChatRunState::Paused { last_gen_spec } => last_gen_spec.clone(),
                         _ => chat.last_gen_spec.clone(),
                     };
-                    match chat.session.pull(spec.clone()) {
+                    match chat
+                        .session
+                        .pull_cancellable(spec.clone(), chat.cancel.clone())
+                    {
                         Ok(puller) => {
                             attach_generating_puller(chat, puller, spec);
                         }
@@ -1213,6 +1365,9 @@ fn handle_system_command(state: &mut ControllerState, cmd: ControllerCmd) -> Con
             required_node: _,
             tx,
         } => {
+            if !admit_slot(state, &tx) {
+                return ControlFlow::Continue;
+            }
             let label = task.label().to_string();
             start_ephemeral(
                 &mut state.engine,
@@ -1287,11 +1442,13 @@ fn handle_utility_command(state: &mut ControllerState, cmd: ControllerCmd) -> Co
 
 pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> ControlFlow {
     match cmd {
-        ControllerCmd::LoadModel { .. }
+        ControllerCmd::LoadPlannedModel { .. }
+        | ControllerCmd::LoadModel { .. }
         | ControllerCmd::ApplySettings { .. }
         | ControllerCmd::LoadEmbedder { .. }
         | ControllerCmd::LoadReranker { .. } => handle_model_command(state, cmd),
         ControllerCmd::IsModelLoaded { .. }
+        | ControllerCmd::GetRequestCapabilities { .. }
         | ControllerCmd::GetCapabilities { .. }
         | ControllerCmd::UnloadModel { .. }
         | ControllerCmd::ReloadModel { .. }
@@ -1305,13 +1462,110 @@ pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> C
         | ControllerCmd::GetControllerObservabilitySnapshot { .. } => {
             handle_status_command(state, cmd)
         }
+        ControllerCmd::CheckpointChat {
+            chat_id,
+            cancel,
+            reply,
+            generation,
+            done,
+        } => {
+            if let Some(chat) = state.chats.get(&chat_id)
+                && Arc::ptr_eq(&cancel, &chat.cancel)
+                && !cancel.load(Ordering::Acquire)
+                && matches!(chat.state, ChatRunState::Completed(CompletionReason::Eos))
+                && let Some(model) = state.cache_model
+                && let Some(size) = chat.session.0.snapshot_size()
+            {
+                state.cache.save(model, &chat_id, generation, size, |key| {
+                    chat.session
+                        .0
+                        .checkpoint(&reply, key)
+                        .ok()
+                        .map(|snapshot| snapshot.bytes)
+                });
+            }
+            let _ = done.send(());
+            ControlFlow::Continue
+        }
+        ControllerCmd::RunTurn {
+            priority,
+            start_before,
+            queue_delay: _,
+            receiver,
+            chat_id,
+            messages,
+            transcript,
+            gen_spec,
+            thinking,
+            tools,
+            tx,
+            cancel,
+        } => {
+            if cancel.load(Ordering::Acquire) || receiver.strong_count() == 0 {
+                emit_must_deliver(state.metrics.as_ref(), &tx, ControllerEvent::Stopped);
+                return ControlFlow::Continue;
+            }
+            if start_before.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                emit_must_deliver(
+                    state.metrics.as_ref(),
+                    &tx,
+                    ControllerEvent::Error {
+                        code: "deadline_exceeded".into(),
+                        message: "request missed its start deadline".into(),
+                    },
+                );
+                return ControlFlow::Continue;
+            }
+            let cmd = match transcript {
+                None => ControllerCmd::StartChat {
+                    chat_id,
+                    messages,
+                    gen_spec,
+                    thinking,
+                    tools,
+                    tx,
+                    model_id: None,
+                    model_size_bytes: None,
+                },
+                Some(transcript) => ControllerCmd::ContinueChat {
+                    chat_id,
+                    new_messages: messages,
+                    transcript,
+                    gen_spec,
+                    thinking,
+                    tools,
+                    tx,
+                    model_id: None,
+                    model_size_bytes: None,
+                },
+            };
+            handle_chat_command(state, cmd, cancel, Some(receiver), priority.into())
+        }
+        ControllerCmd::StopTurn { chat_id, cancel } => {
+            if state
+                .chats
+                .get(&chat_id)
+                .is_some_and(|chat| !chat.state.is_terminal() && Arc::ptr_eq(&chat.cancel, &cancel))
+            {
+                terminate_runtime(
+                    &state.engine,
+                    &mut state.chats,
+                    &chat_id,
+                    RuntimeOutcome::Completed(CompletionReason::StoppedByUser),
+                    state.metrics.as_ref(),
+                );
+            }
+            ControlFlow::Continue
+        }
         ControllerCmd::StartChat { .. }
         | ControllerCmd::ContinueChat { .. }
         | ControllerCmd::PushMicrophone { .. }
         | ControllerCmd::CommitMicrophone { .. }
         | ControllerCmd::StopChat { .. }
         | ControllerCmd::PauseChat { .. }
-        | ControllerCmd::ResumeChat { .. } => handle_chat_command(state, cmd),
+        | ControllerCmd::ResumeChat { .. } => {
+            handle_chat_command(state, cmd, Arc::default(), None, WorkloadKind::PrimaryChat)
+        }
         ControllerCmd::SystemInfer { .. } => handle_system_command(state, cmd),
         ControllerCmd::GenerateEmbeddings { .. }
         | ControllerCmd::Rerank { .. }
@@ -1330,7 +1584,11 @@ pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> C
 /// pressure is still noticed promptly, rare enough to be free.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 
-pub(super) fn tick_active_chats(state: &mut ControllerState, tick_busy: Duration) {
+pub(super) fn tick_active_chats(
+    state: &mut ControllerState,
+    tick_busy: Duration,
+    background: bool,
+) {
     let generation_timeout = state.generation_timeout();
     let due = state
         .last_maintenance
@@ -1360,13 +1618,90 @@ pub(super) fn tick_active_chats(state: &mut ControllerState, tick_busy: Duration
 
     let metrics = state.metrics.clone();
     let metrics_ref = metrics.as_ref();
-    let sched_views = scheduler::views(&state.chats);
-    let keys = scheduler::tick_order(&sched_views);
+    let keys = scheduler::tick_order(&scheduler::views(&state.chats))
+        .into_iter()
+        .find(|id| state.chats[id].can_tick(background))
+        .into_iter();
     let mut to_remove: Vec<String> = Vec::new();
 
     for id in keys {
         if let Some(chat) = state.chats.get_mut(&id) {
             if !chat.should_tick() {
+                continue;
+            }
+            chat.last_used = Instant::now();
+            if chat.cancel.load(Ordering::Acquire) {
+                to_remove.push(id);
+                continue;
+            }
+            if let ChatRunState::Preparing {
+                delivered,
+                dropped,
+                ref receiver,
+                ..
+            } = chat.state
+            {
+                if chat.state.abandoned_prefill() {
+                    metrics_ref
+                        .receiver_disconnects
+                        .fetch_add(1, Ordering::Relaxed);
+                    chat.state = ChatRunState::Completed(CompletionReason::ReceiverDropped);
+                    to_remove.push(id);
+                    continue;
+                }
+                let receiver = receiver.clone();
+                let step = catch_unwind(AssertUnwindSafe(|| {
+                    if chat.session.prefill_step(&chat.cancel)?.is_pending() {
+                        return Ok(false);
+                    }
+                    let spec = chat.last_gen_spec.clone();
+                    attach_user_turn(chat, spec, false)?;
+                    Ok(true)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(ExecError::SessionPoisoned(
+                        "prompt preparation panicked".into(),
+                    ))
+                });
+                match step {
+                    Ok(false) => chat.last_used = Instant::now(),
+                    Ok(true) => {
+                        if delivered.is_some() {
+                            state
+                                .cache
+                                .record(chat.session.0.kv_reuse(), receiver.as_ref());
+                        }
+                        if dropped > 0 {
+                            emit_must_deliver(
+                                metrics_ref,
+                                &chat.tx,
+                                ControllerEvent::ContextTruncated(dropped),
+                            );
+                        }
+                        if let Some(delivered) = delivered
+                            && matches!(
+                                emit_must_deliver(
+                                    metrics_ref,
+                                    &chat.tx,
+                                    ControllerEvent::Accepted { delivered }
+                                ),
+                                EmitResult::Disconnected
+                            )
+                        {
+                            chat.state = ChatRunState::Completed(CompletionReason::ReceiverDropped);
+                            to_remove.push(id);
+                        }
+                    }
+                    Err(error) => {
+                        let failed = state.chats.remove(&id).unwrap();
+                        super::lifecycle::finalize_runtime_session(
+                            &state.engine,
+                            failed,
+                            metrics_ref,
+                            super::backend_failure(error),
+                        );
+                    }
+                }
                 continue;
             }
             let timed_out = chat
@@ -1434,6 +1769,10 @@ pub(super) fn tick_active_chats(state: &mut ControllerState, tick_busy: Duration
                 };
                 catch_unwind(AssertUnwindSafe(|| puller.next()))
             };
+            if chat.cancel.load(Ordering::Acquire) {
+                to_remove.push(id);
+                continue;
+            }
             let mut receiver_dead = false;
             let mut emit = |event: ControllerEvent| {
                 let r = match event {

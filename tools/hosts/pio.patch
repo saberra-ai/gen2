@@ -1,0 +1,721 @@
+diff --git a/native/Cargo.toml b/native/Cargo.toml
+index 1d88504c..67809072 100644
+--- a/native/Cargo.toml
++++ b/native/Cargo.toml
+@@ -3,6 +3,8 @@ resolver = "3"
+ members = ["pio-gen2", "pio-flock", "pio-app-host", "pio-tauri", "pio-secure-profile", "pio-auth", "pio-mcp", "pio-peer-probe"]
+
+ [patch.crates-io]
++llama-cpp-2 = { path = "../../pio-gen2/vendor/llama-cpp-2" }
++llama-cpp-sys-2 = { path = "../../pio-gen2/vendor/llama-cpp-sys-2" }
+ openssl-src = { path = "../vendor/openssl-src" }
+
+ # Bundle verification reads over 2 GiB. Keep the cryptographic implementation
+diff --git a/native/pio-app-host/src/runtime.rs b/native/pio-app-host/src/runtime.rs
+index dc260808..433fdbda 100644
+--- a/native/pio-app-host/src/runtime.rs
++++ b/native/pio-app-host/src/runtime.rs
+@@ -182,7 +182,7 @@ impl Runtime {
+     }
+     pub(crate) fn start_peer_generation(&self,r:crate::inference::Request)->Result<pio_gen2::single_generation::GenerationRun> {
+         r.validate()?;
+-        self.worker.as_ref().ok_or_else(||error(ErrorCode::Busy,"The target's local model is not loaded"))?.start_generation(r.generation())
++        self.worker.as_ref().ok_or_else(||error(ErrorCode::Busy,"The target's local model is not loaded"))?.start_peer(r.generation())
+     }
+     fn remote_model(&self)->Result<crate::inference::Model> {
+         let peer=self.targets.chat.peer()?.ok_or_else(||error(ErrorCode::Invalid,"Remote inference target required"))?;
+diff --git a/native/pio-flock/Cargo.toml b/native/pio-flock/Cargo.toml
+index f7e24588..76d7dd4b 100644
+--- a/native/pio-flock/Cargo.toml
++++ b/native/pio-flock/Cargo.toml
+@@ -5,7 +5,7 @@ edition = "2024"
+ [features]
+ # Debug hardware qualification only; never enable for shipping builds.
+ bluetooth-qualification = ["flock/test-utils"]
+-actor-host = ["dep:pio-app-host"]
++actor-host = ["dep:pio-app-host", "dep:pio-gen2"]
+ dictation = ["actor-host", "pio-app-host/dictation", "dep:pio-gen2", "pio-gen2/speech"]
+ [dependencies]
+ pio-app-host = { path = "../pio-app-host", optional = true, features = ["secure-profile"] }
+diff --git a/native/pio-flock/src/inference.rs b/native/pio-flock/src/inference.rs
+index fb51a8cd..35a6862f 100644
+--- a/native/pio-flock/src/inference.rs
++++ b/native/pio-flock/src/inference.rs
+@@ -45,6 +45,41 @@ pub(crate) async fn register(
+         }
+     }).await
+ }
++struct Cancel(Arc<AtomicBool>);
++impl Drop for Cancel {
++    fn drop(&mut self) {
++        self.0.store(true, Ordering::Release);
++    }
++}
++
++fn settle_peer(
++    mut run: pio_gen2::single_generation::GenerationRun,
++    token: &AtomicBool,
++) -> Result<GenerationOutput> {
++    let start = std::time::Instant::now();
++    let mut cancelled = false;
++    loop {
++        if !cancelled
++            && (token.load(Ordering::Acquire) || start.elapsed() > Duration::from_secs(300))
++        {
++            run.cancel();
++            cancelled = true;
++        }
++        run.drain_deltas();
++        if let Some(result) = run.poll() {
++            if cancelled {
++                return Err(error(ErrorCode::Interrupted, "Remote generation cancelled"));
++            }
++            return result;
++        }
++        std::thread::sleep(Duration::from_millis(20));
++    }
++}
++
++#[cfg(all(test, feature = "dictation"))]
++#[path = "candidate.rs"]
++mod candidate;
++
+ async fn serve(
+     session: flock::Session,
+     host: HostHandle,
+@@ -90,12 +125,6 @@ async fn serve(
+     let generation = host.profile_status().generation;
+     let cancel = Arc::new(AtomicBool::new(false));
+     let token = cancel.clone();
+-    struct Cancel(Arc<AtomicBool>);
+-    impl Drop for Cancel {
+-        fn drop(&mut self) {
+-            self.0.store(true, Ordering::Release);
+-        }
+-    }
+     let _cancel = Cancel(cancel);
+     let job_permit = permit.delivery_for_compute();
+     let job = tokio::task::spawn_blocking(move || {
+@@ -108,29 +137,8 @@ async fn serve(
+                 .map(Response::Model),
+             Query::Generate { request } => {
+                 request.validate()?;
+-                let mut run = host.start_peer_generation(&job_permit, request, generation)?;
+-                let start = std::time::Instant::now();
+-                let mut cancelled = false;
+-                loop {
+-                    if !cancelled
+-                        && (token.load(Ordering::Acquire)
+-                            || start.elapsed() > Duration::from_secs(300))
+-                    {
+-                        run.cancel();
+-                        cancelled = true;
+-                    }
+-                    run.drain_deltas();
+-                    if let Some(result) = run.poll() {
+-                        if cancelled {
+-                            return Err(error(
+-                                ErrorCode::Interrupted,
+-                                "Remote generation cancelled",
+-                            ));
+-                        }
+-                        return result.map(Response::Generated);
+-                    }
+-                    std::thread::sleep(Duration::from_millis(20));
+-                }
++                let run = host.start_peer_generation(&job_permit, request, generation)?;
++                settle_peer(run, &token).map(Response::Generated)
+             }
+             Query::Transcribe { id, samples } => {
+                 if id.is_nil() || samples.len() < 320 || samples.len() > 960000 {
+@@ -222,7 +230,7 @@ fn transcribe(
+                 deadline: Some(std::time::Instant::now() + Duration::from_secs(120)),
+             },
+         )
+-        .map(|r| r.text)
++        .map(|r| r.fulltext)
+         .map_err(|_| {
+             error(
+                 ErrorCode::Engine,
+diff --git a/native/pio-gen2/Cargo.toml b/native/pio-gen2/Cargo.toml
+index 22c7b654..19350122 100644
+--- a/native/pio-gen2/Cargo.toml
++++ b/native/pio-gen2/Cargo.toml
+@@ -3,7 +3,7 @@ name = "pio-gen2"
+ version = "0.1.0"
+ edition = "2024"
+ [features]
+-cuda = ["gen2/cuda-llamacpp"]
++cuda = ["gen2/cuda"]
+ speech = ["gen2/asr-dynamic"]
+ [dependencies]
+ gen2 = { path = "../../../pio-gen2", default-features = false, features = ["backend-llamacpp"] }
+diff --git a/native/pio-gen2/build.rs b/native/pio-gen2/build.rs
+index 844743f9..6540450e 100644
+--- a/native/pio-gen2/build.rs
++++ b/native/pio-gen2/build.rs
+@@ -31,6 +31,38 @@ fn main() {
+     let crate_root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+     let repo = crate_root.join("../..");
+     let engine = crate_root.join("../../../pio-gen2");
++    // This isolated consumer can only report local, content-bound provenance.
++    let local = crate_root.join("candidate.json");
++    println!("cargo:rerun-if-changed={}", local.display());
++    if local.exists() {
++        assert_eq!(std::env::var("PROFILE").unwrap(), "debug");
++        let bytes = fs::read(local).unwrap();
++        let expected: BTreeMap<String, String> = serde_json::from_slice(&bytes).unwrap();
++        let mut actual = BTreeMap::new();
++        for file in [
++            "src",
++            "Cargo.toml",
++            "Cargo.lock",
++            "build.rs",
++            "vendor/llama-cpp-2",
++            "vendor/llama-cpp-sys-2",
++        ] {
++            println!("cargo:rerun-if-changed={}", engine.join(file).display());
++            if engine.join(file).exists() {
++                source_files(&engine, Path::new(file), &mut actual);
++            }
++        }
++        actual.retain(|key, _| !key.ends_with("/.git"));
++        assert!(
++            actual == expected,
++            "candidate changed since Cargo resolution"
++        );
++        println!(
++            "cargo:rustc-env=PIO_GEN2_REVISION=local.{:x}",
++            Sha256::digest(bytes)
++        );
++        return;
++    }
+     let manifest_path = repo.join("vendor/gen2/tool-argument-integrity.json");
+     let patch_path = repo.join("vendor/gen2/tool-argument-integrity.patch");
+     println!("cargo:rerun-if-changed={}", manifest_path.display());
+diff --git a/native/pio-gen2/src/lib.rs b/native/pio-gen2/src/lib.rs
+index 8115f2f7..bab98882 100644
+--- a/native/pio-gen2/src/lib.rs
++++ b/native/pio-gen2/src/lib.rs
+@@ -33,6 +33,7 @@ pub struct Snapshot {
+     pub tool_events: Vec<String>,
+     pub terminal: Option<(AttemptStatus, String)>,
+     pub dropped_deltas: u64,
++    pub retained: bool,
+ }
+ #[derive(Default)]
+ struct Control {
+@@ -80,7 +81,15 @@ enum WorkerJob {
+     Legacy(Box<Job>),
+     Generation(Box<single_generation::Job>),
+ }
++#[derive(Clone)]
++pub struct CandidateProfile {
++    pub profile: Id,
++    pub model_sha256: String,
++    pub cache_bytes: u64,
++}
+ pub struct Worker {
++    candidate: Option<CandidateProfile>,
++    signals: Arc<std::sync::OnceLock<gen2::Runtime>>,
+     #[cfg(feature = "speech")]
+     speech_runtime: Arc<speech::SpeechOwner>,
+     jobs: Option<SyncSender<WorkerJob>>,
+@@ -115,6 +124,35 @@ impl Worker {
+     /// Native loading runs on the worker. The host can process commands between
+     /// polls; a requested load cancellation is acknowledged only after teardown.
+     pub fn begin_load_imported(imported: ImportedModel) -> Result<ModelLoad> {
++        Self::begin_profile(imported, None)
++    }
++    pub fn load_candidate(path: &Path, policy: CandidateProfile) -> Result<Self> {
++        let imported = model_import::candidate(path)?;
++        if policy.profile.is_nil() || imported.provenance().sha256 != policy.model_sha256 {
++            return Err(error(ErrorCode::Denied, "model or profile not approved"));
++        }
++        let mut loading = Self::begin_profile(imported, Some(policy))?;
++        loop {
++            if let Some(result) = loading.poll() {
++                return result;
++            }
++            thread::sleep(std::time::Duration::from_millis(10));
++        }
++    }
++    pub fn constrained(&self, constrained: bool) -> bool {
++        let mut sample = gen2::planning::HostSignals::at(std::time::Instant::now());
++        sample.pressure = constrained.then_some(gen2::planning::Pressure::Constrained);
++        self.signals
++            .get()
++            .is_some_and(|runtime| runtime.update_host_signals(sample))
++    }
++    fn begin_profile(
++        imported: ImportedModel,
++        candidate: Option<CandidateProfile>,
++    ) -> Result<ModelLoad> {
++        let signals = Arc::new(std::sync::OnceLock::new());
++        let installed = signals.clone();
++        let policy = candidate.clone();
+         let ImportedModel {
+             pinned,
+             provenance,
+@@ -137,8 +175,14 @@ impl Worker {
+                 let _speech_lifetime=speech::SpeechLifetime(speech_runtime_worker.clone());
+                 let mut settings = gen2::advanced::generation::Settings::default();
+                 settings.system.ctx_size = Some(pio_protocol::session::LOCAL_CONTEXT_TOKENS);
+-                settings.system.preserve_context = Some(true);
+-                let runtime = match gen2::Runtime::builder()
++                let mut builder = gen2::Runtime::builder();
++                if let Some(profile) = &policy {
++                    builder = builder.kv_cache(gen2::advanced::runtime::KvCachePolicy::memory(
++                        format!("pio-{}", profile.profile),
++                        profile.cache_bytes,
++                    ));
++                }
++                let runtime = match builder
+                     .settings(settings)
+                     .max_active_sessions(1)
+                     .desktop_memory_policy(512, 1024)
+@@ -185,11 +229,15 @@ impl Worker {
+                 *worker_capabilities.lock().unwrap() = Some(
+                     single_generation::GenerationCapabilities::from_model(&model),
+                 );
++                if policy.is_some() {
++                    let _ = installed.set(runtime.clone());
++                }
++                let mut retained = None;
+                 let _ = ready.send(Ok(()));
+                 while let Ok(job) = rx.recv() {
+                     let job = match job {
+                         WorkerJob::Generation(job) => {
+-                            single_generation::execute(&model, *job, &active_worker);
++                            single_generation::execute(&model, *job, &active_worker, &mut retained);
+                             continue;
+                         }
+                         WorkerJob::Legacy(job) => *job,
+@@ -218,6 +266,8 @@ impl Worker {
+             Self {
+                 #[cfg(feature = "speech")]
+                 speech_runtime,
++                candidate,
++                signals,
+                 jobs: Some(jobs),
+                 thread: Some(thread),
+                 active,
+@@ -344,6 +394,7 @@ fn generate(model: &gen2::Model, job: Job) -> Result<(AttemptStatus, String)> {
+         let system = session.system().unwrap_or_default().to_owned();
+         let mut turn = model
+             .turn(&mut session)
++            .full_context()
+             .system_override(system)
+             .max_tokens(job.max_tokens)
+             .greedy();
+diff --git a/native/pio-gen2/src/model_import.rs b/native/pio-gen2/src/model_import.rs
+index 84e6e841..f3b18ac6 100644
+--- a/native/pio-gen2/src/model_import.rs
++++ b/native/pio-gen2/src/model_import.rs
+@@ -25,6 +25,7 @@ pub(crate) struct PinnedModel {
+     path: PathBuf,
+     pub(crate) file: File,
+     _parents: Vec<File>,
++    _fixture: Option<tempfile::TempPath>,
+ }
+ impl PinnedModel {
+     pub(crate) fn path(&self) -> &Path {
+@@ -79,6 +80,29 @@ pub(crate) fn import_controlled(
+     );
+     hash_pinned(pinned, control)
+ }
++// Hash and run a private snapshot. The original path is never reopened by the backend.
++pub(crate) fn candidate(path: &Path) -> Result<ImportedModel> {
++    let mut file = File::open(path).map_err(invalid)?;
++    if !file.metadata().map_err(invalid)?.is_file() {
++        return Err(invalid("expected regular GGUF"));
++    }
++    let mut copy = tempfile::Builder::new()
++        .suffix(".gguf")
++        .tempfile()
++        .map_err(invalid)?;
++    std::io::copy(&mut file, &mut copy).map_err(invalid)?;
++    let (mut file, path) = copy.into_parts();
++    file.rewind().map_err(invalid)?;
++    hash_pinned(
++        PinnedModel {
++            path: path.to_path_buf(),
++            file,
++            _parents: vec![],
++            _fixture: Some(path),
++        },
++        &Default::default(),
++    )
++}
+ fn hash_pinned(
+     mut pinned: PinnedModel,
+     control: &crate::loading::ImportControl,
+@@ -218,6 +242,7 @@ pub(crate) fn pin(path: &Path) -> Result<PinnedModel> {
+         path,
+         file,
+         _parents: parents,
++        _fixture: None,
+     })
+ }
+ #[cfg(not(windows))]
+diff --git a/native/pio-gen2/src/single_generation.rs b/native/pio-gen2/src/single_generation.rs
+index 756f7828..5ac9a34e 100644
+--- a/native/pio-gen2/src/single_generation.rs
++++ b/native/pio-gen2/src/single_generation.rs
+@@ -26,6 +26,29 @@ pub struct GenerationRequest {
+     pub max_tokens: usize,
+     pub max_output_bytes: usize,
+ }
++pub fn native_generation_request(
++    effect: &pio_core::session::runtime::native::NativeEffect,
++) -> GenerationRequest {
++    let r = effect.request();
++    let p = effect.policy();
++    GenerationRequest {
++        attempt_id: r.attempt_id,
++        step_id: r.step_id,
++        model: r.model.clone(),
++        items: r.items.clone(),
++        catalog: r.tool_catalog.clone(),
++        tool_choice: task_tool_choice(
++            &p.tool_choice,
++            r.attempt_id,
++            r.tool_catalog.as_ref(),
++            &r.items,
++        ),
++        tool_template: p.tool_template,
++        system: p.system.clone(),
++        max_tokens: p.max_tokens as usize,
++        max_output_bytes: r.max_output_bytes,
++    }
++}
+ pub use pio_protocol::generation::{
+     Finish, GenerationOutput, ToolChoice, ToolTemplatePolicy, Usage,
+ };
+@@ -151,7 +174,14 @@ impl GenerationRun {
+         }
+     }
+ }
++pub(crate) struct Retained {
++    key: (Id, Id, u64),
++    session: gen2::Session,
++    committed: GenerationRequest,
++}
+ pub(crate) struct Job {
++    key: Option<(Id, Id, u64)>,
++    priority: gen2::Priority,
+     request: GenerationRequest,
+     control: Arc<Control>,
+     deltas: DeltaSender,
+@@ -265,25 +295,7 @@ impl Worker {
+         effect: pio_core::session::runtime::native::NativeEffect,
+         images: Result<Option<crate::media::PreparedImages>>,
+     ) -> NativeRun {
+-        let r = effect.request();
+-        let p = effect.policy();
+-        let request = GenerationRequest {
+-            attempt_id: r.attempt_id,
+-            step_id: r.step_id,
+-            model: r.model.clone(),
+-            items: r.items.clone(),
+-            catalog: r.tool_catalog.clone(),
+-            tool_choice: task_tool_choice(
+-                &p.tool_choice,
+-                r.attempt_id,
+-                r.tool_catalog.as_ref(),
+-                &r.items,
+-            ),
+-            tool_template: p.tool_template,
+-            system: p.system.clone(),
+-            max_tokens: p.max_tokens as usize,
+-            max_output_bytes: r.max_output_bytes,
+-        };
++        let request = native_generation_request(&effect);
+         match images.and_then(|images| self.start_generation_prepared(request, images)) {
+             Ok(run) => NativeRun {
+                 run: Some(run),
+@@ -309,6 +321,38 @@ impl Worker {
+         &self,
+         request: GenerationRequest,
+         images: Option<crate::media::PreparedImages>,
++    ) -> Result<GenerationRun> {
++        self.enqueue(request, images, None, gen2::Priority::Foreground)
++    }
++    pub fn start_peer(&self, request: GenerationRequest) -> Result<GenerationRun> {
++        self.enqueue(request, None, None, gen2::Priority::Background)
++    }
++    pub fn start_conversation(
++        &self,
++        profile: Id,
++        conversation: Id,
++        revision: u64,
++        request: GenerationRequest,
++    ) -> Result<GenerationRun> {
++        if conversation.is_nil()
++            || revision == 0
++            || self.candidate.as_ref().map(|c| c.profile) != Some(profile)
++        {
++            return Err(error(ErrorCode::Denied, "unapproved conversation scope"));
++        }
++        self.enqueue(
++            request,
++            None,
++            Some((profile, conversation, revision)),
++            gen2::Priority::Foreground,
++        )
++    }
++    fn enqueue(
++        &self,
++        request: GenerationRequest,
++        images: Option<crate::media::PreparedImages>,
++        key: Option<(Id, Id, u64)>,
++        priority: gen2::Priority,
+     ) -> Result<GenerationRun> {
+         validate(&request)?;
+         if has_images(&request) && images.is_none() {
+@@ -343,6 +387,8 @@ impl Worker {
+                 jobs.try_send(WorkerJob::Generation(Box::new(Job {
+                     request,
+                     control: control.clone(),
++                    priority,
++                    key,
+                     deltas,
+                     reply,
+                     images,
+@@ -368,7 +414,11 @@ fn invalid(message: &str) -> Error {
+     error(ErrorCode::Invalid, message)
+ }
+ fn generation_error(e: gen2::Error) -> Error {
+-    if e.code() == Some("context_overflow") {
++    if matches!(e, gen2::Error::Busy | gen2::Error::ResourceLimit { .. }) {
++        error(ErrorCode::Busy, "inference capacity unavailable")
++    } else if matches!(e, gen2::Error::Unsupported(_) | gen2::Error::Capability(_)) {
++        error(ErrorCode::Unsupported, "request unsupported")
++    } else if e.code() == Some("context_overflow") {
+         error(
+             ErrorCode::ContextLimit,
+             "Complete context and output reserve exceed the model window; compact the conversation before retrying",
+@@ -482,7 +532,10 @@ fn context(
+     let system = if r.tool_template == ToolTemplatePolicy::AllowGen2Fallback
+         && matches!(r.tool_choice, ToolChoice::Required | ToolChoice::Named(_))
+     {
+-        format!("{}\nFor this required tool response, use the compatible format: <tool_call>{{\"name\":\"offered_tool_name\",\"arguments\":{{...}}}}</tool_call>. Use JSON arguments matching the offered tool schema. When calling create_artifact, put the complete requested answer, including explanations and requested citations, inside its text argument. Text outside the call is not saved.", r.system)
++        format!(
++            "{}\nFor this required tool response, use the compatible format: <tool_call>{{\"name\":\"offered_tool_name\",\"arguments\":{{...}}}}</tool_call>. Use JSON arguments matching the offered tool schema. When calling create_artifact, put the complete requested answer, including explanations and requested citations, inside its text argument. Text outside the call is not saved.",
++            r.system
++        )
+     } else {
+         r.system.clone()
+     };
+@@ -729,7 +782,7 @@ impl Collector {
+         if r.catalog.is_some() && self.text.contains("<|tool_call_start|") {
+             return Err(invalid("unparsed Liquid tool frame"));
+         }
+-        let finish = match reason {
++        let mut finish = match reason {
+             F::Stop => Finish::Stop,
+             F::Length => Finish::Length,
+             F::ToolCall => Finish::ToolCalls,
+@@ -782,10 +835,16 @@ impl Collector {
+         {
+             return Err(invalid("tool calls without tool-call finish"));
+         }
++        let mut text = self.text;
+         if finish == Finish::Stop
+             && matches!(r.tool_choice, ToolChoice::Required | ToolChoice::Named(_))
+         {
+-            return Err(invalid("required tool call missing"));
++            if r.tool_template != ToolTemplatePolicy::AllowGen2Fallback {
++                return Err(invalid("required tool call missing"));
++            }
++            calls = fallback_proposals(r, &text)?;
++            finish = Finish::ToolCalls;
++            text.clear();
+         }
+         let usage = self.usage.or(reported_usage);
+         if self.usage.zip(reported_usage).is_some_and(|(a, b)| a != b) {
+@@ -796,7 +855,7 @@ impl Collector {
+             step_id: r.step_id,
+             tool_template: r.tool_template,
+             finish,
+-            text: self.text,
++            text,
+             reasoning: self.reasoning,
+             calls,
+             usage: usage.map(|u| Usage {
+@@ -806,13 +865,68 @@ impl Collector {
+         })
+     }
+ }
++// Raw-grammar turns suppress native tools. Validate the complete text after Stop.
++fn fallback_proposals(r: &GenerationRequest, text: &str) -> Result<Vec<ProposedToolCall>> {
++    use pio_core::gateway::schema;
++    let refused = || invalid("invalid required tool frame");
++    let catalog = r.catalog.as_ref().ok_or_else(refused)?;
++    let mut calls = Vec::new();
++    let mut remaining = text.trim();
++    while !remaining.is_empty() {
++        let body = remaining.strip_prefix("<tool_call>").ok_or_else(refused)?;
++        let mut values =
++            serde_json::Deserializer::from_str(body).into_iter::<serde::de::IgnoredAny>();
++        values.next().ok_or_else(refused)?.map_err(|_| refused())?;
++        let (frame, rest) = body.split_at(values.byte_offset());
++        remaining = rest
++            .trim_start()
++            .strip_prefix("</tool_call>")
++            .ok_or_else(refused)?
++            .trim_start();
++        let value = schema::parse_json(frame.as_bytes())?;
++        let object = value.as_object().ok_or_else(refused)?;
++        let alias = object
++            .get("name")
++            .and_then(|v| v.as_str())
++            .ok_or_else(refused)?;
++        if calls.len() >= 16
++            || object.len() != 2
++            || matches!(&r.tool_choice, ToolChoice::Named(name) if name != alias)
++        {
++            return Err(refused());
++        }
++        let descriptor = catalog
++            .descriptors
++            .iter()
++            .find(|d| d.alias == alias)
++            .ok_or_else(refused)?;
++        let arguments = object.get("arguments").ok_or_else(refused)?;
++        schema::Contract::compile(descriptor)?.validate_input(arguments)?;
++        let arguments_json = arguments.to_string();
++        if descriptor.location != "remote" {
++            pio_core::gateway::parse_arguments(arguments_json.as_bytes())?;
++        }
++        calls.push(ProposedToolCall {
++            alias: alias.into(),
++            arguments_json,
++        });
++    }
++    if calls.is_empty() {
++        return Err(refused());
++    }
++    Ok(calls)
++}
++
+ pub(crate) fn execute(
+     model: &gen2::Model,
+     mut job: Job,
+     active: &Arc<Mutex<Option<Arc<Control>>>>,
++    retained: &mut Option<Retained>,
+ ) {
+-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate(model, &job)))
+-        .unwrap_or_else(|_| Err(engine_error()));
++    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        generate(model, &job, retained)
++    }))
++    .unwrap_or_else(|_| Err(engine_error()));
+     *job.control.canceller.lock().unwrap() = None;
+     // Inference and its session have settled; release media before acknowledging.
+     drop(job.images.take());
+@@ -832,7 +946,11 @@ pub(crate) fn execute(
+     job.control.snapshot.lock().unwrap().terminal = Some(terminal);
+     let _ = job.reply.try_send(result);
+ }
+-fn generate(model: &gen2::Model, job: &Job) -> Result<GenerationOutput> {
++fn generate(
++    model: &gen2::Model,
++    job: &Job,
++    retained: &mut Option<Retained>,
++) -> Result<GenerationOutput> {
+     let r = &job.request;
+     if !model.capabilities().text
+         || has_images(r) && !model.capabilities().images
+@@ -846,11 +964,34 @@ fn generate(model: &gen2::Model, job: &Job) -> Result<GenerationOutput> {
+             "model lacks requested generation capability",
+         ));
+     }
+-    let mut session = context(r, job.images.as_ref())?;
+-    let grammar = fallback_grammar::required_fallback_grammar(
+-        r,
+-        model.capabilities().structured_output,
+-    )?;
++    let mut session = match job.key.and_then(|(profile, conversation, revision)| {
++        let mut previous = retained.take()?;
++        let old = &previous.committed;
++        let (ContextItem::Message(user), prefix) = r.items.split_last()? else {
++            return None;
++        };
++        if previous.key != (profile, conversation, revision.checked_sub(1)?)
++            || old.system != r.system
++            || old.catalog != r.catalog
++            || old.tool_template != r.tool_template
++            || old.tool_choice != r.tool_choice
++            || old.items != prefix
++            || user.role != Role::User
++            || !user.images.is_empty()
++        {
++            return None;
++        }
++        previous.session.push_user(&user.text);
++        Some(previous.session)
++    }) {
++        Some(s) => {
++            job.control.snapshot.lock().unwrap().retained = true;
++            s
++        }
++        None => context(r, job.images.as_ref())?,
++    };
++    let grammar =
++        fallback_grammar::required_fallback_grammar(r, model.capabilities().structured_output)?;
+     let choice = match &r.tool_choice {
+         ToolChoice::Auto => gen2::ToolChoice::Auto,
+         ToolChoice::None => gen2::ToolChoice::None,
+@@ -859,11 +1000,15 @@ fn generate(model: &gen2::Model, job: &Job) -> Result<GenerationOutput> {
+     };
+     let turn = model
+         .turn(&mut session)
++        .full_context()
++        .priority(job.priority)
+         .max_tokens(r.max_tokens)
+         .greedy()
+         .tool_choice(choice);
+     let turn = if let Some(grammar) = grammar {
+-        turn.grammar(grammar)
++        turn.tool_choice(gen2::ToolChoice::None)
++            .grammar(grammar)
++            .map_err(generation_error)?
+     } else {
+         turn
+     };
+@@ -929,12 +1074,32 @@ fn generate(model: &gen2::Model, job: &Job) -> Result<GenerationOutput> {
+     if !session.fully_in_context() {
+         return Err(invalid("Gen2 discarded frozen context"));
+     }
+-    collector.finish(
++    let output = collector.finish(
+         r,
+         &response.message,
+         response.finish_reason(),
+         response.stats().reported().then(|| response.usage()),
+-    )
++    )?;
++    if let Some(key) = job.key
++        && matches!(output.finish, Finish::Stop | Finish::Length)
++        && output.calls.is_empty()
++        && session.latest() == Some(&gen2::Message::assistant_structured(&output.text, None))
++    {
++        let mut committed = r.clone();
++        committed.items.push(ContextItem::Message(
++            pio_protocol::session::ContextMessage {
++                role: Role::Assistant,
++                text: output.text.clone(),
++                images: vec![],
++            },
++        ));
++        *retained = Some(Retained {
++            key,
++            session,
++            committed,
++        });
++    }
++    Ok(output)
+ }
+
+ #[cfg(test)]

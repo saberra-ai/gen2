@@ -1,0 +1,337 @@
+use super::{ControllerCmd, Message, ToolSpec};
+use crate::types::message::{FunctionDefinition, MessageBody, MessageChunk, MessageContent};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub(crate) struct Scheduling {
+    max_jobs: usize,
+    max_bytes: usize,
+    pub(crate) signals: Arc<crate::api::runtime::host::Signals>,
+    pub(super) gpu: Option<Arc<super::compute::Device>>,
+}
+
+impl Default for Scheduling {
+    fn default() -> Self {
+        Self {
+            max_jobs: 512,
+            max_bytes: 64 * 1024 * 1024,
+            signals: Arc::default(),
+            gpu: None,
+        }
+    }
+}
+
+impl Scheduling {
+    pub(crate) fn with_queue_limits(mut self, max_jobs: usize, max_bytes: usize) -> Self {
+        self.max_jobs = max_jobs;
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    pub(crate) fn with_shared_gpu_permit(mut self, enabled: bool) -> Self {
+        self.gpu = enabled.then(Arc::default);
+        self
+    }
+}
+
+#[derive(Default)]
+struct Usage {
+    jobs: usize,
+    bytes: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct Queue {
+    max_jobs: usize,
+    max_bytes: usize,
+    usage: Arc<Mutex<Usage>>,
+}
+
+impl Queue {
+    pub(super) fn new(policy: Scheduling) -> Self {
+        Self {
+            max_jobs: policy.max_jobs,
+            max_bytes: policy.max_bytes,
+            usage: Arc::default(),
+        }
+    }
+
+    pub(super) fn enqueue(&self, cmd: ControllerCmd) -> crate::Result<Envelope> {
+        let reservation = if let Some(bytes) = job_bytes(&cmd) {
+            let mut used = self.usage.lock().unwrap();
+            if used.jobs >= self.max_jobs || bytes > self.max_bytes - used.bytes {
+                return Err(crate::Error::Busy);
+            }
+            used.jobs += 1;
+            used.bytes += bytes;
+            Some(Reservation {
+                usage: self.usage.clone(),
+                bytes,
+                enqueued: Instant::now(),
+            })
+        } else {
+            None
+        };
+        Ok(Envelope { cmd, reservation })
+    }
+}
+
+struct Reservation {
+    usage: Arc<Mutex<Usage>>,
+    bytes: usize,
+    enqueued: Instant,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut used = self.usage.lock().unwrap();
+        used.jobs -= 1;
+        used.bytes -= self.bytes;
+    }
+}
+
+pub(super) struct Envelope {
+    pub cmd: ControllerCmd,
+    reservation: Option<Reservation>,
+}
+
+impl Envelope {
+    pub fn is_job(&self) -> bool {
+        self.reservation.is_some()
+    }
+
+    pub fn background(&self) -> bool {
+        matches!(
+            self.cmd,
+            ControllerCmd::RunTurn {
+                priority: super::Priority::Background,
+                ..
+            } | ControllerCmd::SystemInfer { .. }
+        )
+    }
+
+    pub fn ready(&self, background_allowed: bool) -> bool {
+        background_allowed
+            || !self.background()
+            || matches!(&self.cmd,
+            ControllerCmd::RunTurn { cancel, start_before, .. }
+                if cancel.load(std::sync::atomic::Ordering::Acquire)
+                    || start_before.is_some_and(|deadline| Instant::now() >= deadline))
+    }
+
+    pub fn foreground_head_start_elapsed(&self) -> bool {
+        const ADMISSION_AGE: std::time::Duration = std::time::Duration::from_millis(500);
+        self.reservation
+            .as_ref()
+            .is_some_and(|r| r.enqueued.elapsed() >= ADMISSION_AGE)
+    }
+
+    pub fn stopped_by(&self, stop: &ControllerCmd) -> bool {
+        let (id, flag, tx) = match &self.cmd {
+            ControllerCmd::RunTurn {
+                chat_id,
+                cancel,
+                tx,
+                ..
+            } => (chat_id, Some(cancel), tx),
+            ControllerCmd::StartChat { chat_id, tx, .. }
+            | ControllerCmd::ContinueChat { chat_id, tx, .. }
+            | ControllerCmd::SystemInfer { chat_id, tx, .. } => (chat_id, None, tx),
+            _ => return false,
+        };
+        let matches = match stop {
+            ControllerCmd::Shutdown => true,
+            ControllerCmd::StopChat { chat_id } => id == chat_id,
+            ControllerCmd::StopTurn { chat_id, cancel } => {
+                id == chat_id && flag.is_some_and(|f| Arc::ptr_eq(f, cancel))
+            }
+            _ => false,
+        };
+        if matches {
+            let _ = tx.try_send(super::ControllerEvent::Stopped);
+        }
+        matches
+    }
+
+    pub fn dequeue(self) -> ControllerCmd {
+        if let Some(r) = self.reservation {
+            if let ControllerCmd::RunTurn {
+                queue_delay: Some(delay),
+                ..
+            } = &self.cmd
+            {
+                let _ =
+                    delay.set(u64::try_from(r.enqueued.elapsed().as_micros()).unwrap_or(u64::MAX));
+            }
+            tracing::debug!(target: "gen2::scheduler", queue_delay_us = r.enqueued.elapsed().as_micros() as u64, queued_bytes = r.bytes, "job dequeued");
+        }
+        self.cmd
+    }
+}
+
+fn json_bytes(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    size_of_val(value)
+        + match value {
+            Value::String(text) => text.capacity(),
+            Value::Array(items) => items.iter().map(json_bytes).sum(),
+            Value::Object(map) => map
+                .iter()
+                .map(|(key, value)| key.capacity() + json_bytes(value))
+                .sum(),
+            _ => 0,
+        }
+}
+
+fn function_bytes(function: &FunctionDefinition) -> usize {
+    function.description.as_ref().map_or(0, String::capacity)
+        + function.name.capacity()
+        + json_bytes(&function.arguments)
+}
+
+fn messages_bytes(messages: &[Message]) -> usize {
+    size_of_val(messages)
+        + messages
+            .iter()
+            .map(|message| {
+                let mut bytes = message.role.capacity()
+                    + message.name.as_ref().map_or(0, String::capacity)
+                    + message.tool_call_id.as_ref().map_or(0, String::capacity);
+                bytes += match &message.body {
+                    MessageBody::Tool { tool_calls } => {
+                        size_of_val(tool_calls.as_slice())
+                            + tool_calls
+                                .iter()
+                                .map(|call| {
+                                    call.id.capacity()
+                                        + call.r#type.capacity()
+                                        + function_bytes(&call.function)
+                                })
+                                .sum::<usize>()
+                    }
+                    MessageBody::Content { content } => match content {
+                        MessageContent::SingleText(text) => text.capacity(),
+                        MessageContent::StructuredAssistant { content, reasoning } => {
+                            content.capacity() + reasoning.as_ref().map_or(0, String::capacity)
+                        }
+                        MessageContent::MultipleChunks(chunks) => {
+                            size_of_val(chunks.as_slice())
+                                + chunks
+                                    .iter()
+                                    .map(|chunk| match chunk {
+                                        MessageChunk::Text { text } => text.capacity(),
+                                        MessageChunk::ImageUrl { image_url } => {
+                                            image_url.url.capacity()
+                                        }
+                                        MessageChunk::Microphone => 0,
+                                        MessageChunk::AudioPcm { samples } => {
+                                            samples.capacity() * size_of::<f32>()
+                                        }
+                                        MessageChunk::Video { video } => {
+                                            size_of_val(video.soundtrack())
+                                                + size_of_val(video.frames())
+                                                + video
+                                                    .frames()
+                                                    .iter()
+                                                    .map(|image| image.source().len())
+                                                    .sum::<usize>()
+                                        }
+                                    })
+                                    .sum::<usize>()
+                        }
+                    },
+                };
+                bytes
+            })
+            .sum::<usize>()
+}
+
+fn tools_bytes(tools: &Option<(Vec<ToolSpec>, String)>) -> usize {
+    tools.as_ref().map_or(0, |(specs, prompt)| {
+        prompt.capacity()
+            + size_of_val(specs.as_slice())
+            + specs
+                .iter()
+                .map(|spec| spec.r#type.capacity() + function_bytes(&spec.function))
+                .sum::<usize>()
+    })
+}
+
+fn job_bytes(cmd: &ControllerCmd) -> Option<usize> {
+    use crate::backend::common::grammar::GrammarSpec;
+    let (id, messages, spec, extra) = match cmd {
+        ControllerCmd::RunTurn {
+            chat_id,
+            messages,
+            transcript,
+            gen_spec,
+            tools,
+            ..
+        } => (
+            chat_id,
+            messages,
+            gen_spec,
+            tools_bytes(tools) + transcript.as_deref().map_or(0, messages_bytes),
+        ),
+        ControllerCmd::StartChat {
+            chat_id,
+            messages,
+            gen_spec,
+            tools,
+            model_id,
+            ..
+        } => (
+            chat_id,
+            messages,
+            gen_spec,
+            tools_bytes(tools) + model_id.as_ref().map_or(0, String::capacity),
+        ),
+        ControllerCmd::ContinueChat {
+            chat_id,
+            new_messages,
+            transcript,
+            gen_spec,
+            tools,
+            model_id,
+            ..
+        } => (
+            chat_id,
+            new_messages,
+            gen_spec,
+            tools_bytes(tools)
+                + messages_bytes(transcript)
+                + model_id.as_ref().map_or(0, String::capacity),
+        ),
+        ControllerCmd::SystemInfer {
+            chat_id,
+            messages,
+            task,
+            gen_spec,
+            model_id,
+            required_node,
+            ..
+        } => (
+            chat_id,
+            messages,
+            gen_spec,
+            task.label().len()
+                + model_id.as_ref().map_or(0, String::capacity)
+                + required_node.as_ref().map_or(0, String::capacity),
+        ),
+        ControllerCmd::PushMicrophone {
+            chat_id, samples, ..
+        } => {
+            return Some(
+                size_of_val(cmd) + chat_id.capacity() + samples.capacity() * size_of::<f32>(),
+            );
+        }
+        _ => return None,
+    };
+    let grammar = match &spec.grammar {
+        Some(GrammarSpec::JsonSchema(value)) => json_bytes(value),
+        Some(GrammarSpec::Regex(text) | GrammarSpec::Lark(text)) => text.capacity(),
+        _ => 0,
+    };
+    Some(size_of_val(cmd) + id.capacity() + messages_bytes(messages) + extra + grammar)
+}

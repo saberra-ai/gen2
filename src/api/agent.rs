@@ -574,6 +574,13 @@ impl<'a> Agent<'a> {
                 return Ok(totals);
             }
 
+            if turn.tool_calls.iter().any(|call| {
+                crate::types::unique_json(&call.arguments).is_err()
+                    && serde_json::from_str::<Value>(&call.arguments).is_ok()
+            }) {
+                return Err(Error::InvalidRequest("ambiguous tool arguments".into()));
+            }
+
             // Record what was asked before what came back, so the transcript
             // reads in the order it happened.
             session.push(Message::assistant_tool_calls(
@@ -597,7 +604,7 @@ impl<'a> Agent<'a> {
                     break;
                 }
 
-                let args: Value = serde_json::from_str(&call.arguments)
+                let args: Value = crate::types::unique_json(&call.arguments)
                     .unwrap_or_else(|_| Value::String(call.arguments.clone()));
 
                 // Going in circles: the same call with the same arguments is
@@ -941,7 +948,7 @@ fn as_wire_call(call: &crate::generation::ToolCall) -> ToolCall {
         function: FunctionDefinition {
             description: None,
             name: call.name.clone(),
-            arguments: serde_json::from_str(&call.arguments)
+            arguments: crate::types::unique_json(&call.arguments)
                 .unwrap_or_else(|_| Value::String(call.arguments.clone())),
         },
     }

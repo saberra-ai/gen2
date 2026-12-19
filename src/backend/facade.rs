@@ -6,6 +6,7 @@
 //! `TokenPuller` become thin structs holding trait objects.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use super::traits::{Backend, BackendSession, LocalBackend, TokenPullerDyn};
 use crate::advanced::BackendPlugin;
@@ -588,16 +589,63 @@ impl Engine {
             .unwrap_or_else(|| Arc::new(HookBus::new()))
     }
 
-    #[allow(clippy::arc_with_non_send_sync)]
     pub fn start_session(&self, spec: SessionSpec) -> Result<Arc<Session>, ExecError> {
+        self.begin_session(spec, &AtomicBool::new(false), false)
+    }
+
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub(crate) fn begin_session(
+        &self,
+        spec: SessionSpec,
+        cancel: &AtomicBool,
+        cooperative: bool,
+    ) -> Result<Arc<Session>, ExecError> {
+        ExecError::check_cancelled(cancel)?;
         let backend = self.as_backend().ok_or(ExecError::ModelNotLoaded)?;
         if spec.strict_request.is_some()
-            && (backend.backend_name() != "llamacpp" || !spec.attachments.is_empty())
+            && (!backend
+                .request_capabilities()
+                .contains(crate::model::RequestCapabilities::EXACT_CONTEXT)
+                || !spec.attachments.is_empty())
         {
             return Err(ExecError::FeatureUnsupported("exact context text request"));
         }
-        let inner = backend.start_session(spec)?;
+        let inner = if cooperative {
+            backend.begin_session(spec, cancel)?
+        } else {
+            backend.start_session_cancellable(spec, cancel)?
+        };
         Ok(Arc::new(Session(inner)))
+    }
+
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub(crate) fn begin_cached_session(
+        &self,
+        spec: SessionSpec,
+        cancel: &AtomicBool,
+        cooperative: bool,
+        #[cfg(feature = "backend-llamacpp")] restore: Option<crate::kv::Restore<'_>>,
+    ) -> Result<Arc<Session>, ExecError> {
+        #[cfg(feature = "backend-llamacpp")]
+        if let Self::LlamaCpp(engine) = self
+            && let Some(restore) = restore
+            && cooperative
+            && spec.strict_request.is_none()
+        {
+            ExecError::check_cancelled(cancel)?;
+            let session = match restore {
+                crate::kv::Restore::Exact(bytes, key) => {
+                    engine.start_with_cancel(spec, cancel, true, Some((bytes, key)))?
+                }
+                crate::kv::Restore::Prompt(cache) => {
+                    let session = engine.start_with_cancel(spec, cancel, true, None)?;
+                    session.prepare_shared_prompt(cache);
+                    session
+                }
+            };
+            return Ok(Arc::new(Session(session)));
+        }
+        self.begin_session(spec, cancel, cooperative)
     }
 
     pub fn end_session(&self, id: SessionId) -> Result<(), ExecError> {
@@ -618,6 +666,19 @@ impl Engine {
             .unwrap_or_else(Capabilities::empty)
     }
 
+    pub(crate) fn request_capabilities(&self) -> crate::model::RequestCapabilities {
+        use crate::model::RequestCapabilities as Caps;
+        let Some(backend) = self.as_backend() else {
+            return Caps::empty();
+        };
+        let mut caps = backend.request_capabilities() | Caps::media(backend.capabilities());
+        caps.set(
+            Caps::COOPERATIVE_PREFILL,
+            backend.supports_cooperative_prefill(),
+        );
+        caps
+    }
+
     /// Infrastructure capability contract for the active backend.
     ///
     /// Unlike `capabilities()` (modality: text/images/audio), this describes
@@ -630,6 +691,24 @@ impl Engine {
             None => super::caps::BackendCaps::uninit(),
             Some(b) => super::caps::BackendCaps::from_backend(b),
         }
+    }
+
+    pub fn supports_cooperative_prefill(&self) -> bool {
+        self.as_backend()
+            .is_some_and(Backend::supports_cooperative_prefill)
+    }
+
+    pub(crate) fn can_yield_prefill(&self, spec: &GenSpec, messages: &[Message]) -> bool {
+        !spec.require_full_context
+            && spec.output_mode == crate::generation::OutputMode::Text
+            && matches!(
+                spec.speculative,
+                None | Some(crate::backend::common::speculative::SpeculativeMode::Off)
+            )
+            && crate::session_rt::media_util::media_parts(messages)
+                .next()
+                .is_none()
+            && self.supports_cooperative_prefill()
     }
 
     pub fn does_model_support_images(&self) -> bool {
@@ -743,6 +822,40 @@ impl Session {
 
     pub fn append_messages(&self, new_messages: Vec<Message>) -> Result<usize, ExecError> {
         self.0.append_messages(new_messages)
+    }
+
+    pub(crate) fn begin_append(
+        &self,
+        messages: Vec<Message>,
+        cancel: &AtomicBool,
+        cooperative: bool,
+    ) -> Result<usize, ExecError> {
+        ExecError::check_cancelled(cancel)?;
+        if cooperative {
+            self.0.begin_append(messages, cancel)
+        } else {
+            self.0.append_messages_cancellable(messages, cancel)
+        }
+    }
+
+    pub(crate) fn has_pending_prefill(&self) -> bool {
+        self.0.has_pending_prefill()
+    }
+
+    pub(crate) fn prefill_step(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<std::task::Poll<()>, ExecError> {
+        self.0.prefill_step(cancel)
+    }
+
+    pub(crate) fn pull_cancellable(
+        &self,
+        spec: GenSpec,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<TokenPuller, ExecError> {
+        ExecError::check_cancelled(&cancel)?;
+        Ok(TokenPuller(self.0.pull_cancellable(spec, cancel)?))
     }
 
     pub(crate) fn is_capturing_microphone(&self) -> bool {

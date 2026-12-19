@@ -1,0 +1,144 @@
+"""Build a standalone Rust consumer, record the resolved wrappers and run a reply."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from time import monotonic
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+PROFILES = {
+    "default": None,
+    "local": ["backend-llamacpp"],
+    "hub": ["backend-llamacpp", "hf"],
+    "agent": ["backend-llamacpp", "agent"],
+    "both": ["backend-llamacpp", "backend-external-api"],
+    "remote": ["backend-external-api"],
+    "ios": ["ios"],
+    "android": ["android"],
+}
+TARGETS = {"ios": "aarch64-apple-ios", "android": "aarch64-linux-android"}
+
+
+class Provider(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"data":[]}')
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b'data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}\n\n'
+                         b'data: [DONE]\n\n')
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def media_bytes(path):
+    # Attribute live symbols to the image crate and mtmd translation units.
+    # This excludes codecs and code monomorphized in downstream crates.
+    objects = set()
+    size = 0
+    with path.open(errors="replace") as stream:
+        for line in stream:
+            if line.startswith("# Dead Stripped Symbols"):
+                break
+            obj = re.match(r"\[ *(\d+)\] (.*)", line)
+            if obj and re.search(r"/libimage-|\(mtmd[^)]*\.o\)", obj[2]):
+                objects.add(obj[1])
+            symbol = re.match(r"0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+\[ *(\d+)\]", line, re.I)
+            if symbol and symbol[2] in objects:
+                size += int(symbol[1], 16)
+    return size
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("profile", choices=PROFILES)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--release", action="store_true")
+    parser.add_argument("--reuse", action="store_true", help="allow a warm target")
+    args = parser.parse_args()
+    profile = args.profile
+    work = args.directory.resolve()
+    work.mkdir(parents=True, exist_ok=args.reuse)
+    os.chdir(work)
+    os.environ["CARGO_TARGET_DIR"] = str(work / "target")
+    cold = not Path("target").exists()
+    Path("src").mkdir(exist_ok=True)
+    shutil.copyfile(HERE / ("remote.rs" if profile == "remote" else "main.rs"), "src/main.rs")
+    features = PROFILES[profile]
+    options = "" if features is None else f", default-features = false, features = {json.dumps(features)}"
+    Path("Cargo.toml").write_text(f"""[workspace]
+[package]
+name = "host"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+gen2 = {{ path = {json.dumps(str(ROOT))}{options} }}
+[profile.dev]
+debug = 0
+strip = true
+[profile.release]
+strip = true
+""")
+    shutil.copyfile(ROOT / "Cargo.lock", "Cargo.lock")
+    target = TARGETS.get(profile)
+    if profile == "ios":
+        sdk = run("xcrun", "--sdk", "iphoneos", "--show-sdk-path")
+        os.environ.setdefault("BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios", f'-isysroot "{sdk}"')
+    flags = ["--target", target] if target else []
+    mode = "release" if args.release else "debug"
+    command = ["cargo", "rustc", "--offline", *flags]
+    if args.release:
+        command.append("--release")
+    if profile != "android":
+        command.extend(["--", "-C", f"link-arg=-Wl,-map,{profile}.map"])
+    if profile == "ios" and "IPHONEOS_DEPLOYMENT_TARGET" not in os.environ:
+        # CMake uses the SDK version when no deployment target is configured.
+        version = run("xcrun", "--sdk", "iphoneos", "--show-sdk-version")
+        command.extend(["-C", "link-arg=-target", "-C", f"link-arg=arm64-apple-ios{version}"])
+    start = monotonic()
+    subprocess.run(command, check=True)
+    elapsed = monotonic() - start
+    binary = work / "target" / (target or "") / mode / "host"
+    tree = run("cargo", "tree", "--offline", *flags, "-e", "features")
+    (work / f"{profile}.tree").write_text(tree)
+    for name in ["llama-cpp-2", "llama-cpp-sys-2"]:
+        if profile == "remote":
+            if name in tree:
+                raise RuntimeError(f"unexpected {name}")
+        elif str(ROOT / "vendor" / name) not in tree:
+            raise RuntimeError(f"missing vendored {name}")
+    deps = (run("llvm-readelf", "-d", binary) if profile == "android"
+            else run("otool", "-L", binary))
+    result = dict(profile=profile, target=target or run("rustc", "-vV").split("host: ")[1].split()[0],
+                  mode=mode, cold=cold, build_s=elapsed, stripped_bytes=binary.stat().st_size,
+                  dynamic=deps.splitlines()[1:], prebuilt="GEN2_LLAMA_PREBUILT" in os.environ)
+    if profile != "android":
+        result["image_mtmd_live_bytes"] = media_bytes(Path(f"{profile}.map"))
+    if not target:
+        if profile == "remote":
+            server = HTTPServer(("127.0.0.1", 0), Provider)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            reference = f"http://127.0.0.1:{server.server_port}/v1"
+        else:
+            reference = os.environ["PIO_TEST_MODEL"]
+        start = monotonic()
+        result["reply"] = run(binary, reference)
+        result["reply_s"] = monotonic() - start
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

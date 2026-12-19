@@ -1,0 +1,372 @@
+use super::LoadPreview;
+use crate::{Event, Response, output::FinishReason};
+use serde::Serialize;
+use std::{
+    collections::VecDeque,
+    fmt,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+
+/// Unique within one runtime. Never derived from conversation contents.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct RequestId(u64);
+
+/// Frozen before validation, residency restoration, and message staging.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TurnPlan {
+    pub priority: crate::Priority,
+    pub has_start_deadline: bool,
+    pub version: u8,
+    pub model_id: u64,
+    pub session_revision: u64,
+    pub active_messages: usize,
+    pub staged_messages: usize,
+    pub max_tokens: Option<usize>,
+    pub full_context: bool,
+    pub grammar: bool,
+    pub requires_restore: bool,
+    pub load: Option<LoadPreview>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum Outcome {
+    Stop,
+    Length,
+    ToolCall,
+    Cancelled,
+    Refused,
+    Dropped,
+    Failed,
+    ContentFilter,
+    Other,
+}
+
+/// Counts and timings for a single invocation. No content or native error text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExecutionReport {
+    pub version: u8,
+    pub request_id: RequestId,
+    pub plan: TurnPlan,
+    pub outcome: Outcome,
+    pub elapsed_us: u64,
+    pub queue_delay_us: Option<u64>,
+    pub first_visible_us: Option<u64>,
+    pub first_reasoning_us: Option<u64>,
+    pub first_tool_call_us: Option<u64>,
+    pub text_events: u64,
+    pub longest_text_gap_us: Option<u64>,
+    pub backend_first_token_us: Option<u64>,
+    pub prompt_tokens: Option<u32>,
+    pub completion_tokens: Option<u32>,
+    /// The accepted preparation for this exact invocation, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_reuse: Option<crate::kv::KvReuse>,
+}
+
+impl fmt::Display for ExecutionReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "Request {} on model {}   {:?}",
+            self.request_id.0, self.plan.model_id, self.outcome
+        )?;
+        write!(f, "Elapsed {} µs", self.elapsed_us)?;
+        if let Some(first) = self.first_visible_us {
+            write!(f, "   First visible text {first} µs")?;
+        }
+        if let Some(tokens) = self.completion_tokens {
+            write!(f, "   Output {tokens} tokens")?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct History {
+    capacity: usize,
+    next: AtomicU64,
+    entries: Mutex<VecDeque<Arc<ExecutionReport>>>,
+}
+
+impl History {
+    pub(crate) fn new(capacity: usize) -> Option<Arc<Self>> {
+        (capacity != 0).then(|| {
+            Arc::new(Self {
+                capacity,
+                next: AtomicU64::new(1),
+                entries: Mutex::default(),
+            })
+        })
+    }
+
+    pub(crate) fn next(&self) -> RequestId {
+        RequestId(self.next.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) fn reports(&self) -> Vec<Arc<ExecutionReport>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn get(&self, id: RequestId) -> Option<Arc<ExecutionReport>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|r| r.request_id == id)
+            .cloned()
+    }
+
+    fn record(&self, report: Arc<ExecutionReport>) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() == self.capacity {
+            entries.pop_front();
+        }
+        entries.push_back(report);
+    }
+}
+
+#[derive(Default)]
+struct Clocks {
+    visible: OnceLock<u64>,
+    reasoning: OnceLock<u64>,
+    tool: OnceLock<u64>,
+    text_events: AtomicU64,
+    last_text: AtomicU64,
+    max_gap: AtomicU64,
+}
+
+#[derive(Clone)]
+pub(crate) struct Delivery {
+    start: Instant,
+    clocks: Arc<Clocks>,
+}
+
+impl Delivery {
+    pub(crate) fn observe(&self, event: &Event) {
+        self.observe_at(event, elapsed(self.start));
+    }
+
+    fn observe_at(&self, event: &Event, at: u64) {
+        let clocks = &self.clocks;
+        match event {
+            Event::TextDelta(text) if !text.is_empty() => {
+                clocks.visible.get_or_init(|| at);
+                let previous = clocks.last_text.swap(at, Ordering::Relaxed);
+                if clocks.text_events.fetch_add(1, Ordering::Relaxed) > 0 {
+                    clocks
+                        .max_gap
+                        .fetch_max(at.saturating_sub(previous), Ordering::Relaxed);
+                }
+            }
+            Event::ReasoningDelta(text) if !text.is_empty() => {
+                clocks.reasoning.get_or_init(|| at);
+            }
+            Event::ToolCallStart { .. } => {
+                clocks.tool.get_or_init(|| at);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn elapsed(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+pub(crate) struct Recording {
+    history: Arc<History>,
+    report: Option<ExecutionReport>,
+    pub(crate) delivery: Delivery,
+    pub(crate) queue_delay: Arc<OnceLock<u64>>,
+    pub(crate) reuse: Option<Arc<OnceLock<crate::kv::KvReuse>>>,
+}
+
+impl Recording {
+    pub(crate) fn start(history: Arc<History>, request_id: RequestId, plan: TurnPlan) -> Box<Self> {
+        Box::new(Self {
+            history,
+            queue_delay: Arc::default(),
+            reuse: None,
+            delivery: Delivery {
+                start: Instant::now(),
+                clocks: Arc::default(),
+            },
+            report: Some(ExecutionReport {
+                version: 1,
+                request_id,
+                plan,
+                outcome: Outcome::Refused,
+                elapsed_us: 0,
+                queue_delay_us: None,
+                first_visible_us: None,
+                first_reasoning_us: None,
+                first_tool_call_us: None,
+                text_events: 0,
+                longest_text_gap_us: None,
+                backend_first_token_us: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                kv_reuse: None,
+            }),
+        })
+    }
+
+    pub(crate) fn started(&mut self) {
+        if let Some(report) = &mut self.report {
+            report.outcome = Outcome::Dropped;
+        }
+    }
+
+    pub(crate) fn end(&mut self, outcome: Outcome) -> Arc<ExecutionReport> {
+        let mut report = self
+            .report
+            .take()
+            .expect("one terminal report per recording");
+        report.kv_reuse = self.reuse.as_ref().and_then(|r| r.get()).copied();
+        report.outcome = outcome;
+        report.elapsed_us = elapsed(self.delivery.start);
+        report.queue_delay_us = self.queue_delay.get().copied();
+        let clocks = &self.delivery.clocks;
+        report.first_visible_us = clocks.visible.get().copied();
+        report.first_reasoning_us = clocks.reasoning.get().copied();
+        report.first_tool_call_us = clocks.tool.get().copied();
+        report.text_events = clocks.text_events.load(Ordering::Relaxed);
+        report.longest_text_gap_us =
+            (report.text_events > 1).then(|| clocks.max_gap.load(Ordering::Relaxed));
+        let report = Arc::new(report);
+        self.history.record(Arc::clone(&report));
+        report
+    }
+
+    pub(crate) fn complete(&mut self, response: &Response) -> Arc<ExecutionReport> {
+        let report = self.report.as_mut().expect("unsettled recording");
+        if response.stats.reported() {
+            report.prompt_tokens = Some(response.usage.prompt_tokens);
+            report.completion_tokens = Some(response.usage.completion_tokens);
+            report.backend_first_token_us = Some(response.stats.execution().first_token_us);
+        }
+        self.end(match response.finish_reason {
+            FinishReason::Stop => Outcome::Stop,
+            FinishReason::Length => Outcome::Length,
+            FinishReason::ToolCall => Outcome::ToolCall,
+            FinishReason::Cancelled => Outcome::Cancelled,
+            FinishReason::Error => Outcome::Failed,
+            FinishReason::ContentFilter => Outcome::ContentFilter,
+            FinishReason::Other(_) => Outcome::Other,
+        })
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if let Some(report) = &self.report {
+            self.end(report.outcome);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Runtime, Session, ToolChoice, test_support::Script};
+
+    #[test]
+    fn channel_clocks_ignore_empty_events_and_measure_text_gaps_only() {
+        let delivery = Delivery {
+            start: Instant::now(),
+            clocks: Arc::default(),
+        };
+        delivery.observe_at(&Event::TextDelta(String::new()), 1);
+        delivery.observe_at(&Event::ReasoningDelta("thought".into()), 5);
+        delivery.observe_at(
+            &Event::ToolCallStart {
+                id: crate::output::ToolCallId("id".into()),
+                name: "private".into(),
+            },
+            12,
+        );
+        assert!(delivery.clocks.visible.get().is_none());
+        for at in [20, 28, 55, 57] {
+            delivery.observe_at(&Event::TextDelta("token".into()), at);
+        }
+        assert_eq!(delivery.clocks.reasoning.get(), Some(&5));
+        assert_eq!(delivery.clocks.tool.get(), Some(&12));
+        assert_eq!(delivery.clocks.visible.get(), Some(&20));
+        assert_eq!(delivery.clocks.max_gap.load(Ordering::Relaxed), 27);
+        assert_eq!(delivery.clocks.text_events.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn record_refusal_drop_and_success_without_session_contents() {
+        let runtime = Runtime::builder().execution_history(3).build().unwrap();
+        let model = runtime.scripted_in(Script::new().say(["private reply"]), 0);
+        let mut session = Session::new();
+        let invalid = model
+            .turn(&mut session)
+            .user("secret prompt")
+            .tool_choice(ToolChoice::Required);
+        let refused = invalid.request_id().unwrap();
+        assert!(invalid.run().is_err());
+        assert!(session.is_empty());
+        assert_eq!(
+            runtime.execution_report(refused).unwrap().outcome,
+            Outcome::Refused
+        );
+
+        let turn = model.turn(&mut session).user("secret prompt");
+        let dropped = turn.request_id().unwrap();
+        drop(turn.stream().unwrap());
+        assert_eq!(
+            runtime.execution_report(dropped).unwrap().outcome,
+            Outcome::Dropped
+        );
+        let response = model.generate("secret prompt").run().unwrap();
+        assert_eq!(response.text(), "private reply");
+        let report = response.execution_report().unwrap();
+        assert_eq!(report.outcome, Outcome::Stop);
+        assert_eq!(
+            report.kv_reuse,
+            Some(crate::kv::KvReuse::Miss(crate::kv::KvMiss::Unsupported))
+        );
+        assert_eq!(runtime.execution_report(refused).unwrap().kv_reuse, None);
+        assert!(
+            report
+                .first_visible_us
+                .is_some_and(|us| us <= report.elapsed_us)
+        );
+        let reports = runtime.execution_reports();
+        assert_eq!(reports.len(), 3);
+        for item in reports {
+            let json = serde_json::to_string(item.as_ref()).unwrap();
+            assert!(!json.contains("private reply") && !json.contains("secret prompt"));
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn async_reports_are_attributed_to_their_own_requests() {
+        let runtime = Runtime::builder().execution_history(2).build().unwrap();
+        let a = runtime.scripted_in(Script::new().say(["A"]), 0);
+        let b = runtime.scripted_in(Script::new().say(["B"]), 0);
+        let (a, b) = tokio::join!(a.generate("one").run_async(), b.generate("two").run_async());
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert_eq!((a.text(), b.text()), ("A".into(), "B".into()));
+        let a = a.execution_report().unwrap();
+        let b = b.execution_report().unwrap();
+        assert_ne!(a.request_id, b.request_id);
+        assert_ne!(a.plan.model_id, b.plan.model_id);
+        assert!(a.first_visible_us.is_some() && b.first_visible_us.is_some());
+        assert_eq!(runtime.execution_reports().len(), 2);
+    }
+}

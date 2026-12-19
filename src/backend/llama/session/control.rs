@@ -1,0 +1,165 @@
+use super::{LlamaBatch, Session};
+use crate::{
+    Event, Message, Model, Runtime, Session as Conversation,
+    backend::llama::engine::Engine,
+    engine::{LoadRequest, Settings},
+    generation::{OutputMode, ThinkingMode},
+    session_rt::SessionSpec,
+};
+use std::{
+    ops::DerefMut,
+    time::{Duration, Instant},
+};
+
+const PROMPT: &str = "Write the first chapter of a 2000 word adventure story about a riverboat crossing a stormy sea. Use detailed English prose and dialogue. Begin with the first sentence of the chapter.";
+const TOKENS: usize = 128;
+struct Trace {
+    text: String,
+    prompt_tokens: usize,
+    elapsed: Duration,
+    offload: crate::engine::GpuOffload,
+}
+
+fn direct(engine: &Engine) -> Trace {
+    let session = engine
+        .start_session(SessionSpec {
+            messages: vec![Message::user(PROMPT)],
+            thinking: ThinkingMode::Off,
+            ..Default::default()
+        })
+        .unwrap();
+    let model = &session.bundle.model;
+    let mut sampler =
+        Session::sampler_from_settings(&session.settings, &session.bundle, OutputMode::Text);
+    let mut decoder = encoding_rs::UTF_8.new_decoder();
+    let mut batch = LlamaBatch::new(1, 1);
+    let mut state = session.state.lock();
+    let state = state.as_mut().unwrap();
+    let prompt_tokens = state.cur_pos as usize;
+    let trace = state.ctx_cell.with_dependent_mut(|_, ctx| {
+        let ctx = ctx.deref_mut();
+        let mut text = String::new();
+        let mut start = None;
+        for i in 0..TOKENS {
+            let token = sampler.sample(ctx, -1);
+            assert!(
+                !model.is_eog_token(token),
+                "control ended at {i} before the decode window"
+            );
+            sampler.accept(token);
+            batch.clear();
+            batch
+                .add(token, (prompt_tokens + i) as i32, &[0], true)
+                .unwrap();
+            ctx.decode(&mut batch).unwrap();
+            let piece = model
+                .token_to_piece(token, &mut decoder, false, None)
+                .unwrap();
+            if i == 0 {
+                assert!(!piece.is_empty(), "first token must be visible");
+                start = Some(Instant::now());
+            }
+            text.push_str(&piece);
+        }
+        Trace {
+            text,
+            prompt_tokens,
+            elapsed: start.unwrap().elapsed(),
+            offload: session.bundle.offload.clone(),
+        }
+    });
+    engine.end_session(session.id).unwrap();
+    trace
+}
+
+fn embedded(model: &Model) -> Trace {
+    let mut conversation = Conversation::new();
+    let mut stream = model
+        .turn(&mut conversation)
+        .user(PROMPT)
+        .reasoning(ThinkingMode::Off)
+        .greedy()
+        .max_tokens(TOKENS)
+        .stream()
+        .unwrap();
+    let mut start = None;
+    let mut elapsed = Duration::ZERO;
+    let mut text = String::new();
+    let mut events = 0;
+    for item in stream.by_ref() {
+        if let Event::TextDelta(piece) = item.unwrap()
+            && !piece.is_empty()
+        {
+            let now = Instant::now();
+            elapsed = now.duration_since(*start.get_or_insert(now));
+            events += 1;
+            text.push_str(&piece);
+        }
+    }
+    let response = stream.finish().unwrap();
+    assert_eq!(response.usage().completion_tokens, TOKENS as u32);
+    assert_eq!(
+        events, TOKENS,
+        "expected one visible delivery per native token"
+    );
+    Trace {
+        text,
+        prompt_tokens: response.usage().prompt_tokens as usize,
+        elapsed,
+        offload: model.info().offload.unwrap(),
+    }
+}
+
+#[test]
+#[ignore = "matched native decode control, requires PIO_TEST_MODEL and an idle reference device"]
+fn paired_sampled_decode() {
+    let model_path = std::path::PathBuf::from(std::env::var_os("PIO_TEST_MODEL").unwrap());
+    let reps: usize = std::env::var("GEN2_CONTROL_PAIRS").map_or(10, |s| s.parse().unwrap());
+    assert!((1..=1000).contains(&reps));
+    let mut settings = Settings::default();
+    settings.system.ctx_size = Some(2048);
+    settings.system.batch_size = Some(32);
+    settings.system.threads = Some(4);
+    settings.system.threads_batch = Some(4);
+    settings.prompt.include_meta = Some(false);
+    settings.sampling.temperature = Some(0.0);
+    let runtime = Runtime::builder()
+        .settings(settings.clone())
+        .max_active_sessions(1)
+        .build()
+        .unwrap();
+    let model = runtime.load(&model_path).unwrap();
+    let engine = Engine::new();
+    engine.upload_settings(settings).unwrap();
+    engine
+        .load_model(LoadRequest {
+            model_path,
+            ..Default::default()
+        })
+        .unwrap();
+    for index in 0..=reps {
+        let (control, public) = if index % 2 == 0 {
+            (direct(&engine), embedded(&model))
+        } else {
+            let trial = embedded(&model);
+            (direct(&engine), trial)
+        };
+        assert_eq!(control.offload, public.offload);
+        assert_eq!(control.prompt_tokens, public.prompt_tokens);
+        assert!(
+            control.text == public.text,
+            "native and public greedy output differ"
+        );
+        if index != 0 {
+            println!(
+                "sampled {}",
+                serde_json::json!({
+                    "version":1, "offload":public.offload, "pair":index, "native_first":index%2==0,
+                    "prompt_tokens":control.prompt_tokens, "decode_intervals":TOKENS-1,
+                    "native_us":control.elapsed.as_micros(), "embedded_us":public.elapsed.as_micros(),
+                    "native_revision":option_env!("GEN2_LLAMA_REVISION"), "optimized":!cfg!(debug_assertions),
+                })
+            );
+        }
+    }
+}

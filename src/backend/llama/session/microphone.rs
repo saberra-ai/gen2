@@ -4,7 +4,7 @@ use crate::types::message::{MessageBody, MessageChunk, MessageContent};
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::mtmd::MtmdAudioInputError;
 use llama_cpp_2::token::LlamaToken;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::super::media::MAX_AUDIO_SAMPLES;
 
@@ -38,7 +38,11 @@ impl DecodeState {
             .with_dependent(|_, ctx| ctx.kv_cache_seq_pos_max(0) + 1);
     }
 
-    fn finish_microphone_prefill(&mut self, suffix: &[LlamaToken]) -> Result<(), ExecError> {
+    fn finish_microphone_prefill(
+        &mut self,
+        suffix: &[LlamaToken],
+        cancel: &AtomicBool,
+    ) -> Result<(), ExecError> {
         self.prefill_start_us = llama_cpp_2::ggml_time_us() as u64;
         self.ctx_cell
             .with_dependent_mut(|_, ctx| ctx.finish_mtmd_audio_input())
@@ -56,7 +60,7 @@ impl DecodeState {
                         .add(token, self.cur_pos + i as i32, &[0], i + 1 == chunk.len())
                         .map_err(|err| ExecError::Other(err.into()))?;
                 }
-                ctx.decode(&mut batch)?;
+                ctx.decode(&mut batch, cancel, "prefill")?;
                 self.cur_pos += chunk.len() as i32;
                 self.logits_i = chunk.len() as i32 - 1;
             }
@@ -145,7 +149,7 @@ impl Session {
         };
 
         let capture = state.microphone.take().expect("active capture");
-        if let Err(err) = state.finish_microphone_prefill(&capture.suffix) {
+        if let Err(err) = state.finish_microphone_prefill(&capture.suffix, &self.stopped) {
             *guard = None;
             self.stopped.store(true, Ordering::Release);
             return Err(err);

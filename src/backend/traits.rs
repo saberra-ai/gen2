@@ -13,6 +13,7 @@
 //!   depend on the session's persona/settings.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::engine::telemetry::HookBus;
 use crate::engine::{
@@ -44,6 +45,13 @@ pub trait Backend: std::fmt::Debug {
     fn hooks(&self) -> Arc<HookBus>;
 
     fn capabilities(&self) -> Capabilities;
+
+    /// Extra guarantees of this loaded generation. Plugins must explicitly
+    /// qualify each mechanism. Modality flags come from `capabilities`.
+    fn request_capabilities(&self) -> crate::model::RequestCapabilities {
+        crate::model::RequestCapabilities::empty()
+    }
+
     fn stats(&self) -> ExecutionStats;
     fn first_token_tier(&self) -> LatencyTier;
 
@@ -81,6 +89,28 @@ pub trait Backend: std::fmt::Debug {
     }
 
     fn start_session(&self, spec: SessionSpec) -> Result<Arc<dyn BackendSession>, ExecError>;
+    /// Poll the request flag between batches when prefill is interruptible.
+    fn start_session_cancellable(
+        &self,
+        spec: SessionSpec,
+        _cancel: &AtomicBool,
+    ) -> Result<Arc<dyn BackendSession>, ExecError> {
+        self.start_session(spec)
+    }
+    /// Whether ordinary text prompts can yield between physical batches.
+    fn supports_cooperative_prefill(&self) -> bool {
+        false
+    }
+
+    /// Begin a text session on the calling thread. The controller drives
+    /// pending batches before it acknowledges the turn or opens a puller.
+    fn begin_session(
+        &self,
+        spec: SessionSpec,
+        cancel: &AtomicBool,
+    ) -> Result<Arc<dyn BackendSession>, ExecError> {
+        self.start_session_cancellable(spec, cancel)
+    }
     fn end_session(&self, id: SessionId) -> Result<(), ExecError>;
 
     /// Pre-load weights for a model directory in a background thread so the
@@ -126,6 +156,59 @@ pub trait BackendSession: std::fmt::Debug {
     fn stop(&self);
     fn pull(&self, spec: GenSpec) -> Result<Box<dyn TokenPullerDyn>, ExecError>;
     fn append_messages(&self, new_messages: Vec<Message>) -> Result<usize, ExecError>;
+
+    /// Each turn has a fresh stop flag, including warm continuations.
+    fn append_messages_cancellable(
+        &self,
+        new_messages: Vec<Message>,
+        _cancel: &AtomicBool,
+    ) -> Result<usize, ExecError> {
+        self.append_messages(new_messages)
+    }
+
+    /// Begin a warm append. Return the number of messages dropped.
+    fn begin_append(
+        &self,
+        messages: Vec<Message>,
+        cancel: &AtomicBool,
+    ) -> Result<usize, ExecError> {
+        self.append_messages_cancellable(messages, cancel)
+    }
+
+    /// Actual reuse recorded by the most recent preparation.
+    fn kv_reuse(&self) -> crate::kv::KvReuse {
+        crate::kv::KvReuse::Miss(crate::kv::KvMiss::Unsupported)
+    }
+
+    /// Native payload size before allocation, for automatic cache admission.
+    fn snapshot_size(&self) -> Option<usize> {
+        None
+    }
+
+    /// Capture a completed turn with the exact assistant message the host recorded.
+    fn checkpoint(&self, _reply: &Message, _scope: [u8; 32]) -> Result<KvSnapshotBlob, ExecError> {
+        Err(ExecError::FeatureUnsupported("automatic KV snapshots"))
+    }
+
+    /// A session with pending prompt batches cannot be used for generation.
+    fn has_pending_prefill(&self) -> bool {
+        false
+    }
+
+    /// Run at most one prompt batch. Pending means the controller should
+    /// schedule another step without waiting for an external wakeup.
+    fn prefill_step(&self, _cancel: &AtomicBool) -> Result<std::task::Poll<()>, ExecError> {
+        Ok(std::task::Poll::Ready(()))
+    }
+
+    /// Backends with multiple native steps per pull can poll between them.
+    fn pull_cancellable(
+        &self,
+        spec: GenSpec,
+        _cancel: Arc<AtomicBool>,
+    ) -> Result<Box<dyn TokenPullerDyn>, ExecError> {
+        self.pull(spec)
+    }
 
     /// A live microphone turn has prefilled its prompt prefix.
     fn is_capturing_microphone(&self) -> bool {

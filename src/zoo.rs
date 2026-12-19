@@ -310,7 +310,13 @@ pub fn select_for_device<'a>(
         .filter(|b| os_compatible(b) && available_ram_mb >= b.min_ram_mb)
         // Prefer the bundle with the highest min_ram_mb that still fits —
         // heuristic for "largest quant the device can handle."
-        .max_by_key(|b| b.min_ram_mb)
+        .max_by(|a, b| {
+            a.min_ram_mb
+                .cmp(&b.min_ram_mb)
+                .then_with(|| a.backend.cmp(&b.backend))
+                .then_with(|| a.source.cmp(&b.source))
+                .then_with(|| a.file.cmp(&b.file))
+        })
 }
 
 // ── Auto-quant helper ────────────────────────────────────────────────

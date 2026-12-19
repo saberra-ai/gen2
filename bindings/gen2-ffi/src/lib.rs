@@ -1,0 +1,368 @@
+//! See include/gen2.h for the ABI and host lifetime contract.
+use gen2::{
+    Event, Model, Runtime, Session,
+    event::Canceller,
+    model::ThinkingMode,
+    planning::{Candidate, Request, Task},
+};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ffi::{CStr, c_char},
+    panic::catch_unwind,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    thread::{self, JoinHandle},
+};
+
+#[repr(C)]
+pub struct Reply {
+    code: i32,
+    value: u64,
+}
+const OK: i32 = 0;
+const PENDING: i32 = 1;
+const EVENT: i32 = 2;
+const DONE: i32 = 3;
+const SHORT: i32 = 4;
+const IDLE: i32 = 5;
+const BUSY: i32 = 6;
+const INVALID: i32 = -1;
+const STALE: i32 = -2;
+const ERROR: i32 = -3;
+const PANIC: i32 = -4;
+const RESOURCE: i32 = -5;
+
+type Failure = (i32, String);
+type Result<T> = std::result::Result<T, Failure>;
+fn failure(e: impl ToString) -> Failure {
+    (ERROR, e.to_string())
+}
+fn panic_error() -> Failure {
+    (PANIC, "worker panicked; close the handle".into())
+}
+fn status(code: i32) -> Reply {
+    Reply { code, value: 0 }
+}
+
+thread_local! { static LAST: RefCell<String> = const { RefCell::new(String::new()) }; }
+fn boundary(f: impl FnOnce() -> Result<Reply> + std::panic::UnwindSafe) -> Reply {
+    catch_unwind(|| match f() {
+        Ok(reply) => reply,
+        Err((code, message)) => {
+            LAST.replace(message.replace('\0', "\\0"));
+            status(code)
+        }
+    })
+    .unwrap_or_else(|_| {
+        LAST.try_with(|s| s.replace("native boundary panicked".into()))
+            .ok();
+        status(PANIC)
+    })
+}
+
+unsafe fn text(p: *const c_char) -> Result<String> {
+    if p.is_null() {
+        return Err((INVALID, "null string".into()));
+    }
+    // SAFETY: The host guarantees a readable terminated string for the call.
+    let input = unsafe { CStr::from_ptr(p) }
+        .to_str()
+        .map_err(|_| (INVALID, "invalid UTF-8".into()))?;
+    if input.is_empty() {
+        return Err((INVALID, "empty string".into()));
+    }
+    Ok(input.to_owned())
+}
+
+struct Buffer {
+    out: *mut c_char,
+    cap: usize,
+}
+impl Buffer {
+    unsafe fn new(out: *mut c_char, cap: usize) -> Result<Self> {
+        if out.is_null() && cap != 0 {
+            return Err((INVALID, "null output".into()));
+        }
+        Ok(Self { out, cap })
+    }
+    fn write(&self, code: i32, s: &str) -> Reply {
+        let len = s.len() + 1;
+        if self.cap < len {
+            return Reply {
+                code: SHORT,
+                value: len as u64,
+            };
+        }
+        // SAFETY: Buffer construction requires exclusive writable storage.
+        unsafe {
+            self.out
+                .cast::<u8>()
+                .copy_from_nonoverlapping(s.as_ptr(), s.len());
+            self.out.add(s.len()).write(0);
+        }
+        Reply {
+            code,
+            value: len as u64,
+        }
+    }
+}
+
+struct Conversation {
+    request: Request,
+    model: Option<Model>,
+    session: Arc<Mutex<Session>>,
+    active: Option<Worker>,
+}
+struct Worker {
+    cancel: Canceller,
+    events: Receiver<(i32, String)>,
+    pending: Option<(i32, String)>,
+    thread: JoinHandle<Result<()>>,
+}
+impl Worker {
+    fn start(
+        model: Model,
+        session: Arc<Mutex<Session>>,
+        prompt: String,
+        tokens: u32,
+    ) -> Result<Self> {
+        let (ready, setup) = mpsc::channel();
+        let (tx, events) = mpsc::sync_channel(16);
+        let thread = thread::Builder::new()
+            .spawn(move || {
+                let mut session = session.lock().map_err(|_| panic_error())?;
+                let turn = model
+                    .turn(&mut session)
+                    .user(prompt)
+                    .reasoning(ThinkingMode::Off)
+                    .max_tokens(tokens as usize);
+                if ready.send(turn.canceller()).is_err() {
+                    return Ok(());
+                }
+                let mut stream = turn.stream().map_err(failure)?;
+                for e in stream.by_ref() {
+                    if let Event::TextDelta(text) = e.map_err(failure)?
+                        && tx
+                            .send((EVENT, serde_json::json!({"text":text}).to_string()))
+                            .is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+                let response = stream.finish().map_err(failure)?;
+                let done = serde_json::json!({"finish":response.finish_reason().to_string()});
+                let _ = tx.send((DONE, done.to_string()));
+                Ok(())
+            })
+            .map_err(|e| (RESOURCE, e.to_string()))?;
+        let Ok(cancel) = setup.recv() else {
+            let _ = thread.join();
+            return Err(panic_error());
+        };
+        Ok(Self {
+            cancel,
+            events,
+            pending: None,
+            thread,
+        })
+    }
+    fn join(self) -> Result<()> {
+        drop(self.events);
+        self.thread.join().map_err(|_| panic_error())?
+    }
+}
+impl Conversation {
+    fn poll(&mut self, buf: Buffer) -> Result<Reply> {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(status(IDLE));
+        };
+        if active.pending.is_none() {
+            match active.events.try_recv() {
+                Ok(e) => active.pending = Some(e),
+                Err(TryRecvError::Empty) => return Ok(status(PENDING)),
+                Err(TryRecvError::Disconnected) if !active.thread.is_finished() => {
+                    return Ok(status(PENDING));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.active.take().unwrap().join()?;
+                    return Err(failure("worker exited without terminal event"));
+                }
+            }
+        }
+        let (code, event) = active.pending.as_ref().unwrap();
+        if *code == DONE && !active.thread.is_finished() {
+            return Ok(status(PENDING));
+        }
+        let reply = buf.write(*code, event);
+        match reply.code {
+            EVENT => active.pending = None,
+            DONE => self.active.take().unwrap().join()?,
+            _ => {}
+        }
+        Ok(reply)
+    }
+}
+
+type Slot = Arc<Mutex<Option<Conversation>>>;
+static HANDLES: LazyLock<Mutex<HashMap<u64, Slot>>> = LazyLock::new(Default::default);
+static NEXT: AtomicU64 = AtomicU64::new(1);
+fn stale() -> Failure {
+    (STALE, "unknown handle".into())
+}
+fn access(id: u64, f: impl FnOnce(&mut Conversation) -> Result<Reply>) -> Result<Reply> {
+    let slot = HANDLES
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned()
+        .ok_or_else(stale)?;
+    let mut guard = slot.lock().map_err(|_| panic_error())?;
+    f(guard.as_mut().ok_or_else(stale)?)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gen2_abi_version() -> u32 {
+    1
+}
+
+/// # Safety
+/// path must be null or a readable NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_open(path: *const c_char, budget_mb: u64, context: u32) -> Reply {
+    boundary(|| {
+        if budget_mb == 0 || context == 0 {
+            return Err((INVALID, "expected positive budget and context".into()));
+        }
+        let path = unsafe { text(path) }?;
+        let runtime = Runtime::builder()
+            .catalog([Candidate::local("installed", path)])
+            .resident_memory_budget_mb(budget_mb)
+            .build()
+            .map_err(failure)?;
+        let request = runtime
+            .auto()
+            .task(Task::Assistant)
+            .offline()
+            .context(context);
+        let slot = Arc::new(Mutex::new(Some(Conversation {
+            request,
+            model: None,
+            session: Arc::new(Mutex::new(Session::new())),
+            active: None,
+        })));
+        let id = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| (RESOURCE, "handles exhausted".into()))?;
+        let mut handles = HANDLES.lock().unwrap();
+        handles
+            .try_reserve(1)
+            .map_err(|e| (RESOURCE, e.to_string()))?;
+        handles.insert(id, slot);
+        Ok(Reply {
+            code: OK,
+            value: id,
+        })
+    })
+}
+
+/// # Safety
+/// out must be writable for cap bytes or null for a size query.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_explain(id: u64, out: *mut c_char, cap: usize) -> Reply {
+    boundary(|| {
+        access(id, |c| {
+            let buf = unsafe { Buffer::new(out, cap) }?;
+            let plan = c.request.explain().map_err(failure)?;
+            Ok(buf.write(OK, &serde_json::to_string(&plan).map_err(failure)?))
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gen2_v1_load(id: u64) -> Reply {
+    boundary(|| {
+        access(id, |c| {
+            if c.model.is_none() {
+                c.model = Some(c.request.load().map_err(failure)?)
+            }
+            Ok(status(OK))
+        })
+    })
+}
+
+/// # Safety
+/// prompt must be null or a readable NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_start(id: u64, prompt: *const c_char, tokens: u32) -> Reply {
+    boundary(|| {
+        access(id, |c| {
+            if c.active.is_some() {
+                return Ok(status(BUSY));
+            }
+            let Some(model) = &c.model else {
+                return Ok(status(IDLE));
+            };
+            if tokens == 0 {
+                return Err((INVALID, "expected positive token limit".into()));
+            }
+            c.active = Some(Worker::start(
+                model.clone(),
+                c.session.clone(),
+                unsafe { text(prompt) }?,
+                tokens,
+            )?);
+            Ok(status(OK))
+        })
+    })
+}
+
+/// # Safety
+/// out must be writable for cap bytes or null for a size query.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_poll(id: u64, out: *mut c_char, cap: usize) -> Reply {
+    boundary(|| access(id, |c| c.poll(unsafe { Buffer::new(out, cap) }?)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gen2_v1_cancel(id: u64) -> Reply {
+    boundary(|| {
+        access(id, |c| {
+            let Some(worker) = &c.active else {
+                return Ok(status(IDLE));
+            };
+            worker.cancel.cancel();
+            Ok(status(OK))
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gen2_v1_close(id: u64) -> Reply {
+    boundary(|| {
+        let slot = HANDLES.lock().unwrap().remove(&id).ok_or_else(stale)?;
+        let mut c = slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(stale)?;
+        if let Some(worker) = c.active.take() {
+            worker.cancel.cancel();
+            worker.join()?;
+        }
+        Ok(status(OK))
+    })
+}
+
+/// # Safety
+/// out must be writable for cap bytes or null for a size query.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_error(out: *mut c_char, cap: usize) -> Reply {
+    boundary(|| {
+        let buf = unsafe { Buffer::new(out, cap) }?;
+        Ok(LAST.with(|s| buf.write(OK, &s.borrow())))
+    })
+}

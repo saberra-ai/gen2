@@ -388,7 +388,60 @@ fn is_hidden(e: &DirEntry) -> bool {
         .unwrap_or_default()
 }
 
+fn link_apple(variant: &AppleVariant) {
+    println!("cargo:rustc-link-lib=framework=Foundation");
+    // watchOS has no Metal; skip the Metal frameworks there.
+    if !matches!(variant, AppleVariant::WatchOS) {
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=MetalKit");
+    }
+    println!("cargo:rustc-link-lib=framework=Accelerate");
+    println!("cargo:rustc-link-lib=c++");
+
+    match variant {
+        AppleVariant::MacOS => {
+            // On (older) OSX we need to link against the clang runtime,
+            // which is hidden in some non-default path.
+            //
+            // More details at https://github.com/alexcrichton/curl-rust/issues/279.
+            if let Some(path) = macos_link_search_path() {
+                println!("cargo:rustc-link-lib=clang_rt.osx");
+                println!("cargo:rustc-link-search={}", path);
+            }
+        }
+        AppleVariant::WatchOS | AppleVariant::Other => (),
+    }
+}
+
+fn native_package(action: &str, directory: &std::ffi::OsStr) {
+    println!("cargo:rerun-if-changed=native_package.py");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    println!("cargo:rerun-if-env-changed=LLAMA_BUILD_SHARED_LIBS");
+    println!("cargo:rerun-if-env-changed=LLAMA_LIB_PROFILE");
+    let status = Command::new("python3")
+        .arg("native_package.py")
+        .arg(action)
+        .arg(directory)
+        .status()
+        .expect("GEN2_LLAMA_PREBUILT requires python3");
+    assert!(
+        status.success(),
+        "GEN2_LLAMA_PREBUILT package {action} failed"
+    );
+}
+
 fn main() {
+    println!("cargo:rerun-if-env-changed=GEN2_LLAMA_PREBUILT");
+    println!("cargo:rerun-if-env-changed=GEN2_LLAMA_EXPORT");
+    if let Some(directory) = env::var_os("GEN2_LLAMA_PREBUILT") {
+        assert!(
+            env::var_os("GEN2_LLAMA_EXPORT").is_none(),
+            "GEN2_LLAMA_PREBUILT conflicts with GEN2_LLAMA_EXPORT"
+        );
+        native_package("consume", &directory);
+        link_apple(&AppleVariant::MacOS);
+        return;
+    }
     println!("cargo:rerun-if-changed=build.rs");
 
     let (target_os, target_triple) =
@@ -1344,28 +1397,7 @@ fn main() {
             }
         }
         TargetOs::Apple(ref variant) => {
-            println!("cargo:rustc-link-lib=framework=Foundation");
-            // watchOS has no Metal; skip the Metal frameworks there.
-            if !matches!(variant, AppleVariant::WatchOS) {
-                println!("cargo:rustc-link-lib=framework=Metal");
-                println!("cargo:rustc-link-lib=framework=MetalKit");
-            }
-            println!("cargo:rustc-link-lib=framework=Accelerate");
-            println!("cargo:rustc-link-lib=c++");
-
-            match variant {
-                AppleVariant::MacOS => {
-                    // On (older) OSX we need to link against the clang runtime,
-                    // which is hidden in some non-default path.
-                    //
-                    // More details at https://github.com/alexcrichton/curl-rust/issues/279.
-                    if let Some(path) = macos_link_search_path() {
-                        println!("cargo:rustc-link-lib=clang_rt.osx");
-                        println!("cargo:rustc-link-search={}", path);
-                    }
-                }
-                AppleVariant::WatchOS | AppleVariant::Other => (),
-            }
+            link_apple(variant);
         }
         TargetOs::Android => {
             if cfg!(feature = "static-stdcxx") {
@@ -1410,5 +1442,8 @@ fn main() {
                 std::fs::hard_link(asset.clone(), dst).unwrap();
             }
         }
+    }
+    if let Some(directory) = env::var_os("GEN2_LLAMA_EXPORT") {
+        native_package("export", &directory);
     }
 }

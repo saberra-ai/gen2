@@ -488,7 +488,7 @@ impl ToolCallParser {
                 Ok(end) => end,
                 Err(()) => return Resolution::NeedMore { hold_from: at },
             };
-            if calls.is_empty() {
+            if calls.is_empty() || calls.len() != items.len() {
                 return Resolution::NotACall {
                     emit_end: after,
                     malformed: true,
@@ -553,7 +553,7 @@ impl ToolCallParser {
                     return Resolution::NeedMore { hold_from: at };
                 };
                 let body = &self.buf[cursor..=brace_end];
-                let Ok(args) = serde_json::from_str::<serde_json::Value>(body) else {
+                let Ok(args) = crate::types::unique_json(body) else {
                     return Resolution::NotACall {
                         emit_end: brace_end + 1,
                         malformed: true,
@@ -767,7 +767,7 @@ impl ToolCallParser {
                     };
                 };
                 let body = &self.buf[brace_at..=brace_end];
-                match serde_json::from_str::<serde_json::Value>(body) {
+                match crate::types::unique_json(body) {
                     Ok(args) if args.is_object() => Resolution::Complete {
                         dialect: CallDialect::CleanJson,
                         text_end: name_start,
@@ -861,8 +861,19 @@ fn safe_release_end(buf: &str, literals: &[&str]) -> usize {
     }
 }
 
+fn ambiguous_arguments(value: &serde_json::Value) -> bool {
+    ["arguments", "parameters", "args"]
+        .iter()
+        .filter(|name| value.get(**name).is_some())
+        .count()
+        > 1
+}
+
 fn parse_tag_json(body: &str) -> Option<ToolCall> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let v = crate::types::unique_json(body).ok()?;
+    if ambiguous_arguments(&v) {
+        return None;
+    }
     let name = v.get("name")?.as_str()?.to_string();
     // `parameters` covers Llama-3.2 drift inside Hermes templates;
     // `args` covers models that shorten the key.
@@ -889,6 +900,9 @@ fn parse_tag_json(body: &str) -> Option<ToolCall> {
 /// One structured call from a decoded bracket-array element. Non-object
 /// `arguments` (e.g. `null`) become `{}` rather than a bogus string.
 fn call_from_value(v: &serde_json::Value) -> Option<ToolCall> {
+    if ambiguous_arguments(v) {
+        return None;
+    }
     let name = v.get("name")?.as_str()?.to_string();
     let args = match v.get("arguments").or_else(|| v.get("parameters")) {
         Some(serde_json::Value::String(s)) => s.clone(),
@@ -998,7 +1012,12 @@ fn parse_parameters(body: &str) -> Option<serde_json::Value> {
         val = val.trim_end();
         val = val.strip_suffix(PARAM_CLOSE).unwrap_or(val);
         let val = trim_param_value(val);
-        args.insert(name.to_string(), serde_json::Value::String(val.to_string()));
+        if args
+            .insert(name.to_string(), serde_json::Value::String(val.to_string()))
+            .is_some()
+        {
+            return None;
+        }
         cursor = val_end;
     }
     Some(serde_json::Value::Object(args))

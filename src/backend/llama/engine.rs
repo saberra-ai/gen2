@@ -2,7 +2,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
 use std::sync::{
     Arc, Weak,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use super::bundle::ModelBundle;
@@ -93,12 +93,14 @@ impl Engine {
         // self.hooks.emit(HookEvent::EngineLoadStart { path: req.model_path.display().to_string() });
         let backend = get_backend()?;
 
-        let bundle = super::loader::build_bundle(
-            &backend,
-            &req,
-            &self.settings(),
-            self.grammar_tracker.clone(),
-        )?;
+        let bundle = super::timed("weight_load", || {
+            super::loader::build_bundle(
+                &backend,
+                &req,
+                &self.settings(),
+                self.grammar_tracker.clone(),
+            )
+        })?;
         let caps = bundle.capabilities;
         let meta = bundle.meta.clone();
         // Drop session registry so callers can't keep using stale sessions after a reload.
@@ -160,6 +162,16 @@ impl Engine {
 
     // 3) start session — create context, prefill, sampler, and session state.
     pub fn start_session(&self, spec: SessionSpec) -> Result<Arc<Session>, ExecError> {
+        self.start_with_cancel(spec, &AtomicBool::new(false), false, None)
+    }
+
+    pub(crate) fn start_with_cancel(
+        &self,
+        spec: SessionSpec,
+        cancel: &AtomicBool,
+        cooperative: bool,
+        snapshot: Option<(&[u8], [u8; 32])>,
+    ) -> Result<Arc<Session>, ExecError> {
         let bundle = self.bundle.load_full().ok_or(ExecError::ModelNotLoaded)?;
         let backend = get_backend()?;
         let base_settings = self.settings();
@@ -195,7 +207,12 @@ impl Engine {
             spec.tools.clone(),
             spec.thinking,
             spec.strict_request,
+            snapshot,
+            cancel,
         )?);
+        if !cooperative {
+            session.finish_prefill(cancel)?;
+        }
         self.sessions.insert(id, ());
         Ok(session)
     }
@@ -300,6 +317,18 @@ impl Backend for Engine {
     fn capabilities(&self) -> Capabilities {
         Engine::capabilities(self)
     }
+    fn request_capabilities(&self) -> crate::model::RequestCapabilities {
+        use crate::model::RequestCapabilities as Caps;
+        let Some(_bundle) = self.bundle.load_full() else {
+            return Caps::empty();
+        };
+        let basic = Caps::GRAMMAR | Caps::NATIVE_TOOLS;
+        #[cfg(feature = "llama-dflash2")]
+        if _bundle.draft.is_some() {
+            return basic | Caps::SPECULATION;
+        }
+        basic | Caps::EXACT_CONTEXT | Caps::REQUEST_SCHEMA | Caps::SNAPSHOT_RESTORE
+    }
     fn stats(&self) -> ExecutionStats {
         Engine::stats(self)
     }
@@ -314,7 +343,7 @@ impl Backend for Engine {
     fn context_window(&self) -> Option<u32> {
         self.bundle
             .load_full()
-            .map(|b| b.meta.n_ctx)
+            .map(|b| self.settings().system.ctx_size.unwrap_or(b.meta.n_ctx))
             .filter(|n| *n > 0)
     }
     fn grammar_ownership(&self) -> Option<crate::model::GrammarOwnership> {
@@ -326,6 +355,31 @@ impl Backend for Engine {
     fn start_session(&self, spec: SessionSpec) -> Result<Arc<dyn BackendSession>, ExecError> {
         let s = Engine::start_session(self, spec)?;
         Ok(s as Arc<dyn BackendSession>)
+    }
+    fn start_session_cancellable(
+        &self,
+        spec: SessionSpec,
+        cancel: &AtomicBool,
+    ) -> Result<Arc<dyn BackendSession>, ExecError> {
+        Ok(self.start_with_cancel(spec, cancel, false, None)?)
+    }
+    fn supports_cooperative_prefill(&self) -> bool {
+        let Some(bundle) = self.bundle.load_full() else {
+            return false;
+        };
+        #[cfg(feature = "llama-dflash2")]
+        if bundle.draft.is_some() {
+            return false;
+        }
+        bundle.mtmd_ctx.is_none()
+    }
+    fn begin_session(
+        &self,
+        spec: SessionSpec,
+        cancel: &AtomicBool,
+    ) -> Result<Arc<dyn BackendSession>, ExecError> {
+        let cooperative = spec.strict_request.is_none() && self.supports_cooperative_prefill();
+        Ok(self.start_with_cancel(spec, cancel, cooperative, None)?)
     }
     fn end_session(&self, id: SessionId) -> Result<(), ExecError> {
         Engine::end_session(self, id)
@@ -475,6 +529,147 @@ mod tests {
             engine.upload_settings(changed),
             Err(ExecError::SettingsError(_))
         ));
+    }
+
+    #[test]
+    #[ignore = "requires a local GGUF in PIO_TEST_MODEL"]
+    fn native_prefill_cancel_discards_cold_restored_and_warm_contexts() {
+        use crate::engine::telemetry::HookListener;
+        use crate::kv::{KvLoadSpec, KvSaveSpec};
+
+        #[derive(Debug, Default)]
+        struct CancelAtPrefill(AtomicBool);
+        impl HookListener for CancelAtPrefill {
+            fn on_event(&self, event: &HookEvent) {
+                if matches!(event, HookEvent::SessionPrefillStart { .. }) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let engine = Engine::new();
+        let mut settings = Settings::default();
+        settings.system.ctx_size = Some(512);
+        settings.system.batch_size = Some(32);
+        settings.stopping.max_tokens = Some(128);
+        settings.prompt.include_meta = Some(false);
+        engine.upload_settings(settings).unwrap();
+        engine
+            .load_model(LoadRequest {
+                model_path: test_model_path().expect("PIO_TEST_MODEL"),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let listener = Arc::new(CancelAtPrefill::default());
+        engine.hooks().register(listener.clone());
+        let cancel = &listener.0;
+        let first = SessionSpec {
+            messages: vec![Message::user(" apple".repeat(210))],
+            ..Default::default()
+        };
+        let mut strict = first.clone();
+        strict.strict_request = Some(GenSpec {
+            require_full_context: true,
+            max_tokens: Some(8),
+            speculative: Some(crate::backend::common::speculative::SpeculativeMode::Off),
+            ..Default::default()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved.kv");
+        let saved = engine.start_session(first.clone()).unwrap();
+        saved.save_cache(KvSaveSpec::ToPath(path.clone())).unwrap();
+        let mut restore = first.clone();
+        restore.cache = Some(KvLoadSpec::Strict(path));
+        restore.messages.push(Message::user(" winter".repeat(48)));
+        for spec in [first.clone(), strict, restore] {
+            cancel.store(false, Ordering::Release);
+            let result = engine.start_session_cancellable(spec.clone(), cancel);
+            assert!(matches!(result, Err(ExecError::Cancelled)), "{result:?}");
+            let retry = engine.start_session(spec).unwrap();
+            assert!(!retry.is_poisoned());
+        }
+
+        for (n, truncate) in [(48, false), (210, true)] {
+            let suffix = vec![
+                Message::assistant_structured("ok", None),
+                Message::user(" winter".repeat(n)),
+            ];
+            let session = engine.start_session(first.clone()).unwrap();
+            cancel.store(false, Ordering::Release);
+            assert!(matches!(
+                session.append_messages_cancellable(suffix.clone(), cancel),
+                Err(ExecError::Cancelled)
+            ));
+            assert!(session.is_poisoned());
+            assert!(session.save_cache(KvSaveSpec::InMemory).is_err());
+            assert!(session.pull(GenSpec::default()).is_err());
+            let fresh = engine.start_session(first.clone()).unwrap();
+            assert_eq!(fresh.append_messages(suffix).unwrap() > 0, truncate);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local GGUF in PIO_TEST_MODEL"]
+    fn incremental_prefill_matches_synchronous_greedy_tokens() {
+        let engine = Engine::new();
+        let mut settings = Settings::default();
+        settings.system.ctx_size = Some(512);
+        settings.system.batch_size = Some(32);
+        settings.stopping.max_tokens = Some(128);
+        settings.prompt.include_meta = Some(false);
+        engine.upload_settings(settings).unwrap();
+        engine
+            .load_model(LoadRequest {
+                model_path: test_model_path().expect("PIO_TEST_MODEL"),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(engine.supports_cooperative_prefill());
+        let cancel = AtomicBool::new(false);
+        let generate = |session: &dyn BackendSession| {
+            let mut puller = session
+                .pull(GenSpec {
+                    max_tokens: Some(6),
+                    temperature: Some(0.0),
+                    seed: Some(0),
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut tokens = Vec::new();
+            while let Some(event) = puller.next_event() {
+                if let TokenEvent::Token(token) = event.unwrap() {
+                    tokens.push(token.id);
+                }
+            }
+            assert!(!tokens.is_empty());
+            tokens
+        };
+        let finish = |session: &dyn BackendSession| {
+            assert!(session.has_pending_prefill());
+            assert!(session.prefill_step(&cancel).unwrap().is_pending());
+            assert!(session.pull(GenSpec::default()).is_err());
+            while session.prefill_step(&cancel).unwrap().is_pending() {}
+            assert!(!session.has_pending_prefill());
+        };
+        let spec = SessionSpec {
+            messages: vec![Message::user(" apple".repeat(210))],
+            ..Default::default()
+        };
+        for n in [48, 210] {
+            let sync = engine.start_session(spec.clone()).unwrap();
+            let stepped = engine.begin_session(spec.clone(), &cancel).unwrap();
+            finish(stepped.as_ref());
+            assert_eq!(generate(sync.as_ref()), generate(stepped.as_ref()));
+            let suffix = vec![
+                Message::assistant_structured("ok", None),
+                Message::user(" winter".repeat(n)),
+            ];
+            let dropped = sync.append_messages(suffix.clone()).unwrap();
+            assert_eq!(stepped.begin_append(suffix, &cancel).unwrap(), dropped);
+            finish(stepped.as_ref());
+            assert_eq!(generate(sync.as_ref()), generate(stepped.as_ref()));
+        }
     }
 
     #[test]

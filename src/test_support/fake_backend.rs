@@ -186,6 +186,8 @@ pub type CallLog = Vec<String>;
 #[derive(Default)]
 struct Inner {
     calls: CallLog,
+    prefill_gate: Option<Arc<Gate>>,
+    on_gpu: bool,
     /// Every message the backend was handed, in order, across every session.
     ///
     /// What the model actually saw. The call log says a session started; this
@@ -218,6 +220,7 @@ struct Inner {
     start_session_result: Option<ErrorFn>,
     pull_result: Option<ErrorFn>,
     capabilities: Capabilities,
+    request_caps: crate::model::RequestCapabilities,
     embeddings: Option<Vec<Vec<f32>>>,
     n_ctx: usize,
 }
@@ -246,6 +249,7 @@ impl Script {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 capabilities: Capabilities::TEXT,
+                request_caps: crate::model::RequestCapabilities::COOPERATIVE_PREFILL,
                 n_ctx: 4096,
                 ..Default::default()
             })),
@@ -254,6 +258,11 @@ impl Script {
             next_session_id: Arc::new(AtomicU64::new(1)),
             live_sessions: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn request_caps(self, caps: crate::model::RequestCapabilities) -> Self {
+        self.inner.lock().unwrap().request_caps = caps;
+        self
     }
 
     /// Emit these tokens, then `Eos`. The common case.
@@ -403,6 +412,15 @@ impl Script {
         }
     }
 
+    pub(crate) fn on_gpu(self) -> Self {
+        self.inner.lock().unwrap().on_gpu = true;
+        self
+    }
+
+    pub(crate) fn block_next_prefill(&self, gate: Arc<Gate>) {
+        self.inner.lock().unwrap().prefill_gate = Some(gate);
+    }
+
     fn record(&self, call: &str) {
         self.inner.lock().unwrap().calls.push(call.to_string());
     }
@@ -434,6 +452,20 @@ impl std::fmt::Debug for Script {
 }
 
 impl Backend for FakeBackend {
+    fn gpu_offload(&self) -> Option<crate::engine::GpuOffload> {
+        self.script
+            .inner
+            .lock()
+            .unwrap()
+            .on_gpu
+            .then(|| crate::engine::GpuOffload {
+                layers: 1,
+                total: 1,
+                backend: Some("fake".into()),
+                device: Some("gpu".into()),
+            })
+    }
+
     fn backend_name(&self) -> &'static str {
         "fake"
     }
@@ -490,6 +522,11 @@ impl Backend for FakeBackend {
         self.script.inner.lock().unwrap().capabilities
     }
 
+    fn request_capabilities(&self) -> crate::model::RequestCapabilities {
+        self.script.record("request_capabilities");
+        self.script.inner.lock().unwrap().request_caps
+    }
+
     fn stats(&self) -> ExecutionStats {
         ExecutionStats::default()
     }
@@ -504,6 +541,33 @@ impl Backend for FakeBackend {
     }
 
     fn start_session(&self, spec: SessionSpec) -> Result<Arc<dyn BackendSession>, ExecError> {
+        self.start_session_cancellable(spec, &AtomicBool::new(false))
+    }
+
+    fn start_session_cancellable(
+        &self,
+        spec: SessionSpec,
+        cancel: &AtomicBool,
+    ) -> Result<Arc<dyn BackendSession>, ExecError> {
+        let session = self.begin_session(spec, cancel)?;
+        while session.prefill_step(cancel)?.is_pending() {}
+        Ok(session)
+    }
+
+    fn supports_cooperative_prefill(&self) -> bool {
+        self.script
+            .inner
+            .lock()
+            .unwrap()
+            .request_caps
+            .contains(crate::model::RequestCapabilities::COOPERATIVE_PREFILL)
+    }
+
+    fn begin_session(
+        &self,
+        spec: SessionSpec,
+        _cancel: &AtomicBool,
+    ) -> Result<Arc<dyn BackendSession>, ExecError> {
         self.script.record("start_session");
         {
             let mut inner = self.script.inner.lock().unwrap();
@@ -540,6 +604,15 @@ impl Backend for FakeBackend {
             script: self.script.clone(),
             poisoned: Arc::new(AtomicBool::new(false)),
             microphone: Mutex::new(microphone),
+            prefill: Mutex::new(
+                self.script
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .prefill_gate
+                    .take()
+                    .map(|gate| (gate, false)),
+            ),
         }))
     }
 
@@ -635,6 +708,7 @@ struct FakeSession {
     /// controller reads it here, exactly as a real FFI poisoning propagates.
     poisoned: Arc<AtomicBool>,
     microphone: Mutex<Option<Vec<f32>>>,
+    prefill: Mutex<Option<(Arc<Gate>, bool)>>,
 }
 
 fn has_microphone(messages: &[Message]) -> bool {
@@ -694,6 +768,44 @@ impl BackendSession for FakeSession {
     }
 
     fn append_messages(&self, new_messages: Vec<Message>) -> Result<usize, ExecError> {
+        self.append_messages_cancellable(new_messages, &AtomicBool::new(false))
+    }
+
+    fn append_messages_cancellable(
+        &self,
+        new_messages: Vec<Message>,
+        cancel: &AtomicBool,
+    ) -> Result<usize, ExecError> {
+        let dropped = self.begin_append(new_messages, cancel)?;
+        while self.prefill_step(cancel)?.is_pending() {}
+        Ok(dropped)
+    }
+
+    fn has_pending_prefill(&self) -> bool {
+        self.prefill.lock().unwrap().is_some()
+    }
+
+    fn prefill_step(&self, cancel: &AtomicBool) -> Result<std::task::Poll<()>, ExecError> {
+        let mut pending = self.prefill.lock().unwrap();
+        if let Some((gate, started)) = pending.as_mut() {
+            ExecError::check_cancelled(cancel)?;
+            self.script.record("prompt_batch");
+            if !*started {
+                *started = true;
+                gate.hold();
+                ExecError::check_cancelled(cancel)?;
+                return Ok(std::task::Poll::Pending);
+            }
+            pending.take();
+        }
+        Ok(std::task::Poll::Ready(()))
+    }
+
+    fn begin_append(
+        &self,
+        new_messages: Vec<Message>,
+        _cancel: &AtomicBool,
+    ) -> Result<usize, ExecError> {
         self.script.record("append_messages");
         {
             let mut inner = self.script.inner.lock().unwrap();
@@ -706,6 +818,14 @@ impl BackendSession for FakeSession {
                 *self.microphone.lock().unwrap() = Some(Vec::new());
             }
         }
+        *self.prefill.lock().unwrap() = self
+            .script
+            .inner
+            .lock()
+            .unwrap()
+            .prefill_gate
+            .take()
+            .map(|gate| (gate, false));
         Ok(new_messages.len())
     }
 

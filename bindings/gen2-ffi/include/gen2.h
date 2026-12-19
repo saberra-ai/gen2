@@ -1,0 +1,49 @@
+#ifndef GEN2_V1_H
+#define GEN2_V1_H
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* One handle owns an offline planner request, model and mutable session.
+ * Calls on different handles can run concurrently. Calls on one handle
+ * serialize. Assign one consumer to each conversation. Another thread
+ * may cancel or close. Synchronize between turns to avoid cancelling a
+ * later turn. No callbacks. Keep the library loaded until all calls return.
+ *
+ * Strings are NUL-terminated UTF-8, borrowed for one call. Supply exclusive
+ * writable storage of cap bytes, or NULL with cap zero for a size query.
+ * value gives the required bytes including NUL on SHORT and output success.
+ * SHORT writes nothing and preserves the event. No library pointers escape.
+ */
+typedef struct { int32_t code; uint64_t value; } gen2_result;
+enum {
+    GEN2_OK = 0, GEN2_PENDING = 1, GEN2_EVENT = 2, GEN2_DONE = 3,
+    GEN2_SHORT = 4, GEN2_IDLE = 5, GEN2_BUSY = 6,
+    GEN2_INVALID = -1, GEN2_STALE = -2, GEN2_ERROR = -3,
+    GEN2_PANIC = -4, GEN2_RESOURCE = -5
+};
+uint32_t gen2_abi_version(void);
+/* Open returns the handle in value. Open, explain, load and close can
+ * block. Explain returns planner JSON. Load uses that frozen selection. */
+gen2_result gen2_v1_open(const char *gguf, uint64_t budget_mb, uint32_t context);
+gen2_result gen2_v1_explain(uint64_t handle, char *out, size_t cap);
+gen2_result gen2_v1_load(uint64_t handle);
+/* Start returns after worker setup. Poll never waits for inference.
+ * EVENT carries {"text":"..."}. DONE carries {"finish":"..."}.
+ * Drain until DONE or negative failure before starting another turn.
+ * IDLE means no turn, or start before load. Cancel requests a cooperative
+ * stop. Already queued text remains available. Completion can win the race. */
+gen2_result gen2_v1_start(uint64_t handle, const char *prompt, uint32_t tokens);
+gen2_result gen2_v1_poll(uint64_t handle, char *out, size_t cap);
+gen2_result gen2_v1_cancel(uint64_t handle);
+/* Close invalidates the handle, requests cancellation and joins the worker. */
+gen2_result gen2_v1_close(uint64_t handle);
+/* Last negative status message on the calling thread. */
+gen2_result gen2_v1_error(char *out, size_t cap);
+#ifdef __cplusplus
+}
+#endif
+#endif

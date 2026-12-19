@@ -13,3 +13,7 @@ pub mod persona;
 pub use execution_stats::{ExecutionStats, RequestContext};
 pub use model::{Model, ModelConfig, ModelMetadata};
 pub use persona::Persona;
+
+pub(crate) fn unique_json(text: &str) -> serde_json::Result<serde_json::Value> {
+    serde_json::to_value(serde_json::from_str::<crate::decision::OrderedJson>(text)?)
+}

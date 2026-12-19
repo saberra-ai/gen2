@@ -28,3 +28,13 @@ pub use engine::Engine;
 pub use puller::TokenPuller;
 pub use session::Session;
 pub(crate) use session::{DecodeState, SessionCtxCell};
+
+fn timed<T>(phase: &'static str, work: impl FnOnce() -> T) -> T {
+    if !tracing::enabled!(target: "gen2::llama::blocking", tracing::Level::DEBUG) {
+        return work();
+    }
+    let start = std::time::Instant::now();
+    let result = work();
+    tracing::debug!(target: "gen2::llama::blocking", phase, elapsed_us = start.elapsed().as_micros() as u64);
+    result
+}

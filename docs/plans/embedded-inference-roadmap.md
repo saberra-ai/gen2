@@ -1,0 +1,578 @@
+# Gen2 1.0 implementation plan
+
+[Implementation status, measurements and open qualification work](embedded-runtime-status.md)
+
+**Gen2 is a general-purpose runtime for embedding local AI in software.** A developer should be able to add an offline feature to an existing application without learning how to manage models, GPU offload, memory, or inference queues.
+
+The goal behind "SQLite for local AI" is a familiar integration experience. Add a library, describe the work and the application's limits, and get a result in process. The application owns its data and decides what the result means. Gen2 owns the inference lifecycle and can explain each decision.
+
+**Build the execution planner first.** Start with a single installed model and capture the plan that describes what Gen2 already does. Use the same contract to choose among models, allocate resources, schedule work, reuse state, recover from failures, and learn from results.
+
+[Architecture](#architecture) · [1.0 targets](#gen2-10-targets) · [Delivery order](#delivery-order) · [First three pull requests](#first-three-pull-requests) · [Rollout](#verification-and-rollout)
+
+Use [Gen2 at eddff569](https://github.com/saberra-ai/gen2/tree/eddff569028967fd9ea69c483751c99feb3b592c) as the implementation baseline. The inspected checkout was at `1bc9f5bb` with uncommitted decision and MLXcel work. Verify the difference with `git log --oneline 1bc9f5bb..eddff569`. Start implementation from a clean branch containing the baseline. Keep the local work separate.
+
+## Architecture
+
+The execution planner owns the choice of configuration and the permitted alternatives. The runtime commits those decisions. Resource checks, session identity checks, and backend validation remain authoritative at execution time.
+
+```mermaid
+flowchart TD
+    App[Application] --> Runtime[Gen2 Runtime]
+    Runtime --> Planner[Execution planner]
+    Catalog[Approved local catalog] --> Planner
+    Profile[Device performance profile] --> Planner
+    Planner --> Plan[Execution plan]
+    Plan --> Session[Session manager]
+    Plan --> Resources[Resource manager]
+    Plan --> Schedule[Scheduler]
+    Session --> Exec[Runtime execution]
+    Resources --> Exec
+    Schedule --> Exec
+    Exec --> Backend[Backend interface]
+    Backend --> Engines[llama.cpp, MLX, LiteRT-LM, ONNX and plugins]
+    Engines --> Device[Hardware]
+    Device --> Profiler[Performance profiler]
+    Exec --> Profiler
+    Profiler --> Profile
+    Exec -->|Result and analysis| App
+    Exec -->|Eligible failure with fresh state| Planner
+```
+
+### Who owns each decision
+
+These are responsibilities within the existing runtime. Introduce small Rust modules as each responsibility needs them. Keep native state on its controller thread.
+
+| Component | Provides to the planner | Applies or records |
+|---|---|---|
+| Execution planner | Caller goals and a deterministic comparison of legal candidates | Selected configuration, predicted costs, reasons, permitted fallback order, or a typed refusal |
+| Resource manager | Live limits, ledger, residency, evictable resources, and power signals | Admission, reservations, leases, eviction, compression budgets, and verified release |
+| Session manager | History revision, valid reuse options, token counts, and restore cost | Exact continuation, independent forks, prefix checkpoints, and safe rebuild |
+| Scheduler | Queue delay, available slots, device contention, and supported yield points | Priority, fairness, batching, cancellation, and compute permits |
+| Performance profiler | Versioned device estimates with sample count and uncertainty | Predicted versus actual costs, failure counts, calibration, and reset |
+
+The backend interface reports support and actual execution settings. Each adapter performs its native operations and returns structured failures. Adding an engine should require a capability adapter and qualification evidence. Keep backend-specific branches out of application code.
+
+### One lifecycle for every entry point
+
+1. **Normalize.** Convert a one-line call, a requirements builder, or an explicit configuration into the same request. Preserve the origin of each constraint. A default can change within policy. A pinned value cannot.
+2. **Plan.** Read bounded snapshots of the catalog, capabilities, residency, session, queue, and profile. Filter incompatible candidates before ranking costs. Produce an immutable plan or a refusal with reasons. Preview has no side effects.
+3. **Admit.** Validate the plan against current resource limits and model identity. Acquire the needed reservations before allocation. Release partial reservations on every failure. Replan only when policy permits.
+4. **Prepare and execute.** At load time choose weights, backend, offload, context allocation, and any resident draft. At turn time specialize that plan for the actual prompt, cache state, scheduling class, and eligible decoding mode. Verify native settings before publishing output.
+5. **Settle.** Reconcile history once, release compute and transient memory, and retain only admitted state. Produce one terminal result for the request, even when it took several attempts.
+6. **Learn.** Compare the frozen prediction with observations from each attempt. Update the next profile snapshot off the critical path. A failed load can improve a compatibility estimate without counting as a slow decode.
+
+An explicit `Model` keeps its identity through lazy restore. Automatic selection can choose a different approved handle before a new invocation. A replacement after an eligible failure starts a separate attempt from the same uncommitted inputs. Never change weights midway through an attempt. Keep the planner off the per-token path. The scheduler can yield within the approved plan.
+
+Keep the [public API contract](../../api_spec.md). `Runtime` owns resources. The caller owns the `Session`. One `Turn` produces one result. The host controls tool execution, approvals, peer access, history compaction, acquisition policy, and any remote fallback. Gen2 can operate the download and recovery mechanisms within that policy.
+
+## Gen2 1.0 targets
+
+These are aspirational acceptance criteria. Publish results by device, model, quantization, backend, build, and workload. List untested combinations separately. Freeze fixtures before comparing implementations.
+
+| Target | Qualification method |
+|---|---|
+| Raw decode overhead below 3% | Compute `100 × (1 − Gen2 tokens per second ÷ native tokens per second)` using paired median rates. Match native revision, model, sampling, context, output length, threads, and offload. Keep the existing llama-bench comparison alongside a native control with equivalent sampling. |
+| Warm first visible token below 100 ms at p95 | Start at submission before planning. End at the first nonempty text delta. Use a resident model, a retained 2K-token history, and a 32-token user addition with reasoning off. Report rebuilt and contended sessions separately. |
+| Cancellation below 20 ms at p95 | Time the cancel signal to compute release. Sample ordinary prefill and decode separately at randomized offsets. Also report time to terminal delivery and the longest native call. |
+| Zero managed memory budget violations | Check charged bytes after every reservation, resize, commit, and release, including concurrent loads and retries. Track unaccounted allocations and measured process peaks separately. |
+| 72 hours of continuous operation without leaks | Repeat mixed workloads in one process. At fixed idle checkpoints, reconcile all native objects, tasks, handles, reservations, and bounded caches. Investigate sustained memory growth. Require teardown to return owned resources to baseline. |
+| Zero incorrect KV reuse | Compare replay with the correct reference after edits, forks, model changes, cancellation, and profile switches. Include deliberate identity mismatches. |
+| Zero invalid strict successes | Validate every successful result independently against the frozen schema and completion rules. Report refusal rate and task quality too. |
+| Warm planning below 1 ms at p95 | Measure snapshot acquisition, filtering, scoring, and decision construction with a resident catalog of 32 candidates. Report larger catalogs and cold probes independently. |
+| Median execution time prediction error below 15% | Compute median absolute percentage error for positive completed durations on unseen requests. Freeze estimates before dispatch. Report each workload, estimate coverage, cancellations, and failures. |
+| Automatic recovery for eligible failures | Inject every supported failure in M5. Require one valid result when an approved alternative succeeds. Otherwise require a typed terminal outcome and no duplicated output. |
+| Offline integration in under ten minutes | Time a new developer adding a working feature to an existing app, including setup, build, and an offline reply. Use the M7 protocol. |
+
+Start with local llama.cpp text on Apple silicon and Linux CPU. Use the M4 Pro and Llama-3.2-3B-Instruct Q4_K_M as the proposed desktop reference. Keep Qwen3-0.6B for smoke tests and the 27B pair for speculation. Add a 16 GB laptop and an 8 GB phone for constrained tests. Qualify Windows, iOS, Android, and other backends separately. A build check alone earns no performance claim.
+
+## What applications should be able to do
+
+Design the public API around operations that recur across applications. Keep domain rules in the host or an optional adapter. Add a core capability when it can be described, used, and tested without importing a particular application's concepts.
+
+| Application need | What the host supplies | What Gen2 manages |
+|---|---|---|
+| Draft a reply or summarize a document offline | Input, approved models, and quality requirements | Model selection, admission, generation, and recovery |
+| Extract structured information from a meeting | Evidence, output schema, and validation rules | Exact context checks, constrained generation, and completion status |
+| Keep an interactive app responsive during background work | Priority, deadlines, and pressure signals | Scheduling, cancellation, and optional work |
+| Resume many independent conversations | Opaque session keys, storage scope, and retention policy | Shared weights, bounded active contexts, and state restoration |
+| Run on devices with different capabilities | Minimum capabilities and allowed fallbacks | Backend selection, memory planning, and device calibration |
+
+## What we can reuse
+
+Paths in this table refer to the pinned baseline. Some files exist only on the newer branch.
+
+| Area | Existing implementation | Next change |
+|---|---|---|
+| Device and model selection | `src/hardware.rs` recommends Qwen configurations. `src/zoo.rs` selects platform bundles from `resources/models/zoo.json`. `src/api/fit.rs` reads GGUF headers. | Resolve a single set of installed, approved candidates and compare them against the actual request. |
+| Admission | [Inspection and ledger](https://github.com/saberra-ai/gen2/blob/eddff569/src/api/runtime/admission.rs), `src/residency_policy.rs`, and `Runtime::load_local` already cover context, concurrent sessions, working memory, and draft costs. | Share the calculation across candidate inspection, load, and restore. Preserve the final admission check. |
+| Load recovery | `load_fallback_rungs` in `src/controller/commands.rs` can retry without the projector and on CPU. `Runtime::load_with_projector` checks image support after loading. | Move permission to degrade into the plan. Avoid attempts that cannot meet a required capability. |
+| Scheduling | `src/controller/scheduler.rs` orders primary chats before system tasks. `commands.rs` starts sessions synchronously. The llama.cpp text prefill loop processes every batch before returning. | Let the controller handle cancellation and switch work between batches. Coordinate separate model controllers. |
+| Session reuse | `src/api/chat.rs` checks the active prefix. `Session` supports edits and forks. `src/kv` stores budgeted snapshots. `PIO_KV_KEEPWARM=1` enables disk persistence. | Give each runtime explicit cache ownership and measure exact reuse, including reconstructed sessions. |
+| Structured output | [Exact context](https://github.com/saberra-ai/gen2/blob/eddff569/docs/strict-context.md) and [request schemas](https://github.com/saberra-ai/gen2/blob/eddff569/docs/request-schemas.md) already enforce a strict local text path. | Report support per request. Validate completed outputs and tool proposals before consumers use them. |
+| Measurement | `GenerationStats`, `ExecutionStats`, controller metrics, `HookBus`, and [backend parity](../../benches/results/README.md) measure parts of a turn. | Join those observations to caller-visible events and actual resource release. |
+| Delivery | `src/api/hf.rs` resolves cached files offline. Cargo has backend and platform features. CI checks builds, tests, first run, and packaging. | Verify an external consumer, offline bundles, binary size, and prebuilt native dependencies. |
+
+Two historical measurements explain the priorities.
+
+- The [parity table](../../README.md#benchmarks) reports 93% and 95% of llama-bench decode speed on two small models. Its first-token clock starts at prefill. It excludes time the host can spend waiting for dispatch and setup.
+- The [27B DFlash2 experiment](dflash2-inprocess.md) improved median decode from 13.98 to 21.04 tokens per second. Visible first token rose from 650 to 977 ms and process peak RSS from 9.54 to 14.83 GB. The four samples per configuration ran under contention. Reproduce on the current native revision before setting defaults.
+
+## Delivery order
+
+Build the first plan in M0. Every subsequent milestone supplies a planner input, applies a decision, or verifies the outcome. Estimates cover one developer familiar with Gen2. Re-estimate after M0. Device acquisition, upstream changes, and review time are separate.
+
+| Milestone | Depends on | Developer weeks | Exit condition |
+|---|---|---:|---|
+| [M0. Build the planner and measure the baseline](#m0-build-the-planner-and-measure-the-baseline) | Baseline | 2 to 3 | Explain and replay one pinned execution without changing its output |
+| [M1. Check capabilities and results](#m1-check-capabilities-and-results) | M0 | 1 to 2 | Reject unsupported combinations and verify strict results |
+| [M2. Plan and load a local model](#m2-plan-and-load-a-local-model) | M0, M1 | 3 to 4 | All three entry points use one evaluator and produce an inspectable plan |
+| [M3. Schedule interruptible work](#m3-schedule-interruptible-work) | M0 | 3 to 5 | Execute scheduling decisions under contention and measure cancellation |
+| [M4. Reuse session state](#m4-reuse-session-state) | M0, M3 | 3 to 5 | Choose among safe cache options by measured cost and scope |
+| [M5. Manage pressure and recovery](#m5-manage-pressure-and-recovery) | M2, M3, M4 | 3 to 5 | Every approved degradation or retry has a bounded, tested path |
+| [M6. Tune from device measurements](#m6-tune-from-device-measurements) | M2, M4, M5 | 2 to 4 | Predictions and decisions improve on held-out workloads |
+| [M7. Ship and qualify integrations](#m7-ship-and-qualify-integrations) | Start after M0, finish after M6 | 3 to 5 | An independent app and the production hosts pass release checks |
+
+The core estimate totals 20 to 33 developer weeks. It excludes optional bindings and application examples. Run the contention investigation alongside M1. Start the packaging audit after the first pinned plan. Keep new execution policies opt-in through qualification. Preserve an explicit source build if prebuilt packages are delayed.
+
+## M0. Build the planner and measure the baseline
+
+### 0.1 Define the plan and its evidence
+
+Add a private `src/planner/` module and an adapter in `src/api/runtime/`. Start with an existing explicit GGUF load and one ordinary text turn. The first evaluator has exactly one candidate. Run it alongside the current path and compare proposed and actual settings. Give it no authority to mutate the runtime during this comparison. Start with the load and turn paths in `src/api/runtime.rs` and `src/api/turn.rs`. Keep the public entry points thin.
+
+| Proposed type | Required contents |
+|---|---|
+| `ExecutionRequest` | Task, required capabilities, quality floor, context and output bounds, expected output length, goal, priority, explicit overrides, catalog scope, and degradation policy |
+| `PlanningSnapshot` | Runtime and settings generation, catalog revision, model residency, admission report, queue, session revision, cache eligibility, power state, and profile version |
+| `ExecutionCost` | Queue, load, restore, first visible output, and completion estimates, peak managed bytes, estimated process footprint, optional energy, task score, uncertainty, and evidence count |
+| `ExecutionPlan` | Plan ID, parent load plan if applicable, selected configuration, cache and scheduling decisions, memory charges, cost, rejected alternatives, permitted recovery actions, and invalidation conditions |
+| `ExecutionReport` | Request ID, plan and attempt IDs, effective settings, actual timings, resource charges, cache outcome, deviations, failure codes, recovery history, and terminal outcome |
+
+Keep the evaluator deterministic given the same inputs. Put ID assignment, clock access, hardware probes, and file access in the adapter. Use integer units for time and bytes. Represent unavailable measurements explicitly. Keep native handles, host pointers, and secrets out of serializable reports. A serialized report is never authority to load or evict.
+
+### 0.2 Ship EXPLAIN and EXPLAIN ANALYZE together
+
+Generate human-readable text and versioned JSON from the same decision record. `explain()` previews a proposed load or turn without loading, downloading, evicting, reserving, staging messages, or changing calibration. Mark unresolved checks as pending. Return rejected candidates and reason codes even when no plan fits.
+
+`EXPLAIN ANALYZE` uses the report attached to one real execution. Reading the report must never rerun inference. Include partial metrics on refusal, error, cancellation, or stream drop. For dropped receivers, retain a bounded summary when diagnostics are enabled. Expose the summary through a runtime lookup by request ID. Attribute replans to the triggering state change.
+
+The following report illustrates the format. All values are examples.
+
+```text
+Request 82    Plan 14    Attempt 1    Assistant
+Selected      Qwen3-4B Q4_K_M    llama.cpp    Metal
+Context       8192 tokens        KV Q8       Warm append
+Budget        4096 MiB           Managed estimate 3820 MiB
+Alternatives  Qwen3-8B           MemoryLimit
+              Qwen3-1.7B         BelowQualityFloor
+              DFlash2            DraftExceedsBudget
+
+Metric                        Predicted       Observed
+First visible text               180 ms         167 ms
+Decode rate                   42 tok/s       44 tok/s
+Process peak RSS               3680 MiB       3512 MiB
+Reused prompt tokens                85%            91%
+
+Outcome       Stop    Profile update eligible
+```
+
+Use stable reason codes for unsupported features, quality, policy, unavailable artifacts, pressure, budget, deadlines, and cost tradeoffs. Store the relevant threshold and observed value where safe. Keep reasons free of prompt text, schema values, raw native errors, paths, and caller identifiers. Bound the list of rejected candidates and report the omitted count. Allow detailed rendering on demand outside the warm planning clock.
+
+Add golden tests for a pinned load, a denied request, a pending capability check, and a stale snapshot. Assert that preview makes zero backend calls and causes no writes. Verify that predicted values remain unchanged after calibration. Replay sanitized snapshots through the evaluator in CI and compare decisions independently of IDs.
+
+### 0.3 Establish comparable clocks
+
+Add `benches/embedded.rs` as a separate Cargo benchmark. Keep `backend_parity` and its result format stable. Make the new runner use public `Runtime`, `Model`, `Session`, and streaming `Turn` calls. Use a monotonic clock and a request ID unique within the runtime.
+
+Write each attempt as a versioned JSON record linked to its frozen plan and report, including refusals and cancellations. Split the following measurements.
+
+| Measurement | Start and end |
+|---|---|
+| Cold start | Process launch to first nonempty visible text. Report weight load separately and label filesystem cache state. Exclude downloads and time them separately. |
+| Warm visible latency | Immediately before dispatch to first nonempty `TextDelta`. Record first reasoning, first tool proposal, and first backend token separately. |
+| Queue and prefill | Submission to first scheduled work, then cumulative time spent processing prompt batches. Count processed and reused tokens separately. |
+| Decode and completion | Record inter-event gaps, native decode rate, and time to a complete usable reply. Use time to validated output for extraction. |
+| Cancellation | Cancel signal to terminal event and to final release of the execution slot. Record the next request's start. |
+| Memory and energy | Record estimated MiB, sampled resident memory, process high-water mark, device footprint where available, and energy per completed task and generated token. Label method, sampling interval, and uncertainty. |
+
+Include build and native revisions, Cargo features, device class, OS, backend, artifact digest, effective settings, prompt and output lengths, cache outcome, and terminal reason. Exclude text, arguments, file paths, peer IDs, and audio. Record unsupported measurements as absent. A cancelled turn without text has no visible latency. Report its outcome separately.
+
+Prototype a bounded, opt-in recorder using the local `pnola-memory-observations` commit `36789442` as a reference. Review its submodule change independently. Reuse its overflow count and native ownership observations where compatible. Keep callbacks and file writes outside engine locks. Skip probes when disabled. Derive the actual native revision at build time. The existing `examples/dflash2_bench.rs` labels its backend with a fixed revision.
+
+### 0.4 Capture the workloads the hosts actually run
+
+Keep synthetic fixtures and expected outcomes in `benches/fixtures/embedded/`. Record lengths after applying the chat template. Use small pinned fixtures for automation and a separate manifest for models that must be supplied locally.
+
+| Case | Fixture and assertion |
+|---|---|
+| First run | Load a local GGUF, then run a 512-token prompt with a 128-token limit. Repeat after eviction, after a process restart, and with network access disabled. |
+| Pio chat | Replay 20 turns with a stable system prompt, changing user messages, a tool result, and a mid-run tool change. Compare one retained session with rebuilding history each turn. |
+| Long context | Run 2K, 8K, and 32K prompts where admitted. Edit an early message, branch twice, and return to the parent. Verify which tokens were processed. |
+| Interactive host | Start background work, submit a foreground request, withdraw a prewarm hint, and simulate pressure. Measure deadline misses, wasted preparation, and progress in both queues. |
+| Flock contention | Submit two compute-only peer jobs, then a local chat during prefill. Cancel one peer and drop the other receiver. Assert one terminal outcome per request and no tool execution. |
+| Strict extraction | Use a bounded ID list, impossible and nullable domains, and exact capacity boundaries. Score schema validity and evidence selection separately. |
+| Mixed models | Run chat beside transcription and diarization. Add an image job or a host working reservation. Force one denied load, then release memory and retry. |
+| Speculation | Repeat plain and DFlash2 runs for 16, 128, and 512 output tokens. Separate cold load, resident use, and incompatible requests. Compare greedy outputs. |
+| Soak | Alternate turns, cancellation, slow consumers, session edits, eviction, and reload. Run a short loop on changes and 24 hours before a pilot. Require 72 hours for 1.0. |
+
+The inspected Pio worktree at `adfabed1` includes local edits. Its `native/pio-gen2/src/single_generation.rs` builds a session from each request. `native/pio-flock/src/inference.rs` limits peer service concurrency to two. Recheck both when pinning integration fixtures. Pio's Cargo dependency points to a sibling `pio-gen2` checkout. Record the resolved path and commit in integration reports to prove which engine ran.
+
+### 0.5 Establish interim regression checks
+
+Collect at least 100 measured attempts per warm case across three fresh processes. Alternate candidate and control order. For costly cold runs, report the median and range of at least ten launches. Keep thermal state, power source, and background load comparable. Report sample counts, failures, median, p95, and paired differences. Rerun noisy comparisons before promotion.
+
+Use these interim checks while building toward the stricter [1.0 targets](#gen2-10-targets). Passing them alone cannot qualify a release. Freeze the exact model, quantization, settings, and device in the M0 report. Set separate budgets after measuring each phone.
+
+- Keep median single-session decode at least 95% of the same-revision Gen2 control. Continue publishing the separate llama-bench ratio.
+- Cut p95 visible latency by at least 30% for eligible repeated 8K turns. Report the retained and reconstructed cases independently.
+- Keep p95 foreground visible latency under two peer jobs within 1.5 times the idle result. Target p95 cancellation to slot release below 100 ms during ordinary text prefill and decode.
+- Keep the measured cost of disabled instrumentation below 2% on the same workload. If measurement noise exceeds the threshold, mark the result inconclusive.
+- Require zero incorrect cache hits, invalid strict successes, duplicate terminal events, or lost reservations. Check live object counts after each soak cycle. Investigate sustained footprint growth after warmup.
+
+Add a no-contention control for each peer run. Record time until the oldest pending peer makes progress so a scheduler cannot meet its foreground target by starving background work.
+
+Keep wall-clock thresholds on controlled hardware. CI should reject broken result schemas, missing required cases, bad provenance, and correctness failures. Never count skipped live tests as a qualification pass.
+
+## M1. Check capabilities and results
+
+### 1.1 Give the planner a precise capability check
+
+Keep the existing `Model::capabilities()` summary for compatibility. Fold the internal `supports_request_schema` backend check into the detailed capability check. In `src/api/model.rs` and `src/backend/traits.rs`, add a request check that distinguishes support, lack of support, and support that requires a loaded model. Give plugins a conservative default. Cache immutable probe results for the loaded model generation. Invalidate them on reload.
+
+Cover exact text capacity, grammar, request-owned domains, native tools, required or named tool choice, media, snapshot restore, cooperative prefill, and speculation. Check combinations. For example, the current summary reports structured output for llama.cpp and ONNX. That alone cannot qualify `RequestSchema<T>` on ONNX.
+
+Run the check against the effective prompt, tools, options, and backend before staging messages whenever the necessary facts are available. Return typed reasons through `src/api/error.rs`. Retain the native context and grammar checks at execution time. Exercise each row with `src/test_support/fake_backend.rs` and at least one real fixture before advertising support.
+
+### 1.2 Separate validated completion from partial output
+
+Add an opt-in typed result helper over `Turn::json_schema`, `Turn::request_schema`, and `Response`. Preserve the original finish reason and statistics on failure. For strict JSON, require a completed stop, the enforced context receipt, successful parsing, schema validation, and deserialization. Expose a host validator for business rules. Refuse unsupported schema constructs before generation.
+
+Preserve `full_context()` as a cold, frozen, exact text path. Keep the positive output reservation and the ban on warm append, persistence, speculative decoding, media, and pause or resume. Keep request-owned schemas separate from offered tools. Audit the ordinary grammar construction fallback in `src/backend/llama/session.rs` so a failed matcher can never produce a validated success. Document existing convenience behavior separately.
+
+### 1.3 Verify tool proposals
+
+Use `src/backend/common/tool_calls.rs`, `src/api/tool_defs.rs`, and `src/api/stream.rs`. Assemble streamed fragments once. Check call IDs, declared names, argument schemas, and the requested tool choice. For a validated required or named call, reject plain text and invalid arguments. Expose incomplete deltas as provisional. The host receives a validated proposal and decides whether to run it.
+
+Extend `tests/request_schema.rs`, `tests/grammar_ownership.rs`, and `tests/live_inference.rs`. Inject grammar construction and masking failures, cancellation, length limits, malformed JSON, duplicate calls, escaped Unicode, and stale domains. Verify the next request has fresh constraints. Track refusal rate and task accuracy alongside structural success so rejecting every request cannot pass.
+
+## M2. Plan and load a local model
+
+### 2.1 Give all three entry points one plan
+
+Keep `gen2::load(path)` and `runtime.load(path)` compatible. Reuse `resident_memory_budget_mb` and `max_active_sessions`. The following Rust sketches propose new APIs.
+
+**One line.** Resolve the application's installed default catalog. Return an actionable missing-model error when it is empty. Never initiate a network request from this call.
+
+```rust
+let answer = gen2::generate("Summarize this document")?;
+```
+
+**Declare requirements.** Let the developer specify a task and limits without naming an artifact. A request budget can tighten the runtime limit. It cannot raise it.
+
+```rust
+let runtime = gen2::Runtime::builder()
+	.resident_memory_budget_mb(4096)
+	.max_active_sessions(2)
+	.catalog(installed_models)
+	.build()?;
+
+let request = runtime.auto()
+	.task(Task::Assistant)
+	.quality(Quality::High)
+	.power(Power::Balanced)
+	.offline()
+	.context_at_least(4096)
+	.expected_output_tokens(128)
+	.first_visible_target(Duration::from_millis(300));
+
+let preview = request.explain()?;
+let plan = request.plan()?;
+let model = runtime.load_plan(&plan)?;
+let reply = model.generate("Summarize this").max_tokens(128).run()?;
+let analysis = reply.execution_report();
+```
+
+Let `request.load()` combine planning and admission. Bind `preview` and `plan` to the same immutable snapshot when comparing them. Never treat a preview as a reservation. For an automatic request that can select a smaller model on each invocation, provide `request.generate(input)`. A loaded handle pins the chosen model.
+
+**Pin the configuration.** A fully pinned builder creates a single-candidate request. Reject any incompatible field and explain why.
+
+```rust
+let model = runtime.load_with("model.gguf")
+	.backend(Backend::LlamaCpp)
+	.context(8192)
+	.gpu_layers(32)
+	.kv_type(KvType::Q8)
+	.speculation(Speculation::Off)
+	.load()?;
+```
+
+Run equivalent requests through all three entry points and verify the same effective settings and admission charges. Keep a separate record of which choices were pinned. Expose `explain()` for the actual turn so exact prompt-dependent checks can refine a load preview.
+
+An explicit model, backend, quantization, context, output limit, minimum quality, offline requirement, or memory ceiling is binding. A latency target guides ranking. If a caller requires a deadline, reject work that cannot start in time and report a deadline failure. Never promise a hard completion time for an uninterruptible native operation.
+
+### 2.2 Share a single candidate evaluator
+
+1. Extend the M0 evaluator in `src/planner/`. Feed it the hardware profile, a snapshot of the admission ledger, installed artifacts, required capabilities, and versioned performance data. Keep probes, disk access, downloads, and eviction outside the evaluator.
+2. Adapt `ModelZoo`, local paths, and verified Hub cache entries to one candidate description. Include model and tokenizer identity, quantization, template, supported backends, context range, optional projector or draft, and task qualification. Require explicit acquisition outside preview for missing weights.
+3. Enumerate a bounded set of supported configurations. Begin with llama.cpp CPU and Metal, available quantizations, context tiers, and ordinary versus qualified draft configurations. Add MLX, LiteRT-LM, ONNX, and other backends only after their real load and capability checks pass. Keep explicit backend plugins working.
+4. Refactor `inspect_local_admission` and `load_local` to call the same settings-aware GGUF planner. Evaluate the candidate's actual settings, including concurrency, KV types, offload, and draft costs. Preserve the public inspection method's current local-text semantics. Label fits that would require eviction separately.
+5. Eliminate candidates that violate hard requirements or lack the required quality evidence. For eligible candidates meeting the latency goal, prefer the strongest measured task quality, then the lowest predicted completion time for interactive work or energy for power-saving work. Break ties by memory and stable configuration ID. If all miss, prefer the smallest predicted miss within the quality floor. Expose uncertainty. Use a deterministic approved default when no latency estimate exists.
+
+Test portability with the same application request on three catalogs. The desktop can select a larger approved model. The phone selects a smaller one only if it meets the same contract. The third device has no qualified model and must explain its refusal. No host code or prompt should depend on the selected backend.
+
+Test the evaluator with synthetic headers in `src/test_support/local_gguf.rs` and ledger snapshots. Cover absent data, exact fits, equal scores, integer overflow, missing artifacts, and conflicting constraints. Shuffling candidates must produce the same decision.
+
+### 2.3 Qualify model quality before ranking speed
+
+Create a versioned task scorecard alongside the M0 fixtures. For chat, score retained facts after edits and following system instructions. For tools, score the expected tool, arguments, and correct abstention. For extraction, score field values and evidence IDs. Include difficult negatives. Keep a held-out set that never contributes to the ranking table.
+
+Tie scores to the model digest, quantization, template, reasoning policy, and backend. The host sets the minimum acceptable task score or supplies an approved list. Exclude unknown variants when a measured floor is required. Compare success per submitted task, including errors and refusals. Require a review of any changed answer on the small critical fixture set before promoting a faster configuration.
+
+### 2.4 Commit the selected configuration safely
+
+Have `Runtime::load_plan` verify the runtime identity, artifact version, and live budget under the existing admission protocol. Reject a stale selection with a fresh report before evicting anything when possible. Recheck after any authorized eviction. Store the effective settings on the loaded target for restoration. Confirm actual backend, offload, and context against the plan. Surface any deviation.
+
+Keep an explicit model fixed across its turns and through lazy restore. If the caller approves a different model later, create a new handle and reopen the session through its existing history. Invalidate incompatible KV state. Never silently shrink explicit context, remove a required projector, weaken a schema, or send content to a remote endpoint.
+
+Extend `tests/local_admission.rs`, `tests/fit.rs`, and `src/api/switching_tests.rs`. Race two loads and a host reservation against the same snapshot. Deny a stale plan without corrupting the resident handle. Inject a native allocation failure and verify accounting, reported evictions, and recovery on retry.
+
+## M3. Schedule interruptible work
+
+Consume the plan's workload class, deadline, device, and allowed batch range. Report actual queue delay, yield reasons, and permit duration to the profiler. Replan at admission or a safe boundary if the expected service time changes materially.
+
+### 3.1 Make cancellation visible during prefill
+
+Start with a deterministic regression test. Block a fake backend after its first prompt batch. Cancel through `Turn::canceller()` while the controller is occupied. Assert that no further batch starts after the stop is observed, exactly one terminal outcome is recorded, and a new turn succeeds.
+
+Thread a request-scoped stop signal through `src/api/turn.rs`, `src/api/chat.rs`, the controller, and the llama.cpp session. Poll before each native batch and immediately after it returns. Cover cold prefill, warm append, truncation rebuild, restore, and decode. Preserve the stop command for cleanup. Match the invocation as well as the session so a late cancel cannot stop its successor.
+
+Invalidate partially mutated KV state on interruption. Leave caller history consistent with existing pre-dispatch, partial-reply, and stream-drop semantics. Rebuild from acknowledged history on the next turn. Keep strict requests cancellable without exposing a resumable partial strict session. Report time blocked in weight loading, tokenization, grammar setup, and individual native calls separately.
+
+### 3.2 Let the controller yield between batches
+
+Add an optional incremental preparation operation in `src/backend/traits.rs` and `src/backend/facade.rs`. Default other backends to their current synchronous behavior. Implement it first in `src/backend/llama/session.rs`. Store the token buffer, cursor, native context, and progress on the owning controller thread. Replace repeated front drains with indexed slices. Keep the last-token logits and position rules unchanged.
+
+Teach `run_loop_with_engine`, `handle_chat_command`, and `tick_active_chats` about queued and preparing work. Treat pending preparation as runnable so the idle timeout adds no delay. Process a bounded number of commands between compute steps. Use the same termination path for stop, receiver drop, error, eviction, and shutdown. Preserve the backend's thread confinement.
+
+Start with one native batch per step. Tune the batch token limit from measured duration, within backend bounds. Yield at decode token or verified draft-block boundaries. Keep strict jobs atomic at the public API. Qualify strict, media, and speculative paths separately before enabling incremental preparation for them.
+
+### 3.3 Bound contention and prevent starvation
+
+Extend the existing `WorkloadKind` policy with a per-request priority hint. Default existing primary and system calls to their current classes. Let a host mark a peer job as background. Give equal-priority jobs deterministic round-robin service. Age background work, cap queue length and bytes, and return a typed busy result on overflow. Reserve room for cancellation and shutdown commands.
+
+Protect active foreground sessions in `pick_eviction_target` and runtime model eviction. Prefer idle victims. If all slots are occupied, queue or refuse new work. Yielding compute alone does not free a context slot. Expose queue delay separately from memory admission.
+
+Each loaded model can own a separate controller. Add a runtime-wide permit for competing controllers on the same device. Use a nonblocking grant and wakeup protocol. Never hold admission or registry locks while waiting for compute. Leave native contexts on their owning thread. Begin with one shared GPU compute permit and compare against unrestricted concurrency before enabling the policy.
+
+Extend `src/controller/tests/lifecycle.rs`, `src/controller/tests/soak.rs`, and `tests/live_inference.rs`. Cover two models, one available slot, dropped async streams, slow receivers, a flood of submissions, shutdown during preparation, and a new turn reusing the same session ID. Verify bounded queues, eventual background progress, and the M0 latency targets.
+
+### 3.4 Respect the host application's resource needs
+
+Accept optional deadlines, device pressure, pause, and priority updates through a bounded nonblocking channel. Give the planner a recent summary. When the host signals contention, stop optional preparation first, reduce new batch sizes, then defer background work. Record uninterruptible overruns. Keep inference and resource waits off the host's event loop.
+
+Test with a fake clock, competing jobs, and a host that supplies no signals. Host adapters translate their own measurements into these inputs. Report which limits the backend can enforce. Reject unsupported hard caps.
+
+## M4. Reuse session state
+
+### 4.1 Measure and expose the existing fast paths
+
+Trace `Chat::begin_with_wire_tail`, `ContinueChat`, the delivered-message acknowledgement, and llama.cpp's append and restore operations. Report cold start, warm append, exact snapshot restore, shared prompt reuse, or a miss reason. Count the tokens actually skipped. Keep KV occupancy distinct from reuse.
+
+Add an opt-in per-runtime cache policy with separate memory and disk limits, an app-owned directory, namespace, retention, clear, and disable operations. Preserve existing environment behavior for hosts that supply no policy. Make an explicit disable override the environment. Keep disk persistence off by default. Treat snapshots as sensitive conversation data.
+
+Extend `src/kv/store.rs`, `codec.rs`, and `types.rs`. Version the format. Validate size before allocation, write atomically, and charge temporary copies to working memory. Enforce limits on failed writes and deletes. On corruption or incompatibility, discard the candidate and use cold prefill. Preserve existing explicit strict snapshot-load errors.
+
+### 4.2 Make forks and reconstructed sessions cheaper
+
+Use two distinct reuse rules.
+
+1. For exact continuation, keep the existing sampled state. Check the full covered transcript, actual token count, model and tokenizer identity, template, effective system prompt, tools, reasoning mode, context, KV layout, native revision, and cache scope. Require an explicit host scope for a reconstructed session. Keep user profiles and peers isolated. A matching session ID alone proves nothing.
+2. For shared prompts, capture an immutable checkpoint at a verified input-only token boundary before sampling. Compare the actual rendered token prefix and execution identity before reuse. Restore into an independent context and prefill the suffix. Do not infer sampled assistant tokens by rendering their text again. That loses the exact sequence the model produced.
+
+Use `Session::fork` and `fork_at` without changing the append-only history contract. Share immutable snapshots when valid. Admit each new mutable context separately. If copying a snapshot costs more than prefill, skip it. Track snapshot bytes, copy time, hits, evictions, and avoided prompt work. Keep reuse within one host-defined namespace. Clear it on profile removal.
+
+Test edits, tool and system changes, model switches, partial cancellation, truncation, two simultaneous forks, corrupted blobs, disk exhaustion, and restart. Compare exact resume against uninterrupted continuation. Compare prompt-only reuse against cold execution with identical input tokens. Require identical greedy results on the deterministic reference fixture. Check token boundaries and output validity independently on other devices.
+
+Keep the current exclusions for strict text, microphone, and DFlash2 persistence. When a capability is absent, record a miss and run the supported path. Ship reconstructed-session reuse only if Pio's replay improves with isolation tests passing.
+
+### 4.3 Support hundreds of logical sessions
+
+Add an optional named session store over the existing serializable `Session`. Use a host-supplied namespace and opaque session key. Keep the meaning of each key private to the host. Store history and revision independently of evictable KV state. Keep a bounded hot set. Share one resident model across sessions. Keep the per-model active-context limit independent of the logical session count.
+
+Let the session manager offer cold, prewarmed, and exact resume options to the planner with byte and time estimates. Prewarm only under a revocable permit. Save snapshots at a consistent revision and discard stale inference results on restore. Exercise 100 and 500 sessions, including namespace isolation, restart, concurrent writes, eviction, and resumption after hours offline.
+
+## M5. Manage pressure and recovery
+
+### 5.1 Add host signals to the existing governor
+
+Extend `src/memory/memory_snapshot.rs`, `memory_pressure.rs`, and `memory_governor.rs`. Accept timestamped thermal state, battery or power-saving state, foreground status, and host pressure notifications. Permit a host to supply signals directly. Add platform adapters incrementally. Treat missing and stale readings as unknown. Use a fake clock and scripted samples for tests.
+
+Refresh on admission, host lifecycle changes, and bounded intervals during active work. Use separate entry and recovery thresholds plus a cooldown. Record the reason and duration of policy changes. Thermal and battery settings can limit new work but cannot override the process limit or increase the memory budget.
+
+| Existing pressure level | Proposed behavior |
+|---|---|
+| Normal | Admit work under current limits. Allow qualified cache fills and optional acceleration. |
+| Constrained | Defer preloads and background cache writes. Trim idle snapshots. Prefer existing residency for new automatic requests. |
+| Severe | Honor governor refusals. Stop admitting optional work, suspend eligible background work, and release idle resources. |
+| Emergency | Reject new heavy work. Cancel disposable background jobs, release idle models, and notify the host if it must stop foreground work. |
+
+Never change an active model, quantization, exact context, or sampling settings to recover memory. On recovery, recheck admission and resume eligible jobs gradually. Avoid cycles of unloading and reloading the same model.
+
+### 5.2 Audit every reservation and release
+
+Use `Runtime::admission_ledger` as the shared accounting path. It includes resident text and image models, speech, decisions, diarization, and reserved host work. Audit embeddings, reranking, draft contexts, snapshot copies, active media buffers, and utility workers for gaps and double counting. Use `reserve_working_memory` for transient allocations outside an existing plan.
+
+Pin active work until native cleanup acknowledges release. Distinguish a scheduling permit from a memory reservation. Do not credit an unload request before destruction. Compare predicted and measured peaks by configuration. Keep conservative margins when measurements are unavailable. Record process RSS and GPU allocations separately where the platform allows it.
+
+Extend the runtime race tests and `tests/diarization_mixed_native.rs`. Inject pressure between preview and load, during prefill, while speech finalizes, and during eviction. Simulate failed cleanup, stale readings, rapid power changes, and an app entering the background. Verify a balanced ledger, bounded retries, recovery, and no unrequested foreground eviction.
+
+### 5.3 Plan graceful degradation before execution
+
+Define an ordered `DegradationPolicy` with allowed actions, floors, attempt limit, and deadline. The default keeps explicit choices fixed. A host can permit trimming idle caches, skipping prewarm, disabling speculation, using a smaller context within a declared range, reducing offload, or choosing a smaller approved model. Compare the cost of changing residency with staying on the current configuration.
+
+For every alternative, recheck quality, required capabilities, output reservation, and the complete input. A smaller context is legal only if the request still fits or the host supplies an approved shorter projection. Never drop required evidence or change the history silently. Test lossless compression of cold snapshots with bounded decompression. Count scratch memory and skip compression when its cost exceeds the predicted benefit. Treat a different KV precision as a separately qualified configuration requiring a rebuild.
+
+### 5.4 Centralize recovery decisions
+
+For planned calls, make `attempt_load` execute a single authorized configuration. Translate the current `load_fallback_rungs` behavior into explicit alternatives. Keep legacy calls compatible during migration. Avoid nested controller and runtime retries. Preserve native error categories through the controller so the planner never matches error text.
+
+| Condition | Permitted response |
+|---|---|
+| GPU allocation failed | Release partial state and recheck a lower offload or CPU configuration, including its extra host memory. Preserve required vision support. |
+| Admission denied | Refuse that plan. Reconsider only after a verified release, a fresh signal, or a permitted cheaper configuration. |
+| Corrupt optional KV state | Discard it, rebuild from acknowledged history, and report a miss. Honor explicit strict snapshot errors. |
+| Thermal throttling | Reduce discretionary work and concurrency. Reconsider future automatic requests after cooldown. |
+| Unsupported feature or insufficient context | Reject the candidate. Consider only qualified alternatives that meet every required constraint. |
+| Recoverable backend error | Tear down the affected generation, invalidate dependent state, and retry initialization or another authorized backend. A native process crash requires host restart. |
+| Interrupted download | Resume the authorized acquisition against the pinned artifact identity. Verify the complete file before atomic installation. Keep offline inference offline. |
+| Cancellation, invalid request, or exhausted budget | Stop. Return the terminal reason, completed cleanup, and safe diagnostics. |
+
+Start with at most one automatic retry per invocation. Charge every attempt against the original deadline. Exclude failed configurations unless recovery changed the relevant state. Retry only before any externally visible inference event or irreversible effect. After a text, reasoning, audio, or tool delta, preserve partial history and report interruption. Never replay a tool proposal automatically.
+
+Inject every failure before and after first output. Verify one terminal outcome, one journal commit at most, no leaked reservations, and consistent attempt IDs. Test cancellation during retry, including a stale cancel from a previous attempt. The active request's cancellation must also stop its successor attempt.
+
+## M6. Tune from device measurements
+
+### 6.1 Learn costs locally
+
+Start with a fixed, explainable policy. Add an optional bounded table of observations keyed by device class, backend and native revision, artifact identity, quantization, context and output length buckets, cache state, and power mode. Store counts, latency distributions, throughput, peak footprint, and energy when measured. Keep failed and cancelled attempts separate. Persist only with host consent and support reset.
+
+Estimate time to usable output as queue delay plus load or restore cost, first visible latency after setup, and remaining decode time. Fit the terms from disjoint clock intervals in M0. For extraction, include validation time. For a visible latency goal, omit work after the first visible event. Compare predictions against held-out measurements and report error per workload.
+
+Use conservative defaults for unknown devices. Require enough matched observations and a material improvement before switching. Start with 30 successful observations and a 10% predicted benefit sustained across two evaluation windows. Tune these provisional thresholds on held-out workloads. Invalidate incompatible data after model, driver, backend, or runtime changes.
+
+### 6.2 Decide when to use DFlash2
+
+Use the [historical 27B measurements](dflash2-inprocess.md) for a deterministic scoring test. With `N` output tokens, assume the first visible event contains one token and subsequent tokens arrive at a constant rate.
+
+```text
+ordinary seconds = 0.650 + (N − 1) / 13.98
+drafted seconds  = 0.977 + (N − 1) / 21.04 + extra setup seconds
+```
+
+With zero extra setup, drafting wins starting at 15 tokens. With 500 ms of extra setup, it wins starting at 36. Assert the choices at 14, 15, 35, and 36 tokens. Set equal quality and no binding first-visible target for that test. Then make the draft fail admission or miss the first-visible goal and verify the reason changes.
+
+These are illustrative crossovers. Estimate length from the task and observed output distribution. A maximum token limit is an upper bound. Include hidden reasoning and batched first events in measured profiles. Account for queueing, residency changes, cache loss, energy, and contention with the host. Never count load or restore time twice.
+
+Evaluate draft residency during model selection. Disabling speculative pulls does not release loaded draft weights. Admit the full target and draft cost through `plan_gguf`. Check the actual compiled feature, approved model pair, draft width, KV type, and batch settings.
+
+Exclude draft-loaded bundles at planning time for strict requests. The current strict backend rejects the presence of a draft even when speculative pulls are off. If a later strict turn targets that handle, return an incompatibility and let the host select an ordinary handle.
+
+At turn start, allow automatic drafting only for qualified greedy text without a grammar, strict context, or incompatible cache requirement. Respect explicit speculative settings. Compare expected completion time and first-visible latency with ordinary decoding. Use observed proposal acceptance, verified block time, and draft overhead. Keep the ordinary path available for short replies and constrained memory.
+
+Run `tests/dflash2_public.rs` plus paired `examples/dflash2_bench.rs` runs with and without the draft. Hold the output length, template, and target constant. Reject a candidate that changes the qualified output, overspends memory, or fails the visible latency target when the control meets it.
+
+### 6.3 Promote only after replay and live comparison
+
+First compute recommendations without applying them. Compare the proposed choice to every eligible configuration on a bounded offline matrix. Hold back entire prompt families and device profiles. Compare fixed defaults, static planning, and learned planning on task success, p95 latency, energy, memory, and decision overhead.
+
+Enable learning per qualified device and workload only after repeated live runs show improvement without a quality or reliability regression. Keep the fixed policy for sparse or inconclusive cases. Require either a 10% reduction in p95 time to usable output or a 10% reduction in measured energy per successful task on the held-out profile. Require the other measured cost to stay within 5% of control. Treat these thresholds as provisional until M0 establishes measurement noise. Never run hidden calibration generations during interactive use. Expose the applied settings, evidence count, reason for a rejected alternative, and any fallback in the report.
+
+## M7. Ship and qualify integrations
+
+### 7.1 Verify the package a host consumes
+
+Audit `Cargo.toml`, `vendor/llama-cpp-2`, `vendor/llama-cpp-sys-2/build.rs`, and `.github/workflows/ci.yml`. Run `cargo package --list` and `cargo publish --dry-run` in a clean checkout. The root manifest specifies both local paths and registry versions for native wrappers. Verify which code an external consumer actually builds. Check the packaged manifest, native symbols, feature flags, and linked revision. Resolve any fork-only API mismatch before claiming registry support.
+
+Create a clean external Rust consumer for the default build, minimal local text, external API only, and each supported mobile target. Record cold build time, stripped binary size, dynamic dependencies, and time to first reply. For the minimal local profile, disable defaults and enable only `backend-llamacpp`. Measure the contribution of Hub support, agents, media, and extra backends. Set per-target size budgets from these controls.
+
+Build an optional precompiled native package for Apple silicon first. Include matching generated bindings, native libraries, required resources, licenses, checksums, and a manifest keyed by target, deployment version, native commit, wrapper revision, compiler ABI, and features. Accept an explicit local artifact directory. Verify identity and fail clearly on a mismatched explicit package. Preserve the existing source build. Test source and prebuilt outputs on the same fixtures before expanding the matrix.
+
+### 7.2 Deliver offline and mobile examples
+
+Add an offline bundle example that prepares pinned weights, tokenizer, template, optional projector or draft, runtime libraries, and license metadata. Verify each artifact before use. Install atomically with a rollback path. Exercise a first launch with networking disabled, a missing artifact, checksum failure, interrupted install, and low disk space. Keep network acquisition an explicit host action.
+
+Reuse the iOS and Android features and the packaging experience in `examples/laya-mobile`. Build a small local text host for each platform. Include the actual native libraries required by the chosen backend. Test on physical devices through foreground, background, interruption, memory warning, thermal pressure, and resume. Record supported device and model pairs. Keep simulated and physical results separate.
+
+### 7.3 Integrate with Pio and Flock
+
+Point an isolated Pio build at the candidate Gen2 commit. Verify Cargo resolution before running it. Add opt-in host settings for approved models, pressure signals, and cache namespaces. Compare rebuilt sessions with retained sessions keyed by profile and conversation revision. Keep reconstruction as the recovery path when history changes.
+
+Map local chat and authorized peer work to separate priorities. Propagate peer disconnect and cancellation to the active turn. Keep peer authentication, service limits, and tool execution policy in the host. Test Pio chat, peer generation, and dictation together. Verify cancellation and error mapping through the host's actual stream, including partial replies.
+
+### 7.4 Time an independent developer integration
+
+Give a developer unfamiliar with Gen2 an existing Rust app and the public guide. Start with the documented Rust toolchain, an empty Gen2 cache, and no installed model. Start the timer when the developer opens the guide. Include dependencies, any native prerequisites, approved model acquisition, compilation, and application changes. Disable the network and restart the app. Stop when its new feature returns a correct local result.
+
+Record bandwidth, device, model, build time, download time, errors, and any human assistance. Repeat with at least five new developers. Report every time and the proportion under ten minutes. Require all five unassisted reference runs under ten minutes for the initial claim. Measure an air-gapped installation with a prepared bundle separately.
+
+### 7.5 Make the runtime portable across hosts
+
+Keep the Rust crate as the reference implementation. Add one versioned C ABI over the same planner, scheduler, and session APIs. Use the handle and error patterns in `examples/laya-mobile/src/lib.rs` as a starting point. Define buffer ownership, cancellation, event polling, stale handles, deterministic shutdown, and thread rules. Test allocation failures, callback races, and compatibility from an external C consumer.
+
+| Integration | Proposed packages | Qualification |
+|---|---|---|
+| Native Rust | `gen2` | Independent Rust app with offline setup, preview, streaming, cancellation, and a result report |
+| Shared C ABI | `gen2-ffi` | C and C++ consumers, explicit ownership, and clean shutdown |
+| Mobile | `gen2-swift`, `gen2-kotlin` | Physical iOS, macOS, and Android runs with lifecycle events and memory pressure |
+| Desktop and prototyping | `gen2-node`, `gen2-python` | Nonblocking streams, cancellation, and equivalent plan reports |
+| Optional game engine adapters | `gen2-godot`, `gen2-unity`, `gen2-unreal` | Host-specific timing signals and clean plugin unload |
+
+Reuse the Rust implementation of catalog selection, degradation, and recovery in every binding. Publish a compatibility table with tested ABI versions, platforms, backends, and unsupported operations. Prioritize adapters by demonstrated developer demand. The core release can ship independently of these packages.
+
+## Project scope
+
+Use a small independent Rust application for the ten-minute integration test. Verify each core contract with portable fixtures. Use Pio, Flock, and Pnola as additional sources of real workloads for conversation, contention, speech, and extraction.
+
+The [Godot village](godot-village.md) is one optional application example. It can use the same scheduling, persistence, and resource controls as any other host. Its development, benchmarks, and release are independent of Gen2 1.0.
+
+Keep the runtime, planner, profiler, scheduler, caching, local diagnostics, and reference integrations open source under the project's [MIT license](../../LICENSE). Track third-party engine and model licenses separately. Publish reproducible local benchmarks. No remote telemetry or account should be required.
+
+Treat paid tooling as a future product hypothesis. Evaluate Gen2 Bench for device compatibility and regression analysis, Gen2 Cloud for opt-in fleet profiling, and enterprise certification, custom optimization, and long-term support. Validate demand with external adopters before funding those products. Keep commercial work outside the 1.0 dependencies.
+
+## Verification and rollout
+
+Run the existing checks below from a clean baseline with its native submodule initialized. These commands describe the implementation workflow. The plan itself changes no executable code.
+
+```sh
+cargo test --locked --lib
+cargo test --locked --test fit --test local_admission --test request_schema --test grammar_ownership
+cargo test --locked --test dflash2_public
+cargo test --locked --no-default-features --features backend-external-api,tokio,agent
+cargo test --locked --doc
+cargo clippy --locked --all-targets -- -D warnings
+cargo bench --bench bench_table --no-default-features -- --check --max-age-days 90
+```
+
+Run `cargo test --locked --test live_inference -- --test-threads=1` with the pinned model variables described in the [live test instructions](../../README.md#live-tests). Run ignored native fixtures separately with their documented inputs. Record which tests executed. Treat missing required assets, stale benchmark results, and unsupported devices as gaps in qualification.
+
+Add the following checks as each milestone lands.
+
+| Frequency | Required evidence |
+|---|---|
+| Every change | Unit and property tests, public API compatibility, fake backend races, feature combinations, fixture validation, and documentation examples |
+| Controlled hardware run | Before-and-after JSON, model and native identities, output comparisons, thermal conditions, memory traces, and per-case latency distributions |
+| Release candidate | External consumer logs, offline launch, platform package verification, Pio and Flock replay, physical mobile results for claimed targets, and a 72-hour soak for 1.0 |
+
+Roll out in four stages. First collect diagnostics on opted-in hosts. Then compare plans without acting on them. Enable each policy independently for a small set of qualified host profiles. Expand only the combinations that pass the release checks. Keep a switch for scheduling, disk and shared cache reuse, automatic selection, and learned tuning. Disabling an optimization must preserve strict validation and memory admission.
+
+If a correctness check fails, disable the affected path, invalidate its incompatible cache or tuning records, and replay the failing fixture on the fixed configuration. Preserve user history. If performance regresses, retain the last qualified policy and attach the paired measurements to the regression.
+
+## First three pull requests
+
+1. **Describe one real execution.** Add the private M0 planner types and a single-candidate evaluator. Adapt an existing local GGUF request in observation mode. Include deterministic fixtures for a pinned plan and a denial. Confirm unchanged output, settings, and admission behavior both with observation enabled and with it disabled.
+2. **Explain the decision and the outcome.** Add read-only preview and versioned reports. Join one request to its attempts, measured timings, and resource release. Prove preview has no side effects and reading the report never invokes the model twice.
+3. **Replay the first decisions.** Add `benches/embedded.rs` with retained and rebuilt sessions, two background jobs, and a foreground deadline. Include DFlash2 crossover fixtures and a blocked-prefill cancellation test. Save the manifest, invocation, and raw measurements under `benches/results/embedded/`. Exclude that schema from the parity table.
+
+Use the evidence to select the first active policy. Enable a single approved local catalog behind an opt-in setting after M1, compare with fixed settings, and reject unexplained changes. In parallel, use the blocked-prefill case to implement M3.1. Publish the baseline before claiming any 1.0 result.

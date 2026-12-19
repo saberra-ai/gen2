@@ -52,6 +52,8 @@
 
 use std::collections::HashMap;
 mod admission;
+pub(crate) mod host;
+pub(crate) mod planning;
 pub use admission::{AdmissionChecks, AdmissionLedger, LocalAdmissionReport};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -89,6 +91,10 @@ pub struct Runtime {
 
 /// Shared state behind every handle to one runtime.
 pub(crate) struct RuntimeInner {
+    scheduler: crate::controller::Scheduling,
+    kv_cache: crate::kv::Cache,
+    catalog: Vec<planning::Candidate>,
+    pub(crate) history: Option<Arc<crate::planning::History>>,
     config: ControllerConfig,
     settings: Settings,
     /// Every model loaded so far, by id. Entries are never removed: a
@@ -167,6 +173,8 @@ impl Drop for DecisionReservation {
 
 /// One model the runtime has loaded.
 pub(crate) struct Loaded {
+    binding: Option<planning::Binding>,
+    pub(crate) load_preview: Option<crate::planning::LoadPreview>,
     pub(crate) memory_plan: Option<crate::residency_policy::ModelMemoryPlan>,
     pub(crate) engine: Engine,
     pub(crate) name: Option<String>,
@@ -182,12 +190,34 @@ pub(crate) struct Loaded {
     /// engine is asked before a restore, so a controller-side unload is
     /// noticed too.
     resident: AtomicBool,
+    active_turns: AtomicU64,
     /// The last turn, generation, or preload — what "least recently used"
     /// orders by. `None` until first use, which sorts before any use.
     last_used: Mutex<Option<Instant>>,
 }
 
+pub(crate) struct ResidencyPin(Arc<Loaded>);
+
+impl Drop for ResidencyPin {
+    fn drop(&mut self) {
+        self.0.active_turns.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl Loaded {
+    pub(crate) fn pin(self: &Arc<Self>) -> Result<ResidencyPin> {
+        self.active_turns
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+                n.checked_add(1).filter(|v| *v < u64::MAX)
+            })
+            .map_err(|_| Error::Busy)?;
+        Ok(ResidencyPin(self.clone()))
+    }
+
+    fn idle(&self) -> bool {
+        self.active_turns.load(Ordering::Acquire) == 0
+    }
+
     pub(crate) fn new(
         engine: Engine,
         name: Option<String>,
@@ -196,6 +226,8 @@ impl Loaded {
         estimated_mb: u64,
     ) -> Self {
         Self {
+            binding: None,
+            load_preview: None,
             memory_plan: None,
             engine,
             name,
@@ -203,6 +235,7 @@ impl Loaded {
             header,
             estimated_mb,
             resident: AtomicBool::new(true),
+            active_turns: AtomicU64::new(0),
             last_used: Mutex::new(None),
         }
     }
@@ -418,7 +451,34 @@ impl Runtime {
     }
 
     pub fn working_memory_reserved_mb(&self) -> u64 {
-        self.inner.working_memory_reserved_mb.load(Ordering::SeqCst)
+        self.inner
+            .working_memory_reserved_mb
+            .load(Ordering::SeqCst)
+            .saturating_add(self.inner.kv_cache.reserved_mb())
+    }
+
+    /// Counters for completed prefill paths across this runtime's controllers.
+    pub fn kv_cache_stats(&self) -> crate::kv::KvCacheStats {
+        self.inner.kv_cache.stats()
+    }
+
+    /// Delete this runtime's scoped snapshots. Live sessions and unscoped
+    /// environment files are outside the managed cache.
+    pub fn clear_kv_cache(&self) -> Result<()> {
+        self.inner
+            .kv_cache
+            .clear()
+            .map_err(|e| Error::Load(e.to_string()))
+    }
+
+    /// Release snapshot memory and disable automatic persistence and restore.
+    /// Disk files remain until expiry or an explicit clear.
+    pub fn disable_kv_cache(&self) {
+        self.inner.kv_cache.disable()
+    }
+
+    pub(crate) fn kv_generation(&self) -> Option<u64> {
+        self.inner.kv_cache.generation()
     }
 
     fn auxiliary_reserved_mb(&self) -> u64 {
@@ -603,7 +663,7 @@ impl Runtime {
     /// Current admission limits and measured host memory, for inspection before
     /// attempting a load. The snapshot can change as other applications allocate.
     pub fn memory_snapshot(&self) -> crate::advanced::runtime::MemorySnapshot {
-        self.inner.config.memory_governor().snapshot().clone()
+        self.inner.governor().snapshot().clone()
     }
 
     /// Load a complete offline Laya bundle on a dedicated worker.
@@ -730,7 +790,7 @@ impl Runtime {
                 requested_mb: extra_mb,
             });
         }
-        let governor = self.inner.config.memory_governor();
+        let governor = self.inner.governor();
         Err(Error::Load(format!(
             "runtime admission denied by residency policy: model_mb={extra_mb}, resident_mb={}, inference_budget_mb={}, process_mb={}, process_soft_limit_mb={}, available_mb={}, pressure={:?}",
             self.residency().resident_mb(),
@@ -815,33 +875,66 @@ impl Runtime {
         self.load_local(&download.model, download.mmproj, source)
     }
 
+    /// Completed observations from oldest to newest, without invoking the model.
+    pub fn execution_reports(&self) -> Vec<Arc<crate::planning::ExecutionReport>> {
+        self.inner
+            .history
+            .as_ref()
+            .map_or_else(Vec::new, |h| h.reports())
+    }
+
+    /// A retained observation for this runtime, if diagnostics are enabled.
+    pub fn execution_report(
+        &self,
+        id: crate::planning::RequestId,
+    ) -> Option<Arc<crate::planning::ExecutionReport>> {
+        self.inner.history.as_ref()?.get(id)
+    }
+
     fn load_local(
         &self,
         path: &Path,
         mmproj: Option<PathBuf>,
         source: ModelSourceKind,
     ) -> Result<Model> {
+        let _admission = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
+        self.admit_local(path, mmproj, source, self.inner.settings.clone(), None)
+    }
+
+    fn admit_local(
+        &self,
+        path: &Path,
+        mmproj: Option<PathBuf>,
+        source: ModelSourceKind,
+        mut settings: Settings,
+        binding: Option<planning::Binding>,
+    ) -> Result<Model> {
         let weight_mb = crate::residency_policy::estimate_resident_mb_for_path_offloaded(
             path,
-            self.inner.settings.system.gpu_layers,
+            settings.system.gpu_layers,
         );
         // Make room before the weights are read, under the admission lock
         // so nothing else is admitted on the strength of the same free
         // memory. The engine's own admission check is the final say; this
         // only evicts what it can to let that succeed.
-        let _admission = self.inner.admission.lock();
-        let mut settings = self.inner.settings.clone();
-        let ideal = crate::residency_policy::plan_gguf(
-            path,
-            mmproj.as_deref(),
-            &settings,
-            self.inner.config.max_active_chats,
-            u64::MAX,
-        )
-        .map_err(Error::Load)?;
-        self.make_room(ideal.as_ref().map_or(weight_mb, |p| p.total_mb), None);
-        let governor = self.inner.config.memory_governor();
-        let budget = self.admission_ledger()?.available_mb(&governor);
+        if binding.is_none() {
+            let ideal = crate::residency_policy::plan_gguf(
+                path,
+                mmproj.as_deref(),
+                &settings,
+                self.inner.config.max_active_chats,
+                u64::MAX,
+            )
+            .map_err(Error::Load)?;
+            self.make_room(ideal.as_ref().map_or(weight_mb, |p| p.total_mb), None);
+        }
+        let governor = self.inner.governor();
+        let ledger = self.admission_ledger()?;
+        let budget = ledger.available_mb(&governor);
         let memory_plan = crate::residency_policy::plan_gguf(
             path,
             mmproj.as_deref(),
@@ -856,21 +949,35 @@ impl Runtime {
         }
         let engine = {
             self.require_admission(estimated_mb)?;
+            let mut config = self.inner.config.clone();
+            if binding.is_some() {
+                config.plugins.clear();
+            }
             let mut builder = Engine::builder()
+                .scheduling(self.inner.scheduler.clone())
+                .kv_cache(self.inner.kv_cache.clone())
                 .model(path)
                 .settings(settings)
-                .config(self.inner.config.clone());
+                .planned(binding.is_some())
+                .config(config);
             if let Some(mmproj) = mmproj {
                 builder = builder.mmproj(mmproj);
             }
             builder.build()?
         };
+        if let Some(key) = &binding {
+            key.verify(&engine, memory_plan.as_ref())?;
+        }
         let header = fit::ModelInfo::read(path).ok();
         let name = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty());
         let mut loaded = Loaded::new(engine, name, source, header, estimated_mb);
+        loaded.load_preview = memory_plan.as_ref().map(|plan| {
+            crate::planning::LoadSnapshot::capture(plan.clone(), &ledger, &governor).into()
+        });
+        loaded.binding = binding;
         loaded.memory_plan = memory_plan;
         let model = self.register(loaded);
         model.loaded().touch();
@@ -882,6 +989,8 @@ impl Runtime {
     /// them.
     pub(crate) fn engine_builder(&self) -> EngineBuilder {
         Engine::builder()
+            .scheduling(self.inner.scheduler.clone())
+            .kv_cache(self.inner.kv_cache.clone())
             .settings(self.inner.settings.clone())
             .config(self.inner.config.clone())
     }
@@ -994,6 +1103,9 @@ impl Runtime {
     /// room, as a turn would.
     pub fn preload(&self, model: &Model) -> Result<()> {
         let loaded = self.own(model)?;
+        if !loaded.is_resident() && !self.host_state().allows_background() {
+            return Err(Error::Busy);
+        }
         self.restore(model.id(), loaded)?;
         loaded.touch();
         Ok(())
@@ -1075,19 +1187,39 @@ impl Runtime {
             return Ok(());
         }
         // Fast path, unlocked: the common turn on a resident model.
-        if loaded.is_resident() && loaded.engine.is_model_loaded() {
+        if loaded.is_resident()
+            && (loaded.engine.controller().model_ready() || loaded.engine.is_model_loaded())
+        {
             return Ok(());
         }
-        let _admission = self.inner.admission.lock();
+        let _admission = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
+        self.restore_locked(id, loaded)
+    }
+
+    fn restore_locked(&self, id: ModelId, loaded: &Arc<Loaded>) -> Result<()> {
         if loaded.is_resident() && loaded.engine.is_model_loaded() {
             return Ok(());
         }
         // Either evicted here, or unloaded below the facade (the
         // controller's idle unload, say). Same restore.
         loaded.set_resident(false);
-        self.make_room(loaded.estimated_mb, Some(id));
+        if let Some(key) = &loaded.binding {
+            key.check_artifacts()?;
+        } else {
+            self.make_room(loaded.estimated_mb, Some(id));
+        }
         self.require_admission(loaded.estimated_mb)?;
         loaded.engine.reload_model()?;
+        if let Some(key) = &loaded.binding
+            && let Err(err) = key.verify(&loaded.engine, loaded.memory_plan.as_ref())
+        {
+            loaded.engine.unload_model()?;
+            return Err(err);
+        }
         loaded.set_resident(true);
         Ok(())
     }
@@ -1098,34 +1230,52 @@ impl Runtime {
     /// Called with the admission lock held. Best effort: when nothing can
     /// be evicted, the caller must refuse admission before loading or restoring.
     fn make_room(&self, extra_mb: u64, keep: Option<ModelId>) {
-        loop {
-            if self.can_admit(extra_mb) {
-                return;
+        if self.host_state().pressure >= Some(crate::memory::MemoryPressureLevel::Severe) {
+            return;
+        }
+        if self.can_admit(extra_mb) {
+            return;
+        }
+        let Ok(ledger) = self.admission_ledger() else {
+            return;
+        };
+        let Some(mut candidates) = self.eviction_candidates(keep) else {
+            return;
+        };
+        let Some(total) = ledger.total_mb else { return };
+        let minimum = candidates
+            .iter()
+            .try_fold(total, |total, victim| total.checked_sub(victim.charge()))
+            .and_then(|total| total.checked_add(extra_mb));
+        if minimum.is_none_or(|total| total > self.inner.governor().budgets().inference_resident_mb)
+        {
+            return;
+        }
+        candidates.sort_by_key(EvictionCandidate::order);
+        for victim in candidates {
+            if self.can_admit(extra_mb) || victim.unload().is_err() {
+                break;
             }
-            let victim = self.least_recently_used(keep);
-            let Some(victim) = victim else {
-                return;
-            };
-            if victim.unload().is_ok() {
-                self.inner.evictions.fetch_add(1, Ordering::SeqCst);
-            } else {
-                // A model that will not unload cannot make room; try no
-                // further, rather than spin on it.
-                return;
-            }
+            self.inner.evictions.fetch_add(1, Ordering::SeqCst);
         }
     }
 
     /// Whether `extra_mb` more resident memory fits: the runtime's ledger
     /// against the budget, and the machine's memory governor.
     fn can_admit(&self, extra_mb: u64) -> bool {
-        let governor = self.inner.config.memory_governor();
+        let governor = self.inner.governor();
         self.admission_ledger()
             .is_ok_and(|ledger| Self::check_admission(&ledger, extra_mb, &governor).allows())
     }
 
     /// The resident local model used longest ago, other than `keep`.
     fn least_recently_used(&self, keep: Option<ModelId>) -> Option<EvictionCandidate> {
+        self.eviction_candidates(keep)?
+            .into_iter()
+            .min_by_key(EvictionCandidate::order)
+    }
+
+    fn eviction_candidates(&self, keep: Option<ModelId>) -> Option<Vec<EvictionCandidate>> {
         let mut candidates: Vec<_> = self
             .inner
             .models
@@ -1133,7 +1283,7 @@ impl Runtime {
             .ok()?
             .iter()
             .filter(|(id, entry)| {
-                Some(**id) != keep && entry.source.is_local() && entry.is_resident()
+                Some(**id) != keep && entry.source.is_local() && entry.is_resident() && entry.idle()
             })
             .map(|(id, entry)| EvictionCandidate::Text(*id, Arc::clone(entry)))
             .collect();
@@ -1150,7 +1300,7 @@ impl Runtime {
                 })
                 .map(|(id, entry)| EvictionCandidate::Image(*id, Arc::clone(entry))),
         );
-        candidates.into_iter().min_by_key(|entry| entry.order())
+        Some(candidates)
     }
 
     /// Unload one model's weights. Called with the admission lock held.
@@ -1158,9 +1308,16 @@ impl Runtime {
         if !loaded.source.is_local() || !loaded.is_resident() {
             return Ok(());
         }
-        loaded.engine.unload_model()?;
-        loaded.set_resident(false);
-        Ok(())
+        loaded
+            .active_turns
+            .compare_exchange(0, u64::MAX, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| Error::Busy)?;
+        let result = loaded.engine.unload_model();
+        if result.is_ok() {
+            loaded.set_resident(false);
+        }
+        loaded.active_turns.store(0, Ordering::Release);
+        result
     }
 
     /// `model`'s entry, if it belongs to this runtime.
@@ -1212,7 +1369,12 @@ impl Runtime {
             self.make_room(estimated_mb, None);
             self.require_admission(estimated_mb)
                 .expect("scripted model fits its test budget");
-            Engine::scripted_with_config(script, self.inner.config.clone())
+            Engine::scripted_with_scheduling(
+                script,
+                self.inner.config.clone(),
+                None,
+                self.inner.scheduler.clone(),
+            )
         };
         let model = self.register(Loaded::new(
             engine,
@@ -1244,6 +1406,13 @@ enum EvictionCandidate {
 }
 
 impl EvictionCandidate {
+    fn charge(&self) -> u64 {
+        match self {
+            Self::Text(_, entry) => entry.estimated_mb,
+            Self::Image(_, entry) => entry.plan.total_mb,
+        }
+    }
+
     fn order(&self) -> (Option<Instant>, ModelId) {
         match self {
             Self::Text(id, entry) => (entry.last_used(), *id),
@@ -1353,11 +1522,40 @@ impl std::fmt::Debug for Runtime {
 /// Small on purpose: nothing about backends or controllers belongs here.
 #[derive(Default)]
 pub struct RuntimeBuilder {
+    scheduler: crate::controller::Scheduling,
+    kv_cache: Option<crate::kv::KvCachePolicy>,
+    catalog: Vec<planning::Candidate>,
+    history_capacity: usize,
     config: ControllerConfig,
     settings: Option<Settings>,
 }
 
 impl RuntimeBuilder {
+    /// Bound pending jobs and their payload bytes on each model controller.
+    pub fn queue_limits(mut self, max_jobs: usize, max_bytes: usize) -> Self {
+        self.scheduler = self.scheduler.with_queue_limits(max_jobs, max_bytes);
+        self
+    }
+
+    /// Opt into one GPU compute grant shared between this runtime's controllers.
+    pub fn shared_gpu_permit(mut self, enabled: bool) -> Self {
+        self.scheduler = self.scheduler.with_shared_gpu_permit(enabled);
+        self
+    }
+
+    /// Override environment-based KV persistence for this runtime. The memory
+    /// cap is a standing reservation, released by disabling the cache.
+    pub fn kv_cache(mut self, policy: crate::kv::KvCachePolicy) -> Self {
+        self.kv_cache = Some(policy);
+        self
+    }
+
+    /// Opt into execution reports. Zero (the default) disables collection.
+    pub fn execution_history(mut self, capacity: usize) -> Self {
+        self.history_capacity = capacity;
+        self
+    }
+
     /// How many conversations each model keeps warm at once before the
     /// least recently used is evicted from the cache (it is rebuilt on its
     /// next turn, at the cost of one re-read).
@@ -1410,8 +1608,14 @@ impl RuntimeBuilder {
 
     /// Build it. Starts nothing: backends start when a model is loaded.
     pub fn build(self) -> Result<Runtime> {
-        Ok(Runtime {
+        let kv_cache = crate::kv::Cache::new(self.kv_cache)?;
+        let reserved = kv_cache.reserved_mb();
+        let runtime = Runtime {
             inner: Arc::new(RuntimeInner {
+                kv_cache,
+                scheduler: self.scheduler,
+                catalog: self.catalog,
+                history: crate::planning::History::new(self.history_capacity),
                 config: self.config,
                 settings: self.settings.unwrap_or_default(),
                 models: Mutex::new(HashMap::new()),
@@ -1427,7 +1631,13 @@ impl RuntimeBuilder {
                 diarization_models: Mutex::new(Vec::new()),
                 working_memory_reserved_mb: AtomicU64::new(0),
             }),
-        })
+        };
+        if reserved > 0 && !runtime.can_admit(0) {
+            return Err(Error::ResourceLimit {
+                requested_mb: reserved,
+            });
+        }
+        Ok(runtime)
     }
 }
 
@@ -1504,6 +1714,8 @@ impl RemoteModelBuilder {
         let key = self.api_key.unwrap_or_default();
         let inner = &self.runtime.inner;
         let builder = Engine::builder()
+            .scheduling(inner.scheduler.clone())
+            .kv_cache(inner.kv_cache.clone())
             .settings(inner.settings.clone())
             .config(inner.config.clone())
             .remote_model(&model);
@@ -1540,6 +1752,56 @@ mod tests {
     use crate::engine::Capabilities;
     use crate::test_support::{Script, Step};
     use crate::types::message::{FunctionDefinition, ToolSpec};
+
+    #[test]
+    fn host_limits_busy_and_start_deadlines_are_checked_before_inference() {
+        use crate::{Priority, Session};
+        let rt = Runtime::builder()
+            .queue_limits(1, 1024)
+            .execution_history(8)
+            .shared_gpu_permit(true)
+            .build()
+            .unwrap();
+        let script = Script::new().say(["ok"]);
+        let model = rt.scripted_in(script.clone(), 0);
+        let mut chat = Session::new();
+        let err = model
+            .turn(&mut chat)
+            .user("x".repeat(4096))
+            .run()
+            .unwrap_err();
+        assert!(matches!(err, Error::Busy) && err.is_retryable());
+        assert!(chat.is_empty());
+        let err = model
+            .turn(&mut chat)
+            .user("x")
+            .start_before(Instant::now())
+            .run()
+            .unwrap_err();
+        assert!(matches!(err, Error::DeadlineExceeded));
+        let mut host = crate::planning::HostSignals::at(Instant::now());
+        host.paused = true;
+        assert!(rt.update_host_signals(host));
+        assert!(matches!(
+            model
+                .turn(&mut chat)
+                .user("x")
+                .priority(Priority::Background)
+                .run(),
+            Err(Error::Busy)
+        ));
+        assert!(chat.is_empty());
+        assert_eq!(script.count("pull"), 0);
+        let response = model.turn(&mut chat).user("short").run().unwrap();
+        assert_eq!(response.text(), "ok");
+        assert!(
+            response
+                .execution_report()
+                .unwrap()
+                .queue_delay_us
+                .is_some()
+        );
+    }
 
     #[test]
     fn a_model_generates_text_and_keeps_nothing() {
@@ -1939,5 +2201,19 @@ mod tests {
             .connect()
             .unwrap_err();
         assert!(err.to_string().contains("model"), "got: {err}");
+    }
+
+    #[test]
+    fn dropping_a_runtime_releases_the_snapshot_reservation_without_a_cycle() {
+        let runtime = Runtime::builder()
+            .kv_cache(crate::kv::KvCachePolicy::memory("profile", 1024 * 1024))
+            .build()
+            .unwrap();
+        let inner = Arc::downgrade(&runtime.inner);
+        let cache = runtime.inner.kv_cache.clone();
+        assert_eq!(runtime.working_memory_reserved_mb(), 1);
+        drop(runtime);
+        assert!(inner.upgrade().is_none());
+        drop(cache);
     }
 }

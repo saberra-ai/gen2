@@ -1,0 +1,7 @@
+{
+  "weights": {
+    "bytes": 730895584,
+    "sha256": "856aeee6d85ac684b1db8dee48795b44fc06731ecda03aee36ece682413a9b9a"
+  },
+  "license": "GGUF general.license=other, general.license.name=lfm1.0, general.license.link=LICENSE"
+}

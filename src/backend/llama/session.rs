@@ -3,8 +3,13 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::task::Poll;
+use std::time::Instant;
 
+#[cfg(test)]
+mod control;
 mod microphone;
+mod prefix;
 
 use self::microphone::MicrophoneCapture;
 use super::bundle::ModelBundle;
@@ -16,8 +21,8 @@ use crate::backend::common::grammar::{GrammarMatcher, GrammarVocab};
 use crate::engine::{Capabilities, ExecError, HookBus, HookEvent, Settings};
 use crate::generation::{GenSpec, TokenEvent};
 use crate::kv::{
-    KvLoadReport, KvLoadSpec, KvMeta, KvSaveSpec, KvSnapshot, build_blob, parse_blob,
-    read_from_path, write_to_path,
+    KvLoadReport, KvLoadSpec, KvMeta, KvMiss, KvReuse, KvSaveSpec, KvSnapshot, build_blob,
+    parse_blob, read_from_path, write_to_path,
 };
 use crate::session_rt::media_util::{media_parts, with_media_markers};
 use crate::session_rt::prompt::merge_prompts;
@@ -123,13 +128,21 @@ impl<'a> DepCtx<'a> {
     }
 
     /// DFlash2 consumes target features after every physical prefill/decode batch.
-    pub fn decode(&mut self, batch: &mut LlamaBatch<'_>) -> Result<(), ExecError> {
-        self.deref_mut()
-            .decode(batch)
-            .map_err(|e| ExecError::Other(e.into()))?;
+    pub fn decode(
+        &mut self,
+        batch: &mut LlamaBatch<'_>,
+        cancel: &AtomicBool,
+        phase: &'static str,
+    ) -> Result<(), ExecError> {
+        ExecError::check_cancelled(cancel)?;
+        let result = super::timed(phase, || self.deref_mut().decode(batch));
+        ExecError::check_cancelled(cancel)?;
+        result.map_err(|e| ExecError::Other(e.into()))?;
         #[cfg(feature = "llama-dflash2")]
         if let Self::DFlash2(spec) = self {
-            spec.process(batch).map_err(|e| {
+            let result = super::timed("draft_injection", || spec.process(batch));
+            ExecError::check_cancelled(cancel)?;
+            result.map_err(|e| {
                 ExecError::Other(anyhow::Error::new(e).context("DFlash2 feature injection failed"))
             })?;
         }
@@ -180,6 +193,8 @@ pub struct Session {
     stopped: Arc<AtomicBool>,
     state: Arc<Mutex<Option<DecodeState>>>,
     messages: RwLock<Vec<Message>>,
+    execution: [u8; 32],
+    reuse: Mutex<KvReuse>,
     /// Number of old messages dropped during session creation due to context overflow.
     initial_messages_dropped: usize,
     /// Context window this session's llama context was created with —
@@ -188,6 +203,7 @@ pub struct Session {
     /// Tool names enabled for this session — arms the output parser's
     /// name-gate on every pull (rehearsal text stays text).
     enabled_tool_names: Option<std::collections::HashSet<String>>,
+    tool_prompt: Option<ToolPrompt>,
     /// The chat template's `enable_thinking`, pinned when the session
     /// started. Every later render — the continuation delta, the overflow
     /// probe — passes the same value, so a follow-up turn is prompted the
@@ -199,6 +215,44 @@ pub struct Session {
     prepared_sampling: Mutex<Option<(LlamaSampler, Option<GrammarMatcher>)>>,
 }
 
+struct ToolPrompt {
+    tools: (Vec<crate::types::message::ToolSpec>, String),
+    prefilled: Mutex<Vec<LlamaToken>>,
+}
+
+impl ToolPrompt {
+    fn retain_prefix(&self, state: &mut DecodeState, tokens: Vec<LlamaToken>) -> Vec<LlamaToken> {
+        let mut previous = self.prefilled.lock();
+        let matched = previous
+            .iter()
+            .zip(&tokens)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let limit = matched
+            .min(tokens.len().saturating_sub(1))
+            .min(state.cur_pos.max(0) as usize);
+        let kept = state.ctx_cell.with_dependent_mut(|_, ctx| {
+            #[cfg(feature = "llama-dflash2")]
+            if matches!(ctx, DepCtx::DFlash2(_)) {
+                ctx.clear_kv_cache();
+                return 0;
+            }
+            let plain = ctx.deref_mut();
+            if limit > 0
+                && plain.kv_cache_seq_rm(0, Some(limit as u32), None).is_ok()
+                && plain.kv_cache_seq_pos_max(0) == limit as i32 - 1
+            {
+                return limit;
+            }
+            ctx.clear_kv_cache();
+            0
+        });
+        state.cur_pos = kept as i32;
+        *previous = tokens;
+        previous[kept..].to_vec()
+    }
+}
+
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
@@ -208,12 +262,74 @@ impl fmt::Debug for Session {
     }
 }
 
+/// Prompt storage and the native batch stay with the controller's context.
+#[derive(Debug)]
+struct TextPrefill {
+    aligned_batches: bool,
+    capture: Option<Box<prefix::Capture>>,
+    tokens: Vec<LlamaToken>,
+    cursor: usize,
+    batch: LlamaBatch<'static>,
+    capacity: usize,
+    limit: usize,
+}
+
+impl TextPrefill {
+    fn step(
+        &mut self,
+        ctx: &mut SessionCtxCell,
+        pos: i32,
+        cancel: &AtomicBool,
+        adaptive: bool,
+    ) -> Result<i32, ExecError> {
+        let adaptive = adaptive && !self.aligned_batches;
+        const FIRST_BATCH_TOKENS: usize = 32;
+        const PREFILL_SLICE_US: u128 = 16_000;
+        if adaptive && self.cursor == 0 {
+            self.limit = self.limit.min(FIRST_BATCH_TOKENS);
+        }
+        let boundary = self
+            .capture
+            .as_ref()
+            .map_or(self.tokens.len(), |c| c.boundary);
+        let end = (self.cursor + self.limit).min(boundary);
+        self.batch.clear();
+        for (offset, &token) in self.tokens[self.cursor..end].iter().enumerate() {
+            let last = self.cursor + offset + 1 == self.tokens.len();
+            self.batch
+                .add(token, pos + offset as i32, &[0], last)
+                .map_err(|err| ExecError::Other(err.into()))?;
+        }
+        let start = Instant::now();
+        ctx.with_dependent_mut(|_, ctx| ctx.decode(&mut self.batch, cancel, "prefill"))?;
+        let elapsed = start.elapsed().as_micros().max(1);
+        let count = end - self.cursor;
+        self.cursor = end;
+        if let Some(capture) = self.capture.as_mut() {
+            capture.elapsed += start.elapsed();
+            if end == boundary {
+                let capture = self.capture.take().unwrap();
+                if !cancel.load(Ordering::Acquire) {
+                    capture.save(ctx);
+                }
+            }
+        }
+        if adaptive && end < self.tokens.len() {
+            let estimate = (count as u128 * PREFILL_SLICE_US / elapsed) as usize;
+            self.limit = estimate.clamp((count / 2).max(1), (count * 2).min(self.capacity));
+        }
+        tracing::debug!(target: "gen2::llama::prefill", batch_tokens = count, elapsed_us = elapsed as u64, processed = end, total = self.tokens.len(), next_limit = self.limit);
+        Ok(count as i32)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct DecodeState {
     pub ctx_cell: SessionCtxCell,
     pub cur_pos: i32,
     pub logits_i: i32,
     microphone: Option<MicrophoneCapture>,
+    prefill: Option<TextPrefill>,
     /// Timestamp (ggml_time_us) when prefill started, for accurate TTFT.
     pub prefill_start_us: u64,
 }
@@ -231,7 +347,35 @@ impl DecodeState {
             logits_i,
             prefill_start_us,
             microphone: None,
+            prefill: None,
         }
+    }
+
+    fn queue_text(
+        &mut self,
+        id: SessionId,
+        hooks: &HookBus,
+        tokens: Vec<LlamaToken>,
+        capacity: u32,
+    ) {
+        if tokens.is_empty() {
+            return;
+        }
+        self.prefill_start_us = llama_cpp_2::ggml_time_us() as u64;
+        let capacity = (capacity as usize).min(tokens.len()).max(1);
+        hooks.emit(HookEvent::SessionPrefillStart {
+            session_id: id,
+            prompt_tokens: tokens.len(),
+        });
+        self.prefill = Some(TextPrefill {
+            aligned_batches: false,
+            capture: None,
+            tokens,
+            cursor: 0,
+            batch: LlamaBatch::new(capacity, 1),
+            capacity,
+            limit: capacity,
+        });
     }
 
     fn prefill_media(&mut self, prompt: MediaPrompt, batch_size: u32) -> Result<usize, ExecError> {
@@ -355,12 +499,54 @@ pub(crate) fn tokenize_chat_prompt(
     model: &llama_cpp_2::model::LlamaModel,
     prompt: &str,
 ) -> Result<Vec<llama_cpp_2::token::LlamaToken>, ExecError> {
-    model
-        .str_to_token(prompt, AddBos::Never)
+    super::timed("tokenization", || model.str_to_token(prompt, AddBos::Never))
         .map_err(|e| ExecError::Other(e.into()))
 }
 
 impl Session {
+    fn advance_prefill(&self, cancel: &AtomicBool, adaptive: bool) -> Result<Poll<()>, ExecError> {
+        let mut guard = self.state.lock();
+        let state = guard
+            .as_mut()
+            .ok_or(ExecError::InvalidArg("session already consumed"))?;
+        let Some(prompt) = state.prefill.as_mut() else {
+            return Ok(Poll::Ready(()));
+        };
+        let count = match prompt.step(&mut state.ctx_cell, state.cur_pos, cancel, adaptive) {
+            Ok(count) => count,
+            Err(error) => {
+                *guard = None;
+                self.stop();
+                return Err(error);
+            }
+        };
+        state.cur_pos += count;
+        if prompt.cursor < prompt.tokens.len() {
+            return Ok(Poll::Pending);
+        }
+        state.logits_i = count - 1;
+        let prompt_tokens = prompt.tokens.len();
+        state.prefill = None;
+        drop(guard);
+        self.hooks.emit(HookEvent::SessionPrefillOk {
+            session_id: self.id,
+            prompt_tokens,
+        });
+        Ok(Poll::Ready(()))
+    }
+
+    pub(super) fn finish_prefill(&self, cancel: &AtomicBool) -> Result<(), ExecError> {
+        while self.advance_prefill(cancel, false)?.is_pending() {}
+        Ok(())
+    }
+
+    fn require_ready(&self) -> Result<(), ExecError> {
+        if self.has_pending_prefill() {
+            return Err(ExecError::InvalidArg("prompt prefill is unfinished"));
+        }
+        Ok(())
+    }
+
     pub fn pause(&self) {
         if self.strict_request.is_some() {
             return;
@@ -395,6 +581,7 @@ impl Session {
     }
 
     pub fn pull(&self, mut gen_spec: GenSpec) -> Result<TokenPuller, ExecError> {
+        self.require_ready()?;
         if gen_spec.require_full_context && self.strict_request.is_none() {
             return Err(ExecError::FeatureUnsupported(
                 "strict pull requires strict preparation",
@@ -503,10 +690,11 @@ impl Session {
                 None,
             ));
         };
-        match bundle
-            .grammar
-            .matcher(|| grammar_vocab_from_model(&bundle.model), spec)
-        {
+        match super::timed("grammar_setup", || {
+            bundle
+                .grammar
+                .matcher(|| grammar_vocab_from_model(&bundle.model), spec)
+        }) {
             Ok(matcher) => {
                 // Grammar masking forces *structural* validity but the schema
                 // still permits arbitrary inter-token whitespace, and a small
@@ -574,6 +762,16 @@ impl Session {
     }
 
     pub fn save_cache(&self, dst: KvSaveSpec) -> Result<KvSnapshot, ExecError> {
+        self.capture(dst, None, [0; 32])
+    }
+
+    fn capture(
+        &self,
+        dst: KvSaveSpec,
+        reply: Option<&Message>,
+        scope: [u8; 32],
+    ) -> Result<KvSnapshot, ExecError> {
+        self.require_ready()?;
         if self.strict_request.is_some() {
             return Err(ExecError::FeatureUnsupported("strict session KV cache"));
         }
@@ -596,7 +794,10 @@ impl Session {
         if sz == 0 {
             return Err(ExecError::Other(anyhow::anyhow!("no state available")));
         }
-        let mut buf = vec![0u8; sz];
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(sz)
+            .map_err(|e| ExecError::Other(e.into()))?;
+        buf.resize(sz, 0);
         // SAFETY: buf is allocated with exactly `sz` bytes, matching get_state_size().
         // copy_state_data writes at most `sz` bytes and returns the actual count.
         let written = state
@@ -613,7 +814,12 @@ impl Session {
 
         let mut meta = self.build_kv_meta(&self.bundle)?;
         meta.kv_token_count = state.cur_pos.max(0) as u64;
-        meta.transcript_sha256 = transcript_sha256(&self.messages.read());
+        if tokens_covered == 0 || tokens_covered as u64 != meta.kv_token_count {
+            return Err(ExecError::KvIncompatible(
+                "native KV position mismatch".into(),
+            ));
+        }
+        meta.transcript_sha256 = transcript_sha256(&self.messages.read(), reply, scope)?;
         let blob = build_blob(meta.clone(), &buf).map_err(ExecError::Other)?;
 
         match dst {
@@ -634,6 +840,7 @@ impl Session {
     }
 
     pub fn load_cache(&self, src: KvLoadSpec) -> Result<KvLoadReport, ExecError> {
+        self.require_ready()?;
         if self.strict_request.is_some() {
             return Err(ExecError::FeatureUnsupported("strict session KV cache"));
         }
@@ -664,7 +871,7 @@ impl Session {
         if hdr.meta.model_uuid != cur.model_uuid {
             incompatible_reasons.push("model_uuid".into());
         }
-        if hdr.meta.n_ctx != cur.n_ctx {
+        if hdr.meta.n_ctx != self.ctx_size {
             incompatible_reasons.push("n_ctx".into());
         }
         if hdr.meta.n_layer != cur.n_layer {
@@ -689,15 +896,34 @@ impl Session {
             };
         }
 
+        if payload.is_empty()
+            || hdr.meta.kv_token_count == 0
+            || hdr.meta.kv_token_count > u64::from(self.ctx_size)
+        {
+            return Err(ExecError::KvCorrupt(
+                "invalid KV size or token count".into(),
+            ));
+        }
         // SAFETY: payload was produced by copy_state_data from a compatible context
         // (validated by the meta checks above). set_state_data restores KV cache state.
-        state
+        let read = state
             .ctx_cell
             .with_dependent_mut(|_, ctx| unsafe { ctx.set_state_data(payload) });
+        if let Some(prompt) = &self.tool_prompt {
+            prompt.prefilled.lock().clear();
+        }
+        if read != payload.len() {
+            return Err(ExecError::KvCorrupt("incomplete native restore".into()));
+        }
         let pos_max = state
             .ctx_cell
             .with_dependent(|_, ctx| ctx.kv_cache_seq_pos_max(0));
         let tokens_covered = (pos_max + 1).max(0) as usize;
+        if tokens_covered as u64 != hdr.meta.kv_token_count {
+            return Err(ExecError::KvCorrupt(
+                "restored KV token count mismatch".into(),
+            ));
+        }
         Ok(KvLoadReport {
             loaded: true,
             reason: None,
@@ -709,10 +935,10 @@ impl Session {
         // Digests are pre-computed in ModelMeta at model load time (see loader.rs)
         Ok(KvMeta {
             model_uuid: bundle.meta.model_uuid.clone(),
-            n_ctx: bundle.meta.n_ctx,
+            n_ctx: self.ctx_size,
             n_layer: bundle.meta.n_layer,
             tokenizer_digest: bundle.meta.tokenizer_digest,
-            template_fingerprint: bundle.meta.template_fingerprint,
+            template_fingerprint: self.execution,
             created_at_us: Utc::now().timestamp_micros(),
             kv_token_count: 0,
             transcript_sha256: [0u8; 32],
@@ -720,25 +946,23 @@ impl Session {
     }
 }
 
-/// Hash of a transcript (roles + bodies + names) for keepwarm identity.
-/// Computed AFTER meta/persona injection so save and restore hash the
-/// same effective message list.
-pub(crate) fn transcript_sha256(messages: &[Message]) -> [u8; 32] {
+// Hash the complete wire record, including tool-call IDs. At the end
+// of generation the reply lives in the caller's history, and reaches
+// Session.messages only when the next warm append arrives.
+fn transcript_sha256(
+    messages: &[Message],
+    reply: Option<&Message>,
+    scope: [u8; 32],
+) -> Result<[u8; 32], ExecError> {
     use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    for m in messages {
-        h.update(m.role.as_bytes());
-        h.update([0u8]);
-        if let Ok(body) = serde_json::to_vec(&m.body) {
-            h.update(&body);
-        }
-        h.update([0u8]);
-        if let Some(name) = &m.name {
-            h.update(name.as_bytes());
-        }
-        h.update([0xFFu8]);
+    let mut hash = Sha256::new();
+    hash.update(scope);
+    for message in messages.iter().chain(reply) {
+        let body = serde_json::to_vec(message).map_err(|e| ExecError::Other(e.into()))?;
+        hash.update((body.len() as u64).to_le_bytes());
+        hash.update(body);
     }
-    h.finalize().into()
+    Ok(hash.finalize().into())
 }
 
 impl Session {
@@ -942,12 +1166,13 @@ impl Session {
         settings: &Settings,
         chat_template: &ChatTemplate,
         messages: &[Message],
-        spec: &KvLoadSpec,
+        spec: Option<&KvLoadSpec>,
+        snapshot: Option<(&[u8], [u8; 32])>,
+        execution: [u8; 32],
+        ctx_size: u32,
+        cancel: &AtomicBool,
     ) -> Result<Option<Self>, ExecError> {
-        let (path, strict) = match spec {
-            KvLoadSpec::Strict(p) => (p, true),
-            KvLoadSpec::Lenient(p) => (p, false),
-        };
+        let strict = matches!(spec, Some(KvLoadSpec::Strict(_)));
         macro_rules! miss {
             ($reason:expr) => {{
                 let reason: String = $reason;
@@ -959,24 +1184,32 @@ impl Session {
             }};
         }
 
-        let blob = match read_from_path(path) {
-            Ok(b) => b,
-            Err(e) => miss!(format!("kv blob unreadable: {e}")),
+        let disk;
+        let (blob, scope) = if let Some(candidate) = snapshot {
+            candidate
+        } else if let Some(KvLoadSpec::Strict(path) | KvLoadSpec::Lenient(path)) = spec {
+            disk = match read_from_path(path) {
+                Ok(b) => b,
+                Err(e) => miss!(format!("kv blob unreadable: {e}")),
+            };
+            (&disk[..], [0; 32])
+        } else {
+            return Ok(None);
         };
-        let (hdr, payload) = match parse_blob(&blob) {
+        let (hdr, payload) = match parse_blob(blob) {
             Ok(v) => v,
             Err(e) => miss!(format!("kv blob corrupt: {e}")),
         };
         let cur = &bundle.meta;
         if hdr.meta.model_uuid != cur.model_uuid
-            || hdr.meta.n_ctx != cur.n_ctx
+            || hdr.meta.n_ctx != ctx_size
             || hdr.meta.n_layer != cur.n_layer
             || hdr.meta.tokenizer_digest != cur.tokenizer_digest
-            || hdr.meta.template_fingerprint != cur.template_fingerprint
+            || hdr.meta.template_fingerprint != execution
         {
             miss!("model identity mismatch".to_string());
         }
-        if hdr.meta.kv_token_count == 0 {
+        if payload.is_empty() || hdr.meta.kv_token_count == 0 {
             miss!("pre-keepwarm blob (no token count)".to_string());
         }
         if messages.len() < 2 {
@@ -990,13 +1223,13 @@ impl Session {
         // as the live append path).
         let mut split = None;
         for k in [messages.len() - 1, messages.len().saturating_sub(2)] {
-            if k == 0 {
+            if k == 0 || (snapshot.is_some() && k != messages.len() - 1) {
                 continue;
             }
             if k == messages.len().saturating_sub(2) && messages[k].role != "assistant" {
                 continue;
             }
-            if transcript_sha256(&messages[..k]) == hdr.meta.transcript_sha256 {
+            if transcript_sha256(&messages[..k], None, scope)? == hdr.meta.transcript_sha256 {
                 split = Some(k);
                 break;
             }
@@ -1016,35 +1249,21 @@ impl Session {
             miss!("empty delta after restore".to_string());
         }
         let delta_prompt = chat_template
-            .apply(delta_msgs, None, None)
+            .apply(delta_msgs, None, Some(enable_thinking))
             .map_err(ExecError::Other)?;
-        let delta_tokens = bundle
-            .model
-            .str_to_token(&delta_prompt, AddBos::Never)
-            .map_err(|e| ExecError::Other(e.into()))?;
+        let delta_tokens = tokenize_chat_prompt(&bundle.model, &delta_prompt)?;
+        ExecError::check_cancelled(cancel)?;
         if delta_tokens.is_empty() {
             miss!("delta rendered to zero tokens".to_string());
         }
 
-        // Context setup mirrors the cold path (incl. the fit clamp).
-        let ctx_size = settings.system.ctx_size.unwrap_or_else(|| {
-            use crate::bundle::gguf::fit_context;
-            let hw = crate::hardware::HardwareProfile::cached();
-            let kv = bundle.context_kv_bytes_per_token;
-            fit_context(
-                hw.inference_budget_bytes(),
-                bundle.model.size(),
-                kv,
-                bundle.meta.n_ctx.max(128),
-                Some(hw.tier_context_cap()),
-            )
-            .max(128)
-        });
         // `kv_token_count` comes off the blob header. It is inside the header
         // digest now, so it is no longer attacker-chosen, but a wrong number
         // here should decline the cache rather than wrap and silently accept a
         // state that does not fit.
-        let restored_n = hdr.meta.kv_token_count as usize;
+        let Ok(restored_n) = usize::try_from(hdr.meta.kv_token_count) else {
+            miss!("KV token count out of range".into());
+        };
         let needed = restored_n
             .saturating_add(delta_tokens.len())
             .saturating_add(64);
@@ -1080,53 +1299,25 @@ impl Session {
 
         // SAFETY: payload came from copy_state_data on a context validated
         // compatible by the identity checks above.
-        ctx_cell.with_dependent_mut(|_, ctx| unsafe { ctx.set_state_data(payload) });
+        ExecError::check_cancelled(cancel)?;
+        let read = super::timed("restore", || {
+            ctx_cell.with_dependent_mut(|_, ctx| unsafe { ctx.set_state_data(payload) })
+        });
+        ExecError::check_cancelled(cancel)?;
         let pos_max = ctx_cell.with_dependent(|_, ctx| ctx.kv_cache_seq_pos_max(0));
-        if ((pos_max + 1).max(0) as usize) < restored_n {
+        if read != payload.len() || (pos_max.saturating_add(1).max(0) as usize) != restored_n {
             miss!(format!(
                 "restored KV covers {} tokens, header claims {restored_n}",
                 (pos_max + 1).max(0)
             ));
         }
 
-        // Prefill only the delta, starting at the restored position.
-        let prefill_start_us = llama_cpp_2::ggml_time_us() as u64;
-        hooks.emit(HookEvent::SessionPrefillStart {
-            session_id: id,
-            prompt_tokens: delta_tokens.len(),
-        });
-        let mut batch = LlamaBatch::new(batch_size as usize, 1);
-        let mut cur_pos = restored_n as i32;
-        let mut remaining = delta_tokens;
-        let total_delta = remaining.len();
-        let mut done = 0usize;
-        let mut last_batch_tokens: i32 = 0;
-        while !remaining.is_empty() {
-            let chunk_size = remaining.len().min(batch_size as usize);
-            let chunk: Vec<_> = remaining.drain(..chunk_size).collect();
-            batch.clear();
-            for (i, token) in chunk.into_iter().enumerate() {
-                let is_last = done + i + 1 == total_delta;
-                batch
-                    .add(token, cur_pos + i as i32, &[0], is_last)
-                    .map_err(|e| ExecError::Other(e.into()))?;
-            }
-            ctx_cell
-                .with_dependent_mut(|_, ctx| ctx.decode(&mut batch))
-                .map_err(|e| ExecError::Other(e.into()))?;
-            cur_pos += chunk_size as i32;
-            done += chunk_size;
-            last_batch_tokens = batch.n_tokens();
-        }
-        hooks.emit(HookEvent::SessionPrefillOk {
-            session_id: id,
-            prompt_tokens: total_delta,
-        });
+        let mut state = DecodeState::ready(ctx_cell, restored_n as i32, -1, 0);
+        state.queue_text(id, hooks, delta_tokens, batch_size);
         tracing::info!(
             target: "pio::gen2::kv::keepwarm",
             restored_tokens = restored_n,
-            delta_tokens = total_delta,
-            "session restored from saved KV — prefill skipped"
+            "session restored from saved KV"
         );
 
         Ok(Some(Self {
@@ -1137,17 +1328,14 @@ impl Session {
             chat_template: chat_template.clone(),
             paused: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
-            state: Arc::new(Mutex::new(Some(DecodeState {
-                ctx_cell,
-                microphone: None,
-                cur_pos,
-                logits_i: (last_batch_tokens - 1).max(0),
-                prefill_start_us,
-            }))),
+            state: Arc::new(Mutex::new(Some(state))),
             messages: RwLock::new(messages.to_vec()),
+            execution,
+            reuse: Mutex::new(KvReuse::ExactRestore(restored_n)),
             initial_messages_dropped: 0,
             ctx_size,
             enabled_tool_names: enabled_tool_names.clone(),
+            tool_prompt: None,
             enable_thinking,
             strict_request: None,
             request_context: None,
@@ -1168,6 +1356,8 @@ impl Session {
         tools: Option<(Vec<crate::types::message::ToolSpec>, String)>,
         thinking: crate::generation::ThinkingMode,
         strict_request: Option<GenSpec>,
+        snapshot: Option<(&[u8], [u8; 32])>,
+        cancel: &AtomicBool,
     ) -> Result<Self, ExecError> {
         let has_media = media_parts(&messages).next().is_some();
         let has_microphone =
@@ -1291,57 +1481,6 @@ impl Session {
             // messages it was passed.
         }
 
-        // ── Keepwarm: exact-state resume attempt before any prefill.
-        // Media sessions take the MTMD branch below and are excluded.
-        if let Some(spec) = &cache
-            && !has_media
-        {
-            #[cfg(feature = "llama-dflash2")]
-            if bundle.draft.is_some() {
-                return Err(ExecError::FeatureUnsupported(
-                    "DFlash2 persistent KV restore",
-                ));
-            }
-            match Self::try_restore(
-                &enabled_tool_names,
-                enable_thinking,
-                id,
-                &bundle,
-                &backend,
-                &hooks,
-                &settings,
-                &chat_template,
-                &messages,
-                spec,
-            ) {
-                Ok(Some(session)) => return Ok(session),
-                Ok(None) => {} // lenient miss — fall through to cold path
-                Err(e) => return Err(e),
-            }
-        }
-
-        let template_messages = if bundle.mtmd_ctx.is_some() && has_media {
-            with_media_markers(
-                &messages,
-                bundle
-                    .mtmd_marker
-                    .as_deref()
-                    .unwrap_or(mtmd_default_marker()),
-            )
-        } else {
-            messages.clone()
-        };
-        let prompt = chat_template
-            .apply(template_messages, tools.clone(), Some(enable_thinking))
-            .map_err(ExecError::Other)?;
-        if strict_request.is_none() {
-            tracing::info!(target:"pio::gen2::llama::prompt", len=prompt.len(), enable_thinking, prompt=%prompt, "rendered chat prompt");
-        }
-        let mut tokens_list = tokenize_chat_prompt(&bundle.model, &prompt)?;
-        if strict_request.is_none() {
-            tracing::info!(target:"pio::gen2::llama::prompt", n_tokens=tokens_list.len(), "tokenized chat prompt");
-        }
-
         // Create context. An explicit user setting wins; otherwise clamp
         // the model's training context to what actually fits this host —
         // n_ctx_train can be 262144, whose KV cache alone would blow the
@@ -1371,6 +1510,81 @@ impl Session {
             fitted.max(128)
         });
 
+        let execution = {
+            use sha2::{Digest, Sha256};
+            static PROCESS_SCOPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let native = option_env!("GEN2_LLAMA_REVISION")
+                .unwrap_or_else(|| PROCESS_SCOPE.get_or_init(|| uuid::Uuid::new_v4().to_string()));
+            let identity = serde_json::to_vec(&(
+                native,
+                bundle.meta.template_fingerprint,
+                ctx_size,
+                &settings.system.kv_cache_type,
+                settings.system.flash_attn,
+                &tools,
+                thinking,
+                enable_thinking,
+            ))
+            .map_err(|e| ExecError::Other(e.into()))?;
+            Sha256::digest(identity).into()
+        };
+        let mut reuse = KvReuse::Cold;
+        let eligible = strict_request.is_none()
+            && !has_media
+            && settings.system.dflash2.is_none()
+            && (tools.is_none() || matches!(cache, Some(KvLoadSpec::Strict(_))));
+        if !eligible {
+            reuse = KvReuse::Miss(KvMiss::Unsupported);
+            if matches!(cache, Some(KvLoadSpec::Strict(_))) {
+                return Err(ExecError::FeatureUnsupported("persistent KV restore"));
+            }
+        } else if cache.is_some() || snapshot.is_some() {
+            match Self::try_restore(
+                &enabled_tool_names,
+                enable_thinking,
+                id,
+                &bundle,
+                &backend,
+                &hooks,
+                &settings,
+                &chat_template,
+                &messages,
+                cache.as_ref(),
+                snapshot,
+                execution,
+                ctx_size,
+                cancel,
+            ) {
+                Ok(Some(session)) => return Ok(session),
+                Err(ExecError::Cancelled) => return Err(ExecError::Cancelled),
+                Err(e) if matches!(cache, Some(KvLoadSpec::Strict(_))) => return Err(e),
+                _ => reuse = KvReuse::Miss(KvMiss::Incompatible),
+            }
+        }
+
+        let template_messages = if bundle.mtmd_ctx.is_some() && has_media {
+            with_media_markers(
+                &messages,
+                bundle
+                    .mtmd_marker
+                    .as_deref()
+                    .unwrap_or(mtmd_default_marker()),
+            )
+        } else {
+            messages.clone()
+        };
+        let prompt = chat_template
+            .apply(template_messages, tools.clone(), Some(enable_thinking))
+            .map_err(ExecError::Other)?;
+        if strict_request.is_none() {
+            tracing::info!(target:"pio::gen2::llama::prompt", len=prompt.len(), enable_thinking, prompt=%prompt, "rendered chat prompt");
+        }
+        let mut tokens_list = tokenize_chat_prompt(&bundle.model, &prompt)?;
+        ExecError::check_cancelled(cancel)?;
+        if strict_request.is_none() {
+            tracing::info!(target:"pio::gen2::llama::prompt", n_tokens=tokens_list.len(), "tokenized chat prompt");
+        }
+
         // Context overflow: truncate old messages until conversation fits.
         // Generic driver in session_rt::truncate — Phase 3 refactor.
         let original_message_count = messages.len();
@@ -1395,6 +1609,7 @@ impl Session {
                 tokens_list = tokenize_chat_prompt(&bundle.model, &final_prompt)?;
             }
         }
+        ExecError::check_cancelled(cancel)?;
         let batch_size = settings.system.batch_size.unwrap_or(DEFAULT_BATCH_SIZE);
         // n_ubatch must track n_batch (see the restore path above).
         let mut ctx_params = LlamaContextParams::default()
@@ -1412,7 +1627,7 @@ impl Session {
             ctx_params =
                 ctx_params.with_flash_attention_policy(llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_AUTO);
         }
-        let mut ctx_cell = SessionCtxCell::try_new(bundle.clone(), |owner| {
+        let ctx_cell = SessionCtxCell::try_new(bundle.clone(), |owner| {
             DepCtx::create(owner, &backend, kv_params(ctx_params, &settings))
         })
         .map_err(|e| ExecError::Other(e.into()))?;
@@ -1430,6 +1645,7 @@ impl Session {
                 )
             })
             .transpose()?;
+        ExecError::check_cancelled(cancel)?;
         let prepared_sampling = strict_request
             .as_ref()
             .map(|request| {
@@ -1441,6 +1657,7 @@ impl Session {
             })
             .transpose()?;
 
+        ExecError::check_cancelled(cancel)?;
         if has_media {
             let mtmd_ctx = bundle
                 .mtmd_ctx
@@ -1456,6 +1673,7 @@ impl Session {
                 cur_pos: 0,
                 logits_i: -1,
                 microphone: None,
+                prefill: None,
                 prefill_start_us: llama_cpp_2::ggml_time_us() as u64,
             };
             let prompt_tokens = state.prefill_media(prompt, batch_size)?;
@@ -1483,47 +1701,22 @@ impl Session {
                 initial_messages_dropped: 0, // MTMD path has no truncation
                 ctx_size,
                 enabled_tool_names,
+                tool_prompt: None,
                 enable_thinking,
                 strict_request: None,
                 request_context: None,
+                execution,
+                reuse: Mutex::new(KvReuse::Miss(KvMiss::Unsupported)),
                 prepared_sampling: Mutex::new(None),
             });
         }
 
-        // tracing::debug!("session.prefill.start", id=%id);
-        // Prefill prompt tokens
-        let prefill_start_us = llama_cpp_2::ggml_time_us() as u64;
-        let mut batch = LlamaBatch::new(batch_size as usize, 1);
-        let total_tokens = tokens_list.len() as i32;
-        let mut cur_pos = 0_i32;
-        let mut remaining = tokens_list;
-        hooks.emit(HookEvent::SessionPrefillStart {
-            session_id: id,
-            prompt_tokens: total_tokens as usize,
+        let mut state = DecodeState::ready(ctx_cell, 0, -1, 0);
+        let tool_prompt = tools.map(|tools| ToolPrompt {
+            tools,
+            prefilled: Mutex::new(tokens_list.clone()),
         });
-        let mut last_batch_tokens: i32 = 0;
-        while !remaining.is_empty() {
-            let chunk_size = remaining.len().min(batch_size as usize);
-            let chunk: Vec<_> = remaining.drain(..chunk_size).collect();
-            batch.clear();
-            for (i, token) in chunk.into_iter().enumerate() {
-                let absolute = cur_pos + i as i32;
-                let is_last = absolute == (total_tokens - 1);
-                batch
-                    .add(token, absolute, &[0], is_last)
-                    .map_err(|e| ExecError::Other(e.into()))?;
-            }
-            ctx_cell
-                .with_dependent_mut(|_, ctx| ctx.decode(&mut batch))
-                .map_err(|e| ExecError::Other(e.into()))?;
-            cur_pos += chunk_size as i32;
-            last_batch_tokens = batch.n_tokens();
-        }
-        // tracing::debug!("session.prefill.ok", id=%id, total_tokens=%total_tokens);
-        hooks.emit(HookEvent::SessionPrefillOk {
-            session_id: id,
-            prompt_tokens: total_tokens as usize,
-        });
+        state.queue_text(id, &hooks, tokens_list, batch_size);
 
         Ok(Self {
             id,
@@ -1533,20 +1726,17 @@ impl Session {
             chat_template,
             paused: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
-            state: Arc::new(Mutex::new(Some(DecodeState {
-                ctx_cell,
-                microphone: None,
-                cur_pos: total_tokens,
-                logits_i: (last_batch_tokens - 1),
-                prefill_start_us,
-            }))),
+            state: Arc::new(Mutex::new(Some(state))),
             initial_messages_dropped: original_message_count.saturating_sub(messages.len()),
             messages: RwLock::new(messages),
             ctx_size,
             enabled_tool_names,
+            tool_prompt,
             enable_thinking,
             strict_request,
             request_context,
+            execution,
+            reuse: Mutex::new(reuse),
             prepared_sampling: Mutex::new(prepared_sampling),
         })
     }
@@ -1670,6 +1860,17 @@ impl Session {
     /// turn-boundary token if the last sampled token wasn't an EOT, and
     /// prefill that delta. Mirrors the MLX path in `mlx/session.rs`.
     pub fn append_messages(&self, new_messages: Vec<Message>) -> Result<usize, ExecError> {
+        self.append_messages_cancellable(new_messages, &self.stopped)
+    }
+
+    fn queue_append(
+        &self,
+        new_messages: Vec<Message>,
+        cancel: &AtomicBool,
+    ) -> Result<usize, ExecError> {
+        self.require_ready()?;
+        ExecError::check_cancelled(cancel)?;
+        *self.reuse.lock() = KvReuse::Miss(KvMiss::Unsupported);
         if self.strict_request.is_some() {
             return Err(ExecError::FeatureUnsupported("strict session append"));
         }
@@ -1700,8 +1901,9 @@ impl Session {
         //    resets KV and re-prefills from scratch, so the drift between
         //    sampled and re-rendered tokens doesn't matter there.
         let all_messages = self.messages.read().clone();
+        let tools = self.tool_prompt.as_ref().map(|prompt| prompt.tools.clone());
         let full_prompt = tpl
-            .apply(all_messages, None, Some(self.enable_thinking))
+            .apply(all_messages, tools.clone(), Some(self.enable_thinking))
             .map_err(ExecError::Other)?;
         let full_tokens = tokenize_chat_prompt(&self.bundle.model, &full_prompt)?;
 
@@ -1731,6 +1933,7 @@ impl Session {
                 ctx_limit
             );
 
+            *self.reuse.lock() = KvReuse::Miss(KvMiss::Truncated);
             // Clear KV cache
             st.ctx_cell
                 .with_dependent_mut(|_, ctx| ctx.clear_kv_cache());
@@ -1755,7 +1958,7 @@ impl Session {
             // Re-tokenize the final message list for prefill.
             let remaining = {
                 let p = tpl
-                    .apply(working.clone(), None, Some(self.enable_thinking))
+                    .apply(working.clone(), tools, Some(self.enable_thinking))
                     .map_err(ExecError::Other)?;
                 tokenize_chat_prompt(&self.bundle.model, &p)?
             };
@@ -1763,64 +1966,40 @@ impl Session {
             *msgs = working;
             drop(msgs);
 
-            // Fits — prefill the truncated conversation from scratch
-            let mut to_process = remaining;
-            let batch_size = self
-                .settings
-                .system
-                .batch_size
-                .unwrap_or(DEFAULT_BATCH_SIZE) as usize;
-            let mut batch = LlamaBatch::new(batch_size, 1);
-
-            self.hooks.emit(HookEvent::SessionPrefillStart {
-                session_id: self.id,
-                prompt_tokens: to_process.len(),
-            });
-
-            let mut last_batch_tokens: i32 = 0;
-            while !to_process.is_empty() {
-                let chunk_size = to_process.len().min(batch_size);
-                let chunk: Vec<_> = to_process.drain(..chunk_size).collect();
-                batch.clear();
-                for (i, token) in chunk.into_iter().enumerate() {
-                    let absolute = st.cur_pos + i as i32;
-                    let is_last = (i + 1 == chunk_size) && to_process.is_empty();
-                    batch
-                        .add(token, absolute, &[0], is_last)
-                        .map_err(|_| ExecError::Other(anyhow::anyhow!("batch add error")))?;
-                }
-                if let Err(error) = st
-                    .ctx_cell
-                    .with_dependent_mut(|_, ctx| ctx.decode(&mut batch))
-                {
-                    // A successful target decode followed by failed draft
-                    // injection must never leave warm state available for reuse.
-                    *guard = None;
-                    return Err(error);
-                }
-                st.cur_pos += chunk_size as i32;
-                last_batch_tokens = batch.n_tokens();
+            if let Some(prompt) = &self.tool_prompt {
+                *prompt.prefilled.lock() = remaining.clone();
             }
-            st.logits_i = (last_batch_tokens - 1).max(0);
-
-            self.hooks.emit(HookEvent::SessionPrefillOk {
-                session_id: self.id,
-                prompt_tokens: st.cur_pos as usize,
-            });
+            st.queue_text(
+                self.id,
+                &self.hooks,
+                remaining,
+                self.settings
+                    .system
+                    .batch_size
+                    .unwrap_or(DEFAULT_BATCH_SIZE),
+            );
             return Ok(dropped);
         }
 
-        // Normal path — render only the NEW non-assistant messages
-        // and prefill them as a delta. Dropping assistant messages is
-        // critical: their content is already in KV as sampled tokens,
-        // and re-rendering them through the template would produce a
-        // different token sequence (template strips / re-wraps text
-        // differently than sampling produced it). Ignoring that drift
-        // was the root of task #91: on Llama-3.2-3B GGUF the sampled
-        // assistant reply ends with `<|eot_id|>` (id 128009) which the
-        // template re-render does emit, but header wrapping differs,
-        // and cur_pos ended up >= full_tokens.len() → empty delta →
-        // `prompt_tokens: 0` → immediate EOS.
+        if let Some(prompt) = &self.tool_prompt
+            && new_messages.iter().any(|m| m.role != "assistant")
+        {
+            let suffix = prompt.retain_prefix(st, full_tokens);
+            if st.cur_pos > 0 {
+                *self.reuse.lock() = KvReuse::WarmAppend(st.cur_pos as usize);
+            }
+            st.queue_text(
+                self.id,
+                &self.hooks,
+                suffix,
+                self.settings
+                    .system
+                    .batch_size
+                    .unwrap_or(DEFAULT_BATCH_SIZE),
+            );
+            return Ok(0);
+        }
+
         let to_render: Vec<Message> = new_messages
             .into_iter()
             .filter(|m| m.role != "assistant")
@@ -1842,63 +2021,20 @@ impl Session {
 
         // Tokenize WITHOUT the BOS token — we've already emitted BOS
         // during the initial prefill and it must not reappear mid-stream.
-        let remaining = self
-            .bundle
-            .model
-            .str_to_token(&delta_prompt, AddBos::Never)
-            .map_err(|e| ExecError::Other(e.into()))?;
+        let remaining = tokenize_chat_prompt(&self.bundle.model, &delta_prompt)?;
 
-        if remaining.is_empty() {
-            return Ok(0);
+        if st.cur_pos > 0 && !remaining.is_empty() {
+            *self.reuse.lock() = KvReuse::WarmAppend(st.cur_pos as usize);
         }
-        let mut remaining = remaining;
-
-        let batch_size = self
-            .settings
-            .system
-            .batch_size
-            .unwrap_or(DEFAULT_BATCH_SIZE) as usize;
-        let mut batch = LlamaBatch::new(batch_size, 1);
-
-        let delta_len = remaining.len() as i32;
-        self.hooks.emit(HookEvent::SessionPrefillStart {
-            session_id: self.id,
-            prompt_tokens: delta_len as usize,
-        });
-
-        let mut last_batch_tokens: i32 = 0;
-
-        while !remaining.is_empty() {
-            let chunk_size = remaining.len().min(batch_size);
-            let chunk: Vec<_> = remaining.drain(..chunk_size).collect();
-            batch.clear();
-
-            for (i, token) in chunk.into_iter().enumerate() {
-                let absolute = st.cur_pos + i as i32;
-                let is_last = (i + 1 == chunk_size) && remaining.is_empty(); // last item of last chunk
-                batch
-                    .add(token, absolute, &[0], is_last)
-                    .map_err(|_e| ExecError::Other(anyhow::anyhow!("batch error")))?;
-            }
-
-            if let Err(error) = st
-                .ctx_cell
-                .with_dependent_mut(|_, ctx| ctx.decode(&mut batch))
-            {
-                *guard = None;
-                return Err(error);
-            }
-            st.cur_pos += chunk_size as i32;
-            last_batch_tokens = batch.n_tokens();
-        }
-
-        st.logits_i = (last_batch_tokens - 1).max(0);
-
-        self.hooks.emit(HookEvent::SessionPrefillOk {
-            session_id: self.id,
-            prompt_tokens: delta_len as usize,
-        });
-
+        st.queue_text(
+            self.id,
+            &self.hooks,
+            remaining,
+            self.settings
+                .system
+                .batch_size
+                .unwrap_or(DEFAULT_BATCH_SIZE),
+        );
         Ok(0)
     }
 }
@@ -1928,6 +2064,64 @@ impl BackendSession for Session {
     }
     fn append_messages(&self, new_messages: Vec<Message>) -> Result<usize, ExecError> {
         Session::append_messages(self, new_messages)
+    }
+    fn append_messages_cancellable(
+        &self,
+        new_messages: Vec<Message>,
+        cancel: &AtomicBool,
+    ) -> Result<usize, ExecError> {
+        let dropped = self.queue_append(new_messages, cancel)?;
+        self.finish_prefill(cancel)?;
+        Ok(dropped)
+    }
+    fn begin_append(
+        &self,
+        messages: Vec<Message>,
+        cancel: &AtomicBool,
+    ) -> Result<usize, ExecError> {
+        self.queue_append(messages, cancel)
+    }
+    fn kv_reuse(&self) -> KvReuse {
+        *self.reuse.lock()
+    }
+
+    fn snapshot_size(&self) -> Option<usize> {
+        self.as_kv_snapshot()?;
+        if self.enabled_tool_names.is_some()
+            || self.initial_messages_dropped != 0
+            || media_parts(self.messages.read().iter()).next().is_some()
+        {
+            return None;
+        }
+        let guard = self.state.lock();
+        let state = guard.as_ref()?;
+        if state.microphone.is_some() || state.prefill.is_some() {
+            return None;
+        }
+        Some(state.ctx_cell.with_dependent(|_, ctx| ctx.get_state_size()))
+    }
+
+    fn checkpoint(&self, reply: &Message, scope: [u8; 32]) -> Result<KvSnapshot, ExecError> {
+        self.capture(KvSaveSpec::InMemory, Some(reply), scope)
+    }
+
+    fn has_pending_prefill(&self) -> bool {
+        self.state
+            .lock()
+            .as_ref()
+            .is_some_and(|state| state.prefill.is_some())
+    }
+    fn prefill_step(&self, cancel: &AtomicBool) -> Result<Poll<()>, ExecError> {
+        self.advance_prefill(cancel, true)
+    }
+    fn pull_cancellable(
+        &self,
+        spec: GenSpec,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Box<dyn TokenPullerDyn>, ExecError> {
+        let mut puller = Session::pull(self, spec)?;
+        puller.cancel = cancel;
+        Ok(Box::new(puller))
     }
     fn is_capturing_microphone(&self) -> bool {
         Session::is_capturing_microphone(self)

@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "base": "eddff569028967fd9ea69c483751c99feb3b592c",
+  "patch": "566fbcf1ad6fb3e7dda2dfb4434315c5d348ae410e10f0f6a0da49e4bcae6795",
+  "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
+  "utc": "2026-12-19T05:13:40Z",
+  "artifact": "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
+  "host": "macOS-26.3-arm64-arm-64bit-Mach-O",
+  "rust": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+  "threads": 4,
+  "batch": 32,
+  "context": 2048,
+  "greedy": true,
+  "history": false,
+  "launches": [
+    [
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 1,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 597744,
+        "embedded_us": 550567,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 2,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 591596,
+        "embedded_us": 713654,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      }
+    ]
+  ],
+  "summary": {
+    "pairs": 2,
+    "native_tps": 213.56953214524322,
+    "embedded_tps": 204.31433764559608,
+    "overhead_percent": 4.333574366475135,
+    "sample_coverage": false,
+    "within_target": false
+  }
+}

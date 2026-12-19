@@ -1,6 +1,14 @@
 use thiserror::Error;
 
 impl ExecError {
+    pub(crate) fn check_cancelled(flag: &std::sync::atomic::AtomicBool) -> Result<(), Self> {
+        if flag.load(std::sync::atomic::Ordering::Acquire) {
+            Err(Self::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Wrap anything printable as an I/O failure.
     ///
     /// Lets fallible readers keep the `map_err(ExecError::io)` shape they had
@@ -13,6 +21,8 @@ impl ExecError {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ExecError {
+    #[error("request cancelled")]
+    Cancelled,
     #[error("model not loaded")]
     ModelNotLoaded,
     #[error("embedder not loaded")]

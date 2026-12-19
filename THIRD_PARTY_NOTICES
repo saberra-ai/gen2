@@ -47,5 +47,5 @@ copyright and permission notice: vendor/LICENSE-MIT.llama-cpp-rs.
 Modifications: DFlash2 initializer, dependency paths, context drop ordering,
 and compatibility with the pinned native APIs and hash library.
 Native llama.cpp is an unmodified submodule at
-847f447c310a3784d623a953e6f0bb07f04c0f27. Its license and bundled dependency
+8642541b255bfb5dc39cd351a178be09013a55d6. Its license and bundled dependency
 notices are retained inside vendor/llama-cpp-sys-2/llama.cpp.

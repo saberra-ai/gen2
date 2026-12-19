@@ -198,6 +198,7 @@ impl Generation<'_> {
 /// turn rebuilds from its messages, which do not include the abandoned reply.
 #[must_use = "streams do nothing unless polled"]
 pub struct AsyncEventStream<'a> {
+    delivery: Option<crate::planning::Delivery>,
     rx: Receiver<Result<Event>>,
     /// The worker pulling events; `None` once joined, or never spawned.
     worker: Option<JoinHandle<StreamCore>>,
@@ -212,6 +213,7 @@ pub struct AsyncEventStream<'a> {
 impl<'a> AsyncEventStream<'a> {
     /// Send the core to a blocking worker and bridge its events back.
     fn start(mut core: StreamCore, session: SessionSlot<'a>) -> Self {
+        let delivery = core.recording.as_ref().map(|r| r.delivery.clone());
         let model = core.model().clone();
         let canceller = core.canceller(session.id().to_string());
         let (tx, rx) = mpsc::channel(EVENT_BUFFER);
@@ -221,6 +223,7 @@ impl<'a> AsyncEventStream<'a> {
             drop(tx);
             return Self {
                 rx,
+                delivery,
                 worker: None,
                 tail: Some(core),
                 session,
@@ -242,6 +245,7 @@ impl<'a> AsyncEventStream<'a> {
         });
         Self {
             rx,
+            delivery,
             worker: Some(worker),
             tail: None,
             session,
@@ -302,7 +306,12 @@ impl Stream for AsyncEventStream<'_> {
                 return Poll::Ready(core.pop_queued().map(Ok));
             }
             match this.rx.poll_recv(cx) {
-                Poll::Ready(Some(event)) => return Poll::Ready(Some(event)),
+                Poll::Ready(Some(event)) => {
+                    if let (Some(delivery), Ok(value)) = (&this.delivery, &event) {
+                        delivery.observe(value);
+                    }
+                    return Poll::Ready(Some(event));
+                }
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
                     // The worker dropped its sender: it is returning.
@@ -591,6 +600,36 @@ mod tests {
         assert_eq!(response.message_id(), None);
         assert!(session.is_empty(), "nothing was staged or generated");
         assert_eq!(script.count("pull"), 0);
+    }
+
+    #[tokio::test]
+    async fn abandoning_background_prefill_releases_the_slot_for_the_same_session() {
+        let gate = Gate::new();
+        let script = Script::new().say(["fresh"]);
+        script.block_next_prefill(gate.clone());
+        let runtime = Runtime::builder().max_active_sessions(1).build().unwrap();
+        let model = runtime.scripted_in(script.clone(), 1);
+        let mut session = Session::new();
+        let stream = model
+            .turn(&mut session)
+            .priority(crate::Priority::Background)
+            .user("abandon")
+            .stream_async()
+            .await
+            .unwrap();
+        assert!(reached(&gate).await);
+        drop(stream);
+        gate.open();
+        eventually("released prompt", || script.live_sessions() == 0).await;
+        assert_eq!(script.count("prompt_batch"), 1);
+        let response = model
+            .turn(&mut session)
+            .user("retry")
+            .run_async()
+            .await
+            .unwrap();
+        assert_eq!(response.text(), "fresh");
+        assert_eq!(script.count("pull"), 1);
     }
 
     #[tokio::test]

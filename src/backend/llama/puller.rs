@@ -91,6 +91,7 @@ pub struct TokenPuller {
     request_context: Option<crate::types::RequestContext>,
     paused: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    pub(super) cancel: Arc<AtomicBool>,
     utf8_decoder: encoding_rs::Decoder,
     start_us: u64,
     first_token_us: Option<u64>,
@@ -148,6 +149,7 @@ impl TokenPuller {
             reply_decoder,
             request_context: None,
             paused,
+            cancel: stopped.clone(),
             stopped,
             utf8_decoder: UTF_8.new_decoder(),
             start_us: ggml_time_us() as u64,
@@ -407,7 +409,7 @@ impl TokenPuller {
             .ctx_cell
             .as_mut()
             .ok_or(ExecError::InvalidArg("context already consumed"))?
-            .with_dependent_mut(|_, ctx| ctx.decode(&mut self.batch));
+            .with_dependent_mut(|_, ctx| ctx.decode(&mut self.batch, &self.cancel, "decode"));
         #[cfg(feature = "llama-dflash2")]
         if result.is_err() && self.bundle.draft.is_some() {
             self.dflash.failed = true;
@@ -442,9 +444,11 @@ impl TokenPuller {
             .with_dependent_mut(|_, ctx| {
                 match ctx {
                     DepCtx::DFlash2(spec) => {
-                        let proposed = spec
-                            .draft(self.cur_pos, anchor, &[])
-                            .map_err(|e| ExecError::Other(e.into()))?;
+                        ExecError::check_cancelled(&self.cancel)?;
+                        let proposed =
+                            super::timed("draft", || spec.draft(self.cur_pos, anchor, &[]));
+                        ExecError::check_cancelled(&self.cancel)?;
+                        let proposed = proposed.map_err(|e| ExecError::Other(e.into()))?;
                         // Drafting writes a temporary noise block. As in llama-server,
                         // remove it before injecting the verified target features.
                         spec.draft_context_mut()
@@ -472,7 +476,7 @@ impl TokenPuller {
         self.ctx_cell
             .as_mut()
             .unwrap()
-            .with_dependent_mut(|_, ctx| ctx.decode(&mut self.batch))?;
+            .with_dependent_mut(|_, ctx| ctx.decode(&mut self.batch, &self.cancel, "decode"))?;
         self.logits_i = 0;
         let mut accepted = 0usize;
         for token in proposed.iter().copied() {
@@ -631,6 +635,7 @@ impl TokenPuller {
             reply_decoder,
             request_context: None,
             paused,
+            cancel: stopped.clone(),
             stopped,
             utf8_decoder: UTF_8.new_decoder(),
             // Use prefill start time for accurate TTFT (includes prefill, not just decode)
@@ -648,6 +653,10 @@ impl TokenPuller {
 
 impl Drop for TokenPuller {
     fn drop(&mut self) {
+        if self.cancel.load(Ordering::Acquire) {
+            self.stopped.store(true, Ordering::Release);
+            return;
+        }
         #[cfg(feature = "llama-dflash2")]
         if let Err(e) = self.settle_dflash() {
             tracing::error!(%e, "DFlash2 state could not be restored");
@@ -690,7 +699,7 @@ impl Iterator for TokenPuller {
             if let Some(ev) = self.pre_events.pop_front() {
                 return Some(Ok(ev));
             }
-            if self.stopped.load(Ordering::Acquire) {
+            if self.stopped.load(Ordering::Acquire) || self.cancel.load(Ordering::Acquire) {
                 tracing::info!(
                     target: "pio::gen2::llama::term",
                     produced = self.produced,

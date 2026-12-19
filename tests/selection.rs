@@ -1,0 +1,628 @@
+#![cfg(feature = "backend-llamacpp")]
+use gen2::{
+    Runtime,
+    planning::{Candidate, Reason, Task},
+};
+#[path = "../src/test_support/local_gguf.rs"]
+mod fixtures;
+
+#[test]
+fn candidate_order_cannot_change_the_selected_configuration() {
+    let d = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(d.path());
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .build()
+        .unwrap();
+    let a = Candidate::local("first", &path).quality(Task::Assistant, 90);
+    let b = Candidate::local("second", &path).quality(Task::Assistant, 75);
+    let c = Candidate::local("other-task", &path).quality(Task::Extraction, 100);
+    for catalog in [[a.clone(), b.clone(), c.clone()], [c, b, a]] {
+        let request = runtime
+            .auto()
+            .candidates(catalog)
+            .task(Task::Assistant)
+            .min_quality(80);
+        let decision = request.explain().unwrap();
+        assert_eq!(decision.selected(), Some("first"));
+        let reasons = |id: &str| {
+            decision
+                .candidates
+                .iter()
+                .find(|x| x.id == id)
+                .unwrap()
+                .reasons
+                .clone()
+        };
+        assert!(reasons("second").contains(&Reason::BelowQualityFloor));
+        assert!(reasons("other-task").contains(&Reason::MissingEvidence));
+        assert!(runtime.models().is_empty());
+        let plan = request.plan().unwrap();
+        assert_eq!(plan.explanation(), &decision);
+        let json = serde_json::to_string(&decision).unwrap();
+        assert!(!json.contains("synthetic-hybrid"));
+    }
+}
+
+#[test]
+fn plans_do_not_transfer_or_reserve_capacity() {
+    let d = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(d.path());
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(2048)
+        .max_active_sessions(1)
+        .build()
+        .unwrap();
+    let plan = runtime
+        .load_with(&path)
+        .context(1024)
+        .gpu_layers(0)
+        .plan()
+        .unwrap();
+    assert!(matches!(
+        Runtime::new().unwrap().load_plan(&plan),
+        Err(gen2::Error::InvalidRequest(_))
+    ));
+    let _hold = runtime.reserve_working_memory(1000).unwrap();
+    assert!(matches!(
+        runtime.load_plan(&plan),
+        Err(gen2::Error::ResourceLimit { .. })
+    ));
+    assert!(runtime.models().is_empty());
+}
+
+#[test]
+fn stale_and_unqualified_variants_are_refused_without_loading() {
+    let d = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(d.path());
+    let runtime = Runtime::new().unwrap();
+    let selection = runtime.load_with(&path).context(2048);
+    let plan = selection.plan().unwrap();
+    std::fs::write(&path, b"replaced file").unwrap();
+    assert!(matches!(
+        runtime.load_plan(&plan),
+        Err(gen2::Error::InvalidRequest(_))
+    ));
+    assert!(runtime.models().is_empty());
+    assert!(runtime.auto().offline().plan().is_err());
+    assert!(
+        runtime
+            .load_with("hf:untrusted/never-download")
+            .plan()
+            .is_err()
+    );
+}
+
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn planned_load_uses_the_selected_context_and_runs() {
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let runtime = Runtime::builder()
+        .catalog([Candidate::local("smoke", &path)])
+        .build()
+        .unwrap();
+    let plan = runtime.auto().offline().context(2048).plan().unwrap();
+    let model = runtime.load_plan(&plan).unwrap();
+    assert_eq!(model.memory_plan().unwrap().context_tokens, 2048);
+    let output = model
+        .generate("Hello")
+        .greedy()
+        .max_tokens(16)
+        .run()
+        .unwrap();
+    assert!(output.usage().completion_tokens > 0);
+}
+
+#[test]
+fn hard_constraints_precede_latency_and_cost_goals() {
+    use gen2::planning::{Backend, Costs, Power, Speculation};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(dir.path());
+    let candidate = |id, quality, ms, energy| {
+        Candidate::local(id, &path)
+            .quality(Task::Assistant, quality)
+            .costs(Costs {
+                first_visible: Duration::from_millis(ms),
+                per_token: Duration::from_millis(1),
+                energy_microjoules: Some(energy),
+            })
+    };
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .catalog([
+            candidate("fast", 80, 200, 45),
+            candidate("cheap", 80, 400, 15),
+            candidate("strong", 98, 600, 35),
+            candidate("unqualified", 72, 50, 1),
+        ])
+        .build()
+        .unwrap();
+    let req = || runtime.auto().task(Task::Assistant).min_quality(80);
+    assert_eq!(req().explain().unwrap().selected(), Some("strong"));
+    for target in [100, 300] {
+        assert_eq!(
+            req()
+                .first_visible_target(Duration::from_millis(target))
+                .explain()
+                .unwrap()
+                .selected(),
+            Some("fast")
+        );
+    }
+    assert_eq!(
+        req()
+            .first_visible_target(Duration::from_millis(450))
+            .power(Power::Saving)
+            .explain()
+            .unwrap()
+            .selected(),
+        Some("cheap")
+    );
+    for rejected in [
+        req().backend(Backend::Mlx),
+        req().quantization("Q6_K"),
+        req().context(2048).context_at_least(4096),
+        req().memory_budget_mb(32),
+        req().speculation(Speculation::DFlash2),
+    ] {
+        assert!(rejected.explain().unwrap().selected().is_none());
+        assert!(rejected.plan().is_err());
+    }
+    assert!(runtime.models().is_empty());
+}
+
+#[test]
+fn local_catalog_scope_and_exact_memory_limits_are_binding() {
+    let d = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(d.path());
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .build()
+        .unwrap();
+    let request = || runtime.load_with(&path).context(2048);
+    let size = request().explain().unwrap().candidates[0]
+        .admission
+        .as_ref()
+        .unwrap()
+        .snapshot
+        .memory
+        .total_mb;
+    assert!(request().memory_budget_mb(size).plan().is_ok());
+    assert!(request().memory_budget_mb(size - 1).plan().is_err());
+    let other = Runtime::builder()
+        .resident_memory_budget_mb(size - 1)
+        .build()
+        .unwrap();
+    assert!(
+        other
+            .load_with(&path)
+            .context(2048)
+            .memory_budget_mb(u64::MAX)
+            .plan()
+            .is_err()
+    );
+    let c = Candidate::local("good", &path);
+    assert!(
+        runtime
+            .auto()
+            .candidates([c.clone(), c.clone()])
+            .explain()
+            .is_err()
+    );
+    assert!(
+        runtime
+            .auto()
+            .candidates([Candidate::local("a/private/path", &path)])
+            .explain()
+            .is_err()
+    );
+    std::fs::write(&path, b"substituted artifact").unwrap();
+    assert!(
+        runtime.auto().candidates([c]).explain().unwrap().candidates[0]
+            .reasons
+            .contains(&Reason::StaleEvidence)
+    );
+}
+
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn concurrent_commits_share_one_charge_and_restore_the_same_handle() {
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(2048)
+        .max_active_sessions(1)
+        .build()
+        .unwrap();
+    let plan = runtime
+        .load_with(&path)
+        .context(2048)
+        .gpu_layers(0)
+        .plan()
+        .unwrap();
+    let (first, second) = std::thread::scope(|scope| {
+        let task = scope.spawn(|| plan.load().unwrap());
+        (plan.load().unwrap(), task.join().unwrap())
+    });
+    assert_eq!(first.id(), second.id());
+    assert_eq!(runtime.models().len(), 1);
+    assert_eq!(
+        runtime.residency().resident_mb(),
+        first.memory_plan().unwrap().total_mb
+    );
+    assert_eq!(first.info().offload.unwrap().layers, 0);
+    runtime.evict(&first).unwrap();
+    assert_eq!(runtime.residency().resident_mb(), 0);
+    let hold = runtime.reserve_working_memory(1800).unwrap();
+    assert!(matches!(
+        plan.load(),
+        Err(gen2::Error::ResourceLimit { .. })
+    ));
+    drop(hold);
+    let restored = plan.load().unwrap();
+    assert_eq!(restored.id(), first.id());
+    assert_eq!(restored.info().context_window, Some(2048));
+    assert_eq!(restored.memory_plan().unwrap().context_tokens, 2048);
+    assert_eq!(restored.info().offload.unwrap().layers, 0);
+    assert!(
+        restored
+            .generate("A short greeting")
+            .greedy()
+            .max_tokens(8)
+            .run()
+            .unwrap()
+            .usage()
+            .completion_tokens
+            > 0
+    );
+}
+
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn a_streaming_model_is_not_an_eviction_victim() {
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(2048)
+        .max_active_sessions(1)
+        .build()
+        .unwrap();
+    let model = runtime.load_with(path).context(2048).load().unwrap();
+    let mut stream = model
+        .generate("Count to 300.")
+        .greedy()
+        .max_tokens(128)
+        .stream()
+        .unwrap();
+    assert!(runtime.evict(&model).is_err());
+    assert!(runtime.reserve_working_memory(1800).is_err());
+    assert!(runtime.residency().is_resident(model.id()));
+    stream.canceller().cancel();
+    for result in stream.by_ref() {
+        result.unwrap();
+    }
+    runtime.evict(&model).unwrap();
+    assert_eq!(runtime.residency().resident_mb(), 0);
+}
+
+#[test]
+fn historical_draft_crossover_includes_setup_and_first_visible_costs() {
+    use gen2::planning::Costs;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(dir.path());
+    let runtime = Runtime::new().unwrap();
+    let ordinary = Candidate::local("ordinary", &path).costs(Costs {
+        first_visible: Duration::from_millis(650),
+        per_token: Duration::from_secs_f64(1.0 / 13.98),
+        energy_microjoules: None,
+    });
+    let choice = |extra: u64, tokens| {
+        runtime
+            .auto()
+            .candidates([
+                ordinary.clone(),
+                Candidate::local("draft", &path).costs(Costs {
+                    first_visible: Duration::from_millis(977 + extra),
+                    per_token: Duration::from_secs_f64(1.0 / 21.04),
+                    energy_microjoules: None,
+                }),
+            ])
+            .expected_output_tokens(tokens)
+    };
+    for (extra, n, id) in [
+        (0, 14, "ordinary"),
+        (0, 15, "draft"),
+        (500, 35, "ordinary"),
+        (500, 36, "draft"),
+    ] {
+        assert_eq!(choice(extra, n).explain().unwrap().selected(), Some(id))
+    }
+    assert_eq!(
+        choice(0, 100)
+            .first_visible_target(Duration::from_millis(800))
+            .explain()
+            .unwrap()
+            .selected(),
+        Some("ordinary")
+    );
+}
+
+#[test]
+fn incompatible_requests_never_start_a_backend() {
+    use gen2::model::RequestCapabilities as Caps;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(dir.path());
+    let runtime = Runtime::new().unwrap();
+    for required in [
+        Caps::IMAGES,
+        Caps::REQUEST_SCHEMA | Caps::SPECULATION,
+        Caps::REQUIRED_TOOL,
+        Caps::NATIVE_TOOLS,
+        Caps::EXACT_CONTEXT | Caps::SNAPSHOT_RESTORE,
+    ] {
+        let decision = runtime
+            .load_with(&path)
+            .require(required)
+            .explain()
+            .unwrap();
+        assert_eq!(decision.selected(), None);
+        assert!(decision.candidates[0].reasons.contains(&Reason::Capability));
+    }
+    let allowed = runtime
+        .load_with(&path)
+        .require(Caps::REQUEST_SCHEMA)
+        .plan()
+        .unwrap();
+    assert!(allowed.explanation().candidates[0].capabilities_pending);
+    assert!(runtime.models().is_empty());
+}
+
+#[test]
+fn explicit_context_must_validate_and_replacing_requirements_invalidates_the_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(dir.path());
+    let runtime = Runtime::builder()
+        .catalog([Candidate::local("approved", &path)])
+        .build()
+        .unwrap();
+    let invalid = runtime.auto().context(1).explain().unwrap();
+    assert!(invalid.selected().is_none());
+    let req = runtime.auto().context_at_least(4096).context(4096);
+    let preview = req.explain().unwrap();
+    assert_eq!(preview.selected(), Some("approved"));
+    assert!(req.context(2048).plan().is_err());
+}
+
+#[test]
+fn explain_names_the_deciding_factor_between_eligible_models() {
+    use gen2::planning::Preference;
+    let d = tempfile::tempdir().unwrap();
+    let model = fixtures::hybrid_header(d.path());
+    let runtime = Runtime::new().unwrap();
+    let preview = runtime
+        .auto()
+        .task(Task::Assistant)
+        .candidates([
+            Candidate::local("b", &model).quality(Task::Assistant, 90),
+            Candidate::local("a", &model).quality(Task::Assistant, 80),
+            Candidate::local("c", &model).quality(Task::Assistant, 90),
+        ])
+        .explain()
+        .unwrap();
+    assert_eq!(preview.selected(), Some("b"));
+    assert_eq!(
+        preview.candidates[0].outranked_by,
+        Some(Preference::Quality)
+    );
+    assert_eq!(preview.candidates[1].outranked_by, None);
+    assert_eq!(
+        preview.candidates[2].outranked_by,
+        Some(Preference::StableId)
+    );
+    assert!(preview.candidates.iter().all(|c| c.reasons.is_empty()));
+    assert!(preview.to_string().contains("Quality"));
+}
+
+#[test]
+fn recovery_respects_exact_choices_and_an_expired_deadline() {
+    use gen2::planning::{Degradation, DegradationPolicy};
+    let d = tempfile::tempdir().unwrap();
+    let model = fixtures::hybrid_header(d.path());
+    let runtime = Runtime::new().unwrap();
+    let request = runtime.load_with(&model).context(4096).memory_budget_mb(1);
+    let policy = DegradationPolicy::new([Degradation::SmallerModel, Degradation::Cpu]);
+    let report = request.load_with_policy(&policy);
+    assert!(report.result.is_err());
+    assert_eq!(report.attempts.len(), 1);
+    assert!(runtime.models().is_empty());
+    let policy = policy.start_before(std::time::Instant::now());
+    let report = runtime.load_with(&model).load_with_policy(&policy);
+    assert!(matches!(report.result, Err(gen2::Error::DeadlineExceeded)));
+    assert!(report.attempts.is_empty());
+    assert!(runtime.models().is_empty());
+}
+
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn impossible_working_memory_does_not_displace_idle_models() {
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let runtime = Runtime::builder()
+        .max_active_sessions(1)
+        .resident_memory_budget_mb(2048)
+        .build()
+        .unwrap();
+    let model = runtime.load_with(&path).load().unwrap();
+    let hold = runtime.reserve_working_memory(1).unwrap();
+    assert!(matches!(
+        runtime.reserve_working_memory(2048),
+        Err(gen2::Error::ResourceLimit { .. })
+    ));
+    assert!(runtime.residency().is_resident(model.id()));
+    assert_eq!(runtime.working_memory_reserved_mb(), 1);
+    let preview = runtime.load_with(&path).explain().unwrap();
+    assert!(preview.candidates[0].resident);
+    assert_eq!(runtime.load_with(&path).load().unwrap().id(), model.id());
+    drop(hold);
+}
+
+#[test]
+#[ignore = "requires PIO_TEST_MODEL and a larger PIO_TEST_SECOND_MODEL"]
+fn recovery_rechecks_a_cheaper_approved_model_once_before_output() {
+    use gen2::planning::{Degradation, DegradationPolicy, LoadStatus};
+    use std::sync::{Arc, atomic::AtomicBool};
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(8192)
+        .max_active_sessions(1)
+        .build()
+        .unwrap();
+    let request = runtime
+        .auto()
+        .context(2048)
+        .task(Task::Assistant)
+        .min_quality(75)
+        .candidates([
+            Candidate::local("large", std::env::var_os("PIO_TEST_SECOND_MODEL").unwrap())
+                .quality(Task::Assistant, 90),
+            Candidate::local("small", std::env::var_os("PIO_TEST_MODEL").unwrap())
+                .quality(Task::Assistant, 80),
+        ]);
+    let preview = request.explain().unwrap();
+    assert_eq!(preview.selected(), Some("large"));
+    let large = preview.candidates[0]
+        .admission
+        .as_ref()
+        .unwrap()
+        .snapshot
+        .memory
+        .total_mb;
+    let _hold = runtime.reserve_working_memory(8192 - large + 1).unwrap();
+    let policy = DegradationPolicy::new([Degradation::SmallerModel]);
+    let cancelled = policy.clone().cancel_when(Arc::new(AtomicBool::new(true)));
+    assert!(matches!(
+        request.load_with_policy(&cancelled).result,
+        Err(gen2::Error::LoadCancelled)
+    ));
+    assert!(matches!(
+        request.load(),
+        Err(gen2::Error::ResourceLimit { .. })
+    ));
+    let report = request.load_with_policy(&policy);
+    let model = report.result.unwrap();
+    assert_eq!(report.attempts.len(), 2);
+    assert_eq!(report.attempts[0].status, LoadStatus::Denied);
+    assert_eq!(report.attempts[1].status, LoadStatus::Loaded);
+    assert_eq!(report.attempts[1].explanation.selected(), Some("small"));
+    assert_eq!(report.attempts[1].action, Some(Degradation::SmallerModel));
+    assert_eq!(model.memory_plan().unwrap().context_tokens, 2048);
+    assert_eq!(runtime.models().len(), 1);
+    assert_eq!(request.explain().unwrap(), preview);
+}
+
+#[test]
+fn opt_in_calibration_requires_exact_workload_and_two_reliable_windows() {
+    use gen2::planning::{Calibration, CalibrationKey, CostSample, Measurement, Recommendation};
+    let d = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(d.path());
+    let runtime = Runtime::new().unwrap();
+    let key = |variant| CalibrationKey {
+        environment: [1; 32],
+        workload: [2; 32],
+        variant: [variant; 32],
+        context_tokens: 2048,
+        output_tokens: 8,
+        warm: false,
+        power_saving: false,
+    };
+    let mut table = Calibration::new(2);
+    let preview = |table: &Calibration, n| {
+        runtime
+            .auto()
+            .candidates([
+                Candidate::local("a", &path).quality(Task::Assistant, 95),
+                Candidate::local("b", &path).quality(Task::Assistant, 95),
+            ])
+            .task(Task::Assistant)
+            .min_quality(80)
+            .context(2048)
+            .expected_output_tokens(n)
+            .calibrate_pair(table, ("a", key(3)), ("b", key(4)))
+            .explain()
+            .unwrap()
+    };
+    assert_eq!(preview(&table, 8).selected(), Some("a"));
+    for _ in 0..60 {
+        for (id, us) in [(3, 10000), (4, 8000)] {
+            table
+                .record(
+                    key(id),
+                    Measurement::Success(CostSample {
+                        setup_us: 0,
+                        queue_us: 0,
+                        first_visible_us: us,
+                        remaining_decode_us: us * 7,
+                        decode_intervals: 7,
+                        validation_us: 0,
+                        peak_bytes: 256,
+                        energy_microjoules: Some(100),
+                    }),
+                )
+                .unwrap();
+        }
+    }
+    let measured = preview(&table, 8);
+    assert_eq!(measured.selected(), Some("b"));
+    let evidence = measured.calibration.unwrap();
+    assert_eq!(evidence.recommendation, Recommendation::Candidate);
+    assert_eq!(evidence.challenger.unwrap().successes, 60);
+    assert!(evidence.applied);
+    let different = preview(&table, 16);
+    assert_eq!(different.selected(), Some("a"));
+    assert_eq!(
+        different.calibration.unwrap().recommendation,
+        Recommendation::Incompatible
+    );
+    table.record(key(4), Measurement::Failed).unwrap();
+    assert_eq!(preview(&table, 8).selected(), Some("a"));
+}
+
+#[test]
+fn approved_hub_variant_needs_exact_cached_bytes_before_it_can_be_planned() {
+    use gen2::hf::HfModel;
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("models--example--text/snapshots/version");
+    let hub = HfModel::new("example/text")
+        .file("synthetic-hybrid.gguf")
+        .cache_dir(dir.path());
+    assert!(Candidate::verified_hub("text", &hub, [0; 32]).is_err());
+    std::fs::create_dir_all(&root).unwrap();
+    let path = fixtures::hybrid_header(&root);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let pin: [u8; 32] = Sha256::digest(&bytes).into();
+    assert!(Candidate::verified_local("text", &path, [0; 32]).is_err());
+    let candidate = Candidate::verified_hub("text", &hub, pin).unwrap();
+    let runtime = Runtime::builder().catalog([candidate]).build().unwrap();
+    let request = runtime.auto().context(2048);
+    let preview = request.explain().unwrap();
+    assert_eq!(preview.selected(), Some("text"));
+    assert_eq!(
+        preview.candidates[0].verified_sha256,
+        Some(hex::encode(pin))
+    );
+    std::fs::write(&path, [1; 4096]).unwrap();
+    assert!(request.load().is_err());
+    assert!(runtime.models().is_empty());
+    assert!(Candidate::verified_hub("text", &hub, pin).is_err());
+    assert!(HfModel::from_zoo("unknown", u32::MAX).is_none());
+    assert!(HfModel::from_zoo("gemma-4", 0).is_none());
+    let reference = HfModel::from_zoo("gemma-4", 8192);
+    if !cfg!(feature = "backend-mlx") {
+        assert!(reference.unwrap().reference().ends_with(".gguf"));
+    }
+}

@@ -1,0 +1,719 @@
+mod recovery;
+use super::{
+    Engine, Error, Loaded, Model, ModelId, ModelSourceKind, Result, Runtime, RuntimeBuilder,
+    RuntimeInner, Settings,
+};
+use crate::model::RequestCapabilities as Caps;
+use crate::planning::{
+    Alternative, Backend, Costs, Decision, Explanation, KvType, LoadSnapshot, Power, Reason,
+    Requirements, Speculation, Task,
+};
+use crate::residency_policy::ModelMemoryPlan;
+pub use recovery::{Degradation, DegradationPolicy, LoadAttempt, LoadReport, LoadStatus};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock, Weak},
+    time::{Duration, SystemTime},
+};
+
+#[derive(Clone, PartialEq, Eq)]
+struct Artifact {
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    version: (u64, u64, i64, i64),
+}
+
+impl Artifact {
+    fn read(path: &Path) -> Option<Self> {
+        let path = path.canonicalize().ok()?;
+        let m = path.metadata().ok()?;
+        if !m.is_file() {
+            return None;
+        }
+        Some(Self {
+            path,
+            size: m.len(),
+            modified: m.modified().ok()?,
+            #[cfg(unix)]
+            version: {
+                use std::os::unix::fs::MetadataExt;
+                (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+            },
+        })
+    }
+
+    fn current(&self) -> bool {
+        Self::read(&self.path).as_ref() == Some(self)
+    }
+}
+
+/// A host-approved local variant. IDs appear in reports and must be safe to log.
+#[derive(Clone)]
+pub struct Candidate {
+    id: String,
+    path: PathBuf,
+    approved: Option<Artifact>,
+    digest: Option<[u8; 32]>,
+    draft: Option<(Option<Artifact>, usize)>,
+    scores: BTreeMap<Task, u8>,
+    costs: Option<Costs>,
+}
+
+impl Candidate {
+    pub fn local(id: impl Into<String>, path: impl AsRef<Path>) -> Self {
+        Self {
+            id: id.into(),
+            path: path.as_ref().to_owned(),
+            approved: Artifact::read(path.as_ref()),
+            digest: None,
+            draft: None,
+            scores: BTreeMap::new(),
+            costs: None,
+        }
+    }
+
+    /// Verify the approved file once at catalog registration. Keep it in a
+    /// trusted, immutable directory. Planning and loading recheck its metadata.
+    pub fn verified_local(
+        id: impl Into<String>,
+        path: impl AsRef<Path>,
+        sha256: [u8; 32],
+    ) -> Result<Self> {
+        let mut candidate = Self::local(id, path);
+        let artifact = candidate
+            .approved
+            .as_ref()
+            .ok_or_else(|| Error::InvalidRequest("approved artifact is unavailable".into()))?;
+        let digest = crate::planning::artifact_digest(&artifact.path)
+            .map_err(|_| Error::Load("cannot read approved artifact".into()))?;
+        if digest != sha256 || !artifact.current() {
+            return Err(Error::InvalidRequest(
+                "approved artifact changed or SHA-256 does not match".into(),
+            ));
+        }
+        candidate.digest = Some(digest);
+        Ok(candidate)
+    }
+
+    /// Register an already cached text model. Acquire missing weights explicitly.
+    pub fn verified_hub(
+        id: impl Into<String>,
+        reference: &crate::hf::HfModel,
+        sha256: [u8; 32],
+    ) -> Result<Self> {
+        let cached = reference
+            .cached()
+            .ok_or_else(|| Error::InvalidRequest("approved model is not cached".into()))?;
+        if cached.mmproj.is_some() {
+            return Err(Error::InvalidRequest(
+                "projectors need a separate explicit load".into(),
+            ));
+        }
+        Self::verified_local(id, cached.model, sha256)
+    }
+
+    /// Host qualification score for this task on a scale of 0 to 100.
+    pub fn quality(mut self, task: Task, score: u8) -> Self {
+        self.scores.insert(task, score);
+        self
+    }
+    /// Approve a specific target and draft pair. Register a separate ordinary
+    /// candidate to make both configurations available for scoring.
+    pub fn dflash2(mut self, path: impl AsRef<Path>, width: usize) -> Self {
+        self.draft = Some((Artifact::read(path.as_ref()), width));
+        self
+    }
+    pub fn costs(mut self, costs: Costs) -> Self {
+        self.costs = Some(costs);
+        self
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Binding {
+    model: Artifact,
+    draft: Option<Artifact>,
+    draft_width: Option<usize>,
+    required: Caps,
+    context: u32,
+    gpu: Option<u32>,
+    kv: Option<String>,
+    charge: u64,
+}
+
+impl Binding {
+    pub(super) fn check_artifacts(&self) -> Result<()> {
+        if !self.model.current() || self.draft.as_ref().is_some_and(|d| !d.current()) {
+            return Err(Error::InvalidRequest(
+                "selected artifact changed, refresh the local catalog".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.model == other.model
+            && self.draft == other.draft
+            && self.draft_width == other.draft_width
+            && self.context == other.context
+            && self.gpu == other.gpu
+            && self.kv == other.kv
+            && self.charge == other.charge
+    }
+
+    fn verify_capabilities(&self, engine: &Engine) -> Result<()> {
+        if self.required.is_empty() {
+            return Ok(());
+        }
+        let (resp, rx) = std::sync::mpsc::channel();
+        engine
+            .controller()
+            .send(crate::controller::ControllerCmd::GetRequestCapabilities { resp })
+            .map_err(|_| Error::ControllerGone)?;
+        let available = rx
+            .recv()
+            .map_err(|_| Error::ControllerGone)?
+            .ok_or(Error::ModelNotLoaded)?;
+        let missing = self.required - available;
+        if !missing.is_empty() {
+            return Err(crate::model::CapabilityError::Missing(missing).into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify(&self, engine: &Engine, memory: Option<&ModelMemoryPlan>) -> Result<()> {
+        self.check_artifacts()?;
+        self.verify_capabilities(engine)?;
+        let (resp, rx) = std::sync::mpsc::channel();
+        engine
+            .controller()
+            .send(crate::controller::ControllerCmd::GetActiveBackendName { resp })
+            .map_err(|_| Error::ControllerGone)?;
+        let name = rx.recv().map_err(|_| Error::ControllerGone)?;
+        let snapshot = engine
+            .controller()
+            .get_controller_runtime_snapshot()
+            .map_err(|_| Error::ControllerGone)?;
+        if name != "llamacpp"
+            || memory.is_none_or(|m| m.context_tokens != self.context || m.total_mb != self.charge)
+            || snapshot
+                .loaded_model_context
+                .is_none_or(|n| n != self.context)
+            || self
+                .gpu
+                .is_some_and(|n| snapshot.loaded_model_offload.is_none_or(|o| o.layers != n))
+        {
+            return Err(Error::Load(
+                "loaded backend, memory, context or GPU offload deviated from the plan".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Selection {
+    binding: Binding,
+    settings: Settings,
+}
+
+struct Observation {
+    explanation: Explanation,
+    selected: Option<Selection>,
+}
+
+/// A runtime-bound, non-reserving plan. Only the explanation is serializable.
+pub struct LoadPlan {
+    origin: Weak<RuntimeInner>,
+    explanation: Explanation,
+    selected: Selection,
+}
+
+impl LoadPlan {
+    pub fn explanation(&self) -> &Explanation {
+        &self.explanation
+    }
+    pub fn load(&self) -> Result<Model> {
+        Runtime {
+            inner: self
+                .origin
+                .upgrade()
+                .ok_or_else(|| Error::InvalidRequest("original runtime closed".into()))?,
+        }
+        .load_plan(self)
+    }
+}
+
+impl fmt::Debug for LoadPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.explanation.fmt(f)
+    }
+}
+
+pub struct Request {
+    runtime: Runtime,
+    candidates: Vec<Candidate>,
+    pinned: bool,
+    requirements: Requirements,
+    frozen: OnceLock<Observation>,
+    calibration: Option<crate::planning::Pair>,
+}
+
+impl RuntimeBuilder {
+    pub fn catalog(mut self, candidates: impl IntoIterator<Item = Candidate>) -> Self {
+        self.catalog = candidates.into_iter().take(257).collect();
+        self
+    }
+}
+
+impl Runtime {
+    pub fn auto(&self) -> Request {
+        Request {
+            runtime: self.clone(),
+            candidates: self.inner.catalog.clone(),
+            pinned: false,
+            requirements: Requirements::default(),
+            frozen: OnceLock::new(),
+            calibration: None,
+        }
+    }
+
+    /// Pin a local text model. Acquisition is always a separate operation.
+    pub fn load_with(&self, path: impl AsRef<Path>) -> Request {
+        Request {
+            candidates: vec![Candidate::local("pinned", path)],
+            pinned: true,
+            ..self.auto()
+        }
+    }
+
+    fn matching(&self, key: &Binding) -> Result<Option<(ModelId, Arc<Loaded>)>> {
+        let models = self
+            .inner
+            .models
+            .lock()
+            .map_err(|_| Error::Load("model registry poisoned".into()))?;
+        Ok(models
+            .iter()
+            .find(|(_, m)| m.binding.as_ref().is_some_and(|b| b.matches(key)))
+            .map(|(&id, m)| (id, m.clone())))
+    }
+
+    pub fn load_plan(&self, plan: &LoadPlan) -> Result<Model> {
+        self.commit_plan(plan, &DegradationPolicy::default())
+    }
+
+    fn commit_plan(&self, plan: &LoadPlan, policy: &DegradationPolicy) -> Result<Model> {
+        if !Weak::ptr_eq(&Arc::downgrade(&self.inner), &plan.origin) {
+            return Err(Error::InvalidRequest(
+                "plan belongs to another runtime".into(),
+            ));
+        }
+        let _lock = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
+        policy.check()?;
+        let key = &plan.selected.binding;
+        key.check_artifacts()?;
+        let existing = self.matching(key)?;
+        let governor = self.inner.governor();
+        let ledger = self.admission_ledger()?;
+        let cap = plan
+            .explanation
+            .requirements
+            .memory_budget_mb
+            .unwrap_or(u64::MAX);
+        let memory = crate::residency_policy::inspect_gguf_plan(
+            &key.model.path,
+            &plan.selected.settings,
+            self.inner.config.max_active_chats,
+            ledger.available_mb(&governor),
+        )
+        .map_err(Error::Load)?
+        .ok_or_else(|| Error::InvalidRequest("invalidated model plan".into()))?;
+        if memory.total_mb != key.charge || memory.context_tokens != key.context {
+            return Err(Error::InvalidRequest(
+                "model footprint changed, plan again".into(),
+            ));
+        }
+        let mut snapshot = LoadSnapshot::capture(memory, &ledger, &governor);
+        snapshot.quota_mb = snapshot.quota_mb.min(cap);
+        snapshot.already_resident = existing.as_ref().is_some_and(|(_, m)| m.is_resident());
+        if snapshot.evaluate() != Decision::Eligible {
+            return Err(Error::ResourceLimit {
+                requested_mb: key.charge,
+            });
+        }
+        policy.check()?;
+        if let Some((id, loaded)) = existing {
+            self.restore_locked(id, &loaded)?;
+            key.verify_capabilities(&loaded.engine)?;
+            loaded.touch();
+            return Ok(Model::new(self.inner.clone(), id, loaded));
+        }
+        self.admit_local(
+            &key.model.path,
+            None,
+            ModelSourceKind::LocalFile,
+            plan.selected.settings.clone(),
+            Some(key.clone()),
+        )
+    }
+}
+
+impl Request {
+    fn change(mut self, change: impl FnOnce(&mut Requirements)) -> Self {
+        self.frozen.take();
+        self.calibration = None;
+        change(&mut self.requirements);
+        self
+    }
+
+    pub fn candidates(mut self, candidates: impl IntoIterator<Item = Candidate>) -> Self {
+        self.frozen.take();
+        self.calibration = None;
+        self.candidates = candidates.into_iter().take(257).collect();
+        self.pinned = false;
+        self
+    }
+
+    pub fn require(self, required: Caps) -> Self {
+        self.change(|r| r.required_capability_bits |= required.bits())
+    }
+    pub fn task(self, task: Task) -> Self {
+        self.change(|r| r.task = Some(task))
+    }
+    pub fn min_quality(self, floor: u8) -> Self {
+        self.change(|r| r.min_quality = Some(floor))
+    }
+    pub fn power(self, power: Power) -> Self {
+        self.change(|r| r.power = power)
+    }
+    pub fn backend(self, backend: Backend) -> Self {
+        self.change(|r| r.backend = Some(backend))
+    }
+    pub fn context(self, n: u32) -> Self {
+        self.change(|r| r.context = Some(n))
+    }
+    pub fn context_at_least(self, n: u32) -> Self {
+        self.change(|r| r.context_at_least = Some(n))
+    }
+    pub fn gpu_layers(self, n: u32) -> Self {
+        self.change(|r| r.gpu_layers = Some(n))
+    }
+    pub fn kv_type(self, t: KvType) -> Self {
+        self.change(|r| r.kv_type = Some(t))
+    }
+    pub fn quantization(self, q: impl Into<String>) -> Self {
+        self.change(|r| r.quantization = Some(q.into()))
+    }
+    pub fn speculation(self, s: Speculation) -> Self {
+        self.change(|r| r.speculation = Some(s))
+    }
+    pub fn memory_budget_mb(self, n: u64) -> Self {
+        self.change(|r| r.memory_budget_mb = Some(n))
+    }
+    pub fn expected_output_tokens(self, n: u32) -> Self {
+        self.change(|r| r.expected_output_tokens = Some(n))
+    }
+    pub fn first_visible_target(self, d: Duration) -> Self {
+        self.change(|r| r.first_visible_target = Some(d))
+    }
+    /// All planner requests operate offline.
+    pub fn offline(self) -> Self {
+        self
+    }
+
+    /// Attach held-out observations after configuring the request. The host
+    /// attests that both fingerprints describe the current device, task and
+    /// catalog variants. Changing the request invalidates this comparison.
+    pub fn calibrate_pair(
+        mut self,
+        table: &crate::planning::Calibration,
+        control: (&str, crate::planning::CalibrationKey),
+        challenger: (&str, crate::planning::CalibrationKey),
+    ) -> Self {
+        self.frozen.take();
+        self.calibration = Some(crate::planning::Pair::new(table, control, challenger));
+        self
+    }
+
+    pub fn explain(&self) -> Result<Explanation> {
+        Ok(self.observe()?.explanation.clone())
+    }
+    pub fn plan(&self) -> Result<LoadPlan> {
+        let observation = self.observe()?;
+        let selected = observation.selected.clone().ok_or_else(|| {
+            Error::InvalidRequest(if observation.explanation.candidates.is_empty() {
+                "install an approved local GGUF with Runtime::builder().catalog(...)".into()
+            } else {
+                "no eligible local model, inspect request.explain() for reasons".into()
+            })
+        })?;
+        Ok(LoadPlan {
+            origin: Arc::downgrade(&self.runtime.inner),
+            explanation: observation.explanation.clone(),
+            selected,
+        })
+    }
+
+    pub fn load(&self) -> Result<Model> {
+        self.runtime.load_plan(&self.plan()?)
+    }
+
+    /// Each invocation takes a new snapshot. Use load() to commit a prior preview.
+    pub fn generate(&self, input: impl Into<crate::Input>) -> Result<crate::Response> {
+        let request = Self {
+            frozen: OnceLock::new(),
+            calibration: self.calibration.clone(),
+            runtime: self.runtime.clone(),
+            requirements: self.requirements.clone(),
+            candidates: self.candidates.clone(),
+            pinned: self.pinned,
+        };
+        request.load()?.generate(input).run()
+    }
+
+    fn observe(&self) -> Result<&Observation> {
+        if let Some(o) = self.frozen.get() {
+            return Ok(o);
+        }
+        let mut catalog: Vec<_> = self.candidates.iter().collect();
+        catalog.sort_by_key(|c| &c.id);
+        if catalog.len() > 256
+            || catalog.windows(2).any(|p| p[0].id == p[1].id)
+            || catalog.iter().any(|c| {
+                c.id.is_empty()
+                    || c.id.len() > 96
+                    || !c
+                        .id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                    || c.scores.values().any(|s| *s > 100)
+            })
+        {
+            return Err(Error::InvalidRequest(
+                "expected up to 256 distinct local IDs and quality scores from 0 to 100".into(),
+            ));
+        }
+        let req = &self.requirements;
+        if req
+            .min_quality
+            .is_some_and(|n| n > 100 || req.task.is_none())
+        {
+            return Err(Error::InvalidRequest(
+                "quality floor requires a task and a score from 0 to 100".into(),
+            ));
+        }
+        let inner = &self.runtime.inner;
+        let _lock = inner
+            .admission
+            .lock()
+            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
+        let governor = inner.governor();
+        let ledger = self.runtime.admission_ledger()?;
+        let mut candidates = Vec::new();
+        let mut selections = BTreeMap::new();
+        for candidate in catalog {
+            let mut a = Alternative {
+                id: candidate.id.clone(),
+                verified_sha256: candidate.digest.map(hex::encode),
+                quality: req.task.and_then(|t| candidate.scores.get(&t).copied()),
+                costs: candidate.costs,
+                quantization: None,
+                gpu_layers: req.gpu_layers.or(inner.settings.system.gpu_layers),
+                kv_type: req.kv_type,
+                speculation: Speculation::Off,
+                admission: None,
+                resident: false,
+                capabilities_pending: req.required_capability_bits != 0,
+                draft_width: None,
+                reasons: vec![],
+                outranked_by: None,
+            };
+            match self.prepare(candidate, &mut a, &ledger, &governor) {
+                Ok(selection) => {
+                    selections.insert(a.id.clone(), selection);
+                }
+                Err(reason) => a.reasons.push(reason),
+            }
+            a.evaluate(req);
+            candidates.push(a);
+        }
+        let mut explanation = Explanation {
+            version: 1,
+            pinned: self.pinned,
+            host: self.runtime.host_state(),
+            requirements: req.clone(),
+            candidates,
+            calibration: None,
+        };
+        if let Some(pair) = &self.calibration {
+            pair.evaluate(&mut explanation);
+        }
+        explanation.explain_ranking();
+        let selected = explanation.selected().and_then(|id| selections.remove(id));
+        Ok(self.frozen.get_or_init(|| Observation {
+            explanation,
+            selected,
+        }))
+    }
+
+    fn prepare(
+        &self,
+        c: &Candidate,
+        a: &mut Alternative,
+        ledger: &super::AdmissionLedger,
+        governor: &crate::memory::MemoryGovernor,
+    ) -> std::result::Result<Selection, Reason> {
+        let model = Artifact::read(&c.path).ok_or(Reason::MissingArtifact)?;
+        if Some(&model) != c.approved.as_ref() {
+            return Err(Reason::StaleEvidence);
+        }
+        if !crate::backend::Engine::backend_is_compiled("llamacpp")
+            || crate::backend::Engine::detect_backend_for_path(&model.path) != "llamacpp"
+        {
+            return Err(Reason::UnsupportedBackend);
+        }
+        let info =
+            crate::api::fit::ModelInfo::read(&model.path).map_err(|_| Reason::InvalidArtifact)?;
+        a.quantization = info.quantization;
+        let req = &self.requirements;
+        let inner = &self.runtime.inner;
+        let mut settings = inner.settings.clone();
+        let system = &mut settings.system;
+        system.gpu_layers = a.gpu_layers;
+        system.ctx_size = req.context.or(system.ctx_size).or(req.context_at_least);
+        if system
+            .ctx_size
+            .is_some_and(|n| n == 0 || info.train_context.is_some_and(|limit| n > limit))
+        {
+            return Err(Reason::Context);
+        }
+        if let Some(kv) = req.kv_type {
+            system.kv_cache_type = Some(
+                match kv {
+                    KvType::F16 => "f16",
+                    KvType::Q8 => "q8_0",
+                }
+                .into(),
+            );
+        }
+        let required = Caps::from_bits_retain(req.required_capability_bits)
+            .requirements()
+            .map_err(|_| Reason::Capability)?;
+        let text = Caps::GRAMMAR
+            | Caps::EXACT_CONTEXT
+            | Caps::REQUEST_SCHEMA
+            | Caps::SNAPSHOT_RESTORE
+            | Caps::NATIVE_TOOLS
+            | Caps::SPECULATION
+            | Caps::COOPERATIVE_PREFILL;
+        if !text.contains(required)
+            || (required.contains(Caps::NATIVE_TOOLS) && !info.supports_tools)
+        {
+            return Err(Reason::Capability);
+        }
+        if let Some((file, width)) = &c.draft {
+            if req.speculation == Some(Speculation::Off) {
+                return Err(Reason::IncompatibleDraft);
+            }
+            let draft = file.as_ref().ok_or(Reason::MissingArtifact)?;
+            if !draft.current() {
+                return Err(Reason::StaleEvidence);
+            }
+            system.dflash2 = Some(crate::engine::DFlash2Config {
+                model_path: draft.path.clone(),
+                max_tokens: *width,
+            });
+        }
+        if req.speculation == Some(Speculation::Off) {
+            system.dflash2 = None;
+        }
+        let draft = if let Some(d) = system.dflash2.as_mut() {
+            a.speculation = Speculation::DFlash2;
+            a.draft_width = Some(d.max_tokens);
+            if required.intersects(
+                Caps::EXACT_CONTEXT
+                    | Caps::GRAMMAR
+                    | Caps::SNAPSHOT_RESTORE
+                    | Caps::COOPERATIVE_PREFILL,
+            ) {
+                return Err(Reason::Capability);
+            }
+            if !cfg!(feature = "llama-dflash2") {
+                return Err(Reason::IncompatibleDraft);
+            }
+            let file = Artifact::read(&d.model_path).ok_or(Reason::MissingArtifact)?;
+            d.model_path = file.path.clone();
+            Some(file)
+        } else {
+            if required.contains(Caps::SPECULATION) || req.speculation == Some(Speculation::DFlash2)
+            {
+                return Err(Reason::IncompatibleDraft);
+            }
+            None
+        };
+        let cap = req
+            .memory_budget_mb
+            .unwrap_or(u64::MAX)
+            .min(governor.budgets().inference_resident_mb);
+        let available = ledger
+            .available_mb(governor)
+            .min(cap.saturating_sub(ledger.total_mb.unwrap_or(u64::MAX)));
+        settings.validate().map_err(|_| Reason::InvalidSettings)?;
+        if settings.system.ctx_size.is_none() {
+            let models = inner.models.lock().map_err(|_| Reason::InvalidArtifact)?;
+            let warm = models
+                .values()
+                .filter(|entry| entry.is_resident())
+                .filter_map(|entry| entry.binding.as_ref())
+                .filter(|b| {
+                    b.model == model
+                        && b.draft == draft
+                        && b.draft_width == a.draft_width
+                        && b.gpu == a.gpu_layers
+                        && b.kv == settings.system.kv_cache_type
+                })
+                .map(|b| b.context)
+                .filter(|&n| n == 2048 || n == 4096.min(info.train_context.unwrap_or(4096)))
+                .max();
+            settings.system.ctx_size = warm;
+        }
+        let memory = crate::residency_policy::inspect_gguf_plan(
+            &model.path,
+            &settings,
+            inner.config.max_active_chats,
+            available,
+        )
+        .map_err(|_| Reason::InvalidArtifact)?
+        .ok_or(Reason::InvalidArtifact)?;
+        settings.system.ctx_size = Some(memory.context_tokens);
+        let binding = Binding {
+            model,
+            draft,
+            draft_width: a.draft_width,
+            required,
+            context: memory.context_tokens,
+            gpu: a.gpu_layers,
+            kv: settings.system.kv_cache_type.clone(),
+            charge: memory.total_mb,
+        };
+        let mut snapshot = LoadSnapshot::capture(memory, ledger, governor);
+        a.resident = self
+            .runtime
+            .matching(&binding)
+            .map_err(|_| Reason::InvalidArtifact)?
+            .is_some_and(|(_, m)| m.is_resident());
+        snapshot.already_resident = a.resident;
+        snapshot.quota_mb = cap;
+        a.admission = Some(snapshot.into());
+        Ok(Selection { binding, settings })
+    }
+}

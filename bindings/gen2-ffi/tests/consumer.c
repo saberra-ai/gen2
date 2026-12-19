@@ -1,0 +1,119 @@
+#define _POSIX_C_SOURCE 200809L
+#include "gen2.h"
+#include <assert.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static uint64_t open_model(const char *path) {
+    gen2_result r = gen2_v1_open(path, 4096, 2048);
+    assert(r.code == GEN2_OK && r.value);
+    return r.value;
+}
+
+static void *fail_alloc(size_t n) {
+    assert(n > 0);
+    return NULL;
+}
+
+static gen2_result read_event(uint64_t model, size_t size, void *(*allocate)(size_t)) {
+    char *out = (char *)allocate(size);
+    gen2_result r = gen2_v1_poll(model, out, out ? size : 0);
+    if (r.code == GEN2_EVENT) assert(strstr(out, "text"));
+    free(out);
+    return r;
+}
+
+struct race_args {
+    uint64_t handle;
+    int signal_ready;
+};
+
+static void *race(void *arg) {
+    struct race_args *args = (struct race_args *)arg;
+    uint64_t h = args->handle;
+    assert(gen2_v1_cancel(h).code >= 0);
+    assert(write(args->signal_ready, "!", 1) == 1);
+    char buf[512];
+    for (;;) {
+        gen2_result r = gen2_v1_poll(h, buf, sizeof buf);
+        if (r.code == GEN2_STALE) break;
+        assert(r.code == GEN2_IDLE || r.code == GEN2_PENDING ||
+               r.code == GEN2_SHORT || r.code == GEN2_EVENT || r.code == GEN2_DONE);
+        r = gen2_v1_cancel(h);
+        assert(r.code == GEN2_OK || r.code == GEN2_IDLE || r.code == GEN2_STALE);
+    }
+    return NULL;
+}
+
+static void shutdown_race(uint64_t h) {
+    pthread_t t;
+    int ready[2];
+    assert(pipe(ready) == 0);
+    struct race_args args = {h, ready[1]};
+    assert(!pthread_create(&t, NULL, race, &args));
+    char signal;
+    assert(read(ready[0], &signal, 1) == 1);
+    close(ready[0]);
+    close(ready[1]);
+    assert(gen2_v1_close(h).code == GEN2_OK);
+    assert(!pthread_join(t, NULL));
+    assert(gen2_v1_close(h).code == GEN2_STALE);
+}
+
+int main(int argc, char **argv) {
+    alarm(180);
+    assert(gen2_abi_version() == 1);
+    assert(gen2_v1_open(NULL, 1, 1).code == GEN2_INVALID);
+    assert(gen2_v1_open("\xff", 1, 1).code == GEN2_INVALID);
+    uint64_t h = open_model("/nonexistent/absent.gguf");
+    char buf[16384];
+    assert(gen2_v1_explain(h, NULL, 1).code == GEN2_INVALID);
+    gen2_result r = gen2_v1_explain(h, NULL, 0);
+    assert(r.code == GEN2_SHORT && r.value <= sizeof buf);
+    buf[0] = '!';
+    assert(gen2_v1_explain(h, buf, r.value - 1).code == GEN2_SHORT && buf[0] == '!');
+    assert(gen2_v1_explain(h, buf, r.value).code == GEN2_OK);
+    assert(strstr(buf, "\"candidates\"") && strstr(buf, "installed"));
+    assert(gen2_v1_load(h).code == GEN2_ERROR);
+    assert(gen2_v1_error(buf, sizeof buf).code == GEN2_OK && *buf);
+    assert(gen2_v1_start(h, "hello", 8).code == GEN2_IDLE);
+    shutdown_race(h);
+    if (argc == 2) {
+        uint64_t model = open_model(argv[1]);
+        assert(model != h && gen2_v1_cancel(h).code == GEN2_STALE);
+        assert(gen2_v1_load(model).code == GEN2_OK);
+        for (int turn = 0; turn < 2; ++turn) {
+            assert(gen2_v1_start(model, "Say hello", 16).code == GEN2_OK);
+            assert(gen2_v1_start(model, "busy", 8).code == GEN2_BUSY);
+            if (turn) assert(gen2_v1_cancel(model).code == GEN2_OK);
+            int events = 0;
+            for (;;) {
+                r = gen2_v1_poll(model, NULL, 0);
+                if (r.code == GEN2_PENDING) {
+                    struct timespec wait = {0, 1000000};
+                    nanosleep(&wait, NULL);
+                    continue;
+                }
+                assert(r.code == GEN2_SHORT && r.value <= sizeof buf);
+                gen2_result retry = read_event(model, r.value, fail_alloc);
+                assert(retry.code == GEN2_SHORT && retry.value == r.value);
+                r = gen2_v1_poll(model, buf, retry.value);
+                if (r.code == GEN2_DONE) {
+                    assert(strstr(buf, turn ? "cancelled" : "finish"));
+                    break;
+                }
+                assert(r.code == GEN2_EVENT && strstr(buf, "text"));
+                ++events;
+            }
+            assert(turn || events);
+            assert(gen2_v1_poll(model, NULL, 0).code == GEN2_IDLE);
+        }
+        assert(gen2_v1_start(model, "Count to 100", 512).code == GEN2_OK);
+        shutdown_race(model);
+    }
+    puts("ABI v1 passed");
+}

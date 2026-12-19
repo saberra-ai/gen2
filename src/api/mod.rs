@@ -36,12 +36,15 @@ mod request_schema;
 mod response;
 pub(crate) mod runtime;
 pub mod session;
+pub mod session_store;
 mod spawned;
 mod stream;
 pub mod tool_defs;
 #[cfg(feature = "agent")]
 pub mod tools;
 pub mod turn;
+#[cfg(feature = "validation")]
+mod validated;
 mod voice;
 
 // ── The inference-first facade (api_spec.md §4–§6) ──────────────────────────
@@ -64,6 +67,8 @@ pub use runtime::{
 pub use session::Session;
 pub use tool_defs::{ToolDefinition, ToolSet};
 pub use turn::{GenerationOptions, MicrophoneTurn, ToolChoice, Turn};
+#[cfg(feature = "validation")]
+pub use validated::{Validated, ValidationError, ValidationFailure};
 pub use voice::VoiceInput;
 
 // ── The previous facade (`crate::legacy`) ───────────────────────────────────

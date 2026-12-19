@@ -206,6 +206,23 @@ impl HfModel {
         }
     }
 
+    /// Select a GGUF reference from the bundled zoo without contacting the Hub.
+    /// A missing or unsupported platform bundle returns None.
+    pub fn from_zoo(model_id: &str, available_ram_mb: u32) -> Option<Self> {
+        let zoo = crate::zoo::ModelZoo::bundled();
+        let bundle = crate::zoo::select_for_device(&zoo, model_id, available_ram_mb)?;
+        if bundle.backend != "llamacpp" {
+            return None;
+        }
+        let file = bundle.file.as_ref().filter(|f| f.ends_with(".gguf"))?;
+        Some(Self::new(&bundle.source).file(file))
+    }
+
+    /// Return an exact local cache hit. A miss never initiates a network request.
+    pub fn cached(&self) -> Option<HfDownload> {
+        self.fetch_cached(&self.resolve_from_cache()?)
+    }
+
     /// Decide which files this reference means, without downloading them.
     ///
     /// Answered from the cache when the cache already holds the exact
@@ -226,9 +243,7 @@ impl HfModel {
     /// more than one that notices a re-upload.
     pub fn download(&self) -> Result<HfDownload, HfError> {
         // Fully cached: the names are known and the files are here.
-        if let Some(resolved) = self.resolve_from_cache()
-            && let Some(download) = self.fetch_cached(&resolved)
-        {
+        if let Some(download) = self.cached() {
             return Ok(download);
         }
         self.download_remote()

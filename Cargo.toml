@@ -14,7 +14,7 @@ repository = "https://github.com/saberra-ai/gen2"
 # macOS-only; the docs describe them either way.
 [package.metadata.docs.rs]
 no-default-features = true
-features = ["backend-llamacpp", "backend-external-api", "backend-litertlm", "backend-onnx", "tokio", "hf", "agent"]
+features = ["backend-llamacpp", "backend-external-api", "backend-litertlm", "backend-onnx", "tokio", "hf", "agent", "validation"]
 targets = ["x86_64-unknown-linux-gnu"]
 
 [lib]
@@ -96,6 +96,8 @@ futures = "0.3.34"
 # Derives a tool's JSON schema from the Rust type its handler deserializes, so
 # the schema the model sees and the struct the code reads cannot drift.
 schemars = { version = "1", features = ["derive"] }
+# Independent post-generation validation. Keep network and file resolution disabled.
+jsonschema = { version = "0.61", default-features = false, optional = true }
 thiserror = "2.0.21"
 tracing = "0.1"
 # `hardware.rs` logs through the `log` facade; tracing captures it via its
@@ -187,6 +189,7 @@ mockito = "1"
 proptest = "1"
 
 [build-dependencies]
+serde_json = "1"
 # Optional, pinned-source libsoxr/PFFFT build; never enabled by core ASR.
 cmake = { version = "0.1", optional = true }
 
@@ -202,6 +205,11 @@ harness = false
 [[bench]]
 name = "backend_parity"
 harness = false
+
+[[bench]]
+name = "embedded"
+harness = false
+required-features = ["backend-llamacpp"]
 
 # The README benchmark table, generated from `benches/results/`. A bench
 # rather than a bin so it is neither installed nor built by `cargo publish`.
@@ -237,6 +245,9 @@ hf = ["dep:hf-hub"]
 # §2, §26) and `gen2::agent` does not exist. Whether this layer stays a
 # feature or leaves the crate is Victor's call (roadmap: human fork).
 agent = []
+
+# Independent completion and tool validation, with local references only.
+validation = ["dep:jsonschema"]
 
 backend-llamacpp = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2"]
 # Experimental in-process DFlash2 drafting. Native source is pinned in .gitmodules.

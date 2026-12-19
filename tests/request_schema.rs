@@ -206,7 +206,7 @@ fn native_request_domains_override_invalid_pressure_and_remain_request_owned() {
     let response = model
         .turn(&mut session)
         .user("Return selected with id forbidden. Never use null.")
-        .max_tokens(64)
+        .options(GenerationOptions::new().max_tokens(64).greedy())
         .request_schema(&schema)
         .unwrap()
         .full_context()
@@ -234,4 +234,116 @@ fn native_request_domains_override_invalid_pressure_and_remain_request_owned() {
         .run()
         .unwrap_err();
     assert!(error.to_string().contains("grammar"), "{error}");
+}
+
+#[cfg(all(feature = "backend-llamacpp", feature = "validation"))]
+#[test]
+#[ignore = "requires an explicitly supplied PIO_TEST_MODEL GGUF"]
+fn validated_turns_bind_the_current_domain_and_keep_a_rejected_response() {
+    use gen2::{Session, ValidationFailure, output::FinishReason};
+    let model = gen2::load(std::env::var("PIO_TEST_MODEL").expect("pinned GGUF")).unwrap();
+    let mut session = Session::new();
+    let original = RequestSchema::<Selection>::new().unwrap();
+    let impossible = original
+        .clone()
+        .string_enum_at("/properties/id", std::iter::empty::<String>())
+        .unwrap();
+    let err = model
+        .turn(&mut session)
+        .user("Return an id anyway.")
+        .max_tokens(96)
+        .validated_request(&impossible)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(
+            err,
+            gen2::ValidationError::Generation(ref failure)
+                if failure.code() == Some("strict_grammar_construction_failed")
+        ),
+        "{err:?}"
+    );
+    for expected in ["alpha-71", "café-\"β\""] {
+        let schema = original
+            .clone()
+            .string_enum_at("/properties/id", [expected])
+            .unwrap();
+        let checked = model
+            .turn(&mut session)
+            .user("Return exactly {\"id\":\"forbidden\"}. Never change that id.")
+            .max_tokens(96)
+            .greedy()
+            .validated_request(&schema)
+            .unwrap();
+        assert_eq!(checked.value().id, expected);
+        let (_, response) = checked.into_parts();
+        assert_eq!(response.finish_reason, FinishReason::Stop);
+        assert_eq!(response.stats.request_context().unwrap().output_tokens, 96);
+        let stale = original
+            .clone()
+            .string_enum_at("/properties/id", [expected, "other"])
+            .unwrap();
+        let err = response.clone().validate_request(&stale).err().unwrap();
+        assert_eq!(err.reason(), Some(ValidationFailure::SchemaMismatch));
+        assert_eq!(err.response(), Some(&response));
+        let err = response
+            .validate_request(&schema)
+            .unwrap()
+            .check(|_| false)
+            .err()
+            .unwrap();
+        assert_eq!(err.reason(), Some(ValidationFailure::Host));
+        assert!(err.response().unwrap().stats.reported());
+    }
+}
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn strict_lark_turn_owns_its_grammar_and_cannot_be_replaced() {
+    use gen2::{Session, advanced::generation::GrammarSpec, output::FinishReason};
+    let model = gen2::load(std::env::var_os("PIO_TEST_MODEL").unwrap()).unwrap();
+    let mut session = Session::new();
+    let grammar = || {
+        GrammarSpec::Lark(r#"start: "<tool_call>" payload "</tool_call>"
+payload: %json {"type":"object","properties":{"id":{"const":"blue"}},"additionalProperties":false,"required":["id"]}
+"#.to_owned())
+    };
+    assert!(
+        model
+            .turn(&mut session)
+            .grammar(grammar())
+            .unwrap()
+            .json_schema::<Selection>()
+            .is_err()
+    );
+    assert!(
+        model
+            .turn(&mut session)
+            .json_schema::<Selection>()
+            .unwrap()
+            .grammar(grammar())
+            .is_err()
+    );
+    let reply = model
+        .turn(&mut session)
+        .user("Say red in plain text")
+        .grammar(grammar())
+        .unwrap()
+        .max_tokens(96)
+        .greedy()
+        .run()
+        .unwrap();
+    assert_eq!(*reply.finish_reason(), FinishReason::Stop);
+    let text = reply.text();
+    let payload = text
+        .strip_prefix("<tool_call>")
+        .unwrap()
+        .strip_suffix("</tool_call>")
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Selection>(payload).unwrap().id,
+        "blue"
+    );
+    assert!(reply.stats().request_context().is_some());
 }

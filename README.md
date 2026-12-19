@@ -6,6 +6,9 @@ cheap handle you can clone, a `Session` is conversation state you own, and a
 generation options in; structured, streamable output out. Backends today are
 llama.cpp, mistral.rs, MLX, LiteRT-LM, or an OpenAI-compatible endpoint.
 
+[Embed offline text generation](docs/embedded-runtime.md) with a local catalog,
+inspectable plans, bounded scheduling and persistent conversations.
+
 For local image generation, `Runtime::load_image_model` returns a typed
 `gen2::image::ImageModel` with progress, cancellation and shared runtime memory
 admission. Enable `backend-stable-diffusion` and supply the Metal bridge and

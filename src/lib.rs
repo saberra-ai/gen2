@@ -111,6 +111,7 @@ pub mod compat;
 // `mut` only under certain backend features.
 #[allow(unused_mut)]
 pub(crate) mod controller;
+pub use controller::Priority;
 
 // ── Internals ───────────────────────────────────────────────────────────────
 // Reachable within the crate only. Anything here that leaks into a public
@@ -202,6 +203,9 @@ pub(crate) mod utilities;
 #[allow(dead_code, unused_imports)]
 pub(crate) mod zoo;
 
+#[path = "planner/mod.rs"]
+pub mod planning;
+
 // ── The root namespace (api_spec.md §25) ────────────────────────────────────
 // Exactly the list a normal consumer sees, plus `load`. Supporting types live
 // in the modules below it; everything else is under `advanced`, `legacy`, or
@@ -218,6 +222,8 @@ pub use api::{
     Error, Event, EventStream, GenerationOptions, Input, MicrophoneTurn, Model, RequestSchema,
     Response, Result, Runtime, Session, ToolChoice, ToolDefinition, ToolSet, Turn, VoiceInput,
 };
+#[cfg(feature = "validation")]
+pub use api::{Validated, ValidationError, ValidationFailure};
 /// The conversation the model is given: the role-based wire message the
 /// backends render (api_spec.md §9's `enum Message` is not yet this type).
 pub use types::message::Message;
@@ -236,6 +242,18 @@ pub fn load(path: impl AsRef<std::path::Path>) -> Result<Model> {
     Runtime::new()?.load(path)
 }
 
+/// Generate offline using the installed GGUF specified by `GEN2_DEFAULT_MODEL`.
+/// Use [`Runtime::auto`] for a catalog or repeated requests.
+pub fn generate(input: impl Into<Input>) -> Result<Response> {
+    let path = std::env::var_os("GEN2_DEFAULT_MODEL").ok_or_else(|| {
+        Error::InvalidRequest(
+            "set GEN2_DEFAULT_MODEL to an installed GGUF or use Runtime::builder().catalog(...)"
+                .into(),
+        )
+    })?;
+    Runtime::new()?.load_with(path).generate(input)
+}
+
 /// Deriving a tool's argument schema needs the same `schemars` this crate
 /// compiled against — a different version produces a `JsonSchema` impl that
 /// won't satisfy [`ToolDefinition::input_schema`]'s bound. Use
@@ -251,7 +269,10 @@ pub use schemars;
 /// the remote-model builder, and the auxiliary [`Embedder`](model::Embedder)
 /// and [`Reranker`](model::Reranker) (api_spec.md §5, §6, §21).
 pub mod model {
-    pub use crate::api::model::{ModelCapabilities, ModelId, ModelInfo, ModelSourceKind};
+    pub use crate::api::model::{
+        CapabilityError, ModelCapabilities, ModelId, ModelInfo, ModelSourceKind,
+        RequestCapabilities, RequestSupport,
+    };
     pub use crate::api::{Embedder, Generation, RemoteModelBuilder, Reranker};
     pub use crate::generation::ThinkingMode;
     pub use crate::types::grammar_ownership::GrammarOwnership;
@@ -265,6 +286,9 @@ pub mod session {
     pub use crate::api::session::{
         ContextFingerprint, MessageId, MessageRecord, SessionError, SessionEvent, SessionId,
         SessionRevision, ToolResult,
+    };
+    pub use crate::api::session_store::{
+        NamedSession, SessionStore, SessionStoreError, SessionStoreLimits,
     };
 }
 

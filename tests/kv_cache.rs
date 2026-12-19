@@ -1,0 +1,212 @@
+use gen2::Runtime;
+use gen2::advanced::runtime::KvCachePolicy;
+use std::time::Duration;
+
+const MIB: u64 = 1024 * 1024;
+
+#[test]
+fn snapshot_memory_participates_in_admission_and_disable_releases_it() {
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(64)
+        .kv_cache(KvCachePolicy::memory("alice", 8 * MIB + 1))
+        .build()
+        .unwrap();
+    assert_eq!(runtime.working_memory_reserved_mb(), 9);
+    assert!(runtime.reserve_working_memory(56).is_err());
+    assert_eq!(runtime.kv_cache_stats().tokens_skipped, 0);
+    runtime.clear_kv_cache().unwrap();
+    assert_eq!(runtime.working_memory_reserved_mb(), 9);
+    runtime.clone().disable_kv_cache();
+    runtime.disable_kv_cache();
+    assert!(!runtime.kv_cache_stats().enabled);
+    assert_eq!(runtime.working_memory_reserved_mb(), 0);
+    assert!(runtime.reserve_working_memory(56).is_ok());
+}
+
+#[test]
+fn invalid_scope_retention_or_budget_is_refused_before_creating_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for policy in [
+        KvCachePolicy::memory("", MIB),
+        KvCachePolicy::memory("alice", 0),
+        KvCachePolicy::memory("alice", MIB).with_retention(Duration::ZERO),
+        KvCachePolicy::memory("alice", 3 * MIB),
+    ] {
+        assert!(
+            Runtime::builder()
+                .resident_memory_budget_mb(2)
+                .kv_cache(policy.with_disk(dir.path(), MIB))
+                .build()
+                .is_err()
+        );
+    }
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn explicit_disable_overrides_keepwarm() {
+    if std::env::var_os("GEN2_KV_TEST_CHILD").is_some() {
+        assert!(Runtime::new().unwrap().kv_cache_stats().enabled);
+        let runtime = Runtime::builder()
+            .kv_cache(KvCachePolicy::disabled())
+            .build()
+            .unwrap();
+        assert!(!runtime.kv_cache_stats().enabled);
+        runtime.clear_kv_cache().unwrap();
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "explicit_disable_overrides_keepwarm"])
+        .env("GEN2_KV_TEST_CHILD", "1")
+        .env("PIO_KV_KEEPWARM", "1")
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+}
+
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn native_restore_matches_live_append_and_rejects_an_edited_assistant() {
+    use gen2::advanced::runtime::KvReuse;
+    use gen2::model::ThinkingMode;
+    use gen2::{Model, Session};
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let open = |namespace: &str| {
+        let runtime = Runtime::builder()
+            .max_active_sessions(1)
+            .execution_history(8)
+            .kv_cache(KvCachePolicy::memory(namespace, 128 * MIB).with_disk(dir.path(), 128 * MIB))
+            .build()
+            .unwrap();
+        let model = runtime
+            .load_with(&path)
+            .context(2048)
+            .gpu_layers(0)
+            .load()
+            .unwrap();
+        (runtime, model)
+    };
+    let run = |model: &Model, chat: &mut Session, input: &str| {
+        let response = model
+            .turn(chat)
+            .input(input)
+            .reasoning(ThinkingMode::Off)
+            .greedy()
+            .max_tokens(16)
+            .run()
+            .unwrap();
+        assert!(response.usage().completion_tokens > 0);
+        response.text()
+    };
+    let first = "The code word is river. Say OK.";
+    let second = "What is the code word?";
+    let (reference, model) = open("reference");
+    let mut chat = Session::new();
+    run(&model, &mut chat, first);
+    assert_eq!(reference.kv_cache_stats().cold_starts, 1);
+    let expected = run(&model, &mut chat, second);
+    let stats = reference.kv_cache_stats();
+    assert_eq!(stats.warm_appends, 1);
+    assert!(stats.tokens_skipped > 0);
+    assert_eq!(stats.exact_restores, 0);
+    let reports = reference.execution_reports();
+    assert_eq!(reports[0].kv_reuse, Some(KvReuse::Cold));
+    assert_eq!(
+        reports[1].kv_reuse,
+        Some(KvReuse::WarmAppend(stats.tokens_skipped as usize))
+    );
+    drop((reference, model));
+
+    let (writer, model) = open("alice");
+    let mut chat = Session::new();
+    run(&model, &mut chat, first);
+    let bytes = serde_json::to_vec(&chat).unwrap();
+    assert_eq!(writer.kv_cache_stats().saves, 1);
+    drop((writer, model));
+
+    let (isolated, model) = open("bob");
+    let mut other = serde_json::from_slice(&bytes).unwrap();
+    run(&model, &mut other, second);
+    assert_eq!(isolated.kv_cache_stats().tokens_skipped, 0);
+    isolated.clear_kv_cache().unwrap();
+    drop((isolated, model));
+
+    let (reader, model) = open("alice");
+    let mut restored = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(run(&model, &mut restored, second), expected);
+    let stats = reader.kv_cache_stats();
+    assert_eq!(stats.exact_restores, 1, "{stats:?}");
+    assert_eq!(
+        reader.execution_reports()[0].kv_reuse,
+        Some(KvReuse::ExactRestore(stats.tokens_skipped as usize))
+    );
+    assert!(stats.tokens_skipped > 0);
+
+    let mut edited = Session::new();
+    run(&model, &mut edited, first);
+    let id = edited.all_messages().last().unwrap().id;
+    edited
+        .replace_message(id, gen2::Message::assistant_structured("edited", None))
+        .unwrap();
+    let mut edited = serde_json::from_slice(&serde_json::to_vec(&edited).unwrap()).unwrap();
+    run(&model, &mut edited, second);
+    assert_eq!(reader.kv_cache_stats().exact_restores, 1);
+    assert!(reader.kv_cache_stats().misses > 0);
+    reader.clear_kv_cache().unwrap();
+    assert_eq!(reader.kv_cache_stats().memory_bytes, 0);
+}
+
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn scoped_prompt_checkpoint_matches_cold_forks() {
+    use gen2::{Session, advanced::runtime::KvReuse, model::ThinkingMode};
+    let runtime = Runtime::builder()
+        .max_active_sessions(3)
+        .execution_history(16)
+        .kv_cache(KvCachePolicy::memory("alice", 128 * MIB).with_shared_prompts())
+        .build()
+        .unwrap();
+    let model = runtime
+        .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
+        .context(2048)
+        .gpu_layers(0)
+        .load()
+        .unwrap();
+    let run = |mut session: Session| {
+        let response = model
+            .turn(&mut session)
+            .user("Repeat the code word.")
+            .reasoning(ThinkingMode::Off)
+            .greedy()
+            .max_tokens(8)
+            .run()
+            .unwrap();
+        assert!(response.usage().completion_tokens > 0);
+        response.text()
+    };
+    let mut chat = Session::new().with_system("Be concise.");
+    let id = chat.push_user("The code word is river. ".repeat(48));
+    let expected = run(chat.fork());
+    let (left, right) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| run(chat.fork()));
+        let b = scope.spawn(|| run(chat.fork_at(id).unwrap()));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_eq!(left, expected);
+    assert_eq!(right, expected);
+    let stats = runtime.kv_cache_stats();
+    assert_eq!(stats.shared_prompts, 2, "{stats:?}");
+    assert!(stats.tokens_skipped > 0);
+    assert!(
+        matches!(runtime.execution_reports()[1].kv_reuse, Some(KvReuse::SharedPrompt(n)) if n > 0)
+    );
+    let mut changed = chat.fork();
+    changed.set_system("Reply in French.");
+    run(changed);
+    assert_eq!(runtime.kv_cache_stats().shared_prompts, 2);
+    runtime.clear_kv_cache().unwrap();
+    assert_eq!(runtime.kv_cache_stats().memory_bytes, 0);
+    assert_eq!(run(chat.fork()), expected);
+    assert_eq!(runtime.kv_cache_stats().shared_prompts, 2);
+}

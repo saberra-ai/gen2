@@ -522,3 +522,18 @@ fn tally_counts_malformed_fallthrough_not_prose() {
     assert!(calls(&out).is_empty());
     assert_eq!(p.tally().fell_through, 0, "prose must not count as failure");
 }
+
+#[test]
+fn ambiguous_arguments_are_never_normalized_into_executable_calls() {
+    for body in [
+        r#"<tool_call>{"name":"send","name":"read","arguments":{}}</tool_call>"#,
+        r#"<tool_call>{"name":"read","arguments":{"items":[{"id":"A","\u0069d":"B"}]}}</tool_call>"#,
+        r#"<tool_call>{"name":"read","arguments":{},"args":{"id":2}}</tool_call>"#,
+        r#"[TOOL_CALLS][{"name":"read","arguments":{}},{"name":"read","arguments":{"x":1,"x":2}}]"#,
+        r#"[TOOL_CALLS]read{"x":1,"x":2}"#,
+    ] {
+        assert!(calls(&run(body)).is_empty(), "{body}");
+    }
+    let valid = r#"<tool_call>{"name":"read","arguments":{"a":{"id":1},"b":{"id":2}}}</tool_call>"#;
+    assert_eq!(calls(&run(valid)).len(), 1);
+}

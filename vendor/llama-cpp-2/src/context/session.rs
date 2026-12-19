@@ -468,7 +468,9 @@ impl LlamaContext<'_> {
     ///
     /// help wanted: not entirely sure what the safety requirements are here.
     pub unsafe fn set_state_data(&mut self, src: &[u8]) -> usize {
-        unsafe { llama_cpp_sys_2::llama_set_state_data(self.context.as_ptr(), src.as_ptr()) }
+        unsafe {
+            llama_cpp_sys_2::llama_state_set_data(self.context.as_ptr(), src.as_ptr(), src.len())
+        }
     }
 
     /// Get the size of the state for a single sequence with optional flags.

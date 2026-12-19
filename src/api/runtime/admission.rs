@@ -87,7 +87,7 @@ impl Runtime {
             .admission
             .lock()
             .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        let governor = self.inner.config.memory_governor();
+        let governor = self.inner.governor();
         let ledger = self.admission_ledger()?;
         let remaining_quota_mb = ledger.total_mb.map_or(0, |total| {
             governor
@@ -120,7 +120,8 @@ impl Runtime {
         })
     }
 
-    pub(super) fn admission_ledger(&self) -> Result<AdmissionLedger> {
+    /// Current managed charges in MiB. Concurrent releases can change this observation.
+    pub fn admission_ledger(&self) -> Result<AdmissionLedger> {
         let resident = self
             .inner
             .models
@@ -164,15 +165,48 @@ impl Runtime {
         extra_mb: u64,
         governor: &MemoryGovernor,
     ) -> AdmissionChecks {
-        let projected = ledger
-            .total_mb
-            .and_then(|total| total.checked_add(extra_mb));
-        let process = governor.model_load_conditions(extra_mb);
+        AdmissionChecks::from_limits(
+            ledger.total_mb,
+            extra_mb,
+            governor.budgets().inference_resident_mb,
+            governor.snapshot().estimated_process_mb,
+            governor.budgets().process_soft_limit_mb,
+            governor.model_load_conditions(0).pressure_allows,
+        )
+    }
+
+    /// Inspect local text inference without loading weights or changing residency.
+    pub fn explain_load(&self, path: impl AsRef<Path>) -> Result<crate::planning::LoadPreview> {
+        let report = self.inspect_local_admission(path)?;
+        Ok(crate::planning::LoadSnapshot::capture(
+            report.plan,
+            &report.ledger,
+            &MemoryGovernor::new(report.snapshot),
+        )
+        .into())
+    }
+}
+
+impl AdmissionChecks {
+    pub(crate) fn from_limits(
+        committed_mb: Option<u64>,
+        extra_mb: u64,
+        quota_mb: u64,
+        process_mb: u64,
+        process_limit_mb: u64,
+        pressure_allows: bool,
+    ) -> Self {
+        let projected = committed_mb.and_then(|total| total.checked_add(extra_mb));
+        let process = crate::memory::memory_governor::ModelLoadConditions::check(
+            process_mb,
+            extra_mb,
+            process_limit_mb,
+            pressure_allows,
+        );
         AdmissionChecks {
             projected_ledger_mb: projected,
             projected_process_mb: process.projected_process_mb,
-            quota_allows: projected
-                .is_some_and(|value| value <= governor.budgets().inference_resident_mb),
+            quota_allows: projected.is_some_and(|value| value <= quota_mb),
             process_allows: process.process_allows,
             pressure_allows: process.pressure_allows,
             overflowed: projected.is_none() || process.projected_process_mb.is_none(),

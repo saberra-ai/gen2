@@ -10,8 +10,13 @@ use std::sync::Arc;
 
 use super::engine::Engine;
 use super::error::Result;
-use super::runtime::Runtime;
+use super::runtime::{Runtime, WorkingMemoryReservation};
 use crate::utilities::RerankResult;
+
+struct Utility {
+    engine: Engine,
+    _reservation: WorkingMemoryReservation,
+}
 
 /// An embedding model: strings in, one vector per string out.
 ///
@@ -19,8 +24,7 @@ use crate::utilities::RerankResult;
 /// its runtime alive.
 #[derive(Clone)]
 pub struct Embedder {
-    _runtime: Runtime,
-    engine: Arc<Engine>,
+    utility: Arc<Utility>,
 }
 
 impl Embedder {
@@ -32,12 +36,12 @@ impl Embedder {
         S: Into<String>,
     {
         let inputs: Vec<String> = inputs.into_iter().map(Into::into).collect();
-        self.engine.embed(&inputs)
+        self.utility.engine.embed(&inputs)
     }
 
     /// Embed one string — a query, typically.
     pub fn embed_one(&self, input: impl Into<String>) -> Result<Vec<f32>> {
-        self.engine.embed_one(input)
+        self.utility.engine.embed_one(input)
     }
 }
 
@@ -50,8 +54,7 @@ impl std::fmt::Debug for Embedder {
 /// A cross-encoder that scores documents against a query.
 #[derive(Clone)]
 pub struct Reranker {
-    _runtime: Runtime,
-    engine: Arc<Engine>,
+    utility: Arc<Utility>,
 }
 
 impl Reranker {
@@ -63,7 +66,7 @@ impl Reranker {
         S: Into<String>,
     {
         let documents: Vec<String> = documents.into_iter().map(Into::into).collect();
-        self.engine.rerank(query, &documents)
+        self.utility.engine.rerank(query, &documents)
     }
 }
 
@@ -85,10 +88,14 @@ impl Runtime {
     /// # Ok::<(), gen2::Error>(())
     /// ```
     pub fn load_embedder(&self, path: impl AsRef<Path>) -> Result<Embedder> {
+        let charge = crate::residency_policy::estimate_resident_mb_for_path(path.as_ref());
+        let reservation = self.reserve_working_memory(charge)?;
         let engine = self.engine_builder().embedder(path).build()?;
         Ok(Embedder {
-            _runtime: self.clone(),
-            engine: Arc::new(engine),
+            utility: Arc::new(Utility {
+                engine,
+                _reservation: reservation,
+            }),
         })
     }
 
@@ -105,10 +112,14 @@ impl Runtime {
     /// # Ok::<(), gen2::Error>(())
     /// ```
     pub fn load_reranker(&self, path: impl AsRef<Path>) -> Result<Reranker> {
+        let charge = crate::residency_policy::estimate_resident_mb_for_path(path.as_ref());
+        let reservation = self.reserve_working_memory(charge)?;
         let engine = self.engine_builder().reranker(path).build()?;
         Ok(Reranker {
-            _runtime: self.clone(),
-            engine: Arc::new(engine),
+            utility: Arc::new(Utility {
+                engine,
+                _reservation: reservation,
+            }),
         })
     }
 }

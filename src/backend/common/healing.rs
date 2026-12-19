@@ -115,8 +115,8 @@ pub(crate) fn decode_array_items(body: &str) -> Vec<serde_json::Value> {
         if i >= bytes.len() || bytes[i] == b']' {
             break;
         }
-        let mut stream =
-            serde_json::Deserializer::from_str(&body[i..]).into_iter::<serde_json::Value>();
+        let mut stream = serde_json::Deserializer::from_str(&body[i..])
+            .into_iter::<crate::decision::OrderedJson>();
         match stream.next() {
             Some(Ok(v)) => {
                 let consumed = stream.byte_offset();
@@ -124,9 +124,12 @@ pub(crate) fn decode_array_items(body: &str) -> Vec<serde_json::Value> {
                     break;
                 }
                 i += consumed;
-                items.push(v);
+                let Ok(value) = serde_json::to_value(v) else {
+                    return Vec::new();
+                };
+                items.push(value);
             }
-            _ => break,
+            _ => return Vec::new(),
         }
     }
     items
@@ -377,7 +380,7 @@ pub(crate) fn gemma_arguments_to_json(args_src: &str) -> Option<serde_json::Valu
     let src = normalise_gemma_quoted_strings(args_src);
     let src = format!("{{{src}}}");
     let src = quote_gemma_object_keys(&src);
-    let v: serde_json::Value = serde_json::from_str(&src).ok()?;
+    let v = crate::types::unique_json(&src).ok()?;
     v.is_object().then_some(v)
 }
 

@@ -36,6 +36,12 @@ fn turn(model: &gen2::Model, session: &mut Session) {
     assert_eq!(context.capacity_tokens, 512);
     assert_eq!(context.output_tokens, 96);
     assert!(context.prompt_tokens + 96 <= 512);
+    #[cfg(feature = "validation")]
+    {
+        let schema = gen2::RequestSchema::<Decision>::new().unwrap();
+        let checked = response.validate_request(&schema).unwrap();
+        assert_eq!(checked.value().approved, value.approved);
+    }
 }
 
 #[test]

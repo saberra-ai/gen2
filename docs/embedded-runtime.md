@@ -1,0 +1,105 @@
+# Embed offline text generation
+
+Use a local checkout that includes the vendored llama.cpp submodule. The stock registry wrappers lack native calls this checkout needs. Install an approved text GGUF separately. A planner request uses local files only.
+
+For a Rust app next to the Gen2 checkout, add this dependency.
+
+```toml
+[dependencies]
+gen2 = { path = "../gen2", default-features = false, features = ["backend-llamacpp"] }
+```
+
+For a single call, set `GEN2_DEFAULT_MODEL` to an installed GGUF. Each call creates a private runtime.
+
+```rust
+fn main() -> gen2::Result<()> {
+    println!("{}", gen2::generate("Name one river in Egypt.")?.text());
+    Ok(())
+}
+```
+
+For repeated calls, keep the runtime and model. Try the [streaming example](../examples/embedded_runtime.rs) twice with the same private directory. The example prints its load decision and execution report on stderr. It writes the conversation in plaintext. Choose a directory accessible only to the current user.
+
+```sh
+export GEN2_DEFAULT_MODEL="/absolute/path/to/model.gguf"
+data=$(mktemp -d)
+cargo run --locked --example embedded_runtime -- "$GEN2_DEFAULT_MODEL" "$data" "My preferred colour is red. Say OK."
+cargo run --locked --example embedded_runtime -- "$GEN2_DEFAULT_MODEL" "$data" "What colour did I choose?"
+GEN2_CANCEL_AFTER_TEXT=1 cargo run --locked --example embedded_runtime -- "$GEN2_DEFAULT_MODEL" "$data" "Count to 100."
+```
+
+## Make the load decision explicit
+
+`Runtime::builder().catalog(...)` takes host-approved local variants. Give each variant a unique, log-safe ID. Use `Candidate::quality(task, score)` for a host-supplied score between 0 and 100. A task plus `min_quality` rejects unscored variants. The host approves each artifact and supplies its expected SHA-256. Use `Candidate::verified_local(id, path, digest)` to hash the installed file once at registration. `Candidate::local` trusts the host's own verification. Both recheck file metadata between approval and use. Keep weights immutable in a trusted directory.
+
+For a cache-only text model, select a bundled GGUF with `gen2::hf::HfModel::from_zoo(model_id, available_ram_mb)` or name an exact file with `HfModel::new(repo).file(file)`. Pass the reference to `Candidate::verified_hub(id, &reference, digest)`. The digest is a 32-byte array from an approved manifest. A missing file or attached projector stops registration. Use `without_mmproj()` only for a deliberately text-only entry. Acquisition is separate. The plan reports the verified digest without exposing a filesystem path.
+
+```rust
+use gen2::{Runtime, model::RequestCapabilities, planning::{Candidate, Task}};
+use std::time::Duration;
+
+fn choose(approved: Vec<Candidate>) -> gen2::Result<gen2::Model> {
+    let rt = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .catalog(approved)
+        .execution_history(32)
+        .build()?;
+    let request = rt.auto()
+        .task(Task::Extraction)
+        .min_quality(90)
+        .require(RequestCapabilities::REQUEST_SCHEMA)
+        .context_at_least(2048)
+        .expected_output_tokens(64)
+        .first_visible_target(Duration::from_millis(200));
+    eprintln!("{}", request.explain()?);
+    request.load()
+}
+```
+
+The first preview freezes the request's observations. Reusing that request for `plan()` or `load()` keeps the choice, then checks the file, available budget and backend again at admission. A preview reserves no capacity. A serialized explanation cannot authorize a load. `request.generate(input)` starts from a fresh observation each time. `runtime.load_with(path)` pins an explicit local candidate. The original `runtime.load(path)` retains its legacy fallback behavior.
+
+Only the built-in llama.cpp text route is eligible for automatic selection. Host plugins and remote endpoints remain explicit. `require` constrains the selected backend. The turn must still supply the schema, tool choice, and output budget. Enable the `validation` feature for `validated_json`, `validated_request` and `validated_tools`. Treat streaming deltas as provisional. Only the application authorizes and executes actions.
+
+## Handle resource changes
+
+- Use `Turn::priority(Priority::Background)` for disposable work. A full queue returns a retryable busy error. A start deadline limits waiting to begin work. Native calls can delay cancellation.
+- Report complete device observations with `Runtime::update_host_signals`. Older readings, future timestamps and readings older than 30 seconds are ignored. Memory pressure can tighten admission. Allow five seconds for a pressure spike to subside. Call `trim_idle` off the host event loop to release idle models under severe pressure.
+- Keep the logical history in `SessionStore`. The session limit on the runtime bounds active contexts per model. Namespace the history and KV cache separately for each user. The KV memory limit is a standing reservation in bytes rounded up to MiB. Disk caching requires an explicit private directory. `KvCachePolicy::disabled()` overrides legacy environment-based persistence.
+- `execution_history(n)` retains at most n content-free execution reports. Use `Turn::request_id` before dispatch to look up a failed or dropped turn. Reading a report never starts inference. Reported charges are estimates. Monitor actual process and device memory separately.
+
+### Keep shared work scoped
+
+`KvCachePolicy::memory("profile-1", bytes).with_shared_prompts()` opts an application into input-only checkpoints. Each fork gets its own mutable context. Eligible requests use aligned batches of at most 32 tokens. On the CPU fixture, changing the shape of prefill batches could change greedy output. Measure your workload before enabling this optimization. Exact continuation takes priority. Strict requests, tools, media, speculation and truncated inputs bypass shared prompts. Use a separate runtime and private namespace for each trust boundary.
+
+A pause holds running background turns at cooperative boundaries while allowing cancellation and foreground work. Submit a fresh complete observation when the application resumes. Host observations expire after 30 seconds. A host that needs a longer pause should refresh the signal. Neither a thermal sample nor a scheduler priority sets a hard device utilization limit.
+
+`Runtime::admission_ledger()` reports managed charges. Embeddings and rerankers reserve working memory through their last handle. The ledger counts a cloned handle once. Use a separate process memory measurement to detect underestimated native allocations.
+
+### Authorize a single fallback
+
+`request.load()` commits only the selected configuration. To handle a lost admission race, pass a policy to the frozen request. A policy only acts during model loading. It cannot replay partial output, issue tools or change a running conversation.
+
+```rust
+use gen2::planning::{Degradation, DegradationPolicy, Request};
+use std::time::{Duration, Instant};
+
+fn load(request: &Request) -> gen2::Result<gen2::Model> {
+    let policy = DegradationPolicy::new([
+        Degradation::DisableSpeculation,
+        Degradation::SmallerModel,
+    ]).start_before(Instant::now() + Duration::from_secs(2));
+    let report = request.load_with_policy(&policy);
+    for attempt in report.attempts {
+        eprintln!("{} {:?} {:?}", attempt.attempt, attempt.action, attempt.status);
+    }
+    report.result
+}
+```
+
+A fresh preview already considers every approved model. Recovery can follow a failed admission at commit or a typed backend allocation failure. It keeps the context and requirements, reevaluates eligible alternatives and starts at most one more load. Explicit model pins prevent a smaller-model substitution. A start deadline and a shared cancellation flag guard both attempts. An in-flight native load may finish after the deadline.
+
+## Evaluate the policy
+
+[The embedded benchmark](../benches/results/embedded/README.md) records paired attempts. [The synthetic scorecard](../benches/fixtures/quality/v1.jsonl) separates qualification from held-out tasks. Run `python3 benches/quality.py run.json --baseline previous-score.json` to require review of changed answers. Each run supplies a `variant` with `sha256`, `template_sha256`, `quantization`, `backend`, `reasoning`, and `native_revision`. Supply one `answers` entry per case ID with a status and the completed value. Valid statuses are `completed`, `refused`, `invalid`, `cancelled` and `failed`. A completed null tool proposal means the model correctly abstained when no action was warranted.
+
+`planning::Calibration` keeps bounded observations in memory. Hosts choose whether to persist the exported table. Compare only matched profiles on held-out inputs. A recommendation requires two windows of 30 successful observations with measured energy. By default recommendations remain advisory. To apply matched estimates for a single request, call `calibrate_pair(&table, ("control", control_key), ("trial", trial_key))` last. The host supplies current fingerprints, task, quality floor and expected output length. The planner checks the fixed winner, two eligible variants, context, output length, residency, power mode and comparison result. EXPLAIN reports the decision and evidence counts. Changing the request drops the comparison. There are no hidden generations.

@@ -1,0 +1,173 @@
+//! Read-only decisions and opt-in reports. A serialized decision grants no permission to load.
+use crate::api::AdmissionChecks;
+use crate::residency_policy::ModelMemoryPlan;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+mod calibration;
+pub(crate) use calibration::Pair;
+pub use calibration::{
+    Calibration, CalibrationKey, CalibrationReview, CostSample, Estimate, Measurement,
+    Recommendation,
+};
+mod report;
+mod selection;
+pub use crate::api::runtime::host::{HostSignals, HostState, Pressure, Thermal};
+pub use crate::api::runtime::planning::{
+    Candidate, Degradation, DegradationPolicy, LoadAttempt, LoadPlan, LoadReport, LoadStatus,
+    Request,
+};
+#[cfg(feature = "tokio")]
+pub(crate) use report::Delivery;
+pub use report::{ExecutionReport, Outcome, RequestId, TurnPlan};
+pub(crate) use report::{History, Recording};
+pub use selection::{
+    Alternative, Backend, Costs, Explanation, KvType, Power, Preference, Requirements, Speculation,
+    Task,
+};
+
+/// Independent reasons a candidate cannot be admitted in the observed state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum Reason {
+    MemoryLimit,
+    ProcessLimit,
+    MemoryPressure,
+    ArithmeticOverflow,
+    MissingArtifact,
+    InvalidArtifact,
+    InvalidSettings,
+    UnsupportedBackend,
+    MissingEvidence,
+    BelowQualityFloor,
+    Quantization,
+    Context,
+    IncompatibleDraft,
+    Capability,
+    StaleEvidence,
+}
+
+/// Eligibility for memory admission at preview time. Native compatibility remains pending.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum Decision {
+    Eligible,
+    Refused { reasons: Vec<Reason> },
+}
+
+/// The non-sensitive inputs needed to replay an admission decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadSnapshot {
+    pub memory: ModelMemoryPlan,
+    #[serde(default)]
+    pub already_resident: bool,
+    pub committed_mb: Option<u64>,
+    pub quota_mb: u64,
+    pub process_mb: u64,
+    pub process_limit_mb: u64,
+    pub pressure_allows: bool,
+}
+
+impl LoadSnapshot {
+    pub(crate) fn capture(
+        memory: ModelMemoryPlan,
+        ledger: &crate::api::AdmissionLedger,
+        governor: &crate::memory::MemoryGovernor,
+    ) -> Self {
+        Self {
+            memory,
+            already_resident: false,
+            committed_mb: ledger.total_mb,
+            quota_mb: governor.budgets().inference_resident_mb,
+            process_mb: governor.snapshot().estimated_process_mb,
+            process_limit_mb: governor.budgets().process_soft_limit_mb,
+            pressure_allows: governor.model_load_conditions(0).pressure_allows,
+        }
+    }
+
+    pub fn evaluate(&self) -> Decision {
+        let checks = AdmissionChecks::from_limits(
+            self.committed_mb,
+            if self.already_resident {
+                0
+            } else {
+                self.memory.total_mb
+            },
+            self.quota_mb,
+            self.process_mb,
+            self.process_limit_mb,
+            self.pressure_allows,
+        );
+        if checks.allows() {
+            return Decision::Eligible;
+        }
+        let mut reasons = Vec::new();
+        if checks.overflowed {
+            reasons.push(Reason::ArithmeticOverflow);
+        }
+        if !checks.quota_allows {
+            reasons.push(Reason::MemoryLimit);
+        }
+        if !checks.process_allows {
+            reasons.push(Reason::ProcessLimit);
+        }
+        if !checks.pressure_allows {
+            reasons.push(Reason::MemoryPressure);
+        }
+        Decision::Refused { reasons }
+    }
+}
+
+/// A frozen local GGUF preview. All memory amounts are MiB.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct LoadPreview {
+    pub version: u8,
+    pub snapshot: LoadSnapshot,
+    pub decision: Decision,
+}
+
+impl From<LoadSnapshot> for LoadPreview {
+    fn from(snapshot: LoadSnapshot) -> Self {
+        Self {
+            version: 1,
+            decision: snapshot.evaluate(),
+            snapshot,
+        }
+    }
+}
+
+impl fmt::Display for LoadPreview {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let m = &self.snapshot.memory;
+        write!(
+            f,
+            "GGUF admission {:?}\nContext {} tokens, {} sessions\nEstimate {} MiB (weights {}, context {}, working {})\nQuota {} MiB\nNative compatibility pending",
+            self.decision,
+            m.context_tokens,
+            m.concurrent_sessions,
+            m.total_mb,
+            m.weights_mb,
+            m.context_mb,
+            m.working_mb,
+            self.snapshot.quota_mb
+        )
+    }
+}
+
+#[cfg(all(test, feature = "backend-llamacpp", feature = "validation"))]
+mod quality;
+
+pub(crate) fn artifact_digest(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut digest = Sha256::new();
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = vec![0; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(digest.finalize().into());
+        }
+        digest.update(&buf[..n]);
+    }
+}

@@ -620,3 +620,170 @@ fn counter() -> Arc<AtomicUsize> {
 fn bump(counter: &AtomicUsize) -> usize {
     counter.fetch_add(1, Ordering::SeqCst)
 }
+
+#[test]
+fn a_stop_command_interrupts_prefill_before_the_next_batch() {
+    let harness = Harness::loaded(Script::new().say(["unexpected"]));
+    let gate = Gate::new();
+    harness.script.block_next_prefill(gate.clone());
+    let events = harness.start_chat("busy");
+    assert!(gate.wait_until_reached());
+    harness.send(ControllerCmd::StopChat {
+        chat_id: "busy".into(),
+    });
+    gate.open();
+    let events = events.collect();
+    assert_valid_trace(&events);
+    assert!(matches!(events.as_slice(), [ControllerEvent::Stopped]));
+    assert_eq!(harness.script.count("prompt_batch"), 1);
+    assert_eq!(harness.script.live_sessions(), 0);
+}
+
+#[test]
+fn foreground_chat_can_start_between_background_prompt_batches() {
+    let harness = Harness::loaded(Script::new().turns([
+        vec![Step::token("first"), Step::eos()],
+        vec![Step::token("second"), Step::eos()],
+    ]));
+    let gate = Gate::new();
+    harness.script.block_next_prefill(gate.clone());
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    harness.send(ControllerCmd::SystemInfer {
+        task: crate::controller::SystemTask::Summary,
+        chat_id: "background".into(),
+        messages: vec![Message::user("long")],
+        gen_spec: Default::default(),
+        thinking: Default::default(),
+        model_id: None,
+        model_size_bytes: None,
+        required_node: None,
+        tx,
+    });
+    assert!(gate.wait_until_reached());
+    let foreground = harness.start_chat("foreground");
+    gate.open();
+    assert_eq!(text_of(&foreground.collect_to_end()), "first");
+    let mut events = vec![];
+    loop {
+        let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let done = matches!(event, ControllerEvent::Eos);
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert_valid_trace(&events);
+    assert_eq!(text_of(&events), "second");
+    assert_eq!(harness.script.count("prompt_batch"), 2);
+}
+
+#[test]
+fn shutdown_during_prefill_releases_the_slot_without_acknowledgement() {
+    let harness = Harness::loaded(Script::new().say(["unexpected"]));
+    let gate = Gate::new();
+    harness.script.block_next_prefill(gate.clone());
+    let events = harness.start_chat("busy");
+    assert!(gate.wait_until_reached());
+    harness.send(ControllerCmd::Shutdown);
+    gate.open();
+    assert!(matches!(
+        events.collect().as_slice(),
+        [ControllerEvent::Stopped]
+    ));
+    assert_eq!(harness.script.count("prompt_batch"), 1);
+    assert_eq!(harness.script.live_sessions(), 0);
+}
+
+#[test]
+fn failure_after_incremental_prefill_does_not_acknowledge_or_retain_the_session() {
+    let harness = Harness::loaded(Script::new().failing_pull(|| ExecError::InvalidArg("fixture")));
+    let gate = Gate::new();
+    harness.script.block_next_prefill(gate.clone());
+    let events = harness.start_chat("busy");
+    assert!(gate.wait_until_reached());
+    gate.open();
+    let events = events.collect();
+    assert_valid_trace(&events);
+    assert!(matches!(events.as_slice(), [ControllerEvent::Error { .. }]));
+    assert_eq!(harness.script.live_sessions(), 0);
+}
+
+#[test]
+fn full_controller_refuses_new_work_without_evicting_an_active_chat() {
+    let gate = Gate::new();
+    let harness = Harness::with_config(
+        Script::new().program([Step::Hold(gate.clone()), Step::token("kept"), Step::eos()]),
+        ControllerConfig {
+            max_active_chats: 1,
+            ..Default::default()
+        },
+    );
+    harness.load_model().unwrap();
+    let first = harness.start_chat("live");
+    assert!(gate.wait_until_reached());
+    let incoming = harness.start_chat("incoming");
+    gate.open();
+    assert!(
+        matches!(incoming.collect().as_slice(), [ControllerEvent::Error { code, .. }] if code == "busy")
+    );
+    let completed = first.collect_to_end();
+    assert_valid_trace(&completed);
+    assert_eq!(text_of(&completed), "kept");
+    let retry = harness.start_chat("incoming").collect_to_end();
+    assert_eq!(text_of(&retry), "kept");
+}
+
+#[test]
+fn a_slow_receiver_does_not_stop_another_chat() {
+    let gate = Gate::new();
+    let harness = Harness::with_config(
+        Script::new().turns([
+            vec![
+                Step::token("a"),
+                Step::Hold(gate.clone()),
+                Step::token("b"),
+                Step::token("c"),
+                Step::eos(),
+            ],
+            vec![Step::token("live"), Step::eos()],
+        ]),
+        ControllerConfig {
+            event_channel_capacity: 2,
+            ..Default::default()
+        },
+    );
+    harness.load_model().unwrap();
+    let slow = harness.start_chat("slow");
+    assert!(gate.wait_until_reached());
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    harness.send(ControllerCmd::StartChat {
+        chat_id: "live".into(),
+        messages: vec![Message::user("hello")],
+        gen_spec: Default::default(),
+        thinking: Default::default(),
+        model_id: None,
+        model_size_bytes: None,
+        tools: None,
+        tx,
+    });
+    gate.open();
+    let mut events = vec![];
+    loop {
+        let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let done = matches!(event, ControllerEvent::Eos);
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(text_of(&events), "live");
+    assert!(
+        harness
+            .handle
+            .get_controller_metrics()
+            .unwrap()
+            .dropped_token_events
+            > 0
+    );
+    drop(slow);
+}

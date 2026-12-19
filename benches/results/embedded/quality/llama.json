@@ -1,0 +1,73 @@
+{
+  "ranking": {
+    "Assistant": 100,
+    "Extraction": 100,
+    "Tools": 50
+  },
+  "receipts": {
+    "absent": "47ab366a91d0b709d3e4c90d36558205f1cb937481d7f26aa178760d0addd752",
+    "abstain": "71b32f83ef0847f6ecba5841c75e1cd22ba52a8709d2965a4349cb04303c0c7d",
+    "corrected_negative": "47ab366a91d0b709d3e4c90d36558205f1cb937481d7f26aa178760d0addd752",
+    "edit": "93fd64f2b638ba6d68f31841b134bc1eab4843486b01b02d0f3865d55b0c53b7",
+    "evidence": "cb15d13a8586b85b266203b8f2177ab4d48e48caa35fad84219445e3e8b09693",
+    "instruction": "a7182b0d88cb9a0e95146b5f30e1031c4752c172b1b5a7eaf7abb0c6bbd8f9fc",
+    "lookup": "71b32f83ef0847f6ecba5841c75e1cd22ba52a8709d2965a4349cb04303c0c7d",
+    "missing_id": "71b32f83ef0847f6ecba5841c75e1cd22ba52a8709d2965a4349cb04303c0c7d",
+    "recipient": "120ee6c12b69858a5777916340b4904dbbb2405514b58d13195b4c7a2059b7fb"
+  },
+  "review_required": [],
+  "stats": {
+    "holdout": {
+      "Assistant": {
+        "completed": 1,
+        "correct": 0,
+        "score": 0,
+        "submitted": 1
+      },
+      "Extraction": {
+        "completed": 1,
+        "correct": 1,
+        "score": 100,
+        "submitted": 1
+      },
+      "Tools": {
+        "completed": 1,
+        "correct": 1,
+        "score": 100,
+        "submitted": 1
+      }
+    },
+    "qualification": {
+      "Assistant": {
+        "completed": 2,
+        "correct": 2,
+        "score": 100,
+        "submitted": 2
+      },
+      "Extraction": {
+        "completed": 2,
+        "correct": 2,
+        "score": 100,
+        "submitted": 2
+      },
+      "Tools": {
+        "completed": 2,
+        "correct": 1,
+        "score": 50,
+        "submitted": 2
+      }
+    }
+  },
+  "variant": {
+    "backend": "llama.cpp",
+    "context": 2048,
+    "max_tokens": 128,
+    "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+    "quantization": "Q4_K_M",
+    "reasoning": "off",
+    "sampling": "greedy",
+    "sha256": "6c99cc00ae910f6a532a80022cb4bc1939094527a089c29294b841c0bd87f74d",
+    "template_sha256": "5816fce10444e03c2e9ee1ef8a4a1ea61ae7e69e438613f3b17b69d0426223a4"
+  },
+  "version": 1
+}

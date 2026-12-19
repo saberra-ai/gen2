@@ -254,3 +254,175 @@ fn a_backend_that_fails_every_generation_does_not_degrade_the_controller() {
         harness.resident_chats(),
     );
 }
+
+#[test]
+fn a_submission_flood_is_bounded_and_does_not_block_stops_or_shutdown() {
+    use crate::controller::Scheduling;
+    use crate::{Error, Session};
+    let gate = Gate::new();
+    let script = Script::new().say(["ok"]);
+    script.block_next_prefill(gate.clone());
+    let engine = crate::api::Engine::scripted_with_scheduling(
+        script.clone(),
+        ControllerConfig::default(),
+        None,
+        Scheduling::default().with_queue_limits(2, 8192),
+    );
+    let mut active = Session::new();
+    let running = engine.chat(&mut active).user("active").stream().unwrap();
+    assert!(gate.wait_until_reached());
+    let mut queued = Session::new();
+    let oversized = engine
+        .chat(&mut queued)
+        .user("x".repeat(8192))
+        .stream()
+        .unwrap_err();
+    assert!(matches!(oversized, Error::Busy));
+    assert!(queued.is_empty());
+    let first = engine.chat(&mut queued).user("first").stream().unwrap();
+    let second = engine
+        .chat(&mut Session::new())
+        .user("second")
+        .stream()
+        .unwrap();
+    for _ in 0..500 {
+        let mut rejected = Session::new();
+        let error = engine
+            .chat(&mut rejected)
+            .user("overflow")
+            .stream()
+            .unwrap_err();
+        assert!(matches!(error, Error::Busy));
+        assert_eq!(error.code(), Some("busy"));
+        assert!(error.is_retryable());
+        assert!(rejected.is_empty());
+    }
+    engine
+        .send(ControllerCmd::StopChat {
+            chat_id: active.id().to_string(),
+        })
+        .unwrap();
+    engine.send(ControllerCmd::Shutdown).unwrap();
+    gate.open();
+    drop((running, first, second, engine));
+    assert_eq!(script.live_sessions(), 0);
+}
+
+#[test]
+fn a_shared_gpu_permit_yields_between_controllers_and_does_not_block_controls() {
+    use crate::Session;
+    use crate::controller::Scheduling;
+    let policy = Scheduling::default().with_shared_gpu_permit(true);
+    let model = |script| {
+        crate::api::Engine::scripted_with_scheduling(
+            script,
+            ControllerConfig::default(),
+            None,
+            policy.clone(),
+        )
+    };
+    let gate = Gate::new();
+    let owner = Script::new().on_gpu().say(["a"]);
+    owner.block_next_prefill(gate.clone());
+    let first = model(owner);
+    let peer = Script::new().on_gpu().say(["b"]);
+    let second = model(peer.clone());
+    let other = model(Script::new().say(["cpu"]));
+    let held = first
+        .chat(&mut Session::new())
+        .user("owner")
+        .stream()
+        .unwrap();
+    assert!(gate.wait_until_reached());
+    let mut abandoned = Session::new();
+    let waiting = second.chat(&mut abandoned).user("wait").stream().unwrap();
+    second
+        .send(ControllerCmd::StopChat {
+            chat_id: abandoned.id().to_string(),
+        })
+        .unwrap();
+    assert_eq!(waiting.text().unwrap(), "");
+    let queued = second
+        .chat(&mut Session::new())
+        .user("peer")
+        .stream()
+        .unwrap();
+    assert!(
+        second
+            .controller()
+            .get_controller_runtime_snapshot()
+            .unwrap()
+            .chats
+            .is_empty()
+    );
+    assert_eq!(peer.count("start_session"), 0);
+    assert_eq!(
+        other.chat(&mut Session::new()).user("cpu").text().unwrap(),
+        "cpu"
+    );
+    gate.open();
+    assert_eq!(queued.text().unwrap(), "b");
+    assert_eq!(held.text().unwrap(), "a");
+    assert_eq!(peer.count("start_session"), 1);
+}
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires PIO_TEST_MODEL and PIO_TEST_SECOND_MODEL"]
+fn native_two_controller_compute_permit_comparison() {
+    use crate::Session;
+    use crate::api::Engine;
+    use crate::controller::Scheduling;
+    let paths = [
+        std::env::var("PIO_TEST_MODEL").unwrap(),
+        std::env::var("PIO_TEST_SECOND_MODEL").unwrap(),
+    ];
+    assert_ne!(paths[0], paths[1]);
+    let mut baseline = None;
+    for enabled in [false, true] {
+        let scheduling = Scheduling::default().with_shared_gpu_permit(enabled);
+        let models = paths.each_ref().map(|path| {
+            let model = Engine::builder()
+                .model(path)
+                .context(2048)
+                .scheduling(scheduling.clone())
+                .build()
+                .unwrap();
+            let snapshot = model
+                .controller()
+                .get_controller_runtime_snapshot()
+                .unwrap();
+            assert!(
+                snapshot
+                    .loaded_model_offload
+                    .is_some_and(|gpu| gpu.on_gpu())
+            );
+            model
+                .chat(&mut Session::new())
+                .user("Hi")
+                .max_tokens(2)
+                .greedy()
+                .text()
+                .unwrap();
+            model
+        });
+        let mut samples = Vec::new();
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let streams = models.each_ref().map(|model| {
+                model
+                    .chat(&mut Session::new())
+                    .user("List the first ten prime numbers.")
+                    .max_tokens(24)
+                    .greedy()
+                    .stream()
+                    .unwrap()
+            });
+            let texts = streams.map(|stream| stream.text().unwrap());
+            samples.push(start.elapsed().as_millis());
+            assert!(texts.iter().all(|text| !text.is_empty()));
+            assert_eq!(&texts, baseline.get_or_insert_with(|| texts.clone()));
+        }
+        eprintln!("shared_gpu_permit={enabled} two_model_ms={samples:?}");
+    }
+}

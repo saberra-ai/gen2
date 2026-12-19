@@ -59,7 +59,7 @@ pub fn effective_context_budget(
 use crate::hardware::GpuBackend;
 
 /// Estimated peak host allocation for a GGUF, not a measured RSS guarantee.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelMemoryPlan {
     /// Combined host estimate for model weights and any vision projector.
     pub weights_mb: u64,
@@ -310,25 +310,9 @@ pub fn estimate_resident_mb_for_path(path: &std::path::Path) -> u64 {
     resident_mb_from_file_mb(file_mb_of(path), GpuBackend::Cpu, Some(0))
 }
 
-/// Host (system-RAM) resident MB for a model file, **accounting for GPU offload**.
-///
-/// Weights for layers offloaded to the GPU live in **VRAM, not host RAM**. Counting
-/// a model's whole on-disk size against the system-RAM budget wrongly denies
-/// admission on RAM-tight hosts — e.g. a ~2 GB model bound for a 10 GB GPU on a box
-/// with 2.5 GB free RAM gets `can_admit == false` and the load 500s before llama
-/// even runs. When `gpu_layers > 0` we estimate only the **non-offloaded** layers'
-/// weights (which stay in host RAM) plus a fixed host overhead (KV/compute scratch +
-/// the CPU-mapped metadata buffer — empirically ~300 MB for a fully-offloaded 2 GB
-/// model). `None`/`Some(0)` keeps the conservative full-file estimate (pure CPU).
-///
-/// The layer-count proxy (`file_mb / 100`, clamped 12..80) mirrors the auto-tune
-/// heuristic in `crate::app::models::service_impl` (service_impl.rs:457).
-///
-/// **Backend matters, not just `gpu_layers`.** On a GPU host the offload default is
-/// `gpu_layers == None` (= "auto / all layers" — `hardware.rs:208`, `config.rs:994`),
-/// *not* `Some(n)`. A CPU-only desktop *also* defaults to `None`. So `None` alone is
-/// ambiguous; we resolve it against the detected [`GpuBackend`]: only a real GPU
-/// backend (Metal/Cuda/Vulkan) puts weights in VRAM.
+/// Host memory charged for model weights. On Metal the GPU shares system RAM,
+/// so offload never reduces the charge below the file size. Discrete GPU
+/// estimates include the non-offloaded layers and a fixed host allowance.
 pub fn estimate_resident_mb_for_path_offloaded(
     path: &std::path::Path,
     gpu_layers: Option<u32>,
@@ -374,9 +358,14 @@ pub(crate) fn resident_mb_from_file_mb(
     }
     let resident_layers = est_layers.saturating_sub(offloaded);
     let resident_weights_mb = file_mb.saturating_mul(resident_layers) / est_layers.max(1);
-    resident_weights_mb
+    let estimate = resident_weights_mb
         .saturating_add(GPU_HOST_OVERHEAD_MB)
-        .max(MIN_ESTIMATE_MB)
+        .max(MIN_ESTIMATE_MB);
+    if gpu_backend == GpuBackend::Metal {
+        estimate.max(file_mb)
+    } else {
+        estimate
+    }
 }
 
 #[cfg(test)]
@@ -565,12 +554,11 @@ mod tests {
     }
 
     #[test]
-    fn metal_auto_offload_matches_cuda() {
-        // Mac (Metal) auto-offload behaves like CUDA — the other GPU host.
-        assert_eq!(
-            resident_mb_from_file_mb(2000, GpuBackend::Metal, None),
-            resident_mb_from_file_mb(2000, GpuBackend::Cuda, None),
-        );
+    fn metal_offload_never_discounts_shared_memory() {
+        for layers in [None, Some(0), Some(2), Some(999)] {
+            assert!(resident_mb_from_file_mb(2000, GpuBackend::Metal, layers) >= 2000);
+        }
+        assert_eq!(resident_mb_from_file_mb(2000, GpuBackend::Cuda, None), 384);
     }
 
     #[test]

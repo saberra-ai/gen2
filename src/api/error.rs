@@ -8,6 +8,15 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("model load cancelled")]
+    LoadCancelled,
+    #[error("native model allocation failed")]
+    BackendCapacity,
+    #[error("request missed its start deadline")]
+    DeadlineExceeded,
+    /// A required combination is unavailable before staging a turn.
+    #[error(transparent)]
+    Capability(#[from] crate::model::CapabilityError),
     /// Shared Runtime memory admission refused host working memory or a model
     /// blocked by that work. No allocation or fallback is acknowledged.
     #[error("cannot reserve {requested_mb} MiB alongside resident work")]
@@ -27,6 +36,10 @@ pub enum Error {
     /// Nothing further can be sent through this engine.
     #[error("the inference controller is no longer running")]
     ControllerGone,
+
+    /// The controller queue or all session slots are occupied. Retry later.
+    #[error("the inference controller is busy")]
+    Busy,
 
     /// A model must be loaded before generating.
     #[error("no model is loaded")]
@@ -107,6 +120,16 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn generation(code: String, message: String) -> Self {
+        if code == "deadline_exceeded" {
+            Self::DeadlineExceeded
+        } else if code == "busy" {
+            Self::Busy
+        } else {
+            Self::Generation { code, message }
+        }
+    }
+
     /// The engine's stable code for this failure, when it has one.
     ///
     /// Callers route on this rather than matching error text.
@@ -117,10 +140,13 @@ impl Error {
             Self::Diarization(e) => Some(e.code()),
             Self::Image(e) => Some(e.code()),
             Self::Decision(e) => Some(e.code()),
+            Self::Busy => Some("busy"),
+            Self::DeadlineExceeded => Some("deadline_exceeded"),
             Self::Generation { code, .. } => Some(code),
             Self::WontFit(_) => Some("wont_fit"),
             #[cfg(feature = "agent")]
             Self::Tools(_) => Some("tool_config"),
+            Self::Capability(_) => Some("request_capability"),
             Self::Unsupported(_) => Some("unsupported"),
             Self::InvalidRequest(_) => Some("invalid_request"),
             Self::Extraction { .. } => Some("extraction_failed"),
@@ -152,7 +178,7 @@ impl Error {
     /// like a `Generation` threw that distinction away at the API boundary.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Speech(crate::speech::SpeechError::Busy) => true,
+            Self::Busy | Self::Speech(crate::speech::SpeechError::Busy) => true,
             Self::Diarization(crate::diarization::DiarizationError::Busy) => true,
             Self::Image(crate::image::ImageError::Busy) => true,
             Self::Decision(crate::decision::DecisionError::Busy) => true,

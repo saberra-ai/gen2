@@ -240,7 +240,11 @@ pub struct Turn<'a> {
     grammar: Option<GrammarSpec>,
     require_full_context: bool,
     request_schema: bool,
+    raw_grammar: bool,
     schema_prepared: bool,
+    request_id: Option<crate::planning::RequestId>,
+    priority: crate::Priority,
+    start_before: Option<std::time::Instant>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -257,8 +261,35 @@ impl<'a> Turn<'a> {
             grammar: None,
             require_full_context: false,
             request_schema: false,
+            raw_grammar: false,
             schema_prepared: false,
+            request_id: model.history().map(|h| h.next()),
+            priority: crate::Priority::default(),
+            start_before: None,
             cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Lookup key for this invocation when the runtime collects reports.
+    pub fn request_id(&self) -> Option<crate::planning::RequestId> {
+        self.request_id
+    }
+
+    /// Preview the request without restoring weights, staging input, or invoking the controller.
+    pub fn explain(&self) -> crate::planning::TurnPlan {
+        crate::planning::TurnPlan {
+            priority: self.priority,
+            has_start_deadline: self.start_before.is_some(),
+            version: 1,
+            model_id: self.model.id().0,
+            session_revision: self.session.revision().as_u64(),
+            active_messages: self.session.len(),
+            staged_messages: self.staged.len(),
+            max_tokens: self.options.max_tokens,
+            full_context: self.require_full_context,
+            grammar: self.grammar.is_some(),
+            requires_restore: !self.model.loaded().is_resident(),
+            load: self.model.loaded().load_preview.clone(),
         }
     }
 
@@ -357,6 +388,64 @@ impl<'a> Turn<'a> {
         self
     }
 
+    pub(super) fn tool_contract(&self) -> (&ToolSet, &ToolChoice) {
+        (
+            self.tools_override.as_ref().unwrap_or(self.session.tools()),
+            &self.tool_choice,
+        )
+    }
+
+    /// Check the effective messages, tools and output contract without
+    /// dispatching, restoring an evicted model or staging any history.
+    /// This reports guaranteed support. Ordinary `run` can still use the
+    /// documented best-effort prompt for a schema or required tool.
+    pub fn check_request(&self) -> Result<crate::model::RequestSupport> {
+        use crate::model::{CapabilityError, RequestCapabilities as Caps, RequestSupport};
+        use crate::types::message::MessageChunk;
+        let mut required = Caps::empty();
+        if self.require_full_context {
+            if !self.options.max_tokens.is_some_and(|n| n > 0) {
+                return Ok(RequestSupport::Unsupported(CapabilityError::OutputBudget));
+            }
+            required |= Caps::EXACT_CONTEXT;
+        }
+        if self.schema_prepared {
+            required |= Caps::GRAMMAR;
+        }
+        if self.request_schema {
+            if !self.require_full_context {
+                return Ok(RequestSupport::Unsupported(
+                    CapabilityError::ExactContextRequired,
+                ));
+            }
+            required |= Caps::REQUEST_SCHEMA;
+        }
+        if self.options.output_mode != OutputMode::Text {
+            required |= Caps::SPEECH;
+        }
+        for part in crate::session_rt::media_util::media_parts(
+            self.session.messages().iter().chain(&self.staged),
+        ) {
+            required |= match part {
+                MessageChunk::ImageUrl { .. } => Caps::IMAGES,
+                MessageChunk::AudioPcm { .. } => Caps::AUDIO,
+                MessageChunk::Microphone => Caps::MICROPHONE,
+                MessageChunk::Video { .. } => Caps::VIDEO,
+                MessageChunk::Text { .. } => continue,
+            };
+        }
+        let (tools, choice) = self.tool_contract();
+        required |= match choice {
+            ToolChoice::None => Caps::empty(),
+            ToolChoice::Auto if tools.is_empty() => Caps::empty(),
+            ToolChoice::Auto => Caps::NATIVE_TOOLS,
+            ToolChoice::Required if !tools.is_empty() => Caps::REQUIRED_TOOL,
+            ToolChoice::Tool(name) if tools.get(name).is_some() => Caps::NAMED_TOOL,
+            _ => return Ok(RequestSupport::Unsupported(CapabilityError::ToolChoice)),
+        };
+        self.model.check_request(required)
+    }
+
     /// Every common control at once, replacing what was set so far.
     pub fn options(mut self, options: GenerationOptions) -> Self {
         self.options = options;
@@ -378,6 +467,20 @@ impl<'a> Turn<'a> {
     /// A tool set for this turn only. The session's own set is untouched.
     pub fn tools_override(mut self, tools: impl Into<ToolSet>) -> Self {
         self.tools_override = Some(tools.into());
+        self
+    }
+
+    /// Schedule this turn as foreground (default) or background work.
+    /// Background turns remain eligible for service while foreground turns run.
+    pub fn priority(mut self, priority: crate::Priority) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// Refuse to begin work at or after this monotonic deadline.
+    /// Once admitted to the controller, use cancellation to interrupt execution.
+    pub fn start_before(mut self, deadline: std::time::Instant) -> Self {
+        self.start_before = Some(deadline);
         self
     }
 
@@ -447,14 +550,26 @@ impl<'a> Turn<'a> {
                 session,
                 model,
                 cancel,
+                recording,
             } => Ok((
-                StreamCore::cancelled_before_start(session.next_message_id(), model, cancel),
+                StreamCore::cancelled_before_start(
+                    session.next_message_id(),
+                    model,
+                    cancel,
+                    recording,
+                ),
                 session,
             )),
         }
     }
 
     fn dispatch(self, microphone: bool) -> Result<Dispatch<'a>> {
+        let recording = self
+            .request_id
+            .zip(self.model.history())
+            .map(|(id, history)| {
+                crate::planning::Recording::start(Arc::clone(history), id, self.explain())
+            });
         if microphone && self.require_full_context {
             return Err(Error::InvalidRequest(
                 "microphone input cannot be combined with full context enforcement".into(),
@@ -471,11 +586,33 @@ impl<'a> Turn<'a> {
         // Weights first: a handle whose model was evicted restores it here,
         // transparently (api_spec.md §4.2). Before validation, so an
         // evicted model's capabilities are read from a loaded one.
+        if self
+            .start_before
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Err(Error::DeadlineExceeded);
+        }
+        let host = self.model.runtime().host_state();
+        if (self.priority == crate::Priority::Background && !host.allows_background())
+            || (self.model.loaded().source.is_local()
+                && host.pressure == Some(crate::planning::Pressure::Emergency))
+        {
+            return Err(Error::Busy);
+        }
+        let pin = self.model.loaded().pin()?;
         self.model.ensure_resident()?;
-        if self.request_schema && !self.model.supports_request_schema()? {
-            return Err(Error::Unsupported(
-                "strict request-scoped JSON schemas on this backend".into(),
-            ));
+        if self.require_full_context && self.options.max_tokens.is_some_and(|n| n > 0) {
+            use crate::model::{CapabilityError, RequestSupport};
+            match self.check_request()? {
+                RequestSupport::Supported => {}
+                RequestSupport::RequiresLoad => return Err(Error::ModelNotLoaded),
+                RequestSupport::Unsupported(CapabilityError::Missing(_)) if self.request_schema => {
+                    return Err(Error::Unsupported(
+                        "strict request-scoped JSON schemas on this backend".into(),
+                    ));
+                }
+                RequestSupport::Unsupported(reason) => return Err(reason.into()),
+            }
         }
         let engine = self.model.engine();
         let session = self.session;
@@ -518,7 +655,7 @@ impl<'a> Turn<'a> {
         let suppress = matches!(self.tool_choice, ToolChoice::None)
             || (matches!(self.tool_choice, ToolChoice::Auto)
                 && self.tools_override.as_ref().is_some_and(ToolSet::is_empty));
-        if self.request_schema && !effective.is_empty() && !suppress {
+        if (self.request_schema || self.raw_grammar) && !effective.is_empty() && !suppress {
             return Err(Error::InvalidRequest(
                 "request schemas require tools to be suppressed".into(),
             ));
@@ -564,6 +701,7 @@ impl<'a> Turn<'a> {
         if self.cancel.load(Ordering::SeqCst) {
             // Cancelled before it began: nothing runs, nothing is staged.
             return Ok(Dispatch::Cancelled {
+                recording,
                 session,
                 model,
                 cancel: self.cancel,
@@ -571,6 +709,7 @@ impl<'a> Turn<'a> {
         }
 
         // ── Commit (§11.1) ──
+        let mark = session.len();
         let staged = if microphone {
             self.staged
         } else {
@@ -589,13 +728,21 @@ impl<'a> Turn<'a> {
         if self.require_full_context {
             spec.speculative = Some(crate::backend::common::speculative::SpeculativeMode::Off);
         }
+        let max_tokens = spec.max_tokens;
+        #[cfg(feature = "validation")]
+        let schema_receipt = match &self.grammar {
+            Some(GrammarSpec::JsonSchema(schema)) if self.require_full_context => Some(Box::new(
+                super::validated::SchemaReceipt::new(schema, max_tokens),
+            )),
+            _ => None,
+        };
         if let Some(grammar) = self.grammar {
             spec.grammar = Some(grammar);
         }
-        let max_tokens = spec.max_tokens;
 
         let mut chat = engine
             .chat(session)
+            .mark_before_staging(mark)
             .gen_spec(spec)
             .thinking(self.options.reasoning);
         match tools {
@@ -606,23 +753,30 @@ impl<'a> Turn<'a> {
         if let Some(system) = self.system_override {
             chat = chat.system_override(Some(system));
         }
+        let schedule = super::chat::Schedule {
+            priority: self.priority,
+            start_before: self.start_before,
+            queue_delay: recording.as_ref().map(|r| r.queue_delay.clone()),
+        };
         let (stream, session) = if microphone {
-            chat.begin_microphone(&staged)?
+            chat.begin_microphone(&staged, self.cancel.clone(), schedule)?
         } else {
-            chat.begin()?
+            chat.begin_turn(Vec::new(), self.cancel.clone(), schedule)?
         };
 
-        // A cancel that raced the dispatch: the stop it sent found no chat
-        // yet. Sent again now, it lands behind the start.
-        if self.cancel.load(Ordering::SeqCst) {
-            let _ = engine.stop(session.id().to_string());
-        }
         Ok(Dispatch::Started(PendingTurn {
             stream,
             session,
             model,
             cancel: self.cancel,
             settled: Settled {
+                pin: Some(pin),
+                recording: recording.map(|mut recording| {
+                    recording.started();
+                    recording
+                }),
+                #[cfg(feature = "validation")]
+                schema_receipt,
                 max_tokens,
                 close_after: per_turn_prefix,
             },
@@ -660,13 +814,32 @@ impl<'a> Turn<'a> {
         decode::<T>(&response.text())
     }
 
+    /// Constrain a local text turn to a native grammar with exact context.
+    /// Supply a positive output limit and suppress native tools. Validate any
+    /// proposed action in the host after checking the terminal reason.
+    pub fn grammar(mut self, grammar: GrammarSpec) -> Result<Self> {
+        if self.schema_prepared || self.grammar.is_some() {
+            return Err(Error::InvalidRequest(
+                "a prepared grammar or schema cannot be replaced".into(),
+            ));
+        }
+        self.grammar = Some(grammar);
+        self.raw_grammar = true;
+        self.schema_prepared = true;
+        self.require_full_context = true;
+        if self.options.reasoning == ThinkingMode::Auto {
+            self.options.reasoning = ThinkingMode::Off;
+        }
+        Ok(self)
+    }
+
     /// Prepare the schema of `T`, keeping `run`/`stream` and full response metadata.
     /// Always decode/validate the result and inspect its finish reason. Combine
     /// with `full_context` for fail-closed local grammar/context enforcement.
     pub fn json_schema<T: schemars::JsonSchema>(mut self) -> Result<Self> {
-        if self.request_schema {
+        if self.request_schema || self.raw_grammar {
             return Err(Error::InvalidRequest(
-                "a prepared request schema cannot be replaced".into(),
+                "a prepared request schema or grammar cannot be replaced".into(),
             ));
         }
         let schema = schema_of::<T>()?;
@@ -771,6 +944,7 @@ fn strip_fence(text: &str) -> &str {
 enum Dispatch<'a> {
     Started(PendingTurn<'a>),
     Cancelled {
+        recording: Option<Box<crate::planning::Recording>>,
         session: &'a mut Session,
         model: Model,
         cancel: Arc<AtomicBool>,
@@ -882,7 +1056,7 @@ impl Drop for MicrophoneTurn<'_> {
         if let Some(pending) = self.pending.take() {
             let engine = pending.model.engine();
             pending.cancel.store(true, Ordering::SeqCst);
-            let _ = engine.stop(pending.session.id().to_string());
+            let _ = engine.stop_turn(pending.session.id().to_string(), pending.cancel);
             engine.forget(pending.session);
             pending.session.opened = false;
         }
@@ -1420,6 +1594,168 @@ mod tests {
     }
 
     #[test]
+    fn a_foreground_turn_can_be_submitted_during_a_blocked_background_batch() {
+        let gate = Gate::new();
+        let script = Script::new().turns([
+            vec![Step::token("first"), Step::eos()],
+            vec![Step::token("second"), Step::eos()],
+        ]);
+        script.block_next_prefill(gate.clone());
+        let model = Runtime::scripted(script);
+        let mut peer = Session::new();
+        let background = model
+            .turn(&mut peer)
+            .priority(crate::Priority::Background)
+            .user("background")
+            .stream()
+            .unwrap();
+        assert!(gate.wait_until_reached());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut session = Session::new();
+                let foreground = model
+                    .turn(&mut session)
+                    .user("foreground")
+                    .stream()
+                    .unwrap();
+                tx.send(()).unwrap();
+                foreground.finish().unwrap()
+            });
+            let submitted = rx.recv_timeout(std::time::Duration::from_secs(2));
+            gate.open();
+            submitted.expect("submission blocked on the controller");
+            assert_eq!(worker.join().unwrap().text(), "first");
+        });
+        assert_eq!(background.finish().unwrap().text(), "second");
+    }
+
+    #[test]
+    fn host_pause_defers_live_background_tokens_without_blocking_foreground_or_cancel() {
+        use crate::planning::HostSignals;
+        for stop in [true, false] {
+            let gate = Gate::new();
+            let after_pause = Gate::new();
+            let script = Script::new().turns([
+                vec![
+                    Step::Hold(gate.clone()),
+                    Step::token("one"),
+                    Step::Hold(after_pause.clone()),
+                    Step::token("two"),
+                    Step::eos(),
+                ],
+                vec![Step::token("foreground"), Step::eos()],
+            ]);
+            let model = Runtime::scripted(script);
+            let runtime = model.runtime();
+            let mut peer = Session::new();
+            let turn = model
+                .turn(&mut peer)
+                .priority(crate::Priority::Background)
+                .user("peer");
+            let cancel = turn.canceller();
+            let background = turn.stream().unwrap();
+            assert!(gate.wait_until_reached());
+            let mut pause = HostSignals::at(std::time::Instant::now());
+            pause.paused = true;
+            assert!(runtime.update_host_signals(pause));
+            gate.open();
+            let mut local = Session::new();
+            let response = model.turn(&mut local).user("now").run().unwrap();
+            assert_eq!(response.text(), "foreground");
+            assert!(!after_pause.is_reached());
+            if stop {
+                cancel.cancel();
+                background.finish().unwrap();
+                assert!(!after_pause.is_reached());
+            } else {
+                assert!(runtime.update_host_signals(HostSignals::at(std::time::Instant::now())));
+                assert!(after_pause.wait_until_reached());
+                after_pause.open();
+                assert_eq!(background.finish().unwrap().text(), "onetwo");
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_during_prefill_stops_before_the_next_batch_and_replays_history() {
+        for warm in [false, true] {
+            let gate = Gate::new();
+            let script = Script::new().say(["ok"]);
+            let model = Runtime::scripted(script.clone());
+            let mut session = Session::new();
+            if warm {
+                model.turn(&mut session).user("first").run().unwrap();
+            }
+            script.block_next_prefill(gate.clone());
+            let turn = model.turn(&mut session).user("interrupted");
+            let cancel = turn.canceller();
+            let mut stream = turn.stream().unwrap();
+            assert!(gate.wait_until_reached());
+            cancel.cancel();
+            gate.open();
+            let events: Vec<_> = stream.by_ref().map(Result::unwrap).collect();
+            assert_eq!(script.count("prompt_batch"), 1);
+            assert_eq!(events, [Event::Finished(FinishReason::Cancelled)]);
+            assert_eq!(stream.finish().unwrap().message_id(), None);
+            assert_eq!(script.live_sessions(), 0);
+            assert_eq!(session.latest_text().as_deref(), Some("interrupted"));
+            assert_eq!(script.count("append_messages"), usize::from(warm));
+            let before = script.seen().len();
+            let reply = model.turn(&mut session).user("next").run().unwrap();
+            assert_eq!(reply.text(), "ok");
+            let expected = if warm {
+                vec!["first", "ok", "interrupted", "next"]
+            } else {
+                vec!["interrupted", "next"]
+            };
+            assert_eq!(&script.seen()[before..], expected);
+            assert_eq!(script.live_sessions(), 1);
+        }
+    }
+
+    #[test]
+    fn abandoning_a_prompt_between_batches_releases_it_for_a_fresh_turn() {
+        let gate = Gate::new();
+        let script = Script::new().say(["ok"]);
+        let model = Runtime::scripted(script.clone());
+        let mut session = Session::new();
+        script.block_next_prefill(gate.clone());
+        let stream = model.turn(&mut session).user("abandoned").stream().unwrap();
+        assert!(gate.wait_until_reached());
+        drop(stream);
+        gate.open();
+        let reply = model.turn(&mut session).user("next").run().unwrap();
+        assert_eq!(reply.text(), "ok");
+        assert_eq!(session.len(), 3);
+        assert_eq!(script.count("prompt_batch"), 1);
+        assert_eq!(script.live_sessions(), 1);
+    }
+
+    #[test]
+    fn late_cancellation_cannot_stop_a_successor_on_the_same_session() {
+        let gate = Gate::new();
+        let model = Runtime::scripted(Script::new().turns(vec![
+            vec![Step::token("first"), Step::eos()],
+            vec![
+                Step::Hold(gate.clone()),
+                Step::token("still"),
+                Step::token(" here"),
+                Step::eos(),
+            ],
+        ]));
+        let mut session = Session::new();
+        let first = model.turn(&mut session).user("go");
+        let stale = first.canceller();
+        first.run().unwrap();
+        let stream = model.turn(&mut session).user("again").stream().unwrap();
+        assert!(gate.wait_until_reached());
+        stale.cancel();
+        gate.open();
+        assert_eq!(stream.finish().unwrap().text(), "still here");
+    }
+
+    #[test]
     fn cancelling_mid_stream_ends_with_cancelled_and_records_the_partial_reply() {
         // §16.1 walkthrough.
         let gate = Gate::new();
@@ -1458,9 +1794,7 @@ mod tests {
 
         let response = stream.finish().unwrap();
         assert_eq!(*response.finish_reason(), FinishReason::Cancelled);
-        // The scripted backend cannot interrupt a pull, so the stop lands
-        // one token late; a real backend's stop flag ends decoding at once.
-        assert!(response.text().starts_with("kept"), "{:?}", response.text());
+        assert_eq!(response.text(), "kept");
         let id = response
             .message_id()
             .expect("the partial reply was recorded");
@@ -1537,6 +1871,56 @@ mod tests {
                 "without a grammar the schema is asked for in the prompt"
             );
         }
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    #[ignore = "requires a local GGUF in PIO_TEST_MODEL"]
+    fn native_prefill_cancel_releases_the_slot_and_rebuilds_strict_history() {
+        let mut settings = crate::engine::Settings::default();
+        settings.system.ctx_size = Some(2048);
+        settings.system.batch_size = Some(32);
+        settings.prompt.include_meta = Some(false);
+        let runtime = Runtime::builder().settings(settings).build().unwrap();
+        let model = runtime
+            .load(std::env::var("PIO_TEST_MODEL").unwrap())
+            .unwrap();
+        let mut session = Session::new();
+        let turn = model
+            .turn(&mut session)
+            .user(" orange".repeat(768))
+            .max_tokens(8)
+            .full_context();
+        let cancel = turn.canceller();
+        let stream = turn.stream().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        cancel.cancel();
+        let reply = stream.finish().unwrap();
+        assert_eq!(*reply.finish_reason(), FinishReason::Cancelled);
+        assert_eq!(reply.message_id(), None);
+        let snapshot = model
+            .engine()
+            .controller()
+            .get_controller_runtime_snapshot()
+            .unwrap();
+        assert!(snapshot.chats.is_empty());
+        let mut reference = session.fork();
+        let run = |session: &mut Session| {
+            model
+                .turn(session)
+                .user("What fruit?")
+                .max_tokens(8)
+                .greedy()
+                .full_context()
+                .run()
+                .unwrap()
+        };
+        let recovered = run(&mut session);
+        let cold = run(&mut reference);
+        assert_eq!(recovered.text(), cold.text());
+        let budget = recovered.stats().request_context().unwrap();
+        assert!(budget.prompt_tokens > 768);
+        assert_eq!(budget, cold.stats().request_context().unwrap());
     }
 
     #[test]

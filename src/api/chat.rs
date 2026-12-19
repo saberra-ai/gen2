@@ -1,5 +1,16 @@
 //! [`Chat`] — one turn against a [`Session`].
 
+use std::sync::Arc;
+
+#[derive(Default)]
+pub(crate) struct Schedule {
+    pub(crate) priority: crate::Priority,
+    pub(crate) start_before: Option<std::time::Instant>,
+    pub(crate) queue_delay: Option<Arc<std::sync::OnceLock<u64>>>,
+}
+
+use std::sync::atomic::AtomicBool;
+
 use crate::backend::common::grammar::GrammarSpec;
 use crate::controller::ControllerCmd;
 use crate::generation::ToolCall;
@@ -77,6 +88,11 @@ impl<'a> Chat<'a> {
             handler: None,
             tool_depth: DEFAULT_TOOL_DEPTH,
         }
+    }
+
+    pub(crate) fn mark_before_staging(mut self, mark: usize) -> Self {
+        self.mark = mark;
+        self
     }
 
     // ── Messages ────────────────────────────────────────────────────────────
@@ -403,12 +419,14 @@ impl<'a> Chat<'a> {
 
     /// Dispatch the turn, handing back the stream and the session to append to.
     pub(crate) fn begin(self) -> Result<(TokenStream, &'a mut Session)> {
-        self.begin_with_wire_tail(Vec::new())
+        self.begin_turn(Vec::new(), Arc::default(), Schedule::default())
     }
 
     pub(crate) fn begin_microphone(
         self,
         staged: &[Message],
+        cancel: Arc<AtomicBool>,
+        schedule: Schedule,
     ) -> Result<(TokenStream, &'a mut Session)> {
         use crate::types::message::{MessageBody, MessageChunk, MessageContent};
         let mut wire_tail = staged.to_vec();
@@ -420,12 +438,14 @@ impl<'a> Chat<'a> {
             name: None,
             tool_call_id: None,
         });
-        self.begin_with_wire_tail(wire_tail)
+        self.begin_turn(wire_tail, cancel, schedule)
     }
 
-    fn begin_with_wire_tail(
+    pub(crate) fn begin_turn(
         self,
         wire_tail: Vec<Message>,
+        cancel: Arc<AtomicBool>,
+        schedule: Schedule,
     ) -> Result<(TokenStream, &'a mut Session)> {
         let engine = self.engine;
         let session = self.session;
@@ -504,45 +524,31 @@ impl<'a> Chat<'a> {
         };
         messages.extend(wire_tail);
 
-        let cmd = if start {
-            ControllerCmd::StartChat {
-                chat_id: session.id().to_string(),
-                messages,
-                gen_spec: self.spec,
-                thinking: self.thinking,
-                model_id: None,
-                model_size_bytes: None,
-                tools,
-                tx,
+        let transcript = (!start).then(|| {
+            let mut prefix = session.transcript();
+            prefix.truncate(held);
+            prefix
+        });
+        let stream = TokenStream::new(rx);
+        if let Err(error) = engine.send(ControllerCmd::RunTurn {
+            priority: schedule.priority,
+            start_before: schedule.start_before,
+            queue_delay: schedule.queue_delay,
+            receiver: Arc::downgrade(&stream.receiver_lifetime),
+            chat_id: session.id().to_string(),
+            messages,
+            transcript,
+            gen_spec: self.spec,
+            thinking: self.thinking,
+            tools,
+            tx,
+            cancel,
+        }) {
+            if matches!(error, Error::Busy) {
+                session.rollback_to(self.mark);
             }
-        } else {
-            ControllerCmd::ContinueChat {
-                chat_id: session.id().to_string(),
-                new_messages: messages,
-                // Carried so a conversation the controller has evicted can be
-                // rebuilt instead of refused. `opened` is this layer's belief
-                // about a cache it does not own, and eviction happens without
-                // telling it. Exactly what the engine already held: the
-                // rebuild appends `new_messages` to it, so sending the whole
-                // transcript here would show the model the tail twice.
-                transcript: {
-                    let mut held_prefix = session.transcript();
-                    held_prefix.truncate(held);
-                    held_prefix
-                },
-                gen_spec: self.spec,
-                // Carried for the same rebuild: a runtime evicted between
-                // turns must come back with this conversation's tools and
-                // reasoning policy, not defaults.
-                thinking: self.thinking,
-                tools,
-                model_id: None,
-                model_size_bytes: None,
-                tx,
-            }
-        };
-
-        engine.send(cmd)?;
+            return Err(error);
+        }
         // Deliberately not recording delivery here. `send` only puts the
         // command on the controller's channel; starting the session,
         // appending, and opening the puller can all still fail. Marking the
@@ -553,7 +559,7 @@ impl<'a> Chat<'a> {
         // The engine acknowledges instead, and [`Chat::settle`] records it.
         // A turn nobody reads far enough to see acknowledged simply stays
         // closed, and the next one rebuilds — slower, never wrong.
-        Ok((TokenStream::new(rx), session))
+        Ok((stream, session))
     }
 }
 
@@ -626,7 +632,7 @@ fn as_message_call(call: &ToolCall) -> MessageToolCall {
         function: FunctionDefinition {
             description: None,
             name: call.name.clone(),
-            arguments: serde_json::from_str(&call.arguments)
+            arguments: crate::types::unique_json(&call.arguments)
                 .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone())),
         },
     }

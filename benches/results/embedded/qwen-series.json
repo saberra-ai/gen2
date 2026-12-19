@@ -1,0 +1,1765 @@
+{
+  "version": 1,
+  "base": "eddff569028967fd9ea69c483751c99feb3b592c",
+  "patch": "566fbcf1ad6fb3e7dda2dfb4434315c5d348ae410e10f0f6a0da49e4bcae6795",
+  "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
+  "utc": "2026-12-19T05:21:04Z",
+  "artifact": "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
+  "host": "macOS-26.3-arm64-arm-64bit-Mach-O",
+  "rust": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+  "threads": 4,
+  "batch": 32,
+  "context": 2048,
+  "greedy": true,
+  "history": false,
+  "launches": [
+    [
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 1,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 467664,
+        "embedded_us": 479975,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 2,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 469130,
+        "embedded_us": 476315,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 3,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 470670,
+        "embedded_us": 478687,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 4,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 456100,
+        "embedded_us": 464059,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 5,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 485276,
+        "embedded_us": 467400,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 6,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 553836,
+        "embedded_us": 490935,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 7,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 465043,
+        "embedded_us": 519078,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 8,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 464563,
+        "embedded_us": 471375,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 9,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 462443,
+        "embedded_us": 461131,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 10,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 445289,
+        "embedded_us": 448631,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 11,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 443437,
+        "embedded_us": 465968,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 12,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 449895,
+        "embedded_us": 447357,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 13,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 451818,
+        "embedded_us": 443244,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 14,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 462761,
+        "embedded_us": 492479,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 15,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 497633,
+        "embedded_us": 458945,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 16,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 461268,
+        "embedded_us": 462249,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 17,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 506752,
+        "embedded_us": 454833,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 18,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 469628,
+        "embedded_us": 518304,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 19,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 515889,
+        "embedded_us": 473040,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 20,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 505391,
+        "embedded_us": 495267,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 21,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 474151,
+        "embedded_us": 534031,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 22,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 456877,
+        "embedded_us": 447516,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 23,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 466148,
+        "embedded_us": 448536,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 24,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 475925,
+        "embedded_us": 478912,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 25,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 458390,
+        "embedded_us": 471753,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 26,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 445995,
+        "embedded_us": 495304,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 27,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 490888,
+        "embedded_us": 481688,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 28,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 508226,
+        "embedded_us": 487551,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 29,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 484352,
+        "embedded_us": 483167,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 30,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 501152,
+        "embedded_us": 511886,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 31,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 487434,
+        "embedded_us": 514155,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 32,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 504302,
+        "embedded_us": 504736,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 33,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 552566,
+        "embedded_us": 540162,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 34,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 477479,
+        "embedded_us": 470759,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      }
+    ],
+    [
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 1,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 472553,
+        "embedded_us": 484056,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 2,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 456308,
+        "embedded_us": 584580,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 3,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 485513,
+        "embedded_us": 616534,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 4,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 452856,
+        "embedded_us": 446748,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 5,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 461272,
+        "embedded_us": 458214,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 6,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 454555,
+        "embedded_us": 461947,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 7,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 448494,
+        "embedded_us": 455791,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 8,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 468738,
+        "embedded_us": 535904,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 9,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 450976,
+        "embedded_us": 460496,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 10,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 468290,
+        "embedded_us": 455247,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 11,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 445410,
+        "embedded_us": 450403,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 12,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 450748,
+        "embedded_us": 448342,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 13,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 435836,
+        "embedded_us": 459660,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 14,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 452134,
+        "embedded_us": 427852,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 15,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 429642,
+        "embedded_us": 435574,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 16,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 440597,
+        "embedded_us": 457603,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 17,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 448832,
+        "embedded_us": 454534,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 18,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 443567,
+        "embedded_us": 450175,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 19,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 446924,
+        "embedded_us": 468749,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 20,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 456071,
+        "embedded_us": 449012,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 21,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 460399,
+        "embedded_us": 450170,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 22,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 461672,
+        "embedded_us": 456328,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 23,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 462317,
+        "embedded_us": 457127,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 24,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 465589,
+        "embedded_us": 448958,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 25,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 466640,
+        "embedded_us": 449292,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 26,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 483924,
+        "embedded_us": 533661,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 27,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 464781,
+        "embedded_us": 499203,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 28,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 511800,
+        "embedded_us": 453906,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 29,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 456617,
+        "embedded_us": 491092,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 30,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 454960,
+        "embedded_us": 450242,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 31,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 493438,
+        "embedded_us": 490673,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 32,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 461581,
+        "embedded_us": 453425,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 33,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 473784,
+        "embedded_us": 454585,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 34,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 466752,
+        "embedded_us": 467694,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      }
+    ],
+    [
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 1,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 443459,
+        "embedded_us": 449441,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 2,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 441399,
+        "embedded_us": 440357,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 3,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 446544,
+        "embedded_us": 442664,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 4,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 442449,
+        "embedded_us": 443713,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 5,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 445298,
+        "embedded_us": 449708,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 6,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 446593,
+        "embedded_us": 440932,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 7,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 441482,
+        "embedded_us": 442565,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 8,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 442709,
+        "embedded_us": 449856,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 9,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 507259,
+        "embedded_us": 446756,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 10,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 442516,
+        "embedded_us": 447254,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 11,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 463108,
+        "embedded_us": 444149,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 12,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 449179,
+        "embedded_us": 439591,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 13,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 467614,
+        "embedded_us": 444428,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 14,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 443667,
+        "embedded_us": 427034,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 15,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 443081,
+        "embedded_us": 436295,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 16,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 441851,
+        "embedded_us": 446260,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 17,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 471688,
+        "embedded_us": 453210,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 18,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 477186,
+        "embedded_us": 452996,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 19,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 459829,
+        "embedded_us": 448884,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 20,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 452314,
+        "embedded_us": 476709,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 21,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 498792,
+        "embedded_us": 483084,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 22,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 519829,
+        "embedded_us": 1527175,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 23,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 770324,
+        "embedded_us": 925967,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 24,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 879306,
+        "embedded_us": 1016074,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 25,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 1888935,
+        "embedded_us": 963461,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 26,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 1728724,
+        "embedded_us": 1231731,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 27,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 887470,
+        "embedded_us": 1102707,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 28,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 752007,
+        "embedded_us": 758319,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 29,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 528208,
+        "embedded_us": 554756,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 30,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 449416,
+        "embedded_us": 453279,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 31,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 549876,
+        "embedded_us": 457228,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 32,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 547120,
+        "embedded_us": 499371,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 33,
+        "native_first": false,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 529942,
+        "embedded_us": 630333,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      },
+      {
+        "version": 1,
+        "offload": {
+          "layers": 29,
+          "total": 29,
+          "backend": "MTL",
+          "device": "Apple M4 Pro"
+        },
+        "pair": 34,
+        "native_first": true,
+        "prompt_tokens": 52,
+        "decode_intervals": 127,
+        "native_us": 493339,
+        "embedded_us": 528330,
+        "native_revision": "8642541b255bfb5dc39cd351a178be09013a55d6",
+        "optimized": true
+      }
+    ]
+  ],
+  "summary": {
+    "pairs": 102,
+    "native_tps": 273.3110817698815,
+    "embedded_tps": 275.599695515442,
+    "overhead_percent": -0.8373658802051098,
+    "sample_coverage": true,
+    "within_target": true
+  }
+}

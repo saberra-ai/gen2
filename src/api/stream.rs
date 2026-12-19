@@ -109,6 +109,8 @@ pub enum Struggle {
 #[allow(unnameable_types)]
 pub struct TokenStream {
     rx: Receiver<ControllerEvent>,
+    // SyncSender cannot probe for disconnection without enqueueing an event.
+    pub(crate) receiver_lifetime: std::sync::Arc<std::sync::OnceLock<crate::kv::KvReuse>>,
     before_acceptance: std::collections::VecDeque<ControllerEvent>,
     finish: Option<Finish>,
     done: bool,
@@ -125,6 +127,7 @@ impl TokenStream {
     pub(crate) fn new(rx: Receiver<ControllerEvent>) -> Self {
         Self {
             rx,
+            receiver_lifetime: Default::default(),
             before_acceptance: Default::default(),
             finish: None,
             done: false,
@@ -156,7 +159,7 @@ impl TokenStream {
                     return Ok(());
                 }
                 ControllerEvent::Error { code, message } => {
-                    return Err(Error::Generation { code, message });
+                    return Err(Error::generation(code, message));
                 }
                 ControllerEvent::Stopped => {
                     return Err(super::turn::microphone_cancelled());
@@ -388,7 +391,7 @@ impl Iterator for TokenStream {
             },
             ControllerEvent::Error { code, message } => {
                 self.done = true;
-                return Some(Err(Error::Generation { code, message }));
+                return Some(Err(Error::generation(code, message)));
             }
             ControllerEvent::Eos => {
                 self.finish = Some(Finish::Eos);

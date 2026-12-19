@@ -57,3 +57,106 @@ pub struct KvLoadReport {
     pub reason: Option<String>,
     pub tokens_covered: usize,
 }
+
+/// Optional snapshot storage. Live inference contexts have a separate limit.
+///
+/// The memory budget covers idle snapshots and temporary copies together.
+/// A snapshot needs room for both its native bytes and its framed copy.
+#[derive(Clone)]
+pub struct KvCachePolicy {
+    pub(crate) namespace: String,
+    pub(crate) memory: u64,
+    pub(crate) disk: Option<(std::path::PathBuf, u64)>,
+    pub(crate) retention: std::time::Duration,
+    pub(crate) disabled: bool,
+    pub(crate) shared_prompts: bool,
+}
+
+impl KvCachePolicy {
+    /// Override environment settings and prevent automatic snapshot I/O.
+    pub fn disabled() -> Self {
+        Self {
+            disabled: true,
+            ..Self::memory("", 0)
+        }
+    }
+
+    /// Keep snapshots in memory for one hour unless retention is overridden.
+    pub fn memory(namespace: impl Into<String>, max_bytes: u64) -> Self {
+        Self {
+            namespace: namespace.into(),
+            memory: max_bytes,
+            disk: None,
+            retention: std::time::Duration::from_secs(3600),
+            disabled: false,
+            shared_prompts: false,
+        }
+    }
+
+    /// Allow independent local sessions in this namespace to reuse verified
+    /// input token prefixes. Prompt checkpoints stay in memory, including
+    /// when exact continuation snapshots are also written to disk.
+    pub fn with_shared_prompts(mut self) -> Self {
+        self.shared_prompts = true;
+        self
+    }
+
+    /// Persist under a private, app-owned directory. Snapshot bytes can
+    /// reveal conversation content. The host provides access control and
+    /// encryption. One namespace should have one active runtime owner.
+    pub fn with_disk(mut self, directory: impl Into<std::path::PathBuf>, max_bytes: u64) -> Self {
+        self.disk = Some((directory.into(), max_bytes));
+        self
+    }
+
+    /// Expire idle snapshots on access, including after an offline restart.
+    pub fn with_retention(mut self, retention: std::time::Duration) -> Self {
+        self.retention = retention;
+        self
+    }
+}
+
+/// Work actually avoided by a completed prompt preparation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum KvReuse {
+    #[default]
+    Cold,
+    WarmAppend(usize),
+    ExactRestore(usize),
+    SharedPrompt(usize),
+    Miss(KvMiss),
+}
+
+/// Why an available fast path was declined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum KvMiss {
+    Unsupported,
+    Incompatible,
+    Truncated,
+    Corrupt,
+    Budget,
+    Expired,
+    Storage,
+}
+
+/// Per-runtime counters. Token counts describe skipped prefill work,
+/// independently of the amount of KV currently resident.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KvCacheStats {
+    pub enabled: bool,
+    pub memory_bytes: u64,
+    pub cold_starts: u64,
+    pub warm_appends: u64,
+    pub exact_restores: u64,
+    pub shared_prompts: u64,
+    pub tokens_skipped: u64,
+    pub saves: u64,
+    pub bytes_saved: u64,
+    pub copy_time: std::time::Duration,
+    pub evictions: u64,
+    pub misses: u64,
+    pub last_miss: Option<KvMiss>,
+}

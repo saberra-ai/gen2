@@ -16,6 +16,9 @@ use super::session::MessageId;
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Response {
+    pub(crate) report: Option<std::sync::Arc<crate::planning::ExecutionReport>>,
+    #[cfg(feature = "validation")]
+    pub(super) schema_receipt: Option<super::validated::SchemaReceipt>,
     /// What the model said, as parts.
     pub message: AssistantMessage,
     /// Why it stopped.
@@ -32,6 +35,11 @@ pub struct Response {
 }
 
 impl Response {
+    /// Diagnostics for this invocation when enabled on the runtime.
+    pub fn execution_report(&self) -> Option<&crate::planning::ExecutionReport> {
+        self.report.as_deref()
+    }
+
     /// The visible reply text — every text part, concatenated. Reasoning and
     /// tool calls are not in it.
     pub fn text(&self) -> String {
@@ -93,6 +101,9 @@ impl Response {
         message_id: Option<MessageId>,
     ) -> Self {
         Self {
+            report: None,
+            #[cfg(feature = "validation")]
+            schema_receipt: None,
             usage: stats.usage(),
             message,
             finish_reason,

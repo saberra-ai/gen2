@@ -159,6 +159,9 @@ impl Backend for OnnxEngine {
             Capabilities::empty()
         }
     }
+    fn request_capabilities(&self) -> crate::model::RequestCapabilities {
+        crate::model::RequestCapabilities::GRAMMAR
+    }
     fn stats(&self) -> ExecutionStats {
         self.stats.read().clone()
     }

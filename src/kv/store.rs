@@ -57,6 +57,10 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+pub(super) fn legacy_budget_bytes() -> u64 {
+    env_u64("PIO_KV_BUDGET_MB", 1024).saturating_mul(1024 * 1024)
+}
+
 /// Enforce the store budget: newest `keep_files` blobs, total size under
 /// `budget_mb`. Call after every save. Returns the number of evicted files.
 pub fn enforce_budget(dir: &Path) -> usize {
@@ -64,7 +68,7 @@ pub fn enforce_budget(dir: &Path) -> usize {
     // Saturating: `PIO_KV_BUDGET_MB` is a string from the environment, and a
     // value near u64::MAX would otherwise overflow this multiply. Saturating
     // to "effectively unlimited" is what an absurd budget asked for.
-    let budget_bytes = env_u64("PIO_KV_BUDGET_MB", 1024).saturating_mul(1024 * 1024);
+    let budget_bytes = legacy_budget_bytes();
 
     let mut blobs: Vec<(PathBuf, std::time::SystemTime, u64)> = match std::fs::read_dir(dir) {
         Ok(rd) => rd
@@ -83,7 +87,7 @@ pub fn enforce_budget(dir: &Path) -> usize {
     let mut evicted = 0;
     let mut total: u64 = 0;
     for (i, (path, _, size)) in blobs.iter().enumerate() {
-        total += size;
+        total = total.saturating_add(*size);
         if i >= keep_files || total > budget_bytes {
             // Discount the file only if it is actually gone. A removal that
             // failed (read-only directory, file held open) leaves the bytes
@@ -108,6 +112,74 @@ pub fn enforce_budget(dir: &Path) -> usize {
 /// restore again for this chat and just burns budget.
 pub fn remove_stale(path: &Path) {
     let _ = std::fs::remove_file(path);
+}
+
+/// A private namespace. Serialize space checks, replacement and clearing
+/// across runtime restarts and overlapping processes.
+pub(super) struct Directory {
+    root: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl Directory {
+    pub(super) fn lock(root: &Path, namespace: &str) -> std::io::Result<Self> {
+        use sha2::{Digest, Sha256};
+        let root = root.join(format!(
+            "gen2-kv-{}",
+            hex::encode(Sha256::digest(namespace.as_bytes()))
+        ));
+        std::fs::create_dir_all(&root)?;
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join(".lock"))?;
+        lock.lock()?;
+        Ok(Self { root, _lock: lock })
+    }
+
+    pub(super) fn path(&self, key: &[u8; 32]) -> PathBuf {
+        self.root.join(format!("{}.piokv", hex::encode(key)))
+    }
+
+    /// Reserve space for the entire staging file. A failed deletion aborts
+    /// the write instead of treating the file's bytes as freed.
+    pub(super) fn trim(
+        &self,
+        remaining: u64,
+        retention: std::time::Duration,
+    ) -> std::io::Result<u64> {
+        let mut files = Vec::new();
+        let mut evicted = 0;
+        for entry in std::fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "kv-pending") {
+                std::fs::remove_file(path)?;
+            } else if path.extension().is_some_and(|e| e == "piokv") {
+                let meta = entry.metadata()?;
+                let modified = meta.modified()?;
+                if !modified.elapsed().is_ok_and(|age| age < retention) || remaining == 0 {
+                    std::fs::remove_file(path)?;
+                    evicted += 1;
+                } else {
+                    files.push((modified, meta.len(), path));
+                }
+            }
+        }
+        files.sort_unstable_by_key(|f| std::cmp::Reverse(f.0));
+        let mut space = remaining;
+        for (_, bytes, path) in files {
+            if let Some(left) = space.checked_sub(bytes) {
+                space = left;
+            } else {
+                std::fs::remove_file(path)?;
+                evicted += 1;
+            }
+        }
+        Ok(evicted)
+    }
 }
 
 #[cfg(test)]

@@ -42,7 +42,7 @@ pub(super) fn deregister_and_end_session(engine: &Engine, sid: u64) {
 }
 
 /// Stop inference, notify UI, drop hooks, and end the engine session — one path.
-fn finalize_runtime_session(
+pub(super) fn finalize_runtime_session(
     engine: &Engine,
     mut chat: ChatRuntime,
     metrics: &metrics::ControllerMetrics,
@@ -50,8 +50,10 @@ fn finalize_runtime_session(
 ) {
     let sid = chat.session.id();
     chat.session.stop();
-    metrics::emit_must_deliver(metrics, &chat.tx, terminal_event);
     deregister_and_end_session(engine, sid);
+    drop(chat.state);
+    drop(chat.session);
+    metrics::emit_must_deliver(metrics, &chat.tx, terminal_event);
 }
 
 /// Remove a runtime from the map (if present) and finalize its engine session once.
@@ -184,12 +186,18 @@ pub(super) fn start_ephemeral(
 
     let gen_spec = apply_generation_defaults(engine, gen_spec);
 
-    match engine.start_session(SessionSpec {
-        strict_request: gen_spec.require_full_context.then(|| gen_spec.clone()),
-        messages,
-        thinking,
-        ..Default::default()
-    }) {
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cooperative = engine.can_yield_prefill(&gen_spec, &messages);
+    match engine.begin_session(
+        SessionSpec {
+            strict_request: gen_spec.require_full_context.then(|| gen_spec.clone()),
+            messages,
+            thinking,
+            ..Default::default()
+        },
+        &cancel,
+        cooperative,
+    ) {
         Err(e) => {
             metrics::emit_must_deliver(metrics.as_ref(), &tx, super::backend_failure(e));
         }
@@ -203,26 +211,33 @@ pub(super) fn start_ephemeral(
                     metrics: metrics.clone(),
                 }),
             );
-            match session.pull(gen_spec.clone()) {
-                Err(e) => {
-                    metrics::emit_must_deliver(metrics.as_ref(), &tx, super::backend_failure(e));
-                    deregister_and_end_session(engine, sid);
-                }
-                Ok(puller) => {
-                    let pull_spec = gen_spec;
-                    let mut runtime = ChatRuntime {
-                        session,
-                        tx,
-                        workload: WorkloadKind::SystemTask(task),
-                        last_used: Instant::now(),
-                        last_gen_spec: pull_spec.clone(),
-                        state: ChatRunState::Idle,
-                        health: Default::default(),
-                    };
-                    attach_generating_puller(&mut runtime, puller, pull_spec);
-                    let _ = chats.insert(chat_id, runtime);
+            let mut runtime = ChatRuntime {
+                session,
+                tx,
+                workload: WorkloadKind::SystemTask(task),
+                cancel,
+                last_used: Instant::now(),
+                last_gen_spec: gen_spec.clone(),
+                state: ChatRunState::Idle,
+                health: Default::default(),
+            };
+            if runtime.session.has_pending_prefill() {
+                runtime.queue_prefill(None, 0, None);
+            } else {
+                match runtime.session.pull(gen_spec.clone()) {
+                    Ok(puller) => attach_generating_puller(&mut runtime, puller, gen_spec),
+                    Err(e) => {
+                        finalize_runtime_session(
+                            engine,
+                            runtime,
+                            &metrics,
+                            super::backend_failure(e),
+                        );
+                        return;
+                    }
                 }
             }
+            chats.insert(chat_id, runtime);
         }
     }
 }

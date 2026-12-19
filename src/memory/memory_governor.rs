@@ -38,6 +38,20 @@ pub(crate) struct ModelLoadConditions {
 }
 
 impl ModelLoadConditions {
+    pub(crate) fn check(
+        process_mb: u64,
+        extra_mb: u64,
+        limit_mb: u64,
+        pressure_allows: bool,
+    ) -> Self {
+        let projected_process_mb = process_mb.checked_add(extra_mb);
+        Self {
+            projected_process_mb,
+            process_allows: projected_process_mb.is_some_and(|value| value < limit_mb),
+            pressure_allows,
+        }
+    }
+
     pub fn allows(&self) -> bool {
         self.process_allows && self.pressure_allows
     }
@@ -55,6 +69,13 @@ impl MemoryGovernor {
     pub(crate) fn with_inference_budget(mut self, budget_mb: Option<u64>) -> Self {
         if let Some(mb) = budget_mb {
             self.snapshot.budgets.inference_resident_mb = mb;
+        }
+        self
+    }
+
+    pub(crate) fn with_host_pressure(mut self, pressure: Option<MemoryPressureLevel>) -> Self {
+        if let Some(level) = pressure {
+            self.snapshot.pressure = self.snapshot.pressure.max(level);
         }
         self
     }
@@ -134,16 +155,12 @@ impl MemoryGovernor {
     }
 
     pub(crate) fn model_load_conditions(&self, estimated_extra_mb: u64) -> ModelLoadConditions {
-        let projected = self
-            .snapshot
-            .estimated_process_mb
-            .checked_add(estimated_extra_mb);
-        ModelLoadConditions {
-            projected_process_mb: projected,
-            process_allows: projected
-                .is_some_and(|value| value < self.snapshot.budgets.process_soft_limit_mb),
-            pressure_allows: self.snapshot.pressure < MemoryPressureLevel::Severe,
-        }
+        ModelLoadConditions::check(
+            self.snapshot.estimated_process_mb,
+            estimated_extra_mb,
+            self.snapshot.budgets.process_soft_limit_mb,
+            self.snapshot.pressure < MemoryPressureLevel::Severe,
+        )
     }
 }
 

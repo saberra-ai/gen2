@@ -1327,6 +1327,12 @@ fn facade_tool_loop_declares_a_call_and_answers_from_the_result() {
         return;
     };
     assert!(model.capabilities().tools, "Qwen3's template renders tools");
+    assert_eq!(
+        model
+            .check_request(gen2::model::RequestCapabilities::NATIVE_TOOLS)
+            .unwrap(),
+        gen2::model::RequestSupport::Supported,
+    );
 
     let mut session = Session::new()
         .with_system("You have a weather tool. Use it for weather questions.")
@@ -1349,6 +1355,14 @@ fn facade_tool_loop_declares_a_call_and_answers_from_the_result() {
     assert_eq!(*response.finish_reason(), FinishReason::ToolCall);
     let calls = response.tool_calls();
     assert_eq!(calls.len(), 1, "one call: {calls:?}");
+    #[cfg(feature = "validation")]
+    {
+        let checked = response
+            .clone()
+            .validate_tools(session.tools(), &gen2::ToolChoice::Auto)
+            .unwrap();
+        assert_eq!(checked.value().as_slice(), &[calls[0].clone()]);
+    }
     let call = calls[0];
     assert_eq!(call.name(), "get_weather");
     assert!(
@@ -2109,4 +2123,111 @@ fn facade_two_sessions_on_one_model_run_from_two_threads() {
         assert!(!text.trim().is_empty());
         assert_eq!(session.messages().len(), 2);
     }
+}
+
+#[cfg(feature = "validation")]
+#[test]
+#[ignore = "requires PIO_TEST_MODEL for native terminal and recovery checks"]
+fn strict_json_refuses_a_partial_reply_and_the_next_request_can_succeed() {
+    use gen2::{ValidationFailure, output::FinishReason};
+    #[derive(Debug, serde::Deserialize, gen2::schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct Choice {
+        enabled: bool,
+    }
+    let model = gen2::load(test_model().expect("PIO_TEST_MODEL")).unwrap();
+    let mut session = Session::new();
+    let err = model
+        .turn(&mut session)
+        .user("Return JSON with enabled true.")
+        .max_tokens(1)
+        .greedy()
+        .validated_json::<Choice>()
+        .unwrap_err();
+    assert_eq!(err.reason(), Some(ValidationFailure::Incomplete), "{err}");
+    let response = err.response().unwrap();
+    assert_eq!(response.finish_reason, FinishReason::Length);
+    assert_eq!(response.stats.request_context().unwrap().output_tokens, 1);
+    let result = model
+        .turn(&mut session)
+        .user("Return JSON with enabled true.")
+        .max_tokens(96)
+        .greedy()
+        .validated_json::<Choice>()
+        .unwrap();
+    let expected: Choice = serde_json::from_str(&result.response().text()).unwrap();
+    assert_eq!(result.value().enabled, expected.enabled);
+    assert_eq!(result.response().finish_reason, FinishReason::Stop);
+}
+
+#[test]
+fn foreground_turn_progresses_with_two_background_peers() {
+    use gen2::event::Event;
+    use gen2::model::ThinkingMode;
+    use gen2::{Priority, Runtime};
+    use std::time::Instant;
+    let Some(path) = test_model() else {
+        return;
+    };
+    let runtime = Runtime::builder().max_active_sessions(3).build().unwrap();
+    let model = runtime.load(path).unwrap();
+    let prompt = "Reply with one word: hello.";
+    let measure = || {
+        let mut session = Session::new();
+        let start = Instant::now();
+        let mut stream = model
+            .turn(&mut session)
+            .user(prompt)
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(12)
+            .greedy()
+            .stream()
+            .unwrap();
+        assert!(stream.any(
+            |event| matches!(event.unwrap(), Event::TextDelta(text) if !text.trim().is_empty())
+        ));
+        let visible = start.elapsed();
+        let response = stream.finish().unwrap();
+        (response.text().to_string(), visible)
+    };
+    let (expected, _) = measure();
+    let trials = std::env::var("PIO_SCHEDULER_TRIALS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let mut idle = vec![];
+    let mut loaded = vec![];
+    for _ in 0..trials {
+        let (text, elapsed) = measure();
+        assert_eq!(text, expected);
+        idle.push(elapsed);
+        let mut peers = [Session::new(), Session::new()];
+        let streams = peers.each_mut().map(|session| {
+            model
+                .turn(session)
+                .priority(Priority::Background)
+                .user("List the planets in order.")
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(32)
+                .greedy()
+                .stream()
+                .unwrap()
+        });
+        let (text, elapsed) = measure();
+        loaded.push(elapsed);
+        assert_eq!(text, expected);
+        for stream in streams {
+            assert!(!stream.finish().unwrap().text().trim().is_empty());
+        }
+    }
+    idle.sort();
+    loaded.sort();
+    let p95 = (trials * 95).div_ceil(100) - 1;
+    eprintln!(
+        "foreground trials={trials} idle_p95={:?} peers_p95={:?} ratio={:.2}",
+        idle[p95],
+        loaded[p95],
+        loaded[p95].as_secs_f64() / idle[p95].as_secs_f64()
+    );
 }

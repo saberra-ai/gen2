@@ -1,0 +1,96 @@
+# Embedded GGUF pilot
+
+These are functional runs on shared hardware. A fresh process uses one local model and records the public stream for each attempt. The release thresholds remain unqualified. Other compiler and linker jobs were active, thermal and power states were uncontrolled, and reading the model digest warmed the filesystem cache.
+
+## Reproduce
+
+From the workspace root, set `QWEN_GGUF` and `LLAMA_GGUF` to files matching the [model manifest](../../fixtures/embedded/models.json). The wrapper checks SHA-256, builds the default release benchmark with the locked dependency graph, launches it, replays the recorded load decisions and checks the workload. Use new filenames for each run. No model is downloaded.
+
+```sh
+export CARGO_BUILD_JOBS=3 CMAKE_BUILD_PARALLEL_LEVEL=3
+python3 benches/embedded_run.py "$QWEN_GGUF" qwen.jsonl
+python3 benches/embedded_run.py "$LLAMA_GGUF" llama.jsonl --reverse
+```
+
+The following checks need no model. The Python check needs only the standard library. The Rust replay requires the llama.cpp build toolchain. JSON Lines keeps these files outside the parity table's recursive `*.json` scan.
+
+```sh
+python3 benches/embedded_check.py
+for file in benches/results/embedded/*.jsonl; do
+    GEN2_REPLAY="$file" cargo bench --locked --bench embedded
+done
+```
+
+## Record format
+
+One launch row precedes 49 attempts. The header identifies the artifact, requested settings, reported context and offload, host, build, and clean native submodule revision. The patch digest covers the binary Git diff against the recorded base plus sorted untracked source paths and file digests. See `fingerprint()` in [the wrapper](../../embedded_run.py) for its exact scope. Frozen plans include one original admission snapshot repeated across turns. Replay evaluates each snapshot independently of request IDs.
+
+* Add `launch_to_main_us`, `dispatch_us` and `visible_us` for process spawn to first visible text. The first interval starts just before Python spawns the child and uses POSIX CLOCK_MONOTONIC. Rust measures the remaining intervals with Instant. `load_us` measures Runtime.load including metadata inspection. Context preparation during dispatch belongs to the turn.
+* `dispatch_us` is relative to benchmark entry. Other attempt clocks start just before Turn.stream. `event_gaps_us` measures consecutive events at the consumer. First visible and reasoning deltas must be nonempty. A null clock means no observation. The nested report uses the runtime's own timestamps. `execution.prompt_tokens` is the backend prompt position after templating. llama.cpp measures `avg_tps` from prefill start and leaves cache counters at zero. Neither identifies reused tokens.
+* Compare the same retained transcript with a fresh Session reconstructed from it. Each pair alternates order. A synthetic tool result precedes round 5 and the tool set changes before round 11. Compare visible replies in memory and persist only equality. The [workload](../../fixtures/embedded/workload.json) defines the expected outcomes and a provisional 500 ms visible deadline. `--reverse` flips initial order and places the idle control after contention.
+* The peer case queues two local compute requests before foreground dispatch, then cancels one and drops the other. A dropped receiver has a terminal report without a Finished event. No tool handler exists. Submission order alone cannot establish native prefill overlap. Decode cancellation fires at first text. Compare its dispatch plus `cancel_us` with the followup dispatch to see the next submission. Slot release, native queue and batch timings, oldest peer progress, true decode-only rate and energy are unavailable.
+* `rss_mib` samples Runtime.memory_snapshot at each collection boundary. It estimates RSS rounded to MiB and can fall back to peak RSS. `peak_rss_bytes` uses process getrusage on macOS and Linux. These observations can miss transient memory changes and exclude separate device allocations.
+
+The validator uses nearest-rank p95. These small samples cannot establish a speedup. No controlled 100-attempt series, ten-launch cold series, network isolation, long-context edit matrix, host pressure, mixed media, extraction, soak or speculation results are claimed. DFlash2 crossover cases are fixture specifications only. This pilot needs no draft model.
+
+## Collect a longer series
+
+On a controlled host, supply an empty destination directory per series. The wrapper reuses one binary, starts fresh processes, flips the initial pair and idle order each launch, and checks every file. Reading the digest once per series does not control page residency across the series.
+
+```sh
+mkdir qwen-series
+python3 benches/embedded_run.py "$QWEN_GGUF" qwen-series/pilot.jsonl --launches 100
+python3 benches/embedded_check.py --require-series qwen-series/*.jsonl
+```
+
+Repeat with the other pinned artifact in a separate directory. The check groups identical builds and settings, reports medians, ranges, p95, misses and differences within pairs, and rejects short or incorrectly ordered series. It stops on unexpected outcomes. This checks sample coverage for the included workload. It cannot qualify the other M0 targets, including disabled recorder overhead, native parity, or slot release.
+
+## Pilot verdict
+
+**Reply equivalence failed.** Neither timing comparison qualifies a policy change. Both pilots used the inherited planning patch on `eddff569`, before the separate prefill cancellation changes. The two launch records pin the same patch and native revision. Both returned 49 expected terminal reports, including a refusal, a dropped receiver and two cancellations. Both first and restored requests measured 512 prompt tokens. Both foreground requests missed the deadline and both idle controls met it.
+
+| Pilot | Greedy replies differing out of 20 | Zero-based rounds that differed | Round 1 prompt tokens, retained / rebuilt | Round 1 output tokens, retained / rebuilt |
+| --- | ---: | --- | --- | --- |
+| [Qwen3](qwen.jsonl) | 3 | 1–3 | 192 / 190 | 3 / 6 |
+| [Llama 3.2](llama.jsonl) | 17 | 1–3, 5–9, 11–19 | 235 / 210 | 16 / 15 |
+
+The paired calls used equal messages, system instructions, tool sets, greedy sampling, seed 7, reasoning off and a 16-token limit. On Llama, the prompt position gap grew by 25 tokens per continuation, resetting at the tool result and tool change. The [llama.cpp continuation path](../../../src/backend/llama/session.rs#L1814) keeps sampled assistant tokens and templates only the new non-assistant messages. Rebuilding templates the entire transcript. The gap is consistent with that distinction. These records cannot identify which tokens diverged. The series check rejects any reply mismatch.
+
+The launch field `context` is the public Model.info value at this revision. It reported 40960 for Qwen and 131072 for Llama. The requested and planned per-session context was 4096 on both. Treat this discrepancy as unresolved in these runs.
+
+## Follow-up after fixing tool continuations
+
+The optimized [Qwen3](qwen-verified.jsonl) and [Llama 3.2](llama-verified.jsonl) reruns use the same artifacts and native revision as the first pilots. Each launch records its source fingerprint. Both report the configured context of 4096 and **20 of 20 matching greedy replies**. The earlier files above are negative controls. The original timing comparisons remain unsuitable for tuning.
+
+The template can move tool instructions between messages. When tools are present, Gen2 now renders the whole history, compares exact input tokens with the previous prefill and removes the native suffix at the first difference. It rebuilds if native truncation cannot be confirmed. Plain continuations still retain sampled assistant tokens. Metal admission also now accounts for at least the weight file size.
+
+Only Qwen met the foreground deadline in the follow-up. These were single launches on a busy shared M4 Pro, before the latest scheduler changes. They test the repair. They do not establish a tail latency or throughput improvement. Run the series check on new recordings in a separate directory.
+
+## Matched decode control
+
+The [Qwen smoke run](qwen-control.json) measured 213.57 native and 204.31 embedded tokens/s, a 4.33% penalty. [Llama](llama-control.json) measured 79.80 and 79.90 tokens/s, a difference of −0.12%. Each recording has only two measured pairs in one launch. Neither establishes the overhead target. The same native sampler and weights produce 128 tokens on each side. The runner checks output, prompt length and offload, alternates order and compares median rates over 127 decode intervals. It excludes first-token latency. Execution history is disabled.
+
+The [Qwen series](qwen-series.json) covered 102 measured pairs in three launches. The median rates were 273.31 tokens/s native and 275.60 embedded. The −0.84% point estimate is within the 3% overhead target on this run. Other compilation jobs ran concurrently. Treat this as preliminary evidence on one shared host. No speedup is inferred.
+
+Run from the repository root on an otherwise idle device. Choose a fresh destination for each model.
+
+```sh
+python3 -B benches/sampled_run.py "$PIO_TEST_MODEL" new-results.json --launches 3 --pairs 34 --require-target
+```
+
+## Quality fixture
+
+Each task has two ranking examples and one held-out example. Each cell gives correct ranking answers out of two, then correct held-out answers out of one. The [fixture](../../fixtures/quality/v1.jsonl) uses greedy decoding, a 2048-token context, 128 output tokens and reasoning disabled. Both models completed all nine cases after the validator accepted nullable numeric annotations. Exact JSON comparisons distinguish omitted keys from nulls.
+
+| Model | Assistant | Extraction | Tools |
+| --- | --- | --- | --- |
+| [Qwen3 0.6B](quality/qwen.json) | 1/2 and 1/1 | 2/2 and 0/1 | 2/2 and 1/1 |
+| [Llama 3.2 3B](quality/llama.json) | 2/2 and 0/1 | 2/2 and 1/1 | 1/2 and 1/1 |
+
+These tiny samples check the scoring pipeline. They cannot qualify a default model. The scores include artifact and template digests. The raw answers stay in the local run directory.
+
+```sh
+export GEN2_QUALITY_RUN="$(mktemp -d)/answers.json"
+cargo test --locked --features validation --lib local_quality_fixture -- --ignored
+python3 -B benches/quality.py "$GEN2_QUALITY_RUN"
+```

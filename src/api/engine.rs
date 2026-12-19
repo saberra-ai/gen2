@@ -8,7 +8,8 @@ use std::thread::JoinHandle;
 
 use crate::backend::common::grammar::GrammarSpec;
 use crate::controller::{
-    ControllerCmd, ControllerConfig, ControllerHandle, start_controller_joinable,
+    ControllerCmd, ControllerConfig, ControllerHandle, Scheduling,
+    start_controller_joinable_with_scheduling,
 };
 use crate::engine::{Capabilities, LoadOutcome, Settings};
 use crate::generation::GenSpec;
@@ -476,6 +477,14 @@ impl Engine {
         })
     }
 
+    pub(crate) fn stop_turn(
+        &self,
+        chat_id: String,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        self.send(ControllerCmd::StopTurn { chat_id, cancel })
+    }
+
     /// Pause a running generation, keeping its session warm.
     pub fn pause(&self, chat_id: impl Into<String>) -> Result<()> {
         self.send(ControllerCmd::PauseChat {
@@ -512,7 +521,7 @@ impl Engine {
     }
 
     pub(crate) fn send(&self, cmd: ControllerCmd) -> Result<()> {
-        self.handle.send(cmd).map_err(|_| Error::ControllerGone)
+        self.handle.send_checked(cmd)
     }
 
     /// Send a raw controller command.
@@ -618,6 +627,9 @@ impl std::fmt::Debug for Engine {
 // through a type alias.
 #[allow(unnameable_types)]
 pub struct EngineBuilder {
+    kv_cache: crate::kv::Cache,
+    planned: bool,
+    scheduling: Scheduling,
     model_path: Option<PathBuf>,
     mmproj_path: Option<PathBuf>,
     /// A Hugging Face model in typed form; resolved to `model_path` (and
@@ -649,6 +661,20 @@ enum ContextChoice {
 }
 
 impl EngineBuilder {
+    pub(super) fn kv_cache(mut self, cache: crate::kv::Cache) -> Self {
+        self.kv_cache = cache;
+        self
+    }
+
+    pub(super) fn planned(mut self, on: bool) -> Self {
+        self.planned = on;
+        self
+    }
+    pub(crate) fn scheduling(mut self, scheduling: Scheduling) -> Self {
+        self.scheduling = scheduling;
+        self
+    }
+
     /// The model to load — a GGUF file, an MLX model directory, a
     /// `.litertlm` bundle, or a Hugging Face reference
     /// (`hf:owner/repo[:QUANT]`, see [`gen2::hf`](crate::hf)). The backend is
@@ -889,7 +915,8 @@ impl EngineBuilder {
             settings.system.ctx_size = Some(fit.context);
         }
 
-        let (handle, join) = start_controller_joinable(config);
+        let (handle, join) =
+            start_controller_joinable_with_scheduling(config, self.scheduling, self.kv_cache);
         let engine = Engine {
             handle,
             join: Some(join),
@@ -904,19 +931,29 @@ impl EngineBuilder {
         // On any failure below, `engine` drops here — which stops and joins the
         // loop we just started, so a failed load leaks no thread.
         if let Some(model_path) = self.model_path {
-            let (resp, rx) = channel();
-            engine.send(ControllerCmd::LoadModel {
-                model_path,
-                mmproj_path: self.mmproj_path,
-                settings,
-                api_key: self.api_key,
-                api_format: self.api_format,
-                api_model: self.api_model,
-                resp,
-            })?;
-            rx.recv()
-                .map_err(|_| Error::ControllerGone)?
-                .map_err(Error::Load)?;
+            if self.planned {
+                let (resp, rx) = channel();
+                engine.send(ControllerCmd::LoadPlannedModel {
+                    model_path,
+                    settings,
+                    resp,
+                })?;
+                rx.recv().map_err(|_| Error::ControllerGone)??;
+            } else {
+                let (resp, rx) = channel();
+                engine.send(ControllerCmd::LoadModel {
+                    model_path,
+                    mmproj_path: self.mmproj_path,
+                    settings,
+                    api_key: self.api_key,
+                    api_format: self.api_format,
+                    api_model: self.api_model,
+                    resp,
+                })?;
+                rx.recv()
+                    .map_err(|_| Error::ControllerGone)?
+                    .map_err(Error::Load)?;
+            }
         }
 
         if let Some(reranker_path) = self.reranker_path {
@@ -960,11 +997,22 @@ impl Engine {
         config: ControllerConfig,
         utilities: Option<crate::utilities::UtilityWorker>,
     ) -> Self {
+        Self::scripted_with_scheduling(script, config, utilities, Scheduling::default())
+    }
+
+    pub(crate) fn scripted_with_scheduling(
+        script: crate::test_support::Script,
+        config: ControllerConfig,
+        utilities: Option<crate::utilities::UtilityWorker>,
+        scheduling: Scheduling,
+    ) -> Self {
         let kept = script.clone();
-        let (handle, join) = crate::controller::start_controller_with_engine_and_utilities(
+        let (handle, join) = crate::controller::spawn_controller(
             config,
+            scheduling,
             script.into_engine_factory(),
             utilities,
+            Default::default(),
         );
         let engine = Engine {
             handle,

@@ -1,0 +1,137 @@
+"""Build a detached Pio consumer with its pinned Flock and a local Gen2 checkout."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+PIO = "adfabed13c6106df5240f2e90e729bac8c173308"
+FLOCK = "4c086272fe40ff6de7afc34cbbe3c8ebbd1d4946"
+
+
+def run(cwd, *args, capture=False):
+    result = subprocess.run(args, cwd=cwd, text=True,
+                            stdout=subprocess.PIPE if capture else None)
+    if result.returncode and result.stdout:
+        print(result.stdout, end="")
+    result.check_returncode()
+    return result.stdout
+
+
+def inventory(root):
+    hashes = {}
+    for name in ("Cargo.toml", "Cargo.lock", "build.rs", "src",
+                 "vendor/llama-cpp-2", "vendor/llama-cpp-sys-2"):
+        path = root / name
+        for file in path.rglob("*") if path.is_dir() else [path]:
+            if file.is_symlink():
+                raise ValueError(f"unbound symlink {file}")
+            if file.is_file() and file.name != ".git":
+                hashes[file.relative_to(root).as_posix()] = hashlib.sha256(file.read_bytes()).hexdigest()
+    return json.dumps(hashes, sort_keys=True).encode()
+
+
+def check_graph(graph, pio, engine):
+    native = pio / "native"
+    paths = {
+        "pio-flock": native / "pio-flock",
+        "pio-app-host": native / "pio-app-host",
+        "flock": pio / "vendor/flock/source",
+        "pio-gen2": native / "pio-gen2",
+        "gen2": engine,
+        "llama-cpp-2": engine / "vendor/llama-cpp-2",
+        "llama-cpp-sys-2": engine / "vendor/llama-cpp-sys-2",
+    }
+    nodes = {node["id"]: node for node in graph["resolve"]["nodes"]}
+    ids = {}
+    for name, directory in paths.items():
+        matches = [p for p in graph["packages"] if p["name"] == name]
+        if len(matches) != 1 or Path(matches[0]["manifest_path"]).resolve() != directory / "Cargo.toml":
+            raise ValueError(f"unexpected Cargo resolution for {name}")
+        ids[name] = matches[0]["id"]
+    for parent, child in [
+        ("pio-flock", "flock"), ("pio-flock", "pio-app-host"),
+        ("pio-app-host", "pio-gen2"), ("pio-gen2", "gen2"),
+        ("gen2", "llama-cpp-2"), ("llama-cpp-2", "llama-cpp-sys-2"),
+    ]:
+        if ids[child] not in nodes[ids[parent]]["dependencies"]:
+            raise ValueError(f"missing edge {parent} -> {child}")
+    features = nodes[ids["gen2"]]["features"]
+    if not {"backend-llamacpp", "asr-dynamic"}.issubset(features):
+        raise ValueError("missing local text or speech support")
+    if {"backend-external-api", "hf"}.intersection(features):
+        raise ValueError("unexpected network-capable Gen2 feature")
+    return features
+
+
+def prepare(work, source, engine):
+    pio = work / "pio"
+    run(work, "git", "clone", "--quiet", "--bare", "--shared", source, "origin.git")
+    run(work, "git", "--git-dir=origin.git", "worktree", "add", "--quiet", "--detach", pio, PIO)
+    (work / "pio-gen2").symlink_to(engine, target_is_directory=True)
+    run(pio, "git", "apply", HERE / "pio.patch")
+    shutil.copyfile(HERE / "candidate.rs", pio / "native/pio-flock/src/candidate.rs")
+    return pio
+
+
+def verify(pio, engine, smoke):
+    native = pio / "native"
+    target = next(line.split()[1] for line in run(native, "rustc", "-vV", capture=True).splitlines()
+                  if line.startswith("host:"))
+    metadata = run(native, "cargo", "metadata", "--offline", "--format-version", "1",
+                   "--filter-platform", target, "--features", "pio-flock/dictation", capture=True)
+    features = check_graph(json.loads(metadata), pio, engine)
+    revision = json.loads((pio / "vendor/flock/upstream.json").read_text())["revision"]
+    if revision != FLOCK or run(pio, "git", "rev-parse", "HEAD", capture=True).strip() != PIO:
+        raise ValueError("unexpected host revision")
+    pin = inventory(engine)
+    manifest = native / "pio-gen2/candidate.json"
+    if not manifest.exists() or manifest.read_bytes() != pin:
+        manifest.write_bytes(pin)
+    print(json.dumps({
+        "pio": PIO, "flock": FLOCK, "gen2_path": str(engine),
+        "gen2_head": run(engine, "git", "rev-parse", "HEAD", capture=True).strip(),
+        "gen2_dirty": bool(run(engine, "git", "status", "--porcelain", capture=True)),
+        "gen2_inventory": hashlib.sha256(pin).hexdigest(), "gen2_features": features,
+        "host_lock": hashlib.sha256((native / "Cargo.lock").read_bytes()).hexdigest(),
+        "target": target, "host_patch": hashlib.sha256((HERE / "pio.patch").read_bytes()).hexdigest(),
+    }, indent=2), flush=True)
+    if smoke:
+        test = ["cargo", "test", "--offline", "--locked", "-p", "pio-flock",
+                "--features", "dictation", "--lib"]
+        run(native, *test, "inference::tests::")
+        output = run(native, *test, "inference::candidate::candidate_host", "--", "--exact",
+                     "--ignored", "--nocapture", capture=True)
+        print(output, end="")
+        if f"candidate=local.{hashlib.sha256(pin).hexdigest()} flock={FLOCK}" not in output:
+            raise RuntimeError("smoke did not run with the pinned host and engine")
+        if inventory(engine) != pin:
+            raise RuntimeError("candidate changed during verification")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pio", type=Path)
+    parser.add_argument("--engine", type=Path, default=HERE.parents[1])
+    parser.add_argument("--smoke", action="store_true")
+    args = parser.parse_args()
+    engine = args.engine.resolve(strict=True)
+    os.environ.update(CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS="1", CMAKE_BUILD_PARALLEL_LEVEL="1",
+                      CARGO_PROFILE_TEST_DEBUG="0")
+    if args.smoke:
+        for name in ("PIO_MODEL", "PIO_BARK", "PIO_ORT", "PIO_WAV"):
+            os.environ[name] = str(Path(os.environ[name]).resolve(strict=True))
+        if not os.environ.get("PIO_MODEL_SHA256"):
+            parser.error("supply an independently approved PIO_MODEL_SHA256")
+        os.environ.setdefault("CARGO_TARGET_DIR", str(engine / "target/hosts"))
+    with tempfile.TemporaryDirectory(prefix="gen2-hosts-") as name:
+        pio = prepare(Path(name).resolve(), args.pio.resolve(strict=True), engine)
+        verify(pio, engine, args.smoke)
+
+
+if __name__ == "__main__":
+    main()

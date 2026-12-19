@@ -13,11 +13,14 @@ use super::metrics::ControllerMetrics;
 
 /// Mutable controller thread bundle (engine + sessions + cached caps).
 pub struct ControllerState {
+    pub(super) cache: crate::kv::Cache,
+    pub(super) cache_model: Option<[u8; 32]>,
     pub(super) engine: Engine,
     pub(super) chats: HashMap<String, ChatRuntime>,
     pub(super) residency: ResidencyInventory,
     pub(super) residency_policy: ResidencyPolicy,
     pub(super) caps: crate::backend::caps::BackendCaps,
+    pub(super) request_caps: Option<crate::model::RequestCapabilities>,
     /// Auxiliary runtimes — the embedder today — on their own thread.
     ///
     /// Not on `engine`, deliberately. A helper owned by the active generation
@@ -77,11 +80,14 @@ impl ControllerState {
     ) -> Self {
         let caps = engine.backend_caps();
         Self {
+            cache: Default::default(),
+            cache_model: None,
             engine,
             chats: HashMap::new(),
             residency: ResidencyInventory::default(),
             residency_policy: ResidencyPolicy::default(),
             caps,
+            request_caps: None,
             utilities,
             config,
             metrics: Arc::new(ControllerMetrics::default()),

@@ -24,7 +24,9 @@ const MAGIC: &[u8; 7] = b"PIOKV1\0";
 /// Version 2 added `header_sha256` to the framing (see [`build_blob`]).
 /// Version-1 blobs are refused, not upgraded — they are cache entries, and
 /// the store's budget sweep reclaims them.
-const FORMAT_VERSION: u16 = 2;
+/// Version 3 binds the complete acknowledged reply and execution identity.
+const FORMAT_VERSION: u16 = 3;
+pub(crate) const FRAME_LIMIT: usize = 64 * 1024;
 
 /// Width of the framing's header digest.
 const HEADER_DIGEST_LEN: usize = 32;
@@ -56,6 +58,10 @@ pub fn build_blob(meta: KvMeta, payload: &[u8]) -> anyhow::Result<Bytes> {
         payload_sha256: sha256(payload),
     };
     let header_json = serde_json::to_vec(&header)?;
+    anyhow::ensure!(
+        header_json.len() <= FRAME_LIMIT - HEADER_START,
+        "KV header too large"
+    );
     let header_digest = sha256(&header_json);
     let mut out = Vec::with_capacity(HEADER_START + header_json.len() + payload.len());
     out.extend_from_slice(MAGIC);
@@ -83,7 +89,7 @@ pub fn parse_blob(bytes: &[u8]) -> anyhow::Result<(KvHeader, &[u8])> {
     let header_end = HEADER_START
         .checked_add(header_len)
         .ok_or_else(|| anyhow::anyhow!("header length out of range"))?;
-    if bytes.len() < header_end {
+    if header_end > FRAME_LIMIT || bytes.len() < header_end {
         anyhow::bail!("blob truncated");
     }
     let header_json = &bytes[HEADER_START..header_end];
@@ -108,47 +114,40 @@ pub fn parse_blob(bytes: &[u8]) -> anyhow::Result<(KvHeader, &[u8])> {
     Ok((header, payload))
 }
 
-/// Write a blob so that the path either holds the previous contents or the new
-/// ones, never a prefix of the new ones.
-///
-/// `File::create` truncates first, so a crash between that and the last write
-/// leaves a short file at the real path. The digests catch it on the next read
-/// and it degrades to a cache miss rather than corruption — but the miss is
-/// avoidable. Writing to a sibling and renaming makes the switch atomic on
-/// every platform this runs on, and the temp file carries the process id so two
-/// writers cannot collide on it.
+/// A unique private sibling also isolates writers in the same process.
 pub fn write_to_path(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let write = (|| -> anyhow::Result<()> {
-        let mut f =
-            fs::File::create(&temp).with_context(|| format!("create {}", temp.display()))?;
-        f.write_all(bytes)?;
-        // Durable before the rename, so a crash cannot leave the name pointing
-        // at bytes that never reached the disk.
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write {
-        // Leaving a stray temp file behind would grow the store without ever
-        // being read, and the budget sweep only knows about real entries.
-        let _ = fs::remove_file(&temp);
-        return Err(e);
-    }
-
-    fs::rename(&temp, path).with_context(|| format!("rename into {}", path.display()))?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut temp = tempfile::Builder::new()
+        .suffix(".kv-pending")
+        .tempfile_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
-pub fn read_from_path(path: &Path) -> anyhow::Result<Bytes> {
+pub fn read_limited(path: &Path, limit: u64) -> anyhow::Result<Bytes> {
     let mut f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let meta = f.metadata()?;
+    anyhow::ensure!(
+        meta.is_file() && meta.len() <= limit,
+        "KV file exceeds budget"
+    );
+    let len = usize::try_from(meta.len())?;
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf)?;
+    buf.try_reserve_exact(len)?;
+    buf.resize(len, 0);
+    f.read_exact(&mut buf)?;
+    anyhow::ensure!(f.read(&mut [0])? == 0, "KV file changed during read");
     Ok(Bytes::from(buf))
+}
+
+pub fn read_from_path(path: &Path) -> anyhow::Result<Bytes> {
+    read_limited(path, super::store::legacy_budget_bytes())
 }
 
 #[cfg(test)]
@@ -433,7 +432,7 @@ mod tests {
         // the payload's bytes, not their layout, and the identity fields
         // would compare equal. Version is the only gate.
         let payload = b"state bytes";
-        for version in [0u16, 1, 3, u16::MAX] {
+        for version in [0u16, 1, 2, 4, u16::MAX] {
             let header = KvHeader {
                 version,
                 meta: meta_fixture(),
@@ -629,5 +628,33 @@ mod tests {
             bytes.extend_from_slice(&tail);
             let _ = parse_blob(&bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod bounded_files {
+    use super::*;
+
+    #[test]
+    fn oversized_sparse_file_is_rejected_before_allocation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(1 << 32).unwrap();
+        assert!(read_limited(file.path(), 4096).is_err());
+    }
+
+    #[test]
+    fn concurrent_writers_never_publish_an_interleaved_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("same.piokv");
+        std::thread::scope(|scope| {
+            for byte in 1..=6u8 {
+                let path = &path;
+                scope.spawn(move || write_to_path(path, &vec![byte; 65536]).unwrap());
+            }
+        });
+        let blob = fs::read(path).unwrap();
+        assert_eq!(blob.len(), 65536);
+        assert!(blob.iter().all(|&b| b == blob[0]));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 }

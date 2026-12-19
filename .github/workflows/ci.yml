@@ -176,6 +176,13 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Check embedded workloads and reference recordings
+        run: |
+          python3 -B -m unittest discover -s benches -p test_quality.py
+          python3 -B -m unittest discover -s benches -p test_sampled.py
+          python3 -B -m unittest discover -s benches/soak -p test_check.py
+          python3 -B -m unittest discover -s tools/package -p test_onboarding.py
+          python3 -B benches/embedded_check.py --require-parity benches/results/embedded/*-verified.jsonl
       - name: Install the C toolchain llama.cpp needs
         run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
       # Every file, not just the ones the default features reach: `cargo fmt`
@@ -201,6 +208,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets --no-default-features --features backend-external-api,tokio,agent -- -D warnings
       - run: cargo test --no-default-features --features backend-external-api,tokio,agent
+
+      - name: Check terminal validation over loopback
+        run: cargo test --locked --no-default-features --features backend-external-api,validation --test validated
+      - name: Exercise C11 and C++17 consumers
+        working-directory: bindings/gen2-ffi
+        run: |
+          cargo build --locked --no-default-features --features external-api
+          sh tests/run.sh
 
   # Every backend the README lists, built the way the README says to build it.
   # A backend that only compiles alongside another one is not a backend.
@@ -300,19 +315,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install the C toolchain llama.cpp needs
         run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
-      - name: cargo publish --dry-run
+      - name: Check the registry package without uploading
+        shell: bash
         run: |
-          if cargo publish --dry-run --allow-dirty 2>&1 | tee /tmp/publish.log; then
-            echo "publishable"
-          else
-            echo "::error::not publishable to crates.io — see the log"
-            grep -iE "git|registry|version" /tmp/publish.log | head -20 || true
-            exit 1
-          fi
+          cargo package --list
+          cargo publish --dry-run
 
   # A build with no backend feature must compile and its plugin seam must
   # work: a consumer that brings its own backend through
