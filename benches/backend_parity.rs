@@ -299,7 +299,7 @@ fn run() -> Result<ExitCode, String> {
         },
         "llama_cpp": {
             "commit": reference.pinned_commit,
-            "build_commit": reference.build_commit,
+            "build_commit": first.field("build_commit"),
             "build_number": reference.build_number,
             "llama_cpp_sys_2": reference.sys_version,
             "backends": first.backends(),
@@ -650,7 +650,6 @@ struct Reference {
     binary: PathBuf,
     sys_version: String,
     pinned_commit: String,
-    build_commit: String,
     build_number: u64,
 }
 
@@ -712,7 +711,6 @@ impl Reference {
             binary,
             sys_version,
             pinned_commit,
-            build_commit: String::new(),
             build_number,
         })
     }
@@ -788,7 +786,7 @@ impl Reference {
         for row in &mut rows {
             row["model_filename"] = json!(filename);
             let commit = row["build_commit"].as_str().unwrap_or("");
-            if commit.len() < 7 || !self.pinned_commit.starts_with(commit) {
+            if commit != self.pinned_commit {
                 return Err(format!(
                     "reference build_commit `{commit}` is not the pinned llama.cpp commit \
                      {}; the comparison would be against a different llama.cpp. \

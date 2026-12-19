@@ -255,6 +255,18 @@ fn parse_result(path: &Path) -> Result<ResultRow, String> {
             .map(str::to_string)
             .ok_or_else(|| format!("{}: missing {what}", path.display()))
     };
+    let commit = str_at(&v["llama_cpp"]["commit"], "llama_cpp.commit")?;
+    if commit.len() != 40
+        || v["llama_cpp"]["build_commit"] != commit
+        || v["runs"]["reference"]["raw"]
+            .as_array()
+            .is_none_or(|rows| rows.is_empty() || rows.iter().any(|r| r["build_commit"] != commit))
+    {
+        return Err(format!(
+            "{}: inconsistent native build identity",
+            path.display()
+        ));
+    }
     Ok(ResultRow {
         file: path.to_path_buf(),
         valid: v["valid"].as_bool().unwrap_or(false),
@@ -264,7 +276,7 @@ fn parse_result(path: &Path) -> Result<ResultRow, String> {
         machine_label: str_at(&v["machine"]["label"], "machine.label")?,
         model_name: str_at(&v["model"]["name"], "model.name")?,
         quant: str_at(&v["model"]["quant"], "model.quant")?,
-        llama_cpp_commit: str_at(&v["llama_cpp"]["commit"], "llama_cpp.commit")?,
+        llama_cpp_commit: commit,
         gen2_tg: stat(&v["runs"]["gen2"]["tg"])
             .map_err(|e| format!("{}: gen2.tg {e}", path.display()))?,
         ref_tg: stat(&v["runs"]["reference"]["tg"])

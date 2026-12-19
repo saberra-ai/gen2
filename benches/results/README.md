@@ -93,7 +93,10 @@ nothing).
 The generator reads only `parity/`. New runs store model basenames and
 known process names without local paths or other processes’ arguments.
 The Git revision identifies llama.cpp. CMake build numbers in the raw
-output can differ between shallow and full clones. Earlier runs directly under
+output can differ between shallow and full clones. The `ff0b875` recordings
+predate the prefill recovery change. Their summary `build_commit` was empty
+and has been filled from the matching raw rows. One rejected Qwen trial
+is under `concurrent/` to preserve both same-day attempts. Earlier runs directly under
 `m4pro-14c-64g/` used a different native revision. They remain available
 for historical comparisons. Embedded runtime and audio results use separate schemas.
 
