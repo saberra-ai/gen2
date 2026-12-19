@@ -173,7 +173,9 @@ fn prepare_if_idle(model: &gen2::Model) -> gen2::Result<()> {
 
 The call is synchronous. It returns `Ok(true)` after building the vocabulary and `Ok(false)` on a cache hit. Gen2 checks for active work and consults the planner’s prewarm policy. A deferred hint can be skipped. The normal request still prepares anything missing. The hint never restores evicted weights, starts a session, creates a matcher or generates text. It does hold a residency pin until the worker returns.
 
-Gen2 checks host signals while reading tokens and around the parser factory build. The build itself runs to completion. A concurrent constrained request can wait on the same vocabulary, and a revoked build may have to run again. Run preparation early. Each request still gets its own grammar, context checks and validator. Eviction releases the cache. Use a distinct calibration workload label for a prepared vocabulary when comparing first requests. Weight residency alone does not identify that state.
+Gen2 checks host signals while reading tokens and around the parser factory build. The factory build itself runs to completion. A concurrent constrained turn can wait for that work. The turn checks for cancellation between timed lock attempts, each requesting up to 1 ms. This interval cannot bound scheduler or cleanup time.
+
+If the host withdraws prewarm permission, the worker returns `Error::Busy`. A request already waiting can claim the built vocabulary. If all waiters cancel before claiming it, Gen2 releases it. A later request may need to build again. Each request still gets its own grammar, context checks and validator. Eviction releases the cache. Use a distinct calibration workload label for a prepared vocabulary when comparing first requests. Weight residency alone does not identify that state.
 
 In [12 paired launches per model](../benches/results/embedded/grammar/README.md#first-checked-answer-after-load), Qwen’s median wait fell from 322 to 82 ms when preparation had completed. Counting preparation brought the median to 315 ms before model load costs. A short label can still require hundreds of milliseconds on a larger model.
 

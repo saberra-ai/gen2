@@ -11,7 +11,8 @@
 //! grammar that works against the llama backend also works in MLX /
 //! ONNX mode — output constraint semantics are backend-agnostic.
 
-use std::sync::Arc;
+use crate::engine::ExecError;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use anyhow::{Context, Result};
 use llguidance::api::TopLevelGrammar;
@@ -119,16 +120,38 @@ impl PreparedVocabulary {
         }))
     }
 }
+// The build lock may be occupied for hundreds of milliseconds. Register
+// demand independently and never hold this lock while taking the build lock.
+#[derive(Default)]
+struct Demand {
+    waiting: usize,
+    offered: Option<Arc<PreparedVocabulary>>,
+}
+
+struct Waiter<'a>(&'a parking_lot::Mutex<Demand>);
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        let mut demand = self.0.lock();
+        demand.waiting -= 1;
+        if demand.waiting == 0 {
+            demand.offered = None;
+        }
+    }
+}
+
 /// A loaded model's grammar vocabulary owner. Requests have separate matchers.
 pub(crate) struct GrammarOwner {
     tracker: Arc<GrammarOwnershipTracker>,
     vocabulary: parking_lot::Mutex<Option<Arc<PreparedVocabulary>>>,
+    demand: parking_lot::Mutex<Demand>,
 }
 impl GrammarOwner {
     pub(crate) fn new(tracker: Arc<GrammarOwnershipTracker>) -> Self {
         Self {
             tracker,
             vocabulary: parking_lot::Mutex::new(None),
+            demand: Default::default(),
         }
     }
     #[cfg(feature = "backend-mlx")]
@@ -140,6 +163,11 @@ impl GrammarOwner {
         self.matcher(|| vocab_from_hf(tokenizer), spec)
     }
     #[cfg(feature = "backend-llamacpp")]
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.demand.lock().waiting > 0
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
     pub(crate) fn prewarm(
         &self,
         vocab: impl FnOnce() -> crate::Result<GrammarVocab>,
@@ -149,35 +177,76 @@ impl GrammarOwner {
         if cached.is_some() {
             return Ok(false);
         }
+        if self.has_waiters() {
+            return Err(crate::Error::Busy);
+        }
         let words = vocab()?;
-        if !allowed() {
+        if !allowed() && !self.has_waiters() {
             return Err(crate::Error::Busy);
         }
         let prepared = PreparedVocabulary::build(&words, self.tracker.clone()).map_err(|e| {
             crate::Error::Load(format!("grammar vocabulary preparation failed: {e}"))
         })?;
-        // The factory build itself is indivisible. A revoked hint cannot publish it.
         if !allowed() {
+            // Only a live matcher can adopt work from a withdrawn hint.
+            let mut demand = self.demand.lock();
+            if demand.waiting > 0 {
+                demand.offered = Some(prepared);
+            }
             return Err(crate::Error::Busy);
         }
         *cached = Some(prepared);
         Ok(true)
     }
 
+    #[cfg(any(test, feature = "backend-mlx"))]
     pub(crate) fn matcher(
         &self,
         vocab: impl FnOnce() -> GrammarVocab,
         spec: GrammarSpec,
     ) -> Result<GrammarMatcher> {
+        self.matcher_cancellable(|| Ok(vocab()), spec, &AtomicBool::new(false))
+    }
+
+    pub(crate) fn matcher_cancellable(
+        &self,
+        vocab: impl FnOnce() -> Result<GrammarVocab>,
+        spec: GrammarSpec,
+        cancel: &AtomicBool,
+    ) -> Result<GrammarMatcher> {
         let prepared = {
-            // One successful preparation per loaded bundle. The temporary
-            // token-byte vectors are discarded before parsing the request.
-            let mut cached = self.vocabulary.lock();
+            let _waiter;
+            let mut cached = if let Some(guard) = self.vocabulary.try_lock() {
+                guard
+            } else {
+                self.demand.lock().waiting += 1;
+                _waiter = Waiter(&self.demand);
+                loop {
+                    ExecError::check_cancelled(cancel)?;
+                    if let Some(guard) = self
+                        .vocabulary
+                        .try_lock_for(std::time::Duration::from_millis(1))
+                    {
+                        break guard;
+                    }
+                }
+            };
+            ExecError::check_cancelled(cancel)?;
             if cached.is_none() {
-                *cached = Some(PreparedVocabulary::build(&vocab(), self.tracker.clone())?);
+                // A new request can acquire the lock ahead of an older waiter.
+                let offered = self.demand.lock().offered.take();
+                *cached = Some(match offered {
+                    Some(prepared) => prepared,
+                    None => {
+                        let words = vocab()?;
+                        ExecError::check_cancelled(cancel)?;
+                        PreparedVocabulary::build(&words, self.tracker.clone())?
+                    }
+                });
             }
             cached.as_ref().expect("prepared vocabulary").clone()
         };
+        ExecError::check_cancelled(cancel)?;
         GrammarMatcher::from_prepared(prepared, spec)
     }
 }
@@ -492,6 +561,121 @@ mod tests {
         };
         assert!(owner.prewarm(read, || true).unwrap());
         assert_eq!(tracker.snapshot().vocabulary_builds, 1);
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn revoked_grammar_build_serves_the_remaining_request_only() {
+        use std::{
+            sync::atomic::Ordering,
+            time::{Duration, Instant},
+        };
+        let tracker = Arc::new(GrammarOwnershipTracker::default());
+        let owner = GrammarOwner::new(tracker.clone());
+        let first_cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let wait_for = |n| {
+            while owner.demand.lock().waiting != n {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        };
+        std::thread::scope(|scope| {
+            let (ready, rx) = std::sync::mpsc::sync_channel(0);
+            let worker = scope.spawn({
+                let owner = &owner;
+                let tracker = &tracker;
+                let first_cancel = &first_cancel;
+                move || {
+                    owner.prewarm(
+                        || Ok(byte_vocab()),
+                        || {
+                            if tracker.snapshot().vocabulary_builds == 0 {
+                                return true;
+                            }
+                            ready.send(()).unwrap();
+                            wait_for(2);
+                            first_cancel.store(true, Ordering::Release);
+                            wait_for(1);
+                            false
+                        },
+                    )
+                }
+            });
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let first = scope.spawn(|| {
+                let result = owner.matcher_cancellable(
+                    || panic!("cancelled request rebuilt"),
+                    GrammarSpec::Regex("ab".into()),
+                    &first_cancel,
+                );
+                assert!(matches!(
+                    result.err().unwrap().downcast_ref::<ExecError>(),
+                    Some(ExecError::Cancelled)
+                ));
+            });
+            let mut second = owner
+                .matcher(
+                    || panic!("second request rebuilt"),
+                    GrammarSpec::Regex("xy".into()),
+                )
+                .unwrap();
+            second.observe(token('x') as u32).unwrap();
+            second.observe(token('y') as u32).unwrap();
+            assert!(second.is_accepting());
+            first.join().unwrap();
+            assert!(matches!(worker.join().unwrap(), Err(crate::Error::Busy)));
+        });
+        assert_eq!(tracker.snapshot().vocabulary_builds, 1);
+        assert_eq!(tracker.snapshot().active_matchers, 0);
+        assert_eq!(tracker.snapshot().live_vocabularies, 1);
+        assert!(!owner.has_waiters());
+        drop(owner);
+        assert_eq!(tracker.snapshot().vocabulary_releases, 1);
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn cancelling_the_last_grammar_waiter_releases_an_unclaimed_offer() {
+        use std::{
+            sync::atomic::Ordering,
+            time::{Duration, Instant},
+        };
+        let tracker = Arc::new(GrammarOwnershipTracker::default());
+        let owner = GrammarOwner::new(tracker.clone());
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // Hold the build lock across withdrawal so the waiter cannot adopt.
+            let building = owner.vocabulary.lock();
+            let waiter = scope.spawn(|| {
+                let result = owner.matcher_cancellable(
+                    || panic!("cancelled request rebuilt"),
+                    GrammarSpec::JsonObject,
+                    &cancel,
+                );
+                assert!(matches!(
+                    result.err().unwrap().downcast_ref::<ExecError>(),
+                    Some(ExecError::Cancelled)
+                ));
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !owner.has_waiters() {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            owner.demand.lock().offered =
+                Some(PreparedVocabulary::build(&byte_vocab(), tracker.clone()).unwrap());
+            cancel.store(true, Ordering::Release);
+            while owner.has_waiters() {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            waiter.join().unwrap();
+            assert!(building.is_none());
+        });
+        assert_eq!(tracker.snapshot().live_vocabularies, 0);
+        assert_eq!(tracker.snapshot().vocabulary_releases, 1);
+        assert!(owner.prewarm(|| Ok(byte_vocab()), || true).unwrap());
     }
 
     #[test]

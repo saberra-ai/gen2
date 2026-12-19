@@ -518,6 +518,7 @@ impl DecodeState {
 /// form, else its special form prefixed with the `0xFF` toktrie marker,
 /// else an empty entry. Called lazily once per loaded model bundle; temporary
 /// token-byte vectors are discarded after preparing its immutable token trie.
+#[cfg(test)]
 fn grammar_vocab_from_model(model: &LlamaModel) -> GrammarVocab {
     read_grammar_vocab(model, || true).expect("unconditional vocabulary read")
 }
@@ -525,12 +526,12 @@ fn grammar_vocab_from_model(model: &LlamaModel) -> GrammarVocab {
 pub(super) fn read_grammar_vocab(
     model: &LlamaModel,
     allowed: impl Fn() -> bool,
-) -> crate::Result<GrammarVocab> {
+) -> Option<GrammarVocab> {
     let n_vocab = model.n_vocab();
     let mut words: Vec<Vec<u8>> = Vec::with_capacity(n_vocab.max(0) as usize);
     for i in 0..n_vocab {
         if i % 2048 == 0 && !allowed() {
-            return Err(crate::Error::Busy);
+            return None;
         }
         let token = LlamaToken(i);
         let normal = model
@@ -552,7 +553,7 @@ pub(super) fn read_grammar_vocab(
             words.push(marked);
         }
     }
-    Ok(GrammarVocab {
+    Some(GrammarVocab {
         words,
         eos: model.token_eos().0 as u32,
         bos: Some(model.token_bos().0 as u32),
@@ -680,7 +681,15 @@ impl Session {
         guard.is_none() && self.stopped.load(Ordering::Acquire)
     }
 
-    pub fn pull(&self, mut gen_spec: GenSpec) -> Result<TokenPuller, ExecError> {
+    pub fn pull(&self, gen_spec: GenSpec) -> Result<TokenPuller, ExecError> {
+        self.begin_pull(gen_spec, &AtomicBool::new(false))
+    }
+
+    fn begin_pull(
+        &self,
+        mut gen_spec: GenSpec,
+        cancel: &AtomicBool,
+    ) -> Result<TokenPuller, ExecError> {
         self.require_ready()?;
         if gen_spec.require_full_context && self.strict_request.is_none() {
             return Err(ExecError::FeatureUnsupported(
@@ -731,7 +740,7 @@ impl Session {
                 .take()
                 .ok_or(ExecError::FeatureUnsupported("strict session pause/resume"))?
         } else {
-            Self::build_sampler_and_grammar(&effective_settings, &gen_spec, &self.bundle)?
+            Self::build_sampler_and_grammar(&effective_settings, &gen_spec, &self.bundle, cancel)?
         };
         let mut guard = self.state.lock();
         if guard
@@ -773,7 +782,7 @@ impl Session {
     /// from `gen_spec.grammar`. The matcher masks logits in the puller
     /// (`TokenPuller::sample_one`) using the SAME llguidance engine the
     /// MLX backend uses — fed the GGUF's embedded vocab via
-    /// [`grammar_vocab_from_model`]. This replaces llama.cpp's built-in
+    /// [`read_grammar_vocab`]. This replaces llama.cpp's built-in
     /// `LlamaSampler::llguidance`, whose runtime Matcher rejected the
     /// opening token at the pinned dep rev and silently fell back to
     /// unconstrained output. On matcher-build failure we generate
@@ -782,6 +791,7 @@ impl Session {
         settings: &Settings,
         gen_spec: &GenSpec,
         bundle: &ModelBundle,
+        cancel: &AtomicBool,
     ) -> Result<Sampler, ExecError> {
         let Some(spec) = gen_spec.grammar.clone() else {
             let chain = Self::sampler_modifiers(settings, bundle, gen_spec.output_mode);
@@ -796,11 +806,18 @@ impl Session {
             }
             return Ok(Sampler::Native(Self::native_sampler(settings, chain)));
         };
-        match super::timed("grammar_setup", || {
-            bundle
-                .grammar
-                .matcher(|| grammar_vocab_from_model(&bundle.model), spec)
-        }) {
+        let matcher = super::timed("grammar_setup", || {
+            bundle.grammar.matcher_cancellable(
+                || {
+                    read_grammar_vocab(&bundle.model, || !cancel.load(Ordering::Acquire))
+                        .ok_or_else(|| ExecError::Cancelled.into())
+                },
+                spec,
+                cancel,
+            )
+        });
+        ExecError::check_cancelled(cancel)?;
+        match matcher {
             Ok(matcher) => {
                 // Grammar masking forces *structural* validity but the schema
                 // still permits arbitrary inter-token whitespace, and a small
@@ -818,6 +835,9 @@ impl Session {
                     grammar: Box::new(matcher),
                     compact: Self::compact_grammar_candidates(settings),
                 })
+            }
+            Err(e) if matches!(e.downcast_ref::<ExecError>(), Some(ExecError::Cancelled)) => {
+                Err(ExecError::Cancelled)
             }
             Err(e) => {
                 if gen_spec.require_full_context {
@@ -1822,6 +1842,7 @@ impl Session {
                     &settings.with_gen_spec_overrides(request),
                     request,
                     &bundle,
+                    cancel,
                 )
             })
             .transpose()?;
@@ -2308,7 +2329,7 @@ impl BackendSession for Session {
         spec: GenSpec,
         cancel: Arc<AtomicBool>,
     ) -> Result<Box<dyn TokenPullerDyn>, ExecError> {
-        let mut puller = Session::pull(self, spec)?;
+        let mut puller = self.begin_pull(spec, &cancel)?;
         puller.cancel = cancel;
         Ok(Box::new(puller))
     }

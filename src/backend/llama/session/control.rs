@@ -213,7 +213,13 @@ fn paired_greedy_sampling() {
     };
     let settings = session.settings.with_gen_spec_overrides(&spec);
     let direct = cfg!(feature = "llama-direct-greedy");
-    let selected = Session::build_sampler_and_grammar(&settings, &spec, &session.bundle).unwrap();
+    let selected = Session::build_sampler_and_grammar(
+        &settings,
+        &spec,
+        &session.bundle,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
     assert!(matches!(
         (direct, selected),
         (true, Sampler::Greedy) | (false, Sampler::Native(_))

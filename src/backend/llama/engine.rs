@@ -43,7 +43,12 @@ impl GrammarPreparation {
     pub(crate) fn run(self, allowed: impl Fn() -> bool) -> crate::Result<bool> {
         let bundle = self.0.upgrade().ok_or(crate::Error::ModelNotLoaded)?;
         bundle.grammar.prewarm(
-            || super::session::read_grammar_vocab(&bundle.model, &allowed),
+            || {
+                super::session::read_grammar_vocab(&bundle.model, || {
+                    allowed() || bundle.grammar.has_waiters()
+                })
+                .ok_or(crate::Error::Busy)
+            },
             &allowed,
         )
     }
@@ -461,6 +466,9 @@ impl Drop for SessionGuard {
         }
     }
 }
+
+#[cfg(test)]
+mod grammar_overlap;
 
 #[cfg(test)]
 mod tests {

@@ -771,6 +771,10 @@ For sparse constraints the llama.cpp backend now builds candidates in vocabulary
 
 [`Model::prepare_grammar`](../embedded-runtime.md#prepare-the-vocabulary-before-the-first-structured-request) gives an idle worker a way to build the vocabulary before a request arrives. The [first-answer comparison](../../benches/results/embedded/grammar/README.md#first-checked-answer-after-load) covered 24 fresh processes. Across 12 paired launches on each model, median time after submission fell from 322 to 82 ms for Qwen and from 486 to 279 ms for Llama. All labels and disjoint follow-ups passed. Counting preparation removes most of the apparent saving. Concurrent foreground stalls during a factory build, process energy and peak memory remain unqualified.
 
+### Cancellation while waiting for vocabulary setup
+
+On the shared M4 Pro, [240 forced waits](../../benches/results/embedded/grammar/README.md#cancellation-during-vocabulary-preparation) released the sole controller slot before the worker finished. Cancellation to release p95 was 4.722 ms on Qwen and 4.528 ms on Llama. In each of 20 fresh processes, a subsequent checked turn claimed the same factory under power saving. No second build occurred. The test forces the wait at the final host check. Time inside the indivisible factory build, ordinary decode cancellation and broader device qualification remain separate.
+
 ## DFlash2 selection
 
 The [resident profile](../embedded-runtime.md#qualify-a-fixed-length-workload-on-a-resident-pair) collects paired turns on one loaded model. The application verifies task success, output equivalence and memory use and supplies energy readings. Gen2 checks the recorded decisions, controller release, output length, cache status and draft work. A request that needs a reload is ineligible even when the runtime still accounts for the weights. This profile covers fixed-length greedy text with one visible token per event.

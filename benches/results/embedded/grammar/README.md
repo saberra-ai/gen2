@@ -145,3 +145,45 @@ for pair in $(seq 0 11); do
   done
 done
 ```
+
+## Cancellation during vocabulary preparation
+
+A strict JSON turn can arrive while a worker prepares the parser factory. Previously that turn waited for the build mutex even after cancellation. With timed lock attempts the controller can release its slot while the worker continues. If the host withdraws permission with the factory built, a waiting turn can use it. If every waiter cancels before adoption, the last one releases the unclaimed factory.
+
+The [native check](../../../../src/backend/llama/engine/grammar_overlap.rs) ran in 20 fresh release processes on a shared 64 GiB M4 Pro on AC. Each process used one [pinned Q4_K_M model](../../../fixtures/embedded/models.json), 29 offloaded layers, a 2,048-token context and one active session slot. Starting model alternated across ten pairs. The clock runs from the cancellation request through controller slot release. Each row summarizes 120 attempts using the nearest-rank p95.
+
+| Model | Median ms | p95 ms | Maximum ms | Under 20 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3 0.6B | 2.656 | 4.722 | 10.446 | 120/120 |
+| Llama 3.2 3B | 3.143 | 4.528 | 6.671 | 120/120 |
+
+Each launch paused a worker at the last policy check after constructing the real factory. The test submitted 12 strict requests sequentially, cancelled each after it registered as a waiter and checked that it released the sole slot before the worker finished. All 240 reported cancellation and produced no visible text. The worker then signaled power saving while a thirteenth request waited. The hint returned `Busy`. In each process the final request returned the checked value `silver`, the build count stayed at one and eviction left no live vocabulary or matcher.
+
+This deliberately holds the worker at the point where the controller used to block. It tests cancellation while waiting. It does not interrupt a native factory build or establish a bound during loading, prefill, decode or other scheduler work. A separate backend test alternates strict session creation and ordinary grammar pulls. Its direct cancellation intervals exclude controller cleanup and are outside the table.
+
+[Recorded times](overlap.json) include both model digests and the executable digest. The [replay](../../../../tests/grammar_preparation.rs) checks model identity, process count, ordering and sample counts without enforcing hardware timing thresholds in CI.
+
+```sh
+cargo test --offline --locked --features validation --test grammar_preparation \
+  replay_grammar_wait_cancellations -- --exact --nocapture
+```
+
+For the live checks use the same Qwen and Llama paths as the first-answer check. The first command runs both cancellation tests on one model. The loop repeats only the controller measurement on the two pinned models.
+
+```sh
+set -eu
+cargo test --release --locked --offline --features validation --lib \
+  grammar_overlap:: -- --ignored --nocapture --test-threads=1
+for pair in $(seq 0 9); do
+  if [ "$((pair % 2))" -eq 0 ]; then
+    set -- "$PIO_TEST_MODEL" "$PIO_TEST_SECOND_MODEL"
+  else
+    set -- "$PIO_TEST_SECOND_MODEL" "$PIO_TEST_MODEL"
+  fi
+  for path_to_model in "$@"; do
+    PIO_TEST_MODEL="$path_to_model" cargo test --release --locked --offline \
+      --features validation --lib grammar_wait_releases_controller_before_preparation_finishes \
+      -- --ignored --nocapture --test-threads=1
+  done
+done
+```

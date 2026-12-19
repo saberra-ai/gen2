@@ -251,3 +251,51 @@ fn replay_first_checked_answers() {
     }
     assert!(runs.next().is_none());
 }
+
+#[test]
+fn replay_grammar_wait_cancellations() {
+    let pins: Value =
+        serde_json::from_str(include_str!("../benches/fixtures/embedded/models.json")).unwrap();
+    let data = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/results/embedded/grammar/overlap.json"
+    ))
+    .unwrap();
+    let run: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(
+        run["test"],
+        "backend::llama::engine::grammar_overlap::grammar_wait_releases_controller_before_preparation_finishes"
+    );
+    assert_eq!(
+        run["executable"],
+        "ddaf8b0d1ae3223dda552a4e7acdfee8947d90652a186dd49349d9499bc5ae6f"
+    );
+    let mut processes = std::collections::HashSet::new();
+    let mut rows = run["launches"].as_array().unwrap().iter();
+    let models = ["qwen3-0.6b", "llama-3.2-3b-instruct"];
+    let mut samples = [Vec::new(), Vec::new()];
+    for pair in 0..10 {
+        for i in [pair % 2, 1 - pair % 2] {
+            let launch = rows.next().unwrap();
+            assert_eq!(launch["run"], pair);
+            assert_eq!(launch["model"], models[i]);
+            assert_eq!(launch["sha256"], pins[models[i]]["sha256"]);
+            assert!(processes.insert(launch["pid"].as_u64().unwrap()));
+            let values = launch["cancel_to_release_us"].as_array().unwrap();
+            assert_eq!(values.len(), 12);
+            samples[i].extend(values.iter().map(|n| n.as_u64().unwrap()));
+        }
+    }
+    assert!(rows.next().is_none());
+    for (model, mut times) in models.into_iter().zip(samples) {
+        times.sort_unstable();
+        assert_eq!(times.len(), 120);
+        println!(
+            "{model} cancel to release in µs   median {}   p95 {}   max {}   below 20 ms {}/120",
+            (times[59] as f64 + times[60] as f64) / 2.,
+            times[113],
+            times[119],
+            times.iter().filter(|&&us| us < 20_000).count()
+        );
+    }
+}
