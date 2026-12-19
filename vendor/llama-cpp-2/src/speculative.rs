@@ -58,8 +58,12 @@ pub struct MtpSpeculative<'model> {
 }
 
 impl<'model> MtpSpeculative<'model> {
-    /// Create the DFlash2 variant of the same sequence-0 helper. The draft
+    /// Create the `DFlash2` variant of the same sequence-0 helper. The draft
     /// context must have been constructed with `ctx_other` referencing target.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a draft width outside 1 through 64 or a failed native initialization.
     pub fn new_dflash2(
         target_context: LlamaContext<'model>,
         draft_context: LlamaContext<'model>,
@@ -73,7 +77,7 @@ impl<'model> MtpSpeculative<'model> {
             llama_cpp_sys_2::llama_rs_dflash2_speculative_init(
                 target_context.context.as_ptr(),
                 draft_context.context.as_ptr(),
-                n_max as i32,
+                i32::try_from(n_max).map_err(|_| MtpSpeculativeError::InvalidParams)?,
             )
         };
         Ok(Self {
@@ -115,8 +119,8 @@ impl<'model> MtpSpeculative<'model> {
 
         Ok(Self {
             raw,
-            target_context,
             draft_context,
+            target_context,
             n_max,
         })
     }
@@ -165,7 +169,7 @@ impl<'model> MtpSpeculative<'model> {
         let status = unsafe {
             llama_cpp_sys_2::llama_rs_mtp_speculative_process(
                 self.raw.as_ptr(),
-                std::ptr::from_ref(&batch.llama_batch),
+                std::ptr::from_ref(&batch.raw),
             )
         };
         status_to_result(status)
@@ -239,6 +243,6 @@ fn status_to_result(status: llama_cpp_sys_2::llama_rs_status) -> Result<(), MtpS
     if status_is_ok(status) {
         Ok(())
     } else {
-        Err(MtpSpeculativeError::Status(status as i32))
+        Err(MtpSpeculativeError::Status(status))
     }
 }

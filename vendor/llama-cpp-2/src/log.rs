@@ -69,16 +69,16 @@ log_cs!(
 
 #[derive(Clone, Copy)]
 pub(super) enum Module {
-    GGML,
+    Ggml,
     LlamaCpp,
     /// Multimodal
     Mtmd,
 }
 
 impl Module {
-    const fn name(&self) -> &'static str {
+    const fn name(self) -> &'static str {
         match self {
-            Module::GGML => "ggml",
+            Module::Ggml => "ggml",
             Module::LlamaCpp => "llama.cpp",
             Module::Mtmd => "mtmd",
         }
@@ -112,10 +112,23 @@ impl State {
         Self {
             options,
             module,
-            buffered: Default::default(),
-            previous_level: Default::default(),
-            is_buffering: Default::default(),
+            buffered: std::sync::Mutex::new(None),
+            previous_level: std::sync::atomic::AtomicI32::new(0),
+            is_buffering: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    fn remember_level(&self, level: llama_cpp_sys_2::ggml_log_level) {
+        self.previous_level.store(
+            i32::from_ne_bytes(level.to_ne_bytes()),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    fn last_level(&self, ordering: std::sync::atomic::Ordering) -> llama_cpp_sys_2::ggml_log_level {
+        llama_cpp_sys_2::ggml_log_level::from_ne_bytes(
+            self.previous_level.load(ordering).to_ne_bytes(),
+        )
     }
 
     fn generate_log(target: Module, level: llama_cpp_sys_2::ggml_log_level, text: &str) {
@@ -171,10 +184,7 @@ impl State {
                 *lock = Some((previous_log_level, buffer));
             }
         } else {
-            let level = self
-                .previous_level
-                .load(std::sync::atomic::Ordering::Acquire)
-                as llama_cpp_sys_2::ggml_log_level;
+            let level = self.last_level(std::sync::atomic::Ordering::Acquire);
             tracing::warn!(
                 inferred_level = level,
                 text = text,
@@ -202,13 +212,12 @@ impl State {
                 origin = "crate",
                 "Message buffered unnnecessarily due to missing newline and not followed by a CONT"
             );
-            Self::generate_log(self.module, previous_log_level, buffer.as_str())
+            Self::generate_log(self.module, previous_log_level, buffer.as_str());
         }
 
         self.is_buffering
             .store(true, std::sync::atomic::Ordering::Release);
-        self.previous_level
-            .store(level as i32, std::sync::atomic::Ordering::Release);
+        self.remember_level(level);
     }
 
     // Emit a normal unbuffered log message (not the CONT log level and the text ends with a newline).
@@ -227,8 +236,7 @@ impl State {
             }
         }
 
-        self.previous_level
-            .store(level as i32, std::sync::atomic::Ordering::Release);
+        self.remember_level(level);
 
         let (text, newline) = text.split_at(text.len() - 1);
         debug_assert_eq!(newline, "\n");
@@ -249,7 +257,7 @@ impl State {
                     text = text,
                     origin = "crate",
                     "Unknown llama.cpp log level"
-                )
+                );
             }
         }
     }
@@ -259,8 +267,7 @@ impl State {
         level: llama_cpp_sys_2::ggml_log_level,
     ) {
         if level != llama_cpp_sys_2::GGML_LOG_LEVEL_CONT {
-            self.previous_level
-                .store(level as i32, std::sync::atomic::Ordering::Release);
+            self.remember_level(level);
         }
     }
 
@@ -268,9 +275,7 @@ impl State {
     pub(super) fn is_enabled_for_level(&self, level: llama_cpp_sys_2::ggml_log_level) -> bool {
         // CONT logs do not need to check if they are enabled.
         let level = if level == llama_cpp_sys_2::GGML_LOG_LEVEL_CONT {
-            self.previous_level
-                .load(std::sync::atomic::Ordering::Relaxed)
-                as llama_cpp_sys_2::ggml_log_level
+            self.last_level(std::sync::atomic::Ordering::Relaxed)
         } else {
             level
         };

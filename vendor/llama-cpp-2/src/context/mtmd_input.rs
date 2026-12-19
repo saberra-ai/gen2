@@ -194,7 +194,8 @@ impl<'model> LlamaContext<'model> {
                 return Err(MtmdAudioInputError::ContextFull);
             }
 
-            let sample_count = (rows as usize)
+            let rows = usize::try_from(rows).map_err(|_| MtmdAudioInputError::InvalidEmbeddings)?;
+            let sample_count = rows
                 .checked_mul(input.embedding_width)
                 .filter(|&count| count <= isize::MAX as usize / size_of::<f32>())
                 .ok_or(MtmdAudioInputError::InvalidEmbeddings)?;
@@ -204,7 +205,7 @@ impl<'model> LlamaContext<'model> {
             }
             let embeddings = unsafe { slice::from_raw_parts(data, sample_count) };
             self.decode_mtmd_audio_rows(position, embeddings, input.embedding_width)?;
-            decoded += rows as usize;
+            decoded += rows;
         }
     }
 

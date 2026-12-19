@@ -303,7 +303,10 @@ impl MtmdContext {
         (cfg.tmpl == llama_cpp_sys_2::MTMD_VIDEO_TEMPLATE_LFM3_OMNI
             && cfg.frame_width > 0
             && cfg.frame_height > 0)
-            .then_some((cfg.frame_width as u32, cfg.frame_height as u32))
+            .then_some((
+                cfg.frame_width.unsigned_abs(),
+                cfg.frame_height.unsigned_abs(),
+            ))
     }
 
     /// Backward-compatible alias for the audio sample rate getter.

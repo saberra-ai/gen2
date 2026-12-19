@@ -175,7 +175,7 @@ impl Debug for LlamaModelParams {
             .field("split_mode", &self.split_mode())
             .field("devices", &self.devices)
             .field("kv_overrides", &"vec of kv_overrides")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -192,7 +192,7 @@ impl LlamaModelParams {
     /// assert_eq!(count, 0);
     /// ```
     #[must_use]
-    pub fn kv_overrides<'a>(&'a self) -> KvOverrides<'a> {
+    pub fn kv_overrides(&self) -> KvOverrides<'_> {
         KvOverrides::new(self)
     }
 
@@ -266,6 +266,10 @@ impl LlamaModelParams {
 
     /// Appends a buffer type override to the model parameters, to move layers matching pattern to CPU.
     /// It must be pinned as this creates a self-referential struct.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the override slot is missing or occupied, or a key byte cannot fit in a C character.
     pub fn add_cpu_buft_override(mut self: Pin<&mut Self>, key: &CStr) {
         let buft_override = self
             .buft_overrides
@@ -278,7 +282,7 @@ impl LlamaModelParams {
         );
 
         // There should be some way to do this without iterating over everything.
-        for &c in key.to_bytes_with_nul().iter() {
+        for &c in key.to_bytes_with_nul() {
             c_char::try_from(c).expect("invalid character in key");
         }
 

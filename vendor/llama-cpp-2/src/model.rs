@@ -47,21 +47,34 @@ pub struct LlamaChatTemplate(CString);
 impl LlamaChatTemplate {
     /// Create a new template from a string. This can either be the name of a llama.cpp [chat template](https://github.com/ggerganov/llama.cpp/blob/8a8c4ceb6050bd9392609114ca56ae6d26f5b8f5/src/llama-chat.cpp#L27-L61)
     /// like "chatml" or "llama3" or an actual Jinja template for llama.cpp to interpret.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the template contains an interior NUL.
     pub fn new(template: &str) -> Result<Self, std::ffi::NulError> {
         Ok(Self(CString::new(template)?))
     }
 
     /// Accesses the template as a c string reference.
+    #[must_use]
     pub fn as_c_str(&self) -> &CStr {
         &self.0
     }
 
     /// Attempts to convert the `CString` into a Rust str reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the template contains invalid UTF-8.
     pub fn to_str(&self) -> Result<&str, Utf8Error> {
         self.0.to_str()
     }
 
     /// Convenience method to create an owned String.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the template contains invalid UTF-8.
     pub fn to_string(&self) -> Result<String, Utf8Error> {
         self.to_str().map(str::to_string)
     }
@@ -608,16 +621,19 @@ impl LlamaModel {
     }
 
     /// Returns the total size of all the tensors in the model in bytes.
+    #[must_use]
     pub fn size(&self) -> u64 {
         unsafe { llama_cpp_sys_2::llama_model_size(self.model.as_ptr()) }
     }
 
     /// Returns the number of parameters in the model.
+    #[must_use]
     pub fn n_params(&self) -> u64 {
         unsafe { llama_cpp_sys_2::llama_model_n_params(self.model.as_ptr()) }
     }
 
     /// Returns whether the model is a recurrent network (Mamba, RWKV, etc)
+    #[must_use]
     pub fn is_recurrent(&self) -> bool {
         unsafe { llama_cpp_sys_2::llama_model_is_recurrent(self.model.as_ptr()) }
     }
@@ -626,11 +642,17 @@ impl LlamaModel {
     ///
     /// Hybrid models have both attention layers and recurrent/SSM layers.
     /// They require special handling for state checkpointing.
+    #[must_use]
     pub fn is_hybrid(&self) -> bool {
         unsafe { llama_cpp_sys_2::llama_model_is_hybrid(self.model.as_ptr()) }
     }
 
     /// Returns the number of layers within the model.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the native model reports a negative count.
+    #[must_use]
     pub fn n_layer(&self) -> u32 {
         // It's never possible for this to panic because while the API interface is defined as an int32_t,
         // the field it's accessing is a uint32_t.
@@ -638,6 +660,11 @@ impl LlamaModel {
     }
 
     /// Returns the number of attention heads within the model.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the native model reports a negative count.
+    #[must_use]
     pub fn n_head(&self) -> u32 {
         // It's never possible for this to panic because while the API interface is defined as an int32_t,
         // the field it's accessing is a uint32_t.
@@ -645,6 +672,11 @@ impl LlamaModel {
     }
 
     /// Returns the number of KV attention heads.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the native model reports a negative count.
+    #[must_use]
     pub fn n_head_kv(&self) -> u32 {
         // It's never possible for this to panic because while the API interface is defined as an int32_t,
         // the field it's accessing is a uint32_t.
@@ -658,6 +690,7 @@ impl LlamaModel {
     /// Returns `None` for an invalid index; does not read a model pathname or
     /// allocate a context. These are geometry facts, not measured memory usage.
     #[cfg(feature = "common")]
+    #[must_use]
     pub fn attention_kv_layer_geometry(&self, layer: u32) -> Option<(u32, u32, u32)> {
         let (mut heads, mut key, mut value) = (0, 0, 0);
         // SAFETY: self keeps the native model alive; outputs are distinct valid
@@ -666,17 +699,18 @@ impl LlamaModel {
             llama_cpp_sys_2::llama_rs_model_kv_layer_geometry(
                 self.model.as_ptr(),
                 layer,
-                &mut heads,
-                &mut key,
-                &mut value,
+                &raw mut heads,
+                &raw mut key,
+                &raw mut value,
             )
         };
         crate::status_is_ok(status).then_some((heads, key, value))
     }
 
     #[cfg(feature = "common")]
-    /// Check DFlash2 vocabulary, embedding width and extraction-layer bounds
+    /// Check `DFlash2` vocabulary, embedding width and extraction-layer bounds
     /// before creating a draft context against the target model.
+    #[must_use]
     pub fn is_dflash2_compatible_with(&self, target: &Self) -> bool {
         // SAFETY: both borrowed models remain live for this read-only call.
         unsafe {
@@ -688,6 +722,10 @@ impl LlamaModel {
     }
 
     /// Get metadata value as a string by key name
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an interior NUL in the key, a failed lookup or invalid UTF-8 output.
     pub fn meta_val_str(&self, key: &str) -> Result<String, MetaValError> {
         let key_cstring = CString::new(key)?;
         let key_ptr = key_cstring.as_ptr();
@@ -706,11 +744,16 @@ impl LlamaModel {
     }
 
     /// Get the number of metadata key/value pairs
+    #[must_use]
     pub fn meta_count(&self) -> i32 {
         unsafe { llama_cpp_sys_2::llama_model_meta_count(self.model.as_ptr()) }
     }
 
     /// Get metadata key name by index
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index lookup fails or the result contains invalid UTF-8.
     pub fn meta_key_by_index(&self, index: i32) -> Result<String, MetaValError> {
         extract_meta_string(
             |buf_ptr, buf_len| unsafe {
@@ -726,6 +769,10 @@ impl LlamaModel {
     }
 
     /// Get metadata value as a string by index
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index lookup fails or the result contains invalid UTF-8.
     pub fn meta_val_str_by_index(&self, index: i32) -> Result<String, MetaValError> {
         extract_meta_string(
             |buf_ptr, buf_len| unsafe {
@@ -802,7 +849,7 @@ impl LlamaModel {
         params: &LlamaModelParams,
     ) -> Result<Self, LlamaModelLoadError> {
         let path = path.as_ref();
-        debug_assert!(Path::new(path).exists(), "{path:?} does not exist");
+        debug_assert!(path.exists(), "{} does not exist", path.display());
         let path = path
             .to_str()
             .ok_or(LlamaModelLoadError::PathToStrError(path.to_path_buf()))?;
@@ -827,7 +874,7 @@ impl LlamaModel {
         path: impl AsRef<Path>,
     ) -> Result<LlamaLoraAdapter, LlamaLoraAdapterInitError> {
         let path = path.as_ref();
-        debug_assert!(Path::new(path).exists(), "{path:?} does not exist");
+        debug_assert!(path.exists(), "{} does not exist", path.display());
 
         let path = path
             .to_str()
@@ -898,7 +945,7 @@ impl LlamaModel {
     ///
     /// Ownership of the samplers is transferred to the context, ensuring they remain
     /// alive for the context's lifetime. Only samplers that support backend execution
-    /// (greedy, dist, temp, top_k, top_p, min_p, logit_bias) will run on the backend.
+    /// (greedy, dist, temp, `top_k`, `top_p`, `min_p`, `logit_bias`) will run on the backend.
     ///
     /// # Arguments
     ///
@@ -920,6 +967,10 @@ impl LlamaModel {
     ///     [(0, sampler)],
     /// )?;
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if llama.cpp cannot initialize the context with the supplied samplers.
     #[allow(clippy::needless_pass_by_value)]
     pub fn new_context_with_samplers<'a>(
         &'a self,
@@ -961,7 +1012,7 @@ impl LlamaModel {
     /// Apply the models chat template to some messages.
     /// See <https://github.com/ggerganov/llama.cpp/wiki/Templates-supported-by-llama_chat_apply_template>
     ///
-    /// Unlike the llama.cpp `apply_chat_template` which just randomly uses the ChatML template when given
+    /// Unlike the llama.cpp `apply_chat_template` which just randomly uses the `ChatML` template when given
     /// a null pointer for the template, this requires an explicit template to be specified. If you want to
     /// use "chatml", then just do `LlamaChatTemplate::new("chatml")` or any other model name or template
     /// string.
@@ -975,6 +1026,10 @@ impl LlamaModel {
     ///
     /// # Errors
     /// There are many ways this can fail. See [`ApplyChatTemplateError`] for more information.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a required buffer length exceeds the native signed 32-bit limit.
     #[tracing::instrument(skip_all)]
     pub fn apply_chat_template(
         &self,
@@ -1050,12 +1105,7 @@ where
 
     // call the foreign function
     let result = c_function(buffer.as_mut_ptr().cast::<c_char>(), buffer.len());
-    if result < 0 {
-        return Err(MetaValError::NegativeReturn(result));
-    }
-
-    // check if the response fit in our buffer
-    let returned_len = result as usize;
+    let returned_len = usize::try_from(result).map_err(|_| MetaValError::NegativeReturn(result))?;
     if returned_len >= capacity {
         // buffer wasn't large enough, try again with the correct capacity.
         return extract_meta_string(c_function, returned_len + 1);

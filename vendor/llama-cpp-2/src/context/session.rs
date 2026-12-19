@@ -27,21 +27,25 @@ impl LlamaStateSeqFlags {
     pub const ON_DEVICE: LlamaStateSeqFlags = LlamaStateSeqFlags(2);
 
     /// Create an empty flags set.
+    #[must_use]
     pub const fn empty() -> LlamaStateSeqFlags {
         LlamaStateSeqFlags(0)
     }
 
     /// Get the raw flags value.
+    #[must_use]
     pub const fn bits(&self) -> u32 {
         self.0
     }
 
     /// Construct from raw bits.
+    #[must_use]
     pub const fn from_bits(bits: u32) -> LlamaStateSeqFlags {
         LlamaStateSeqFlags(bits)
     }
 
     /// Check if a flag is set.
+    #[must_use]
     pub const fn contains(&self, other: LlamaStateSeqFlags) -> bool {
         (self.0 & other.0) != 0
     }
@@ -215,7 +219,7 @@ impl LlamaContext<'_> {
                 cstr.as_ptr(),
                 tokens_out,
                 max_tokens,
-                &mut n_out,
+                &raw mut n_out,
             )
         };
         if load_session_success {
@@ -313,7 +317,7 @@ impl LlamaContext<'_> {
                 cstr.as_ptr(),
                 tokens_out,
                 max_tokens,
-                &mut n_out,
+                &raw mut n_out,
             )
         };
         if success {
@@ -423,7 +427,7 @@ impl LlamaContext<'_> {
                 dest_seq_id,
                 tokens_out,
                 max_tokens,
-                &mut n_out,
+                &raw mut n_out,
             )
         };
 

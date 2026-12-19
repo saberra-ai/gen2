@@ -94,6 +94,29 @@ pub(super) struct AudioGenerator<'model> {
     restore_embeddings: bool,
 }
 
+fn pcm_samples(bytes: &[u8]) -> Result<&[f32], MtmdAudioGenerationError> {
+    // SAFETY: Every initialized four-byte pattern represents a valid f32.
+    let (prefix, samples, suffix) = unsafe { bytes.align_to::<f32>() };
+    if !prefix.is_empty() || !suffix.is_empty() {
+        return Err(MtmdAudioGenerationError::InvalidPcm);
+    }
+    Ok(samples)
+}
+
+#[test]
+fn pcm_requires_complete_aligned_native_samples() {
+    #[repr(align(4))]
+    struct Block([u8; 8]);
+    let mut block = Block([0; 8]);
+    block.0[..4].copy_from_slice(&0.5_f32.to_ne_bytes());
+    block.0[4..].copy_from_slice(&(-1.0_f32).to_ne_bytes());
+    let samples = pcm_samples(&block.0).unwrap();
+    assert_eq!(samples[0].to_bits(), 0.5_f32.to_bits());
+    assert_eq!(samples[1].to_bits(), (-1.0_f32).to_bits());
+    assert!(pcm_samples(&block.0[1..5]).is_err());
+    assert!(pcm_samples(&block.0[..7]).is_err());
+}
+
 impl AudioGenerator<'_> {
     fn next_is_text(&self) -> bool {
         unsafe { sys::mtmd_helper_gen_audio_next_is_text(self.native.as_ptr()) }
@@ -107,10 +130,10 @@ impl AudioGenerator<'_> {
         status("PCM read", unsafe {
             sys::mtmd_helper_gen_audio_get_output(
                 self.native.as_ptr(),
-                &mut sample_rate,
-                &mut data,
-                &mut data_len,
-                &mut n_samples,
+                &raw mut sample_rate,
+                &raw mut data,
+                &raw mut data_len,
+                &raw mut n_samples,
             )
         })?;
         if data_len == 0 && n_samples == 0 {
@@ -119,17 +142,16 @@ impl AudioGenerator<'_> {
 
         let rate = u32::try_from(sample_rate).map_err(|_| MtmdAudioGenerationError::InvalidPcm)?;
         let count = usize::try_from(n_samples).map_err(|_| MtmdAudioGenerationError::InvalidPcm)?;
-        let samples = data.cast::<f32>();
         if rate == 0
-            || samples.is_null()
-            || !samples.is_aligned()
+            || data.is_null()
             || count.checked_mul(size_of::<f32>()) != Some(data_len)
             || data_len > isize::MAX as usize
         {
             return Err(MtmdAudioGenerationError::InvalidPcm);
         }
         // In PCM mode the upstream buffer is a contiguous array of native floats.
-        let samples = unsafe { slice::from_raw_parts(samples, count) }.to_vec();
+        let bytes = unsafe { slice::from_raw_parts(data.cast::<u8>(), data_len) };
+        let samples = pcm_samples(bytes)?.to_vec();
         Ok(Some(MtmdPcmChunk {
             sample_rate: rate,
             samples,
@@ -164,7 +186,7 @@ impl<'model> LlamaContext<'model> {
             return Err(MtmdAudioGenerationError::AlreadyActive);
         }
         if position <= 0
-            || position as u32 >= self.n_ctx()
+            || position.unsigned_abs() >= self.n_ctx()
             || self.kv_cache_seq_pos_max(0) != position - 1
             || prompt_suffix.is_empty()
             || prompt_suffix.len() > i32::MAX as usize - 16
@@ -231,7 +253,7 @@ impl<'model> LlamaContext<'model> {
             input.out_mode = mode.native();
             input.out_type = sys::MTMD_HELPER_GEN_AUDIO_OUTTYPE_PCM;
             status("setup", unsafe {
-                sys::mtmd_helper_gen_audio_set_input(generator.native.as_ptr(), &input)
+                sys::mtmd_helper_gen_audio_set_input(generator.native.as_ptr(), &raw const input)
             })?;
             let n_batch = i32::try_from(self.n_batch()).unwrap_or(i32::MAX);
             loop {
@@ -277,7 +299,7 @@ impl<'model> LlamaContext<'model> {
         };
         let mut count = 0;
         let bias = unsafe {
-            sys::mtmd_helper_gen_audio_get_logit_bias(generator.native.as_ptr(), &mut count)
+            sys::mtmd_helper_gen_audio_get_logit_bias(generator.native.as_ptr(), &raw mut count)
         };
         if count == 0 || bias.is_null() {
             return Vec::new();
@@ -317,8 +339,8 @@ impl<'model> LlamaContext<'model> {
                     generator.native.as_ptr(),
                     sampled.map_or(-1, |token| token.0),
                     generator.hidden.as_ptr(),
-                    &mut hidden,
-                    &mut stopped,
+                    &raw mut hidden,
+                    &raw mut stopped,
                 )
             })?;
             if !hidden.is_null() {

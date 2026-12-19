@@ -325,26 +325,28 @@ pub fn mlock_supported() -> bool {
 }
 
 /// Convert a JSON schema string into a llama.cpp grammar string.
+///
+/// # Errors
+///
+/// Returns an error for an interior NUL, a failed conversion or invalid UTF-8 output.
 #[cfg(feature = "common")]
 pub fn json_schema_to_grammar(schema_json: &str) -> Result<String> {
     let schema_cstr = CString::new(schema_json)
         .map_err(|err| LlamaCppError::JsonSchemaToGrammarError(err.to_string()))?;
     let mut out = std::ptr::null_mut();
     let rc = unsafe {
-        llama_cpp_sys_2::llama_rs_json_schema_to_grammar(schema_cstr.as_ptr(), false, &mut out)
+        llama_cpp_sys_2::llama_rs_json_schema_to_grammar(schema_cstr.as_ptr(), false, &raw mut out)
     };
 
-    let result = {
-        if !status_is_ok(rc) || out.is_null() {
-            return Err(LlamaCppError::JsonSchemaToGrammarError(format!(
-                "ffi error {}",
-                rc
-            )));
-        }
-        let grammar_bytes = unsafe { CStr::from_ptr(out) }.to_bytes().to_vec();
-        let grammar = String::from_utf8(grammar_bytes)
-            .map_err(|err| LlamaCppError::JsonSchemaToGrammarError(err.to_string()))?;
-        Ok(grammar)
+    let result = if !status_is_ok(rc) || out.is_null() {
+        Err(LlamaCppError::JsonSchemaToGrammarError(format!(
+            "ffi error {rc}"
+        )))
+    } else {
+        unsafe { CStr::from_ptr(out) }
+            .to_str()
+            .map(str::to_owned)
+            .map_err(|err| LlamaCppError::JsonSchemaToGrammarError(err.to_string()))
     };
 
     unsafe { llama_cpp_sys_2::llama_rs_string_free(out) };
@@ -354,6 +356,13 @@ pub fn json_schema_to_grammar(schema_json: &str) -> Result<String> {
 #[cfg(all(test, feature = "common"))]
 mod tests {
     use super::json_schema_to_grammar;
+
+    #[test]
+    fn schema_conversion_recovers_after_errors() {
+        assert!(json_schema_to_grammar("{").is_err());
+        assert!(json_schema_to_grammar("{\0}").is_err());
+        assert!(json_schema_to_grammar(r#"{"type":"integer"}"#).is_ok());
+    }
 
     #[test]
     fn json_schema_string_api_returns_grammar() {
@@ -496,7 +505,7 @@ pub struct LlamaBackendDevice {
     pub index: usize,
     /// The name of the device (e.g. "Vulkan0")
     pub name: String,
-    /// A description of the device (e.g. "NVIDIA GeForce RTX 3080")
+    /// A description of the device (e.g. "NVIDIA `GeForce` RTX 3080")
     pub description: String,
     /// The backend of the device (e.g. "Vulkan", "CUDA", "CPU")
     pub backend: String,
@@ -628,19 +637,20 @@ pub fn send_logs_to_tracing(options: LogOptions) {
     static MTMD_STATE: OnceLock<Box<log::State>> = OnceLock::new();
     static GGML_STATE: OnceLock<Box<log::State>> = OnceLock::new();
 
-    let llama_heap_state = Box::as_ref(
-        LLAMA_STATE
-            .get_or_init(|| Box::new(log::State::new(log::Module::LlamaCpp, options.clone()))),
-    ) as *const _;
+    let llama_heap_state =
+        std::ptr::from_ref(Box::as_ref(LLAMA_STATE.get_or_init(|| {
+            Box::new(log::State::new(log::Module::LlamaCpp, options.clone()))
+        })));
 
     #[cfg(feature = "mtmd")]
-    let mtmd_heap_state = Box::as_ref(
-        MTMD_STATE.get_or_init(|| Box::new(log::State::new(log::Module::Mtmd, options.clone()))),
-    ) as *const _;
+    let mtmd_heap_state =
+        std::ptr::from_ref(Box::as_ref(MTMD_STATE.get_or_init(|| {
+            Box::new(log::State::new(log::Module::Mtmd, options.clone()))
+        })));
 
-    let ggml_heap_state = Box::as_ref(
-        GGML_STATE.get_or_init(|| Box::new(log::State::new(log::Module::GGML, options))),
-    ) as *const _;
+    let ggml_heap_state = std::ptr::from_ref(Box::as_ref(
+        GGML_STATE.get_or_init(|| Box::new(log::State::new(log::Module::Ggml, options))),
+    ));
 
     unsafe {
         llama_cpp_sys_2::llama_log_set(Some(logs_to_trace), llama_heap_state as *mut _);

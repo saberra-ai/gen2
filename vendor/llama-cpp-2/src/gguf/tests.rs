@@ -2,7 +2,7 @@ use std::path::Path;
 
 use super::*;
 
-const FIXTURE: &str = "src/gguf/ggml-vocab-bert-bge.gguf";
+const FIXTURE: &str = "../llama-cpp-sys-2/llama.cpp/models/ggml-vocab-bert-bge.gguf";
 
 #[test]
 fn opens_valid_file() {

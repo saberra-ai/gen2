@@ -394,7 +394,7 @@ impl LlamaContextParams {
         self.context_params.rope_freq_scale
     }
 
-    /// Set the YaRN extrapolation mix factor
+    /// Set the `YaRN` extrapolation mix factor
     ///
     /// # Examples
     ///
@@ -409,13 +409,13 @@ impl LlamaContextParams {
         self
     }
 
-    /// Get the YaRN extrapolation mix factor
+    /// Get the `YaRN` extrapolation mix factor
     #[must_use]
     pub fn yarn_ext_factor(&self) -> f32 {
         self.context_params.yarn_ext_factor
     }
 
-    /// Set the YaRN magnitude scaling factor
+    /// Set the `YaRN` magnitude scaling factor
     ///
     /// # Examples
     ///
@@ -430,13 +430,13 @@ impl LlamaContextParams {
         self
     }
 
-    /// Get the YaRN magnitude scaling factor
+    /// Get the `YaRN` magnitude scaling factor
     #[must_use]
     pub fn yarn_attn_factor(&self) -> f32 {
         self.context_params.yarn_attn_factor
     }
 
-    /// Set the YaRN low correction dim
+    /// Set the `YaRN` low correction dim
     ///
     /// # Examples
     ///
@@ -451,13 +451,13 @@ impl LlamaContextParams {
         self
     }
 
-    /// Get the YaRN low correction dim
+    /// Get the `YaRN` low correction dim
     #[must_use]
     pub fn yarn_beta_fast(&self) -> f32 {
         self.context_params.yarn_beta_fast
     }
 
-    /// Set the YaRN high correction dim
+    /// Set the `YaRN` high correction dim
     ///
     /// # Examples
     ///
@@ -472,13 +472,13 @@ impl LlamaContextParams {
         self
     }
 
-    /// Get the YaRN high correction dim
+    /// Get the `YaRN` high correction dim
     #[must_use]
     pub fn yarn_beta_slow(&self) -> f32 {
         self.context_params.yarn_beta_slow
     }
 
-    /// Set the YaRN original context size
+    /// Set the `YaRN` original context size
     ///
     /// # Examples
     ///
@@ -493,7 +493,7 @@ impl LlamaContextParams {
         self
     }
 
-    /// Get the YaRN original context size
+    /// Get the `YaRN` original context size
     #[must_use]
     pub fn yarn_orig_ctx(&self) -> u32 {
         self.context_params.yarn_orig_ctx

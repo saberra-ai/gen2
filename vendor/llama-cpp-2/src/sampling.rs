@@ -73,6 +73,10 @@ impl LlamaSampler {
     }
 
     /// Try accepting a token from the sampler. Returns an error if the sampler throws.
+    ///
+    /// # Errors
+    ///
+    /// Returns the native error when the sampler rejects the token.
     #[cfg(feature = "common")]
     pub fn try_accept(&mut self, token: LlamaToken) -> Result<(), SamplerAcceptError> {
         let sampler_result =
@@ -96,7 +100,7 @@ impl LlamaSampler {
     /// Gets the random seed used by this sampler.
     ///
     /// Returns:
-    /// - For random samplers (dist, mirostat, mirostat_v2): returns their current seed
+    /// - For random samplers (dist, mirostat, `mirostat_v2)`: returns their current seed
     /// - For sampler chains: returns the first non-default seed found in reverse order
     /// - For all other samplers: returns 0xFFFFFFFF
     #[must_use]
@@ -296,7 +300,10 @@ impl LlamaSampler {
     }
 
     /// Grammar sampler
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid input strings or when the native grammar sampler cannot be created.
     pub fn grammar(
         model: &LlamaModel,
         grammar_str: &str,
@@ -332,8 +339,11 @@ impl LlamaSampler {
     /// Lazy grammar sampler, introduced in <https://github.com/ggerganov/llama.cpp/pull/9639>
     ///
     /// This sampler enforces grammar rules only when specific trigger words or tokens are encountered.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid input strings or when the native grammar sampler cannot be created.
     #[cfg(feature = "common")]
-    #[must_use]
     pub fn grammar_lazy(
         model: &LlamaModel,
         grammar_str: &str,
@@ -378,7 +388,10 @@ impl LlamaSampler {
     /// invalid pattern aborts instead of returning
     /// [`GrammarError::NullGrammar`]. An unparseable grammar is reported with a
     /// null pointer either way.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid input strings or when the native grammar sampler cannot be created.
     pub fn grammar_lazy_patterns(
         model: &LlamaModel,
         grammar_str: &str,
@@ -642,12 +655,20 @@ impl LlamaSampler {
     /// // Assuming vocab_size of 32000
     /// let sampler = LlamaSampler::logit_bias(32000, &biases);
     /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of biases exceeds the native signed 32-bit limit.
     #[must_use]
     pub fn logit_bias(n_vocab: i32, biases: &[LlamaLogitBias]) -> Self {
         let data = biases.as_ptr().cast::<llama_cpp_sys_2::llama_logit_bias>();
 
         let sampler = unsafe {
-            llama_cpp_sys_2::llama_sampler_init_logit_bias(n_vocab, biases.len() as i32, data)
+            llama_cpp_sys_2::llama_sampler_init_logit_bias(
+                n_vocab,
+                i32::try_from(biases.len()).expect("too many logit biases"),
+                data,
+            )
         };
 
         Self { sampler }
