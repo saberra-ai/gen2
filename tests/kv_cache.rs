@@ -116,6 +116,7 @@ fn native_restore_matches_live_append_and_rejects_an_edited_assistant() {
         reports[1].kv_reuse,
         Some(KvReuse::WarmAppend(stats.tokens_skipped as usize))
     );
+    let retained = stats.tokens_skipped;
     drop((reference, model));
 
     let (writer, model) = open("alice");
@@ -137,6 +138,10 @@ fn native_restore_matches_live_append_and_rejects_an_edited_assistant() {
     assert_eq!(run(&model, &mut restored, second), expected);
     let stats = reader.kv_cache_stats();
     assert_eq!(stats.exact_restores, 1, "{stats:?}");
+    assert_eq!(
+        stats.tokens_skipped, retained,
+        "restored and live prefix lengths differ"
+    );
     assert_eq!(
         reader.execution_reports()[0].kv_reuse,
         Some(KvReuse::ExactRestore(stats.tokens_skipped as usize))
