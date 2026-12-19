@@ -49,6 +49,16 @@ fn discard_spare(rt: &Runtime) {
     }
 }
 
+fn late_revocation(pair: usize, reused: bool) -> bool {
+    !reused && pair >= TRAIN && (pair - TRAIN).is_multiple_of(5)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Preview {
+    expected_reuse: bool,
+    prediction_us: [u64; 2],
+}
+
 #[derive(Serialize, Deserialize)]
 struct Sample {
     pair: usize,
@@ -56,6 +66,8 @@ struct Sample {
     prompt_tokens: u32,
     output_sha256: String,
     cost: CostSample,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<Preview>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,7 +157,8 @@ fn live_generation_forecast() {
             predictions = Some(predict(&table, &pooled, base));
         }
         for reused in [pair % 2 == 1, pair % 2 == 0] {
-            if !reused {
+            let revoke = late_revocation(pair, reused);
+            if !reused && !revoke {
                 discard_spare(&rt);
             }
             let mut trial = request().calibration_trial(scope).unwrap();
@@ -158,6 +171,23 @@ fn live_generation_forecast() {
                 .max_tokens(CAP as usize);
             let preview = generation.explain_schedule();
             assert_eq!(preview.context_policy, Some(ContextPolicy::TryReuse));
+            let forecast = preview.generation_forecast(&table, base);
+            let prediction = (pair >= TRAIN).then(|| {
+                let f = forecast.unwrap();
+                assert_eq!(f.successes, TRAIN);
+                Preview {
+                    expected_reuse: preview.expected_context == Some(GenerationContext::Reused),
+                    prediction_us: [f.first_visible_p50, f.completion_p50]
+                        .map(|d| d.as_micros() as u64),
+                }
+            });
+            if revoke {
+                discard_spare(&rt);
+            }
+            let dispatch = generation.explain_schedule();
+            assert_eq!(dispatch.context_policy, Some(ContextPolicy::TryReuse));
+            assert_eq!(dispatch.expected_context, Some(context(reused)));
+            assert_eq!(preview.expected_context, Some(context(reused || revoke)));
             let answer = generation.run().unwrap();
             assert_eq!(answer.text(), [word(pair); CAP as usize].join(" "));
             assert_eq!(rt.stats().active_sessions, 0);
@@ -166,7 +196,7 @@ fn live_generation_forecast() {
             assert_eq!(report.outcome, Outcome::Length);
             assert_eq!(report.completion_tokens, Some(CAP));
             let analysis = rt.explain_analyze(report.request_id).unwrap();
-            assert_eq!(analysis.schedule, Some(preview));
+            assert_eq!(analysis.schedule, Some(dispatch));
             assert_eq!(analysis.generation_context(), Some(context(reused)));
             phase_us(&analysis.native, NativePhase::ContextCreate, !reused);
             phase_us(&analysis.native, NativePhase::ContextReuse, reused);
@@ -205,6 +235,7 @@ fn live_generation_forecast() {
                 prompt_tokens: report.prompt_tokens.unwrap(),
                 output_sha256: hex::encode(Sha256::digest(answer.text().as_bytes())),
                 cost,
+                preview: prediction,
             });
         }
     }
@@ -223,7 +254,7 @@ fn live_generation_forecast() {
     serde_json::to_writer(file, &capture).unwrap();
 }
 
-fn errors(run: &Capture) -> [[f64; 2]; 2] {
+fn errors(run: &Capture, predispatch: bool) -> [[f64; 2]; 2] {
     let mut split = Calibration::new(2);
     let mut mixed = Calibration::new(1);
     assert_eq!(run.samples.len(), 2 * (TRAIN + HOLDOUT));
@@ -244,6 +275,7 @@ fn errors(run: &Capture) -> [[f64; 2]; 2] {
         assert!(c.first_visible_us > 0 && c.remaining_decode_us > 0);
         assert_eq!(c.validation_us, 0);
         if pair < TRAIN {
+            assert!(sample.preview.is_none());
             let key = run.base.for_generation(context(sample.reused));
             split.record(key, Measurement::Success(c)).unwrap();
             mixed.record(run.base, Measurement::Success(c)).unwrap();
@@ -253,13 +285,26 @@ fn errors(run: &Capture) -> [[f64; 2]; 2] {
             let table = Calibration::import(&split.export().unwrap(), 2).unwrap();
             assert_eq!(predict(&table, &mixed, run.base), run.predictions_us);
         }
+        let prediction = if predispatch {
+            let preview = sample.preview.as_ref().unwrap();
+            let expected_hit = sample.reused || late_revocation(pair, sample.reused);
+            assert_eq!(preview.expected_reuse, expected_hit);
+            assert_eq!(
+                preview.prediction_us,
+                run.predictions_us[usize::from(expected_hit)]
+            );
+            preview.prediction_us
+        } else {
+            assert!(sample.preview.is_none());
+            run.predictions_us[usize::from(sample.reused)]
+        };
         let first = c.setup_us + c.queue_us + c.first_visible_us;
         for (metric, actual) in [first, first + c.remaining_decode_us]
             .into_iter()
             .enumerate()
         {
-            for (column, profile) in [2, usize::from(sample.reused)].into_iter().enumerate() {
-                let prediction = run.predictions_us[profile][metric];
+            for (column, profile) in [run.predictions_us[2], prediction].into_iter().enumerate() {
+                let prediction = profile[metric];
                 errors[metric][column]
                     .push(100. * prediction.abs_diff(actual) as f64 / actual as f64);
             }
@@ -275,12 +320,49 @@ fn errors(run: &Capture) -> [[f64; 2]; 2] {
 
 #[test]
 fn replay_generation_forecasts() {
+    replay(false);
+}
+
+#[test]
+fn replay_predispatch_forecasts() {
+    replay(true);
+}
+
+fn latency(model: &str, holdout: &[Sample]) {
+    for reused in [false, true] {
+        let mut first = Vec::new();
+        let mut complete = Vec::new();
+        for sample in holdout.iter().filter(|s| s.reused == reused) {
+            let c = sample.cost;
+            let visible = c.setup_us + c.queue_us + c.first_visible_us;
+            first.push(visible);
+            complete.push(visible + c.remaining_decode_us);
+        }
+        for (clock, mut times) in [("first", first), ("complete", complete)] {
+            times.sort_unstable();
+            let n = times.len();
+            assert_eq!(n, 5 * HOLDOUT);
+            let p50 = times[n / 2];
+            let p95 = times[(95 * n).div_ceil(100) - 1];
+            let under = times.partition_point(|&us| us < 100_000);
+            eprintln!("{model} reused={reused} {clock} p50={p50}us p95={p95}us <100ms={under}/{n}");
+        }
+    }
+}
+
+fn replay(predispatch: bool) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("benches/results/embedded/generation");
+    let root = if predispatch {
+        root.join("predispatch")
+    } else {
+        root
+    };
     let pins: serde_json::Value =
         serde_json::from_str(include_str!("../../benches/fixtures/embedded/models.json")).unwrap();
     for (file, model) in [("qwen", "qwen3-0.6b"), ("llama", "llama-3.2-3b-instruct")] {
         let mut base = None;
+        let mut holdout = Vec::new();
         for launch in 1..=5 {
             let path = root.join(format!("{file}-{launch}.json"));
             let run: Capture = serde_json::from_reader(File::open(path).unwrap()).unwrap();
@@ -292,8 +374,14 @@ fn replay_generation_forecasts() {
             assert_eq!(run.base.output_tokens, CAP);
             assert_eq!(run.base.context_tokens, 4096);
             assert_eq!(run.base, *base.get_or_insert(run.base));
-            let [first, complete] = errors(&run);
+            let [first, complete] = errors(&run, predispatch);
             eprintln!("{file} {launch} first {first:.2?} complete {complete:.2?}");
+            if predispatch {
+                holdout.extend(run.samples.into_iter().skip(2 * TRAIN));
+            }
+        }
+        if predispatch {
+            latency(file, &holdout);
         }
     }
 }

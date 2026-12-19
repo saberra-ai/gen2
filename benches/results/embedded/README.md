@@ -91,7 +91,7 @@ This holds out a process launch with a repeated prompt. The numbers exclude setu
 
 ### Forecast independent generations
 
-The [one-shot trials](generation/README.md) show why a resident model with cold KV can still have two different setup costs. They compare a pooled median with separate forecasts for creating and reusing a cleared native context.
+The [one-shot trials](generation/README.md) show why a resident model with cold KV can still have two different setup costs. They compare a pooled median with separate forecasts for creating and reusing a cleared native context. The [follow-up](generation/README.md#forecast-before-dispatch) records the planner’s prediction before inference and includes deliberately stale predictions in the score.
 
 ### Forecast unseen text previews
 

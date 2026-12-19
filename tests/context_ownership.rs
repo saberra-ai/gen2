@@ -5,7 +5,7 @@ use gen2::{
     advanced::ownership::{self, Counts},
     model::ThinkingMode,
     output::FinishReason,
-    planning::{ContextPolicy, HostSignals, PrefillPolicy, Pressure, Thermal},
+    planning::{ContextPolicy, GenerationContext, HostSignals, PrefillPolicy, Pressure, Thermal},
 };
 use std::time::{Duration, Instant};
 
@@ -107,10 +107,19 @@ fn check_ownership(cpu_only: bool) {
             preview(ContextPolicy::TryReuse)
         );
         assert_eq!(settled(&rt, 0, charge).created, baseline.created);
+        let waiting = request("apple");
+        let expect = |context| {
+            assert_eq!(
+                waiting.explain_schedule().expected_context,
+                reuse.then_some(context)
+            );
+        };
+        expect(GenerationContext::Created);
         let parked = u64::from(reuse);
         for word in ["apple", "blue", "green", "apple"] {
             check(word);
             settled(&rt, parked, charge);
+            expect(GenerationContext::Reused);
         }
         let created = counts("llama_contexts").created - baseline.created;
         assert_eq!(created, if reuse { 1 } else { 4 });
@@ -123,6 +132,7 @@ fn check_ownership(cpu_only: bool) {
             settled(&rt, parked, charge).created,
             baseline.created + created
         );
+        assert!(sampled.explain_schedule().expected_context.is_none());
         let sampled = sampled.run().unwrap();
         assert!(!sampled.text().is_empty());
         assert_eq!(
@@ -130,9 +140,11 @@ fn check_ownership(cpu_only: bool) {
             baseline.created + created + 1
         );
 
+        expect(GenerationContext::Created);
         for drain in [true, false] {
             check("apple");
             settled(&rt, parked, charge);
+            expect(GenerationContext::Reused);
             let mut stream = model
                 .generate("Count from 1 to 500, one number per line.")
                 .reasoning(ThinkingMode::Off)
@@ -144,6 +156,7 @@ fn check_ownership(cpu_only: bool) {
                 stream.next().unwrap().unwrap(),
                 Event::TextDelta(_)
             ));
+            expect(GenerationContext::Created);
             if drain {
                 stream.canceller().cancel();
                 assert_eq!(
@@ -154,12 +167,14 @@ fn check_ownership(cpu_only: bool) {
                 drop(stream);
             }
             settled(&rt, 0, charge);
+            expect(GenerationContext::Created);
         }
 
         check("apple");
         settled(&rt, parked, charge);
         rt.evict(&model).unwrap();
         settled(&rt, 0, 0);
+        expect(GenerationContext::Created);
         check("blue");
         settled(&rt, parked, charge);
 
@@ -173,6 +188,7 @@ fn check_ownership(cpu_only: bool) {
         let before_veto = counts("llama_contexts").created;
         publish(&rt, Some(Thermal::Fair), None);
         publish(&rt, None, None);
+        expect(GenerationContext::Created);
         check("green");
         assert_eq!(settled(&rt, parked, charge).created, before_veto + 1);
 
@@ -226,6 +242,7 @@ fn check_ownership(cpu_only: bool) {
         settled(&rt, parked, charge);
         publish(&rt, None, Some(Pressure::Constrained));
         assert_eq!(rt.memory_snapshot().pressure, Pressure::Constrained);
+        assert!(waiting.explain_schedule().expected_context.is_none());
         assert_eq!(
             request("blue").explain_schedule().context_policy,
             preview(ContextPolicy::Host)

@@ -188,7 +188,8 @@ Call `explain_schedule()` on the same request you intend to run or stream. It re
 ```rust
 let request = model.generate("Name a river in Egypt.").greedy().max_tokens(8);
 let preview = request.explain_schedule();
-eprintln!("Context policy {:?}", preview.context_policy);
+eprintln!("Policy {:?}   Expected allocation {:?}",
+    preview.context_policy, preview.expected_context);
 let answer = request.run()?;
 ```
 
@@ -201,7 +202,7 @@ let answer = request.run()?;
 | `Some(Host)` | Current host conditions disallow prewarming. |
 | `None` | This is a turn on a reusable conversation. |
 
-The planner checks again at dispatch. A thermal warning can change `TryReuse` to `Host`. A later `structured` call supplies its schema at dispatch and gets its own decision. With execution history enabled, compare the preview with `analysis.schedule.context_policy`, then check the [native operations](#explain-a-completed-turn) to see what ran. A late host veto, cache conflict or backend limitation can still prevent reuse.
+With `TryReuse`, the planner can see whether a cleared context is available now. The [forecast](#forecast-independent-generations) uses that snapshot to choose a measured cost profile. The planner checks again at dispatch. A thermal warning can change `TryReuse` to `Host`. A later `structured` call supplies its schema at dispatch and gets its own decision. With execution history enabled, compare the preview with `analysis.schedule.context_policy`, then check the [native operations](#explain-a-completed-turn) to see what ran. A late host veto, cache conflict or backend limitation can still prevent reuse.
 
 For repeated independent prompts, opt in with `Runtime::builder().reuse_one_shot_contexts(true)`. Each llama.cpp controller can keep one [cleared native allocation](../benches/results/embedded/decode/README.md#reuse-a-cleared-context) after a successful greedy text request. This uses memory within the resident session allowance even while `active_sessions` is zero. The next compatible call gets a new sampler and prefills the entire input. Its KV status stays `Cold`. Keep using a `Session` for follow-up questions that can reuse actual conversation history.
 
@@ -255,6 +256,8 @@ For example, the [64-token Qwen control](../benches/results/embedded/decode/READ
 In a [paired generation test](../benches/results/embedded/decode/README.md#where-generation-waits), even the fastest 64-token Qwen delivery took 258 ms from first to last text. Preparing the prompt can shorten the initial wait. Hitting a 100 ms deadline for the full reply would also require faster generation or fewer tokens.
 
 A [short generation test](../benches/results/embedded/decode/README.md#how-often-did-inference-finish-under-100-ms) measured a resident Qwen3 0.6B model on an M4 Pro. All 60 four-token calls returned in under 100 ms. At 16 tokens, all 60 reached first text within that time, but only five returned. These calls repeated a word. Measure accepted results on your own workload.
+
+In the [independent four-token test](../benches/results/embedded/generation/README.md#measured-latency-for-four-tokens), all 75 Llama 3.2 3B calls that reused a cleared allocation delivered text within 100 ms. None finished within 100 ms. If the application waits for the last token, check the completion forecast and allow for a fresh allocation when reuse is uncertain.
 
 For a short decision, request just the answer and validate it. A tight output cap can cut off a valid reply. On a [checked recall task](../benches/results/embedded/latency/README.md#preparing-a-known-prompt), Qwen returned eight tokens with a 64-token cap. With the known prefix prepared in advance, median completion was 98.1 ms and p95 was 116.3 ms. Only 14 of 20 replies finished within 100 ms. For longer answers, [stream the first text](#favor-earlier-text-on-a-quiet-device) and measure the gaps between deliveries.
 
@@ -897,11 +900,16 @@ use gen2::planning::{GenerationContext, MemoryPeaks, TrialOutcome};
 
 let mut trial = request.calibration_trial(scope)?;
 let base = trial.key();
-let answer = trial.generate("Name the capital of Japan in one word.")?
+let reply = trial.generate("Name the capital of Japan in one word.")?
     .greedy()
     .reasoning(ThinkingMode::Off)
-    .max_tokens(8)
-    .run()?;
+    .max_tokens(8);
+let plan = reply.explain_schedule();
+if let Some(forecast) = plan.generation_forecast(&table, base) {
+    eprintln!("Expected {:?}   First text {:?}   Complete {:?}",
+        plan.expected_context, forecast.first_visible_p50, forecast.completion_p50);
+}
+let answer = reply.run()?;
 let accepted = answer.text().trim() == "Tokyo";
 let outcome = trial.record(&mut table, accepted, None, MemoryPeaks::default())?;
 if let TrialOutcome::Recorded(_) = outcome {
@@ -917,7 +925,9 @@ Handle `Pending` and `Skipped` as [above](#record-a-verified-trial). Always deri
 
 For one-shot trials use ordinary visible text. `analysis.generation_context()` reports `Created`, `Reused` or `Unobserved` for an independent request. It returns `None` on a conversation or absent schedule. Use the final analysis after controller release. A successful cost needs an unambiguous native operation and cold KV. Ambiguous failures or cancellations can be counted separately under `Unobserved`. Grammar and validation measurements need the conversation path.
 
-A preview of `TryReuse` grants permission. It cannot tell you whether a compatible spare will be available at dispatch. When the next allocation is uncertain, retain both estimates. The runtime does not promote a placement from a predicted hit. Keep the same device, model, workload and effective sampling and batching settings when comparing these estimates.
+Enable `Runtime::builder().reuse_one_shot_contexts(true)` to preview allocation for eligible greedy text requests. When `context_policy` is `TryReuse`, `expected_context` reports `Reused` if the controller has published a cleared context for the current generation. Otherwise it reports `Created`. Other policies leave the field empty. Pass the matching trial’s base key to `generation_forecast`. The method returns `None` if the indicated profile lacks evidence. It never substitutes timing from the other path.
+
+A preview reserves nothing. Another caller can take the spare and a host signal can revoke it. Dispatch samples availability again. Compare the dispatched schedule in `explain_analyze` with `generation_context()` after release. The trial trains on the observed operation. Keep both estimates for decisions where a miss is costly. The runtime does not promote a placement from a predicted hit. Keep the same device, model, workload and effective sampling and batching settings when comparing these estimates.
 
 ### Bind a comparison to approved files
 
