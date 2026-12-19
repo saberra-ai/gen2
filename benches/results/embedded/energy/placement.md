@@ -2,6 +2,8 @@
 
 On one M4 Pro, Gen2 chose CPU with the static catalog and Metal with verified calibration. **Calibrated requests finished under 100 ms in 60 of 60 trials. Static requests did so in 4 of 60.** All 120 requests returned the correct JSON value. This measures routing between two already resident configurations of Qwen3 0.6B Q4_K_M. It excludes loading either set of weights from storage.
 
+See the [reload comparison](mixed/README.md) for the same variants when only CPU is resident.
+
 ## Time through a usable answer
 
 Each launch used the same 30 distinct packing lists and three sets of ten permitted item names. These inputs were absent from screening and calibration. A fresh process rebuilt the profiles using training observations alone, exported and imported the table, verified both live keys and warmed the models. Each pair alternated which policy ran first. The next launch used the other profile and reversed the order.

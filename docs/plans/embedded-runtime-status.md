@@ -741,6 +741,10 @@ At `b1604ff5`, a qualified balanced pair ranks by measured completion p95 for ev
 
 On a shared M4 Pro, [two fresh processes](../../benches/results/embedded/energy/placement.md) loaded Qwen3 0.6B Q4_K_M on CPU and Metal, imported verified evidence from prior launches and executed the catalog choice on 30 packing lists each. The static policy chose CPU. Calibrated planning chose Metal. P95 time through the correct checked result fell from 113.14 to 81.65 ms and from 114.85 to 81.30 ms. All 120 values were correct. Both linear and p95 forecasts preferred Metal, so the speedup measures calibration against static placement. The task used warm weights, a ten-choice JSON field and repeated inputs across launches. Whole-device energy, cold placement and other device profiles remain open.
 
+### One resident placement
+
+A [mixed-residency test](../../benches/results/embedded/energy/mixed/README.md) kept the CPU placement resident and evicted Metal before every request. The two verified comparisons correctly kept the original control. Speed improved on CPU, but its measured process energy exceeded the allowed increase. In a separate comparison, supplying the old warm costs only for resident models selected CPU and cut caller p95 from 518 to 208 ms and from 497 to 180 ms. Process energy rose 25% and 32%. All 120 receipt values matched their expected items. The workload, power measurement and hardware limit these results to an explicit deployment choice.
+
 ## One-token completion
 
 The [whole-turn forecast](../embedded-runtime.md#forecast-a-complete-reply) includes work after a one-token answer. For a qualified pair in balanced mode, the planner ranks one-token completion by measured p95 after first-visible lateness and quality. A [verified catalog test](../../tests/verified_calibration.rs) checks the selected plan, the first-text override, power saving and EXPLAIN using synthetic measurements.

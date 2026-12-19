@@ -12,7 +12,7 @@ struct RoutedRun {
     pairs: Vec<[Turn; 2]>,
 }
 
-const ITEMS: [[&str; 10]; 3] = [
+pub(super) const ITEMS: [[&str; 10]; 3] = [
     [
         "garden hose",
         "winter boots",

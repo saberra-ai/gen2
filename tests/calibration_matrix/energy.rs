@@ -90,6 +90,8 @@ fn energy_scope(placement: bool) -> super::CalibrationScope<'static> {
     }
 }
 
+#[path = "residency.rs"]
+mod residency;
 #[path = "routed.rs"]
 mod routed;
 
