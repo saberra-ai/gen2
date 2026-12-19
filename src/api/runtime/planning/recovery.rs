@@ -434,6 +434,29 @@ mod tests {
     }
 
     #[test]
+    fn backend_cancelled_reload_is_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = hybrid_header(dir.path());
+        let rt = Runtime::builder()
+            .max_active_sessions(1)
+            .resident_memory_budget_mb(8192)
+            .build()
+            .unwrap();
+        let request = rt.load_with(&path).context_window(4096, 1536, 512);
+        let script = Script::new();
+        let model = scripted_model(&rt, &request.plan().unwrap(), script.clone());
+        rt.evict(&model).unwrap();
+        let script = script.failing_load(|| ExecError::Cancelled);
+        let report =
+            request.load_with_policy(&DegradationPolicy::new([Degradation::ReduceContext]));
+        assert_eq!(script.count("reload_model"), 1);
+        assert_eq!(report.attempts.len(), 1);
+        assert_eq!(report.attempts[0].status, LoadStatus::Cancelled);
+        assert!(matches!(report.result, Err(Error::LoadCancelled)));
+        assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(0));
+    }
+
+    #[test]
     fn planned_restore_retries_only_typed_capacity_failure() {
         for (allocation, cancel) in [(false, false), (true, false), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
@@ -480,7 +503,11 @@ mod tests {
                 assert_eq!(report.attempts[1].status, LoadStatus::Loaded);
                 assert_eq!(report.result.unwrap().id(), fallback.id());
             } else {
-                assert!(matches!(report.result, Err(Error::Load(_))));
+                assert!(
+                    matches!(&report.result, Err(Error::Load(message)) if message == "invalid model file: out of memory"),
+                    "{:?}",
+                    report.result
+                );
                 assert_eq!(report.attempts.len(), 1);
                 assert_eq!(report.attempts[0].status, LoadStatus::Failed);
             }
