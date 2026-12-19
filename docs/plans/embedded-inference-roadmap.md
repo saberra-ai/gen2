@@ -248,7 +248,7 @@ Run the check against the effective prompt, tools, options, and backend before s
 
 Add an opt-in typed result helper over `Turn::json_schema`, `Turn::request_schema`, and `Response`. Preserve the original finish reason and statistics on failure. For strict JSON, require a completed stop, the enforced context receipt, successful parsing, schema validation, and deserialization. Expose a host validator for business rules. Refuse unsupported schema constructs before generation.
 
-Preserve `full_context()` as a cold, frozen, exact text path. Keep the positive output reservation and the ban on warm append, persistence, speculative decoding, media, and pause or resume. Keep request-owned schemas separate from offered tools. Audit the ordinary grammar construction fallback in `src/backend/llama/session.rs` so a failed matcher can never produce a validated success. Document existing convenience behavior separately.
+Preserve `full_context()` as a cold, frozen, exact text path. Keep the positive output reservation and the ban on warm append, persistence, speculative decoding, media, and pause or resume. Keep request-owned schemas separate from offered tools. Audit the ordinary grammar construction fallback in `src/backend/llama/session.rs` so a failed matcher can never produce a validated success. Document existing convenience behavior separately. For greedy requests with narrow masks, [compact candidate evaluation](../../benches/results/embedded/grammar/README.md) retains native penalty and acceptance semantics. Continue checking complete output bytes, task accuracy, cancellation and latency by workload.
 
 ### 1.3 Verify tool proposals
 

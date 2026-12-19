@@ -751,6 +751,10 @@ With execution history enabled, `explain_analyze` publishes backend call timings
 
 The [native control](../../src/backend/llama/session/control.rs) originally repeated an acceptance already performed by the native sampler. Gen2 made the same mistake. Once the control accepted each token once, a 64-token frequency penalty window with a 0.8 penalty exposed output differences at byte 210 on Qwen and 165 on Llama. After `2d0959ae` both 128-token greedy outputs matched native sampling with and without the penalty. The masked grammar path explicitly accepts its chosen token after applying the sampler. A rejected draft leaves a sampled correction outside the verified KV prefix. Unit tests cover mismatch after two accepted proposals, end of generation, full acceptance and clipping to the output budget. A live target and draft are still required to qualify this path.
 
+### Greedy grammar selection
+
+For sparse constraints the llama.cpp backend now builds candidates in vocabulary order for the allowed tokens and the initial token-zero position. It retains the native sampler and its accepted-token history. Broad masks, mismatched row widths, non-greedy requests and unsupported penalties keep the full candidate list. The [native comparison](../../benches/results/embedded/grammar/README.md) measures caller time through checked JSON and separates backend calls after the first pull. These tests use three short labels and three identifiers per model. They do not qualify unconstrained generation or energy use.
+
 ## DFlash2 selection
 
 The [resident profile](../embedded-runtime.md#qualify-a-fixed-length-workload-on-a-resident-pair) collects paired turns on one loaded model. The application verifies task success, output equivalence and memory use and supplies energy readings. Gen2 checks the recorded decisions, controller release, output length, cache status and draft work. A request that needs a reload is ineligible even when the runtime still accounts for the weights. This profile covers fixed-length greedy text with one visible token per event.

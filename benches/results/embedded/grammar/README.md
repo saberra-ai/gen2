@@ -1,0 +1,102 @@
+# Greedy decoding under a JSON constraint
+
+On a shared M4 Pro, the final build returned a checked inventory identifier in a median **96.8 ms on Qwen3 0.6B** and **232.9 ms on Llama 3.2 3B**, down from 103.8 and 238.3 ms. Qwen's p95 was 100.4 ms. All 408 measured pairs matched byte for byte. Every answer parsed as the expected JSON string, passed schema validation and finished with a natural stop. These results cover small, fixed sets of choices. Open-ended text and arbitrary JSON schemas need their own measurements.
+
+## What changed
+
+The dense control at `38ba220e` copied the logit row, masked disallowed tokens and built a native candidate entry for every token. In the [new path](../../../../src/backend/llama/puller/grammar.rs), the matcher still computes one mask per step. For temperature zero with compatible penalties, a matching row width and at most one eighth of the vocabulary allowed, Gen2 enumerates the allowed token IDs in order. It retains token zero as a masked initial candidate if necessary to reproduce the native greedy scan on ties or invalid scores. The native sampler still applies penalties and architecture bias, then accepts the selected token once.
+
+Other grammar steps keep the full candidate row, filling masked scores directly from the original logits. The one-eighth cutoff is a conservative implementation choice. This experiment did not optimize it. A model can use both representations on different tokens. A broad grammar may see little benefit.
+
+## What we timed
+
+The [probe](../../../../tests/grammar_decode.rs) sends one of three repeated colors or inventory identifiers and constrains the answer to that set. Each pair uses the same input, allowed values, number of prompt and output tokens, and execution settings. Both builds use strict full context, greedy decoding, reasoning off, a 48-token cap, the default responsive policy, 2048 context, no built-in Pio context, eight execution history entries and a fresh session on resident weights. No draft or restored state was used.
+
+Caller time starts immediately before constructing the turn and ends when the validated result returns. It includes preparing the request schema. Registering the approved model, loading weights, preparing the reusable schema, a separate correctness check and waiting for slot release are outside this clock. The first color and first identifier in each process are warmup. The next 34 of each rotate among three strings and alternate which workload goes first. Each row pools 102 measured pairs from three process pairs. Times are milliseconds.
+
+## Final comparison with the penalty check
+
+Per-request overrides can supply penalties after engine validation. A negative repeat multiplier can turn a masked negative infinity into positive infinity. The final build at `e1b476c6` keeps the dense path for nonpositive repeat multipliers and nonfinite penalties. We repeated the full comparison with this check. All six prompts per model still qualify for compact selection.
+
+| Model and task | Output tokens | Dense median | Compact median | Dense p95 | Compact p95 | Median paired saving | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen label | 3 | 44.81 | 43.31 | 47.32 | 45.31 | 1.58 | 90/102 |
+| Qwen identifier | 16 | 103.81 | 96.83 | 107.92 | 100.41 | 7.30 | 101/102 |
+| Llama label | 3 | 120.96 | 119.54 | 125.72 | 124.61 | 0.93 | 69/102 |
+| Llama identifier | 11 | 238.35 | 232.90 | 249.50 | 247.50 | 4.25 | 85/102 |
+
+Identifier medians fell 6.73% for Qwen and 2.28% for Llama. The median saving within each launch pair ranged from 5.70 to 9.64 ms on Qwen and 2.29 to 6.32 ms on Llama. Gains on short labels were smaller. In the second Llama launch pair, label medians differed by only 0.005 ms in favor of the dense build. The [final launch log](guarded/launches.jsonl) records a higher load range of 4.44 to 10.15. Compare each build against its paired control within the same series. The two series cannot isolate the cost of the penalty check.
+
+The execution report measures first text, which may be a provisional opening quote. The backend columns sum the time inside backend calls after the first pull, including outstanding model work, sampling, filtering and the final stop. This excludes the first pull, which can wait on prefill. These overlapping timings cannot be added. Values are pooled medians in milliseconds.
+
+| Workload | Dense first text | Compact first text | Dense backend after first pull | Compact backend after first pull | Faster backend pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen label | 34.21 | 33.60 | 10.68 | 9.69 | 102/102 |
+| Qwen identifier | 42.97 | 42.49 | 60.52 | 54.02 | 101/102 |
+| Llama label | 89.37 | 88.75 | 31.34 | 30.47 | 81/102 |
+| Llama identifier | 120.05 | 119.36 | 117.79 | 113.14 | 87/102 |
+
+A separate check on assistant, extraction and tool tasks reproduced every archived [Qwen](../quality/qwen.json) and [Llama](../quality/llama.json) answer digest. Each model answered seven of nine correctly. Qwen missed the held-out extraction case and Llama missed the held-out assistant case.
+
+## Earlier comparison before the penalty check
+
+The first series used the same dense executable, inputs and timing protocol. We keep its 408 pairs separate from the final release measurements above.
+
+| Model and task | Output tokens | Dense median | Compact median | Dense p95 | Compact p95 | Median paired saving | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen label | 3 | 42.80 | 41.73 | 43.87 | 42.96 | 0.95 | 90/102 |
+| Qwen identifier | 16 | 100.92 | 95.37 | 103.28 | 98.24 | 5.90 | 100/102 |
+| Llama label | 3 | 119.03 | 117.62 | 123.66 | 121.24 | 1.40 | 70/102 |
+| Llama identifier | 11 | 238.17 | 233.15 | 247.23 | 238.82 | 4.81 | 82/102 |
+
+The identifier medians fell 5.50% for Qwen and 2.11% for Llama. Median paired savings subtract the two caller times within each trial before taking the median. Repeated prompts do not establish accuracy on unseen inputs. Process-level effects matter, particularly for Llama labels.
+
+| Median paired saving (ms) | Launch pair 1 | Launch pair 2 | Launch pair 3 |
+| --- | ---: | ---: | ---: |
+| Qwen label | 1.668 | 0.912 | 0.392 |
+| Qwen identifier | 6.340 | 5.839 | 5.374 |
+| Llama label | 3.501 | 0.018 | 0.762 |
+| Llama identifier | 10.611 | 2.127 | 3.031 |
+
+| Workload | Dense first text | Compact first text | Dense backend after first pull | Compact backend after first pull | Faster backend pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen label | 32.14 | 31.85 | 10.63 | 9.88 | 96/102 |
+| Qwen identifier | 40.91 | 40.86 | 60.14 | 54.81 | 102/102 |
+| Llama label | 87.76 | 86.89 | 31.24 | 30.63 | 87/102 |
+| Llama identifier | 120.81 | 118.99 | 117.19 | 113.82 | 98/102 |
+
+## Fixed logits in the earlier build
+
+A separate [fixed-row control](../../../../src/backend/llama/session/control.rs) isolates candidate construction and native selection. It uses one real row at the first step of a three-color regex, with repeat, presence and frequency penalties. It checks token equality while priming the chain with eight accepted tokens. It then holds sampler state fixed for 30 alternating pairs of 32 calls. The following numbers are medians and ranges of batch means in **microseconds per call**. They exclude model evaluation and cannot predict whole-turn speedups.
+
+| Model | Dense entries | Compact entries | Dense µs | Compact µs |
+| --- | ---: | ---: | ---: | ---: |
+| [Qwen](qwen-probe.json) | 151,936 | 12 | 470.31 (460.82–522.67) | 2.09 (2.02–2.78) |
+| [Llama](llama-probe.json) | 128,256 | 12 | 364.00 (358.94–370.02) | 2.25 (2.22–2.37) |
+
+## Reproduce and replay
+
+The [first launch log](launches.jsonl) contains timestamps, one-minute system load at launch and SHA-256 digests for every executable and result. Each arm started a separate release process. Qwen ran dense first in rounds 1 and 3. Llama ran dense first in round 2. Within each process the workload order alternated. The shared 64 GB M4 Pro ran on AC with all 29 layers on Metal and native revision `8642541b255bfb5dc39cd351a178be09013a55d6`. Initial launch loads ranged from 1.82 to 3.00. Two preliminary launches and provisional builds are excluded.
+
+Use the same toolchain and pinned [Qwen and Llama files](../../../fixtures/embedded/models.json) for both builds. In separate checkouts, use commit `38ba220e` for the dense control and `e1b476c6` for the candidate. Run this command in each checkout and save the printed executable path. Both checkouts need the vendored llama.cpp sources.
+
+```sh
+cargo test --locked --offline --release --features validation --test grammar_decode --no-run
+```
+
+Set `DENSE` and `SPARSE` to those two test executable paths and `QWEN` and `LLAMA` to the local GGUF paths. Run from the candidate repository root. The capture directory must be new. Replay checks the archived digests, order, model files by recorded digest, token counts, independent answers, byte equality, stop and validation status, and timing consistency.
+
+```sh
+python3 -B benches/grammar_decode.py "$(mktemp -d)/series" \
+    --dense "$DENSE" --sparse "$SPARSE" --qwen "$QWEN" --llama "$LLAMA"
+python3 -B benches/grammar_decode.py benches/results/embedded/grammar
+python3 -B benches/grammar_decode.py benches/results/embedded/grammar/guarded
+python3 -B -m unittest discover -s benches -p 'test_grammar_decode.py'
+```
+
+For the fixed-row comparison, run this command separately on each of the two pinned files. No executable or model is needed to replay the archived full turns.
+
+```sh
+PIO_TEST_MODEL="$QWEN" cargo test --locked --offline --release --features validation \
+    --lib paired_grammar_candidates -- --ignored --nocapture --test-threads=1
+```

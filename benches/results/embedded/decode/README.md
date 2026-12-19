@@ -27,6 +27,8 @@ The timing run used working changes on `52391f7f` that became `0d5609e7`. It pre
 | After the sampler fix at `2d0959ae` | 40 | 16 and 64 | `0232c1fbd6c172c5b00459cce07650ca59c1ef2bd26607ac8e65767af3040b9f` |
 | After rejecting silent draft fallback in the example | 20 | 16 | `059050541ed5bcc2b81bb902e7eab294a188affa0c79a0d8598b7a45da5ecbe8` |
 
+For strict JSON under narrow grammars, see the separate [paired candidate comparison](../grammar/README.md). It tests the full native penalty chain on a subset of token IDs. The ordinary greedy experiment below is independent.
+
 ## Greedy token selection
 
 **The direct scan is experimental.** Enable it with the `llama-direct-greedy` Cargo feature. Native sampling remains the default because the longer Llama comparison below showed worse completion time.
