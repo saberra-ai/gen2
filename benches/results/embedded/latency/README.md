@@ -623,6 +623,47 @@ GEN2_PREFILL_SHORT=1 GEN2_PREFILL_PAIRS=60 GEN2_PREFILL_OUTPUT=short.jsonl \
 python3 -B benches/responsiveness.py short.jsonl
 ```
 
+### Choosing prompt batches for complete replies
+
+On the shared M4 Pro, both models kept Responsive with a 20 ms allowance per prompt batch. Qwen missed the cost threshold. Llama qualified on speed and energy, but its longest batch took 71.1 ms. The 20 ms limit governs admission and cannot interrupt a running native call. On the subsequent Llama comparisons the longest responsive steps reached 23.9 ms by default and 24.7 ms with the plan.
+
+The [Metal probe](../../../../tests/prefill_calibration.rs) used the same 16-token copy task to compare first text and completion. The planner scored 60 matched pairs per model in two windows. It alternated which policy ran first. Each arrow below runs from Responsive to FirstText. Both clocks start at dispatch. First text ends at the first visible event and completion ends at the terminal report. Process energy covers turn construction through observed slot release. The process meter cannot establish GPU or whole-device energy savings.
+
+| Model | Window | First text p95 (ms) | Completion p95 (ms) | Mean process energy change |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3 0.6B | 1 | 62.3 → 56.8 | 123.3 → 119.1 | -6.3% |
+| Qwen3 0.6B | 2 | 60.7 → 54.2 | 123.3 → 115.0 | -5.3% |
+| Llama 3.2 3B | 1 | 181.7 → 106.3 | 345.5 → 267.0 | -15.4% |
+| Llama 3.2 3B | 2 | 181.4 → 106.3 | 340.8 → 271.3 | -15.1% |
+
+The two verdicts apply the same rule. Across both windows the selected p95 or mean energy must fall by at least 10%, with the other metric increasing by at most 5%. A candidate must also fit the 20 ms step budget. The next table compares the default with the frozen completion plan on 34 subsequent pairs per model. A responsive plan runs the same policy as the default.
+
+| Model | Input tokens | First text verdict | Completion verdict | Longest candidate step | Applied | Median completion (ms) | p95 completion (ms) |
+| --- | ---: | --- | --- | ---: | --- | ---: | ---: |
+| [Qwen3 0.6B](qwen-completion-prefill.jsonl) | 38 | KeepControl | KeepControl | 20.8 ms | Responsive | 106.7 → 106.5 | 109.1 → 109.7 |
+| [Llama 3.2 3B](llama-completion-prefill.jsonl) | 61 | Candidate | Candidate | 71.1 ms | Responsive | 334.0 → 333.7 | 340.2 → 347.1 |
+
+Each scored turn used a resident model, fresh session, 4,096-token context, 4,096 MiB managed limit, greedy decoding and reasoning off. Each had to match all 16 lowercase words byte for byte and finish at the cap. The [replay](../../../responsiveness.py) checks answer hashes, both latency distributions, energy totals, decisions and prompt batches. Training used “apple” and subsequent turns used “blue”. Both words appeared during prompt design and a smoke test. This checks the decision on one repeatable workload. It does not establish general task quality or cancellation latency.
+
+Run once per pinned model on Apple silicon with the environment above and a new output path.
+
+```sh
+GEN2_PREFILL_COPY=1 GEN2_PREFILL_PAIRS=60 GEN2_PREFILL_OUTPUT=completion.jsonl \
+  cargo test --offline --locked --release --test prefill_calibration -- --ignored --test-threads=1
+python3 -B benches/responsiveness.py completion.jsonl
+```
+
+#### When the two objectives disagree
+
+After the 20 ms veto we [retrained on Llama](llama-completion-relaxed.jsonl) and allowed 100 ms per step for the subsequent turns. Use `GEN2_PREFILL_RELAXED=1` with the copy command above and a fresh output file to repeat this configuration. The longest measured training step was 86.6 ms. First text qualified, while completion kept Responsive.
+
+| Window | First text p95 (ms) | Completion p95 (ms) | Mean process energy change |
+| --- | ---: | ---: | ---: |
+| 1 | 260.7 → 168.2 | 514.5 → 488.6 | -11.0% |
+| 2 | 286.3 → 244.3 | 648.3 → 488.7 | -9.5% |
+
+Completion improved enough in the second window alone. Energy improved enough in the first alone. The planner requires the same metric to qualify twice. Both sides therefore ran Responsive on the 34 subsequent pairs. Default and planned completion medians were 381.0 and 383.4 ms. Their p95s were 433.5 and 1,120.4 ms. The one-minute host load average rose from 2.43 to 63.86 during the run. The comparison demonstrates the decision under changing load. It cannot tell us how much time the original qualified profile would have saved at 100 ms.
+
 ### Responsive cancellation on the same build
 
 On a separate run with the default policy and no profile, we repeated the [randomized cancellation protocol](#cancellation) at `cf9257a5`. The release test binary had SHA-256 `6809553abe50c9733c0fd73759bd9729af23328997df741e60e77d6e4d59b7a2`. Each cell gives p95 milliseconds across 30 measured cancellations after warmup. The last column reports the longest native interval in prefill trials.

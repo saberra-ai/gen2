@@ -11,12 +11,13 @@ use gen2::{
     Event, Model, Runtime, Session,
     model::ThinkingMode,
     planning::{
-        Candidate, ExecutionAnalysis, Outcome, PrefillCalibration, PrefillFallback, PrefillPolicy,
-        PrefillRecommendation, Task,
+        Candidate, ExecutionAnalysis, Outcome, PrefillCalibration, PrefillFallback,
+        PrefillObjective, PrefillPolicy, PrefillRecommendation, Task,
     },
 };
 use meter::{Meter, Reading};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::File,
@@ -37,18 +38,28 @@ impl Sample {
     fn summary(&self) -> Value {
         let a = &self.analysis;
         json!({"id":a.report.request_id,"prompt":a.report.prompt_tokens,"reuse":a.report.kv_reuse,
-            "first_us": a.report.first_visible_us, "caller_us":self.visible_us, "reading":self.reading,
+            "first_us": a.report.first_visible_us, "completion_us":a.report.elapsed_us, "caller_us":self.visible_us, "reading":self.reading,
             "policy":a.schedule.unwrap().prefill_policy, "stats":a.prefill, "tokens":a.report.completion_tokens,
             "one_word":self.one_word,"managed_mb": self.managed_mb,"dispatch_fallback":a.schedule.unwrap().prefill_fallback,
-            "outcome":a.report.outcome})
+            "output_sha256":hex::encode(Sha256::digest(self.text.as_bytes())), "outcome":a.report.outcome})
     }
 }
 
+fn copy_sequence() -> bool {
+    env::var_os("GEN2_PREFILL_COPY").is_some()
+}
+
 fn short_prompt() -> bool {
-    env::var_os("GEN2_PREFILL_SHORT").is_some()
+    copy_sequence() || env::var_os("GEN2_PREFILL_SHORT").is_some()
 }
 
 fn repeated(word: &str, count: usize) -> String {
+    if copy_sequence() {
+        return format!(
+            "Repeat this sequence. Respond with only the sequence.\n{}",
+            vec![word; count].join(" ")
+        );
+    }
     let instruction = if short_prompt() {
         "Return only the repeated word, lowercase, without punctuation or formatting.\n"
     } else if word == "apple" {
@@ -60,7 +71,9 @@ fn repeated(word: &str, count: usize) -> String {
 }
 
 fn cap() -> usize {
-    if !short_prompt() && env::var_os("GEN2_PREFILL_HOLDOUT").is_some() {
+    if copy_sequence() {
+        16
+    } else if !short_prompt() && env::var_os("GEN2_PREFILL_HOLDOUT").is_some() {
         32
     } else {
         4
@@ -126,7 +139,11 @@ fn checked(
     let text = response.text();
     assert_eq!(
         analysis.report.outcome,
-        Outcome::Stop,
+        if copy_sequence() {
+            Outcome::Length
+        } else {
+            Outcome::Stop
+        },
         "{text:?} id={id:?} prompt={:?} reuse={:?}",
         analysis.report.prompt_tokens,
         analysis.report.kv_reuse
@@ -135,7 +152,10 @@ fn checked(
         .trim()
         .trim_end_matches('.')
         .eq_ignore_ascii_case(answer);
-    if short_prompt() {
+    if copy_sequence() {
+        assert_eq!(text, vec![answer; cap()].join(" "));
+        assert_eq!(response.usage.completion_tokens, cap() as u32);
+    } else if short_prompt() {
         assert_eq!(text, answer);
         assert_eq!(response.usage.completion_tokens, 1);
     } else if answer == "apple" {
@@ -192,6 +212,10 @@ fn measured_metal_batches() {
     assert!(device.layers > 0 && device.backend.as_deref() == Some("MTL"));
     let mut profile = PrefillCalibration::new(&model).unwrap();
     let mut shadow = PrefillCalibration::new(&model).unwrap();
+    if copy_sequence() {
+        profile.set_objective(PrefillObjective::Completion);
+        shadow.set_objective(PrefillObjective::Completion);
+    }
     let trial = |p| sample(&model, &meter, &mut Session::new(), words, Arm::Trial(p));
     for i in 0..=pairs {
         let (a, b) = if i % 2 == 0 {
@@ -220,7 +244,7 @@ fn measured_metal_batches() {
         }
         writeln!(output,"{}",json!({"trial":i,"model":name,"sha256":hash,"native":env!("GEN2_LLAMA_REVISION"),
             "offload":format!("{device:?}"),"debug":cfg!(debug_assertions),"equal":a.text==b.text,"responsive":a.summary(),
-            "first_text":b.summary(),"review":profile.review(),"shadow":shadow.review().recommendation})).unwrap();
+            "first_text":b.summary(),"review":profile.review(),"shadow":shadow.review().recommendation,"evidence":profile.evidence().ok()})).unwrap();
     }
     let review = profile.review();
     assert_eq!(review.pairs, pairs);
@@ -329,8 +353,13 @@ fn held_out(
 ) {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     let review = profile.review();
+    let budget = if copy_sequence() && env::var_os("GEN2_PREFILL_RELAXED").is_some() {
+        Duration::from_millis(100)
+    } else {
+        STEP_BUDGET
+    };
     let expected = if review.recommendation == PrefillRecommendation::Candidate
-        && review.max_step_us <= 20_000
+        && Duration::from_micros(review.max_step_us) <= budget
     {
         PrefillPolicy::FirstText
     } else {
@@ -339,7 +368,7 @@ fn held_out(
     let input = || repeated("blue", words);
     let run = |arm| checked(model, meter, &mut Session::new(), input(), "blue", arm);
     for trial in 0..=34 {
-        let measured = Arm::Measured(profile, STEP_BUDGET);
+        let measured = Arm::Measured(profile, budget);
         let (a, b) = if trial % 2 == 0 {
             (run(Arm::Default), run(measured))
         } else {
@@ -349,6 +378,7 @@ fn held_out(
         let plan = b.analysis.schedule.unwrap();
         assert_eq!(a.one_word, b.one_word);
         assert_eq!(plan.prefill_review, Some(review));
+        assert_eq!(plan.prefill_budget_us, Some(budget.as_micros() as u64));
         assert_eq!(plan.prefill_policy, expected);
         assert_eq!(a.analysis.report.prompt_tokens, Some(review.prompt_tokens));
         assert_eq!(
@@ -365,7 +395,7 @@ fn held_out(
             b.analysis.prefill.unwrap().first_text_requests > 0,
             expected == PrefillPolicy::FirstText
         );
-        writeln!(output,"{}",json!({"held_out":trial,"equal":a.text==b.text,"default":a.summary(),"planned":b.summary()})).unwrap();
+        writeln!(output,"{}",json!({"held_out":trial,"step_budget_us":plan.prefill_budget_us,"equal":a.text==b.text,"default":a.summary(),"planned":b.summary()})).unwrap();
     }
 
     if short_prompt() {

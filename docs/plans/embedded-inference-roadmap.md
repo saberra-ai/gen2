@@ -470,6 +470,8 @@ Estimate time to usable output as queue delay plus load or restore cost, first v
 
 Use conservative defaults for unknown devices. Require enough matched observations and a material improvement before switching. Start with 30 successful observations and a 10% predicted benefit sustained across two evaluation windows. Tune these provisional thresholds on held-out workloads. Invalidate incompatible data after model, driver, backend, or runtime changes.
 
+For [adaptive Metal prefill](../embedded-runtime.md#choose-a-batch-size-from-measured-turns), retain the complete visible turn and evaluate both time to first text and time to completion on the same pairs. Record the chosen objective in the schedule. Replay both p95 values and the energy totals for each window. Check that an earlier first token alone cannot qualify a batch that misses the completion and energy criteria.
+
 ### 6.2 Decide when to use DFlash2
 
 Use the [historical 27B measurements](dflash2-inprocess.md) for a deterministic scoring test. With `N` output tokens, assume the first visible event contains one token and subsequent tokens arrive at a constant rate.

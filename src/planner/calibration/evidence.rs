@@ -30,6 +30,8 @@ impl CostChange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct WindowCosts {
+    /// Includes setup and queueing.
+    pub first_visible_p95_us: u64,
     pub completion_p95_us: u64,
     /// Serialized as a decimal string so the exact sum survives JSON transport.
     #[serde(serialize_with = "decimal")]
@@ -44,6 +46,7 @@ impl WindowCosts {
     fn measure(rows: &[CostSample]) -> Option<Self> {
         Some(Self {
             total_energy_microjoules: total_energy(rows)?,
+            first_visible_p95_us: percentile(rows, |s| s.visible().unwrap(), 95),
             completion_p95_us: percentile(rows, |s| s.duration().unwrap(), 95),
         })
     }
@@ -54,6 +57,8 @@ impl WindowCosts {
 pub struct CalibrationWindow {
     pub control: WindowCosts,
     pub challenger: WindowCosts,
+    pub first_visible: CostChange,
+    /// Change in completion p95.
     pub latency: CostChange,
     pub energy: CostChange,
 }
@@ -69,6 +74,10 @@ impl CalibrationWindow {
         Ok(Self {
             control,
             challenger,
+            first_visible: CostChange::between(
+                control.first_visible_p95_us.into(),
+                challenger.first_visible_p95_us.into(),
+            ),
             latency: CostChange::between(
                 control.completion_p95_us.into(),
                 challenger.completion_p95_us.into(),
@@ -101,17 +110,26 @@ impl CalibrationEvidence {
         }
     }
 
-    /// The cost gate alone. Request eligibility and ranking still apply.
+    /// Completion p95 and energy gate. Request eligibility and ranking still apply.
     pub fn recommendation(&self) -> Recommendation {
+        self.gate(|w| w.latency)
+    }
+
+    /// First visible p95 and energy gate using the same thresholds.
+    pub fn first_visible_recommendation(&self) -> Recommendation {
+        self.gate(|w| w.first_visible)
+    }
+
+    fn gate(&self, metric: impl Fn(&CalibrationWindow) -> CostChange) -> Recommendation {
         use CostChange::*;
         let latency = self
             .windows
             .iter()
-            .all(|w| w.latency == MeetsGain && w.energy != ExceedsLimit);
+            .all(|w| metric(w) == MeetsGain && w.energy != ExceedsLimit);
         let energy = self
             .windows
             .iter()
-            .all(|w| w.energy == MeetsGain && w.latency != ExceedsLimit);
+            .all(|w| w.energy == MeetsGain && metric(w) != ExceedsLimit);
         if latency || energy {
             Recommendation::Candidate
         } else {
@@ -130,8 +148,11 @@ impl fmt::Display for CalibrationEvidence {
         for (index, w) in self.windows.iter().enumerate() {
             writeln!(
                 f,
-                "Window {} (control -> challenger)   completion p95 {} -> {} µs ({:?})   total energy {} -> {} µJ ({:?})",
+                "Window {} (control -> challenger)   first visible p95 {} -> {} µs ({:?})   completion p95 {} -> {} µs ({:?})   total energy {} -> {} µJ ({:?})",
                 index + 1,
+                w.control.first_visible_p95_us,
+                w.challenger.first_visible_p95_us,
+                w.first_visible,
                 w.control.completion_p95_us,
                 w.challenger.completion_p95_us,
                 w.latency,

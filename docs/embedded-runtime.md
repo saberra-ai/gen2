@@ -343,7 +343,8 @@ A 64-token batch can shorten the wait for text and delay cancellation. With a me
 1. Enable execution history with room for both reports. Create `PrefillCalibration::new(&model)?` after loading the model. Keep one profile per task, input shape, power mode and sampling configuration.
 2. On a separate evaluation workload, run matched turns with `prefill_trial(PrefillPolicy::Responsive)` and `prefill_trial(PrefillPolicy::FirstText)`. Alternate which runs first. Use identical initial histories, input and explicit output caps. Both arms synchronize Metal through the last prompt batch. Wait for each controller slot to be released.
 3. Call `profile.record_pair(responsive_id, first_text_id, accepted, energy)?` before the reports expire. Check output quality, equivalence and memory use in the host. Pass `false` if either trial fails those checks. This clears previous observations. For energy, supply `Some([responsive_uj, first_text_uj])` for the two complete turns, or `None` for observation only.
-4. After evaluation, pass the profile and the longest batch delay the app can tolerate. The caller remains responsible for matching task and sampling settings. Gen2 stores counts and timings without the prompt.
+4. Choose what the user waits for. The default is `PrefillObjective::FirstText`. For an app that waits for a whole answer, call `profile.set_objective(gen2::planning::PrefillObjective::Completion)`. Both use the same observations. You can switch objectives without repeating inference.
+5. After evaluation, pass the profile and the longest batch delay the app can tolerate. The caller remains responsible for matching task and sampling settings. Gen2 stores counts and timings without the prompt.
 
 ```rust
 use gen2::{Model, Session, model::ThinkingMode, planning::PrefillCalibration};
@@ -363,7 +364,11 @@ fn identify(model: &Model, session: &mut Session, profile: &PrefillCalibration,
 }
 ```
 
-Gen2 checks two consecutive windows of 30 valid pairs. In each window the same metric must improve by at least 10%, with the other at most 5% worse. The metrics are p95 time to first text and mean energy per successful turn. The longest measured candidate batch must fit the supplied budget. A different load, power mode or output cap can veto the recommendation. Create a new profile after a reload.
+Gen2 checks two consecutive windows of 30 valid pairs. In each window the same metric must improve by at least 10%, with the other at most 5% worse. Gen2 compares mean energy per successful turn with the selected p95 latency. FirstText measures through the first visible text event. Completion uses the execution report's elapsed time, including queueing and all subsequent decode work. Neither includes later slot cleanup.
+
+`profile.evidence()` returns the measured windows or the reason they are unavailable. Inspect `first_visible_p95_us` and `completion_p95_us` for each arm. Use `first_visible_recommendation()` and `recommendation()` on that evidence to compare the two decisions. Picking Completion can trade a slower start for an earlier finish. A qualifying energy reduction can also justify a small latency increase. The turn freezes the selected objective and recommendation when you call `calibrated_prefill`. Inspect both in the schedule's `prefill_review`.
+
+This choice controls [prompt batching](../benches/results/embedded/latency/README.md#choosing-prompt-batches-for-complete-replies) only. The longest measured candidate batch must fit the supplied budget. A different load, power mode or output cap can veto the recommendation. Create a new profile after a reload.
 
 At each boundary the controller checks the actual prefix depth and remaining tokens, contention and pressure. An unexpected shape or a measured overrun makes subsequent batches responsive for the rest of that turn. A running native call can still exceed the budget. Fixed and aligned batches keep their existing behavior. A fresh 33–64 token prompt can qualify if Responsive used multiple batches and FirstText used one full batch. When the default already fits the work into one batch, Gen2 rejects the comparison. This is common for a short append to an existing session. See the [short prompt measurements](../benches/results/embedded/latency/README.md#short-prompts-in-one-batch).
 

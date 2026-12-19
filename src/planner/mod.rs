@@ -41,7 +41,9 @@ pub(crate) use validation::ValidationTrace;
 pub use validation::{ValidationKind, ValidationOutcome, ValidationReport};
 mod prefill_calibration;
 mod report;
-pub use prefill_calibration::{PrefillCalibration, PrefillRecommendation, PrefillReview};
+pub use prefill_calibration::{
+    PrefillCalibration, PrefillObjective, PrefillRecommendation, PrefillReview,
+};
 mod schedule;
 pub use schedule::PrefillFallback;
 pub(crate) use schedule::{FIRST_TEXT_BATCH, PrefillRequest};

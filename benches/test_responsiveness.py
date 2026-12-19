@@ -52,6 +52,49 @@ class ResponsivenessTests(unittest.TestCase):
                 finally:
                     obj[key] = old
 
+    def test_completion_prefill_replays_both_windows_and_exact_output(self):
+        for model in ("qwen", "llama"):
+            rows = records(f"{model}-completion-prefill.jsonl")
+            report = responsiveness.measured_prefill(rows)
+            self.assertEqual(report["objective"], "Completion")
+            self.assertEqual(report["interactive"], report["holdout"]["policy"])
+            self.assertEqual(report["recommendation"], rows[60]["review"]["recommendation"])
+            windows = rows[60]["evidence"]["windows"]
+            for obj, key, value, error in (
+                (rows[8]["review"], "objective", "FirstText", "mixed objective"),
+                (rows[31], "evidence", rows[60]["evidence"], "premature evidence"),
+                (rows[7]["first_text"], "completion_us", 1, "completion time"),
+                (windows[0]["control"], "first_visible_p95_us", 0, "window costs"),
+                (windows[1]["challenger"], "completion_p95_us", 0, "window costs"),
+                (windows[0]["control"], "total_energy_microjoules", "0", "window costs"),
+                (rows[63]["planned"], "output_sha256", rows[3]["first_text"]["output_sha256"], "copy output"),
+            ):
+                with self.subTest(model=model, key=key):
+                    old = obj[key]
+                    obj[key] = value
+                    try:
+                        with self.assertRaisesRegex(ValueError, error):
+                            responsiveness.measured_prefill(rows)
+                    finally:
+                        obj[key] = old
+
+    def test_completion_can_decline_a_first_text_win_even_with_a_larger_budget(self):
+        rows = records("llama-completion-relaxed.jsonl")
+        report = responsiveness.measured_prefill(rows)
+        self.assertEqual(report["interactive"], "Responsive")
+        self.assertEqual(report["holdout"]["step_budget_us"], 100_000)
+        self.assertEqual(report["first_text_recommendation"], "Candidate")
+        self.assertEqual(report["recommendation"], "KeepControl")
+        self.assertEqual(report["holdout"]["policy"], "Responsive")
+        rows[70]["step_budget_us"] = 20_000
+        with self.assertRaisesRegex(ValueError, "inconsistent holdout budget"):
+            responsiveness.measured_prefill(rows)
+        rows = records("llama-completion-prefill.jsonl")
+        for row in rows[62:]:
+            row["step_budget_us"] = 100_000
+        with self.assertRaisesRegex(ValueError, "wrong budget decision"):
+            responsiveness.measured_prefill(rows)
+
     def test_short_prefill_records_the_exact_batches_and_replays_both_budget_outcomes(self):
         for model in ("qwen", "llama"):
             for run in (1, 2):

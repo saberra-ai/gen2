@@ -1,5 +1,6 @@
 """Validate and summarize Gen2's cancellation, retained-history, pressure and fairness probes."""
 import argparse
+import hashlib
 import json
 import re
 from itertools import product
@@ -754,13 +755,54 @@ def prefill_holdout(rows, fast, reason, verify):
     return dict(policy=policy, paired_median_us=median(delta), **times)
 
 
+def prefill_evidence(trials, arms, timed):
+    def change(a, b):
+        if b * 100 <= a * 90:
+            return "MeetsGain"
+        return "WithinLimit" if b * 100 <= a * 105 else "ExceedsLimit"
+
+    def costs(group, arm):
+        items = [row[arm] for row in group]
+        energy = sum((s["reading"]["energy_nj"] + 500) // 1000 for s in items)
+        result = dict(first_visible_p95_us=p95([s["first_us"] for s in items]),
+                      total_energy_microjoules=str(energy))
+        if timed:
+            result["completion_p95_us"] = p95([s["completion_us"] for s in items])
+        return result
+
+    windows = []
+    for lo in (0, 30):
+        left, right = (costs(trials[lo:lo+30], arm) for arm in arms)
+        window = dict(control=left, challenger=right,
+                      first_visible=change(left["first_visible_p95_us"], right["first_visible_p95_us"]),
+                      energy=change(int(left["total_energy_microjoules"]), int(right["total_energy_microjoules"])))
+        if timed:
+            window["latency"] = change(left["completion_p95_us"], right["completion_p95_us"])
+        windows.append(window)
+    return dict(samples_per_window=30, required_gain_percent=10, maximum_regression_percent=5, windows=windows)
+
+
+def prefill_choice(evidence, metric):
+    windows = evidence["windows"]
+    latency = all(w[metric] == "MeetsGain" and w["energy"] != "ExceedsLimit" for w in windows)
+    energy = all(w["energy"] == "MeetsGain" and w[metric] != "ExceedsLimit" for w in windows)
+    return "Candidate" if latency or energy else "KeepControl"
+
+
 def measured_prefill(rows):
     """Replay one warmup, two qualification windows and the live decisions."""
     short = bool(rows) and rows[0].get("responsive", {}).get("prompt", 0) in range(33, 65)
     require(len(rows) in ((97,) if short else (62, 128)), "expected 60 measured pairs and final checks")
     rows, holdout = rows[:62], rows[62:]
-    cap = 32 if holdout and not short else 4
     first, checks = rows[0], rows[-1]
+    objective = first["review"].get("objective", "FirstText")
+    copying = objective == "Completion"
+    require((copying and short) or objective == "FirstText", "unknown prefill objective")
+    cap = 32 if holdout and not short else 4
+    if copying:
+        cap = 16
+    timed = "objective" in first["review"]
+    require(timed == ("completion_us" in first["responsive"]), "missing prefill objective")
     pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
     require(first["sha256"] == pins[first["model"]]["sha256"] and metal(first["offload"])
             and first["debug"] is False and re.fullmatch("[0-9a-f]{40}", first["native"]),
@@ -768,12 +810,21 @@ def measured_prefill(rows):
     prompt = first["responsive"]["prompt"]
 
     def verify(s, policy, total, skipped=0, measured=True, held=False):
-        if not held or short:
+        if copying:
+            expected = " ".join(["blue" if held else "apple"] * cap)
+            require(s["tokens"] == cap and s["one_word"] is False
+                    and s["output_sha256"] == hashlib.sha256(expected.encode()).hexdigest(),
+                    "wrong copy output")
+        elif not held or short:
             require(s["tokens"] == 1 and s.get("one_word", not holdout) is True, "wrong calibration reply")
         require(s["policy"] == policy and s["prompt"] == total
-                and s["outcome"] == "Stop" and s["reuse"] == ({"WarmAppend": skipped} if skipped else "Cold"),
+                and s["outcome"] == ("Length" if copying else "Stop")
+                and s["reuse"] == ({"WarmAppend": skipped} if skipped else "Cold"),
                 "wrong policy, prompt or reply")
         meter = s["reading"]
+        if timed:
+            require(positive(s.get("completion_us")) and s["first_us"] <= s["completion_us"] <= meter["elapsed_us"],
+                    "invalid completion time")
         require(0 < s["first_us"] <= s["caller_us"] <= meter["elapsed_us"]
                 and 0 < s["managed_mb"] <= 4096 and 0 < meter["lifetime_peak_bytes"] < 4096 << 20
                 and positive(meter["energy_nj"]), "invalid time, memory or energy")
@@ -824,6 +875,8 @@ def measured_prefill(rows):
         if i:
             maximum = max(maximum, b["stats"]["max_step_us"])
         review = row["review"]
+        require(review.get("objective") == first["review"].get("objective")
+                and (i == 60 or row.get("evidence") is None), "mixed objective or premature evidence")
         require(review["pairs"] == i and review["max_step_us"] == maximum
                 and review["retained_tokens"] == 0 and review["power_saving"] is None
                 and review["prompt_tokens"] == (prompt if i else 0) and review["output_cap"] == (cap if i else None),
@@ -833,14 +886,12 @@ def measured_prefill(rows):
 
     arms = ("responsive", "first_text")
     metrics = {}
-    latency = energy = True
-    for lo in (1, 31):
-        ta, tb = (p95([row[k]["first_us"] for row in rows[lo:lo+30]]) for k in arms)
-        ea, eb = (sum((row[k]["reading"]["energy_nj"] + 500) // 1000
-                      for row in rows[lo:lo+30]) for k in arms)
-        latency &= tb * 100 <= ta * 90 and eb * 100 <= ea * 105
-        energy &= eb * 100 <= ea * 90 and tb * 100 <= ta * 105
-    choice = "Candidate" if latency or energy else "KeepControl"
+    evidence = prefill_evidence(rows[1:-1], arms, timed)
+    if timed:
+        require(rows[-2]["evidence"] == evidence, "wrong prefill window costs")
+        metrics["objective"] = objective
+        metrics["first_text_recommendation"] = prefill_choice(evidence, "first_visible")
+    choice = prefill_choice(evidence, "latency" if copying else "first_visible")
     require(review["recommendation"] == choice and rows[-2]["shadow"] == "UnmeasuredEnergy",
             "wrong prefill recommendation")
     for arm in arms:
@@ -854,6 +905,8 @@ def measured_prefill(rows):
                             process_mj=mean(s["reading"]["energy_nj"] for s in samples) / 1e6,
                             max_step_us=max(s["stats"]["max_step_us"] for s in samples),
                             steps_median=median(s["stats"]["steps"] for s in samples))
+        if timed:
+            metrics[arm]["completion_p95_us"] = p95([s["completion_us"] for s in samples])
     apply = choice == "Candidate" and maximum <= 250_000
     verify(checks["matched"], "FirstText" if apply else "Responsive", prompt, measured=apply)
     verify(checks["edited"], "FirstText" if apply else "Responsive", prompt+1, measured=False)
@@ -880,9 +933,16 @@ def measured_prefill(rows):
             require(sample["stats"]["steps"] == 1, "expected one warm batch")
     if holdout:
         require("interactive" in checks, "missing interactive gate")
+        budget = holdout[0].get("step_budget_us", 20_000)
+        require((budget == 20_000 or (copying and budget == 100_000))
+                and all(r.get("step_budget_us") == holdout[0].get("step_budget_us") for r in holdout[:35]),
+                "inconsistent holdout budget")
+        planned = choice == "Candidate" and maximum <= budget
+        reason = None if planned else checks["zero_budget"]["dispatch_fallback"]
         metrics["holdout"] = prefill_holdout(
-            holdout, fast, interactive["dispatch_fallback"],
+            holdout, planned, reason,
             lambda s, policy, measured: verify(s, policy, prompt, measured=measured, held=True))
+        metrics["holdout"]["step_budget_us"] = budget
     return dict(recommendation=choice, **metrics)
 
 

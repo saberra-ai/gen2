@@ -1,6 +1,7 @@
 use super::{
-    Calibration, CalibrationKey, ExecutionAnalysis, FIRST_TEXT_BATCH, History, Measurement,
-    Outcome, PrefillPolicy, PrefillStats, Recommendation, RequestId, calibration::HISTORY,
+    Calibration, CalibrationEvidence, CalibrationKey, ExecutionAnalysis, FIRST_TEXT_BATCH, History,
+    Measurement, Outcome, PrefillPolicy, PrefillStats, Recommendation, RequestId,
+    calibration::HISTORY,
 };
 use crate::{Error, Model, Priority, Result, kv::KvReuse};
 use serde::Serialize;
@@ -9,7 +10,18 @@ use std::{
     sync::{Arc, Weak},
 };
 
-/// Outcome of comparing time to first text and per-turn energy.
+/// Latency metric compared alongside per-turn energy for adaptive prefill.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum PrefillObjective {
+    /// Time to the first visible text delivery.
+    #[default]
+    FirstText,
+    /// Elapsed time through the end of the turn, including decode.
+    Completion,
+}
+
+/// Outcome of comparing the selected latency metric and per-turn energy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub enum PrefillRecommendation {
@@ -27,6 +39,7 @@ pub enum PrefillRecommendation {
 pub struct PrefillReview {
     #[serde(skip)]
     pub(crate) residency_generation: u64,
+    pub objective: PrefillObjective,
     pub pairs: usize,
     pub recommendation: PrefillRecommendation,
     pub power_saving: Option<bool>,
@@ -52,6 +65,7 @@ pub struct PrefillCalibration {
     model_id: u64,
     residency_generation: u64,
     power_saving: Option<bool>,
+    objective: PrefillObjective,
     workload: Option<Workload>,
     last: Option<RequestId>,
     table: Calibration,
@@ -73,11 +87,18 @@ impl PrefillCalibration {
             model_id: model.id().0,
             residency_generation: model.loaded().residency_generation(),
             power_saving: model.runtime().host_state().power_saving,
+            objective: PrefillObjective::default(),
             workload: None,
             last: None,
             table: Calibration::new(2),
             maxima: VecDeque::new(),
         })
+    }
+
+    /// Select the latency metric for future reviews without discarding trials
+    /// or changing reviews already captured by requests.
+    pub fn set_objective(&mut self, objective: PrefillObjective) {
+        self.objective = objective;
     }
 
     /// Discard evidence while keeping previously consumed IDs ineligible.
@@ -233,7 +254,12 @@ impl PrefillCalibration {
         if r.first_visible_us.is_none_or(|us| us < stats.max_step_us) {
             return Err(invalid());
         }
-        Ok((first_text_cost(r, energy)?, stats.max_step_us))
+        let Some(measurement @ Measurement::Success(_)) =
+            Measurement::visible_text(r, true, 0, 0, energy)
+        else {
+            return Err(invalid());
+        };
+        Ok((measurement, stats.max_step_us))
     }
 
     fn key(&self, first_text: bool) -> CalibrationKey {
@@ -248,13 +274,25 @@ impl PrefillCalibration {
         }
     }
 
+    /// Both latency metrics and energy for matched Responsive and FirstText
+    /// trials, independent of the selected objective.
+    pub fn evidence(&self) -> std::result::Result<CalibrationEvidence, Recommendation> {
+        self.table.matched_evidence(self.key(false), self.key(true))
+    }
+
     pub fn review(&self) -> PrefillReview {
-        let control = self.key(false);
-        let candidate = self.key(true);
+        let recommendation = self
+            .evidence()
+            .map(|e| match self.objective {
+                PrefillObjective::FirstText => e.first_visible_recommendation(),
+                PrefillObjective::Completion => e.recommendation(),
+            })
+            .unwrap_or_else(|reason| reason);
         PrefillReview {
             residency_generation: self.residency_generation,
+            objective: self.objective,
             pairs: self.maxima.len(),
-            recommendation: match self.table.compare(control, candidate) {
+            recommendation: match recommendation {
                 Recommendation::Incompatible => PrefillRecommendation::Incompatible,
                 Recommendation::InsufficientEvidence => PrefillRecommendation::InsufficientEvidence,
                 Recommendation::Unreliable | Recommendation::MemoryLimit { .. } => {
@@ -267,7 +305,7 @@ impl PrefillCalibration {
                 }
             },
             power_saving: self.power_saving,
-            prompt_tokens: control.context_tokens,
+            prompt_tokens: self.workload.map_or(0, |w| w.prompt),
             retained_tokens: self.workload.map_or(0, |w| w.retained),
             output_cap: self.workload.map(|w| w.cap as usize),
             max_step_us: self.maxima.iter().copied().max().unwrap_or_default(),
@@ -287,17 +325,6 @@ impl PrefillCalibration {
         }
         review
     }
-}
-
-fn first_text_cost(report: &super::ExecutionReport, energy: Option<u64>) -> Result<Measurement> {
-    let Some(Measurement::Success(mut sample)) =
-        Measurement::visible_text(report, true, 0, 0, energy)
-    else {
-        return Err(invalid());
-    };
-    sample.remaining_decode_us = 0;
-    sample.decode_intervals = 0;
-    Ok(Measurement::Success(sample))
 }
 
 fn fully_measured(stats: PrefillStats, policy: PrefillPolicy, remaining: u32) -> bool {
@@ -399,6 +426,7 @@ mod tests {
             model_id: 1,
             residency_generation: 0,
             power_saving: None,
+            objective: PrefillObjective::default(),
             workload: None,
             last: None,
             table: Calibration::new(2),
@@ -426,6 +454,10 @@ mod tests {
             } else if i + 1 == HISTORY {
                 assert_eq!(review.recommendation, UnmeasuredEnergy);
                 assert_eq!(review.max_step_us, 300);
+                assert_eq!(
+                    calibration.evidence(),
+                    Err(Recommendation::UnmeasuredEnergy)
+                );
             } else {
                 assert_eq!(review.recommendation, Candidate);
                 assert_eq!(review.max_step_us, 100);
@@ -441,6 +473,65 @@ mod tests {
         );
         assert_eq!(calibration.review().pairs, 0);
         assert!(calibration.record_trials(&a, &b, None).is_err());
+    }
+
+    #[test]
+    fn switching_objectives_reuses_both_windows_and_preserves_frozen_review() {
+        use crate::planning::PrefillRequest;
+        use std::time::Duration;
+        let history = History::new(2).unwrap();
+        let mut calibration = profile(&history);
+        for _ in 0..HISTORY {
+            let a = trial(&history, PrefillPolicy::Responsive);
+            let b = trial(&history, PrefillPolicy::FirstText);
+            calibration.record_trials(&a, &b, Some([100, 105])).unwrap();
+        }
+        let evidence = calibration.evidence().unwrap();
+        for window in evidence.windows {
+            assert_eq!(window.control.first_visible_p95_us, 1000);
+            assert_eq!(window.challenger.first_visible_p95_us, 900);
+            assert_eq!(window.control.completion_p95_us, 2000);
+            assert_eq!(window.challenger.completion_p95_us, 3000);
+        }
+        let initial = calibration.review();
+        assert_eq!(initial.objective, PrefillObjective::FirstText);
+        assert_eq!(initial.recommendation, PrefillRecommendation::Candidate);
+        let plan = HostState::default().schedule().for_request(
+            PrefillRequest::Calibrated(initial, Duration::from_micros(100)),
+            Priority::Foreground,
+            true,
+            Some(4),
+        );
+        calibration.set_objective(PrefillObjective::Completion);
+        let review = calibration.review();
+        assert_eq!(review.objective, PrefillObjective::Completion);
+        assert_eq!(review.recommendation, PrefillRecommendation::KeepControl);
+        assert_eq!(calibration.evidence().unwrap(), evidence);
+        assert_eq!(plan.prefill_review, Some(initial));
+        assert_eq!(plan.prefill_policy, PrefillPolicy::FirstText);
+    }
+
+    #[test]
+    fn energy_gain_allows_only_five_percent_regression_on_selected_latency() {
+        let history = History::new(2).unwrap();
+        let mut calibration = profile(&history);
+        calibration.set_objective(PrefillObjective::Completion);
+        for _ in 0..HISTORY {
+            let a = trial(&history, PrefillPolicy::Responsive);
+            let mut b = trial(&history, PrefillPolicy::FirstText);
+            b.report.first_visible_us = Some(1051);
+            b.report.elapsed_us = 2100;
+            calibration.record_trials(&a, &b, Some([100, 90])).unwrap();
+        }
+        assert_eq!(
+            calibration.review().recommendation,
+            PrefillRecommendation::Candidate
+        );
+        calibration.set_objective(PrefillObjective::FirstText);
+        assert_eq!(
+            calibration.review().recommendation,
+            PrefillRecommendation::KeepControl
+        );
     }
 
     #[test]

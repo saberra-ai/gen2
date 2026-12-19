@@ -426,6 +426,7 @@ mod measured {
 
     fn eligible() -> PrefillRequest {
         let profile = PrefillReview {
+            objective: crate::planning::PrefillObjective::Completion,
             recommendation: PrefillRecommendation::Candidate,
             pairs: 60,
             residency_generation: 0,
@@ -447,6 +448,7 @@ mod measured {
         let mut stats = PrefillStats::default();
         let first = stats.at_boundary(plan, request, true, || Some((2048, 107)));
         assert!(first.measuring());
+        assert_eq!(first.prefill_review, preview.prefill_review);
         stats.observe(first, 20_000, Some(64));
         for window in [(2111, 44), (2112, 42), (2048, 107)] {
             let next = stats.at_boundary(plan, request, true, || Some(window));
