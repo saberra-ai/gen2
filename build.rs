@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     if cfg!(feature = "backend-llamacpp")
         && let Ok(revision) = std::env::var("DEP_LLAMA_GEN2_REVISION")
         && revision.len() == 40

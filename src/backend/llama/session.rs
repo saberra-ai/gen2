@@ -9,6 +9,7 @@ use std::time::Instant;
 #[cfg(test)]
 mod control;
 mod microphone;
+mod prefill;
 mod prefix;
 
 use self::microphone::MicrophoneCapture;
@@ -285,7 +286,6 @@ impl TextPrefill {
         let adaptive = adaptive && !self.aligned_batches;
         const SINGLE_BATCH_TOKENS: usize = 32;
         const PROBE_TOKENS: usize = 8;
-        const PREFILL_SLICE_US: u128 = 16_000;
         if adaptive && self.cursor == 0 && self.tokens.len() > SINGLE_BATCH_TOKENS {
             self.limit = self.limit.min(PROBE_TOKENS);
         }
@@ -316,8 +316,7 @@ impl TextPrefill {
             }
         }
         if adaptive && end < self.tokens.len() {
-            let estimate = (count as u128 * PREFILL_SLICE_US / elapsed) as usize;
-            self.limit = estimate.clamp((count / 2).max(1), (count * 2).min(self.capacity));
+            self.limit = prefill::next_limit(count, elapsed, self.capacity);
         }
         tracing::debug!(target: "gen2::llama::prefill", batch_tokens = count, elapsed_us = elapsed as u64, processed = end, total = self.tokens.len(), next_limit = self.limit);
         Ok(count as i32)

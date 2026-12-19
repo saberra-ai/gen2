@@ -158,7 +158,12 @@ fn cancellation_reports_slot_release_independently_of_event_delivery() {
 fn live_cancel_to_release_by_phase() {
     use std::time::{Duration, Instant};
     let (model, trials) = scheduler_fixture();
-    for phase in ["setup", "prefill", "decode"] {
+    for (phase, completed_steps) in [
+        ("setup", 0),
+        ("prefill", 1),
+        ("prefill_late", 6),
+        ("decode", 0),
+    ] {
         let mut releases = Vec::new();
         let mut terminals = Vec::new();
         for _ in 0..trials {
@@ -185,7 +190,7 @@ fn live_cancel_to_release_by_phase() {
                 loop {
                     let progress = stop.controller_timing().unwrap();
                     if progress.started_us.is_some()
-                        && (phase == "setup" || progress.cooperative_steps > 0)
+                        && progress.cooperative_steps >= completed_steps
                     {
                         break;
                     }
