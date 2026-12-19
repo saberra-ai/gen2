@@ -30,6 +30,7 @@ struct Sample {
     reading: Reading,
     visible_us: u64,
     managed_mb: u64,
+    one_word: bool,
 }
 
 impl Sample {
@@ -38,12 +39,21 @@ impl Sample {
         json!({"id":a.report.request_id,"prompt":a.report.prompt_tokens,"reuse":a.report.kv_reuse,
             "first_us": a.report.first_visible_us, "caller_us":self.visible_us, "reading":self.reading,
             "policy":a.schedule.unwrap().prefill_policy, "stats":a.prefill, "tokens":a.report.completion_tokens,
-            "managed_mb": self.managed_mb,"dispatch_fallback":a.schedule.unwrap().prefill_fallback,
+            "one_word":self.one_word,"managed_mb": self.managed_mb,"dispatch_fallback":a.schedule.unwrap().prefill_fallback,
             "outcome":a.report.outcome})
     }
 }
 
+fn cap() -> usize {
+    if env::var_os("GEN2_PREFILL_HOLDOUT").is_some() {
+        32
+    } else {
+        4
+    }
+}
+
 enum Arm<'a> {
+    Default,
     Trial(PrefillPolicy),
     Measured(&'a PrefillCalibration, Duration),
 }
@@ -56,6 +66,17 @@ fn sample(
     arm: Arm<'_>,
 ) -> Sample {
     let input = "Identify the repeated fruit in one word.".to_owned() + &" apple".repeat(words);
+    checked(model, meter, session, input, "apple", arm)
+}
+
+fn checked(
+    model: &Model,
+    meter: &Meter,
+    session: &mut Session,
+    input: String,
+    answer: &str,
+    arm: Arm<'_>,
+) -> Sample {
     let window = meter.start();
     let start = Instant::now();
     let turn = model
@@ -63,8 +84,9 @@ fn sample(
         .user(input)
         .greedy()
         .reasoning(ThinkingMode::Off)
-        .max_tokens(4);
+        .max_tokens(cap());
     let turn = match arm {
+        Arm::Default => turn,
         Arm::Trial(p) => turn.prefill_trial(p),
         Arm::Measured(profile, budget) => turn.calibrated_prefill(profile, budget),
     };
@@ -86,14 +108,15 @@ fn sample(
     }
     let reading = window.finish();
     let analysis = runtime.explain_analyze(id).unwrap();
-    assert_eq!(analysis.report.outcome, Outcome::Stop);
     let text = response.text();
-    assert!(
-        text.trim()
-            .trim_end_matches('.')
-            .eq_ignore_ascii_case("apple"),
-        "{text:?}"
-    );
+    assert_eq!(analysis.report.outcome, Outcome::Stop, "{text:?}");
+    let one_word = text
+        .trim()
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case(answer);
+    if answer == "apple" {
+        assert!(one_word, "{text:?}");
+    }
     let managed_mb = runtime.admission_ledger().unwrap().total_mb.unwrap();
     assert!(managed_mb <= 4096 && reading.lifetime_peak_bytes < 4096 << 20);
     Sample {
@@ -102,6 +125,7 @@ fn sample(
         reading,
         visible_us,
         managed_mb,
+        one_word,
     }
 }
 
@@ -238,4 +262,99 @@ fn measured_metal_batches() {
             "interactive":interactive.summary(),"warm_responsive":a.summary(),"warm_first_text":b.summary()})
     )
     .unwrap();
+    if env::var_os("GEN2_PREFILL_HOLDOUT").is_some() {
+        held_out(&model, &meter, &profile, &mut output);
+    }
+}
+
+const STEP_BUDGET: Duration = Duration::from_millis(20);
+
+fn held_out(model: &Model, meter: &Meter, profile: &PrefillCalibration, output: &mut File) {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    let review = profile.review();
+    let expected = if review.recommendation == PrefillRecommendation::Candidate
+        && review.max_step_us <= 20_000
+    {
+        PrefillPolicy::FirstText
+    } else {
+        PrefillPolicy::Responsive
+    };
+    let input = || "Identify the repeated color in one word.".to_owned() + &" blue".repeat(128);
+    let run = |arm| checked(model, meter, &mut Session::new(), input(), "blue", arm);
+    for trial in 0..=34 {
+        let measured = Arm::Measured(profile, STEP_BUDGET);
+        let (a, b) = if trial % 2 == 0 {
+            (run(Arm::Default), run(measured))
+        } else {
+            let b = run(measured);
+            (run(Arm::Default), b)
+        };
+        let plan = b.analysis.schedule.unwrap();
+        assert_eq!(a.one_word, b.one_word);
+        assert_eq!(plan.prefill_review, Some(review));
+        assert_eq!(plan.prefill_policy, expected);
+        assert_eq!(a.analysis.report.prompt_tokens, Some(review.prompt_tokens));
+        assert_eq!(
+            a.analysis.report.prompt_tokens,
+            b.analysis.report.prompt_tokens
+        );
+        assert_eq!(
+            a.analysis.report.completion_tokens,
+            b.analysis.report.completion_tokens
+        );
+        assert_eq!(a.text, b.text);
+        assert_eq!(a.analysis.prefill.unwrap().first_text_requests, 0);
+        assert_eq!(
+            b.analysis.prefill.unwrap().first_text_requests > 0,
+            expected == PrefillPolicy::FirstText
+        );
+        writeln!(output,"{}",json!({"held_out":trial,"equal":a.text==b.text,"default":a.summary(),"planned":b.summary()})).unwrap();
+    }
+
+    let mut rng = StdRng::seed_from_u64(7462);
+    for trial in 0..=30 {
+        let mut session = Session::new();
+        let turn = model
+            .turn(&mut session)
+            .user(input())
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(cap())
+            .calibrated_prefill(profile, STEP_BUDGET);
+        let stop = turn.canceller();
+        let stream = turn.stream().unwrap();
+        let wait = Instant::now();
+        while stop.controller_timing().unwrap().cooperative_steps == 0 {
+            assert!(wait.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        let offset = rng.random_range(0..16_000u64);
+        let boundary = Instant::now();
+        std::thread::sleep(Duration::from_micros(offset));
+        let start = Instant::now();
+        stop.cancel();
+        let response = stream.finish().unwrap();
+        let terminal = start.elapsed().as_micros();
+        let r = response.execution_report().unwrap();
+        assert_eq!(r.outcome, Outcome::Cancelled);
+        assert_eq!(r.text_events, 0);
+        let release = loop {
+            if let Some(us) = stop.controller_timing().unwrap().cancel_to_release_us {
+                break us;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+        };
+        let runtime = model.runtime();
+        let plan = runtime.schedule_plan(r.request_id).unwrap();
+        assert_eq!(plan.prefill_policy, expected);
+        let stats = runtime.prefill_stats(r.request_id).unwrap();
+        assert_eq!(
+            stats.first_text_requests > 0,
+            expected == PrefillPolicy::FirstText
+        );
+        writeln!(output,"{}",json!({"cancel":trial,"policy":expected,"offset_us":offset,
+            "waited_us":start.duration_since(boundary).as_micros(),"terminal_us":terminal,"release_us":release,
+            "outcome":r.outcome,"text_events":r.text_events,"stats":stats})).unwrap();
+    }
 }
