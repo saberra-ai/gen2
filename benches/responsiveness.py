@@ -1,10 +1,11 @@
 """Validate and summarize Gen2's cancellation, retained-history, pressure and fairness probes."""
 import argparse
 import json
+import re
 from itertools import product
 from math import ceil
 from pathlib import Path
-from statistics import mean, median_low
+from statistics import mean, median, median_low
 
 
 def require(ok, reason):
@@ -147,7 +148,7 @@ def pressure(rows):
     return result
 
 
-def fairness_turn(turn, peer):
+def fairness_turn(turn, peer, wait_kind):
     clock = turn["controller"]
     batches = turn["prefill"]
     require(clock["cooperative_steps"] == batches["steps"] > 0
@@ -159,7 +160,7 @@ def fairness_turn(turn, peer):
         require(turn["outcome"] == "Cancelled" and turn["first_visible_us"] is None
                 and clock["cancel_to_release_us"] is not None
                 and 0 <= clock["cancel_to_release_us"] <= clock["slot_released_us"]
-                and positive(turn["yields"]["other_turn_us"]), "peer cancellation")
+                and positive(turn["yields"][wait_kind]), "peer cancellation")
     else:
         require(turn["outcome"] in ("Stop", "Length") and turn["kv_reuse"] == "Cold"
                 and positive(turn["completion_tokens"]) and turn["prompt_tokens"] >= 512
@@ -173,7 +174,18 @@ def fairness(rows):
     require(first["model"] in pins and first["sha256"] == pins[first["model"]]["sha256"]
             and bool(first["native"]) and bool(first["offload"]), "model provenance")
     measured = {"idle": [], "loaded": []}
-    progress = [[], []]
+    device = "peer_model" in first
+    wait_kind = "gpu_permit_us" if device else "other_turn_us"
+    peer_count = 1 if device else 2
+    progress = [[] for _ in range(peer_count)]
+    if device:
+        other = first["peer_model"]
+        require(other["model"] in pins and other["sha256"] == pins[other["model"]]["sha256"]
+                and other["sha256"] != first["sha256"] and other["context"] == 8192
+                and all(re.match(r"Some\(GpuOffload \{ layers: [1-9]\d*,", m["offload"])
+                        for m in (first, other)),
+                "peer model provenance")
+    previous_grants, previous_wait = 0, 0
     waits = []
     previous_id = -1
     for trial, row in enumerate(rows):
@@ -181,30 +193,38 @@ def fairness(rows):
                 and row["loaded_first"] is (trial % 2 == 0), "order")
         require(all(row[k] == first[k] for k in ("model", "sha256", "native", "offload", "debug"))
                 and (row["context"], row["slots"], row["foreground_words"], row["background_words"])
-                == (2048, 3, 512, 1300), "mixed profiles")
+                == (2048, 3, 512, 7000 if device else 1300), "mixed profiles")
+        require(row.get("peer_model") == first.get("peer_model")
+                and ("permit" in row) == device, "mixed device profiles")
+        if device:
+            permit = row["permit"]
+            require(previous_grants < permit["contended_grants"] <= permit["grants"]
+                    and positive(permit["peak_waiters"]) and previous_wait < permit["wait_us"],
+                    "missing permit contention")
+            previous_grants, previous_wait = permit["contended_grants"], permit["wait_us"]
         idle, busy = row["idle"], row["loaded"]
-        require(row["output_match"] is True and not idle["peers"] and len(busy["peers"]) == 2,
+        require(row["output_match"] is True and not idle["peers"] and len(busy["peers"]) == peer_count,
                 "missing peer or changed reply")
         control, foreground = idle["foreground"], busy["foreground"]
         require(all(control[k] == foreground[k] for k in ("prompt_tokens", "completion_tokens", "outcome")),
                 "different foreground work")
-        require(control["yields"]["other_turn_us"] == 0
-                and positive(foreground["yields"]["other_turn_us"]), "contention")
+        require(control["yields"][wait_kind] == 0
+                and positive(foreground["yields"][wait_kind]), "contention")
         ids = [peer["final"]["id"] for peer in busy["peers"]]
         require(previous_id < min(ids[0], control["id"]), "reused request")
         previous_id = max(foreground["id"], control["id"])
-        require(ids[0] < ids[1] < foreground["id"]
+        require(all(a < b for a, b in zip(ids, ids[1:] + [foreground["id"]]))
                 and (foreground["id"] < control["id"] if row["loaded_first"] else control["id"] < ids[0]),
                 "submission order")
         for case, sample in (("idle", idle), ("loaded", busy)):
-            steps = fairness_turn(sample["foreground"], False)
+            steps = fairness_turn(sample["foreground"], False, wait_kind)
             visible = sample["caller_visible_us"]
             require(sample["foreground"]["first_visible_us"] <= visible <= sample["caller_terminal_us"]
                     and sample["foreground"]["elapsed_us"] <= sample["caller_terminal_us"], "caller clock")
             if trial:
                 measured[case].append(visible)
             for i, peer in enumerate(sample["peers"]):
-                completed = fairness_turn(peer["final"], True)
+                completed = fairness_turn(peer["final"], True, wait_kind)
                 require(peer["submission_index"] == i
                         and 0 < peer["prior_steps"] <= peer["after_first_fg_steps"]
                         < peer["observed_steps"] <= peer["steps_at_fg_terminal"] <= completed,
@@ -214,11 +234,19 @@ def fairness(rows):
                 if trial:
                     progress[i].append(peer["observed_us"])
         if trial:
-            waits.append(foreground["yields"]["other_turn_us"])
+            waits.append(foreground["yields"][wait_kind])
     idle_us, loaded_us = (p95(times) for times in measured.values())
-    return dict(idle_p95_us=idle_us, loaded_p95_us=loaded_us, ratio=loaded_us / idle_us,
-                peer_progress_p95_us=list(map(p95, progress)), peer_progress_max_us=list(map(max, progress)),
-                other_turn_p95_us=p95(waits))
+    result = dict(idle_p95_us=idle_us, loaded_p95_us=loaded_us, ratio=loaded_us / idle_us,
+                  peer_progress_p95_us=list(map(p95, progress)), peer_progress_max_us=list(map(max, progress)))
+    if device:
+        peers = [r["loaded"]["peers"][0] for r in rows[1:]]
+        steps = [p["steps_at_fg_terminal"] - p["after_first_fg_steps"] for p in peers]
+        result.update(gpu_permit_p95_us=p95(waits), peer_min_steps=min(steps),
+                      peer_median_steps=median(steps),
+                      peer_cancel_p95_us=p95([p["final"]["controller"]["cancel_to_release_us"] for p in peers]))
+    else:
+        result["other_turn_p95_us"] = p95(waits)
+    return result
 
 
 def summarize(path):

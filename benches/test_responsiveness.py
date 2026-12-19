@@ -11,6 +11,32 @@ def records(name):
 
 
 class ResponsivenessTests(unittest.TestCase):
+    def test_two_controllers_require_fresh_contention_and_different_models(self):
+        rows = records("llama-device-2.jsonl")
+        result = responsiveness.fairness(rows)
+        self.assertEqual(result["gpu_permit_p95_us"], 292688)
+        self.assertEqual(result["peer_cancel_p95_us"], 20769)
+        self.assertEqual(result["peer_min_steps"], 17)
+        first, second = rows[:2]
+        for obj, key, value, message in (
+            (first["peer_model"], "sha256", first["sha256"], "peer model provenance"),
+            (first["peer_model"], "offload", "Some(GpuOffload { layers: 0 })", "peer model provenance"),
+            (second, "peer_model", first, "mixed device profiles"),
+            (second["permit"], "contended_grants", first["permit"]["contended_grants"], "permit contention"),
+            (second["permit"], "wait_us", first["permit"]["wait_us"], "permit contention"),
+            (second["loaded"]["foreground"]["yields"], "gpu_permit_us", 0, "contention"),
+            (second["loaded"]["peers"][0]["final"]["yields"], "gpu_permit_us", 0, "peer cancellation"),
+            (second["loaded"]["peers"][0], "fg_steps_at_observation", 0, "overlap"),
+        ):
+            with self.subTest(key=key):
+                original = obj[key]
+                obj[key] = value
+                try:
+                    with self.assertRaisesRegex(ValueError, message):
+                        responsiveness.fairness(rows)
+                finally:
+                    obj[key] = original
+
     def test_peer_progress_requires_two_advancing_peers_between_foreground_batches(self):
         rows = records("llama-fairness-1.jsonl")
         metrics = responsiveness.fairness(rows)

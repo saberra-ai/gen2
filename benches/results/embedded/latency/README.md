@@ -102,3 +102,52 @@ To validate the archived files and recompute the statistics in microseconds from
 python3 -B benches/responsiveness.py benches/results/embedded/latency/*.jsonl
 python3 -B -m unittest discover -s benches -p test_responsiveness.py
 ```
+
+## Priority across two models
+
+With the shared GPU permit enabled, the previous scheduler served controllers in arrival order. At `4e9ba660`, a ready foreground controller can go ahead of a background controller. A controller that has waited 64 ms competes with foreground controllers in its original queue position. A running native call keeps the permit until its next scheduling boundary.
+
+The [two-model probe](../../../../tests/fairness.rs) uses one runtime and two resident models on Metal. Both use three slots per model, greedy sampling and thinking disabled. A background request repeats a word 7,000 times in an 8,192-token context. The longer prompt keeps the faster peer in prefill through the foreground turn. A pilot with 1,300 repetitions finished early and is excluded. After observing a background step, the caller starts a new foreground session with a question, 512 repeated words, a 2,048-token context and a four-token reply limit.
+
+Each launch alternates the order of the competing and idle cases. The caller clock includes turn construction and ends at the first nonempty text delta. The foreground reply matched its idle control in all 80 measured pairs. This is a cold conversation on resident weights. It does not exercise the retained-history target.
+
+### Foreground latency
+
+Times are nearest-rank p95 in milliseconds across 20 measured pairs per row after one warmup pair. The foreground permit column counts reported waits while eligible for GPU service. It can overlap queue delay.
+
+| Foreground / background | Scheduler | Idle | Competing | Competing / idle | Foreground permit |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen / Llama | [FIFO](qwen-device-1.jsonl) | 299.933 | 632.778 | 2.11× | 357.205 |
+| Qwen / Llama | [Priority](qwen-device-2.jsonl) | 255.105 | 326.319 | 1.28× | 60.345 |
+| Llama / Qwen | [FIFO](llama-device-1.jsonl) | 1,363.337 | 2,546.391 | 1.87× | 1,227.104 |
+| Llama / Qwen | [Priority](llama-device-2.jsonl) | 1,340.340 | 1,617.110 | 1.21× | 292.688 |
+
+### Background progress and cancellation
+
+The probe samples the peer's step count after the first foreground step. It requires another peer step and a subsequent foreground step. The progress clock starts at foreground submission. The step count covers the interval from that first sample until foreground completion. Step sizes vary, and the faster foreground finishes sooner. These counts cannot establish sustained throughput.
+
+| Background / foreground | Scheduler | Observed progress p95 (ms) | Extra steps, minimum / median | Cancel to release p95 (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Llama / Qwen | FIFO | 67.800 | 14 / 15.5 | 24.574 |
+| Llama / Qwen | Priority | 116.747 | 2 / 3 | 25.764 |
+| Qwen / Llama | FIFO | 61.079 | 71 / 72 | 15.177 |
+| Qwen / Llama | Priority | 95.539 | 17 / 17 | 20.769 |
+
+Both foreground requests improved under contention. Each background model progressed later and completed fewer steps. The caller cancels the peer immediately after foreground completion. Both priority runs exceeded 20 ms at p95 for this cancellation point. This timing differs from the randomized offsets in the cancellation probe.
+
+### Reproduce the comparison
+
+The baseline used `7ad244ef`. The second build used the runtime changes in `4e9ba660` with the same probe. The baseline ran Qwen first, then Llama. The revised build reversed that order. Each used the shared M4 Pro described above with no process priority adjustment. One launch per configuration leaves host load and temperature as potential confounders. Counters under `permit` are cumulative. Replay checks a fresh increase in contended grants and waiting time for every pair.
+
+Use a fresh output path for each role assignment. Swap both model names and paths to reverse roles.
+
+```sh
+out=$(mktemp -d)
+GEN2_FAIRNESS_MODEL=qwen3-0.6b GEN2_FAIRNESS_PEER=llama-3.2-3b-instruct \
+PIO_TEST_MODEL=/models/Qwen3-0.6B-Q4_K_M.gguf \
+PIO_TEST_SECOND_MODEL=/models/Llama-3.2-3B-Instruct-Q4_K_M.gguf \
+GEN2_FAIRNESS_OUTPUT="$out/qwen-device.jsonl" PIO_SCHEDULER_TRIALS=20 \
+  cargo test --release --locked --offline --features validation --test fairness \
+    -- --ignored --nocapture --test-threads=1
+python3 -B benches/responsiveness.py "$out/qwen-device.jsonl"
+```
