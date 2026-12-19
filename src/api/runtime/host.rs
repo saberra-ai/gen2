@@ -233,8 +233,10 @@ mod tests {
         model.loaded().engine.unload_model().unwrap();
         assert!(matches!(rt.preload(&model), Err(Error::Busy)));
         assert!(!model.loaded().engine.is_model_loaded());
+        assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(0));
         rt.restore(model.id(), model.loaded()).unwrap();
         assert!(model.loaded().engine.is_model_loaded());
+        assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(512));
     }
 
     #[test]

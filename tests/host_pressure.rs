@@ -329,3 +329,71 @@ fn native_priority_updates_resume_a_deferred_prompt_while_paused() {
         serde_json::json!({"offload":format!("{:?}",model.info().offload),"paused_at":paused_at,"stats":stats,"waits":waits})
     );
 }
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires a local PIO_TEST_MODEL GGUF with cooperative prefill"]
+fn pressure_changes_the_limit_during_native_prefill_and_drains_after_cancel() -> gen2::Result<()> {
+    use gen2::{Session, model::ThinkingMode, planning::Outcome};
+    let rt = Runtime::builder()
+        .execution_history(2)
+        .max_active_sessions(1)
+        .build()?;
+    let model = rt
+        .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
+        .gpu_layers(0)
+        .context(2048)
+        .load()?;
+    let mut chat = Session::new();
+    let turn = model
+        .turn(&mut chat)
+        .user(" apple".repeat(1300))
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(256)
+        .greedy();
+    let id = turn.request_id().unwrap();
+    let schedule = turn.explain_schedule();
+    let stop = turn.canceller();
+    let stream = turn.stream()?;
+    let wait = |ready: &dyn Fn(gen2::planning::ControllerTiming) -> bool| {
+        let start = Instant::now();
+        loop {
+            let timing = stop.controller_timing().unwrap();
+            if ready(timing) {
+                return timing;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "{timing:?}");
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    };
+    wait(&|t| t.cooperative_steps > 0);
+    assert!(schedule.adaptive_prefill_limit.is_none());
+    let mut sample = HostSignals::at(Instant::now());
+    sample.pressure = Some(Pressure::Severe);
+    publish_host_sample(&rt, sample);
+    let limit = rt
+        .host_state()
+        .schedule()
+        .adaptive_prefill_limit
+        .unwrap()
+        .get();
+    assert_eq!(rt.trim_idle()?, 0);
+    let start = stop.controller_timing().unwrap().cooperative_steps;
+    wait(&|t| t.cooperative_steps >= start + 3);
+    stop.cancel();
+    let response = stream.finish()?;
+    let report = response.execution_report().unwrap();
+    assert_eq!(report.outcome, Outcome::Cancelled);
+    assert_eq!(report.text_events, 0);
+    wait(&|t| t.slot_released_us.is_some());
+    let stats = rt.prefill_stats(id).unwrap();
+    assert!(stats.limited_requests > 0, "{stats:?}");
+    assert!(
+        stats.limited_steps > 0 && (1..=limit).contains(&stats.max_limited_tokens),
+        "{stats:?}"
+    );
+    assert_eq!(rt.schedule_plan(id), Some(schedule));
+    assert_eq!(rt.trim_idle()?, 1);
+    assert_eq!(rt.admission_ledger()?.total_mb, Some(0));
+    Ok(())
+}
