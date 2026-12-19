@@ -562,7 +562,6 @@ enum CommandSender {
     Local {
         tx: Sender<queue::Envelope>,
         queue: queue::Queue,
-        resident: std::sync::Weak<AtomicBool>,
         wake: Option<thread::Thread>,
     },
     Raw(Sender<ControllerCmd>),
@@ -571,17 +570,13 @@ enum CommandSender {
 #[derive(Clone)]
 pub struct ControllerHandle {
     tx: CommandSender,
+    pub(crate) model: Arc<state::ControllerResidency>,
     config: Arc<ControllerConfig>,
 }
 
 impl ControllerHandle {
     pub(crate) fn model_ready(&self) -> bool {
-        match &self.tx {
-            CommandSender::Local { resident, .. } => resident
-                .upgrade()
-                .is_some_and(|ready| ready.load(std::sync::atomic::Ordering::Acquire)),
-            CommandSender::Raw(_) => false,
-        }
+        self.model.ready.load(Ordering::Acquire)
     }
 
     pub fn send(&self, cmd: ControllerCmd) -> Result<(), String> {
@@ -675,6 +670,7 @@ impl ControllerHandle {
     pub fn new_for_test(tx: Sender<ControllerCmd>) -> Self {
         Self {
             tx: CommandSender::Raw(tx),
+            model: Arc::default(),
             config: Arc::default(),
         }
     }
@@ -1073,8 +1069,8 @@ pub(crate) fn spawn_controller(
     let handle_config = config.clone();
     let queue = queue::Queue::new(scheduling);
     let controller_queue = queue.clone();
-    let ready = Arc::new(AtomicBool::new(false));
-    let resident = Arc::downgrade(&ready);
+    let model = Arc::new(state::ControllerResidency::default());
+    let controller_model = model.clone();
     let join = thread::spawn(move || {
         run_loop_with_engine(
             rx,
@@ -1083,19 +1079,15 @@ pub(crate) fn spawn_controller(
             utilities,
             cache,
             controller_queue,
-            ready,
+            controller_model,
         )
     });
     let wake = queue.policy.gpu.as_ref().map(|_| join.thread().clone());
-    let tx = CommandSender::Local {
-        tx,
-        queue,
-        resident,
-        wake,
-    };
+    let tx = CommandSender::Local { tx, queue, wake };
     (
         ControllerHandle {
             tx,
+            model,
             config: Arc::new(handle_config),
         },
         join,
@@ -1326,7 +1318,7 @@ fn run_loop_with_engine(
     utilities: Option<crate::utilities::UtilityWorker>,
     cache: crate::kv::Cache,
     queue: queue::Queue,
-    ready: Arc<AtomicBool>,
+    model: Arc<state::ControllerResidency>,
 ) {
     use std::sync::atomic::Ordering::Release;
     #[cfg(feature = "resource-audit")]
@@ -1339,6 +1331,7 @@ fn run_loop_with_engine(
         None => ControllerState::with_engine(engine, config),
     };
 
+    state.model = model;
     state.cache = cache;
     loop {
         let now = Instant::now();
@@ -1424,7 +1417,7 @@ fn run_loop_with_engine(
                         | ControllerCmd::ReloadPlannedModel { .. }
                 );
                 if changing_model {
-                    ready.store(false, Release);
+                    state.model.ready.store(false, Release);
                     for job in pending.drain(..) {
                         job.stopped_by(&ControllerCmd::Shutdown);
                     }
@@ -1439,7 +1432,10 @@ fn run_loop_with_engine(
                     break;
                 }
                 if changing_model {
-                    ready.store(state.engine.is_model_loaded(), Release);
+                    state
+                        .model
+                        .ready
+                        .store(state.engine.is_model_loaded(), Release);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -1545,9 +1541,6 @@ fn run_loop_with_engine(
         let completion = commands::tick_active_chats(&mut state, Duration::ZERO, plan);
         if let Some(permit) = &mut permit {
             permit.foreground_completion = completion;
-        }
-        if state.idle_unloaded_llm.is_some() {
-            ready.store(false, Release);
         }
         drop(permit);
     }

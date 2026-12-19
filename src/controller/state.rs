@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::backend::Engine;
@@ -11,12 +12,55 @@ use super::ChatRuntime;
 use super::ControllerConfig;
 use super::metrics::ControllerMetrics;
 
+/// Turns pin weights before their chat is visible to the controller.
+/// Both eviction paths reserve u64::MAX for exclusive access.
+#[derive(Default)]
+pub(crate) struct ControllerResidency {
+    pub(super) ready: AtomicBool,
+    active_turns: AtomicU64,
+}
+
+impl ControllerResidency {
+    pub(crate) fn pin(&self) -> crate::Result<()> {
+        self.active_turns
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+                n.checked_add(1).filter(|v| *v < u64::MAX)
+            })
+            .map(|_| ())
+            .map_err(|_| crate::Error::Busy)
+    }
+
+    pub(crate) fn unpin(&self) {
+        self.active_turns.fetch_sub(1, Ordering::Release);
+    }
+
+    pub(crate) fn idle(&self) -> bool {
+        self.active_turns.load(Ordering::Acquire) == 0
+    }
+
+    pub(crate) fn claim_unload(&self) -> crate::Result<UnloadClaim<'_>> {
+        self.active_turns
+            .compare_exchange(0, u64::MAX, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| crate::Error::Busy)?;
+        Ok(UnloadClaim(self))
+    }
+}
+
+pub(crate) struct UnloadClaim<'a>(&'a ControllerResidency);
+
+impl Drop for UnloadClaim<'_> {
+    fn drop(&mut self) {
+        self.0.active_turns.store(0, Ordering::Release);
+    }
+}
+
 /// Mutable controller thread bundle (engine + sessions + cached caps).
 pub struct ControllerState {
     pub(super) cache: crate::kv::Cache,
     pub(super) cache_model: Option<[u8; 32]>,
     pub(super) engine: Engine,
     pub(super) chats: HashMap<String, ChatRuntime>,
+    pub(super) model: Arc<ControllerResidency>,
     pub(super) residency: ResidencyInventory,
     pub(super) residency_policy: ResidencyPolicy,
     pub(super) caps: crate::backend::caps::BackendCaps,
@@ -56,6 +100,12 @@ pub struct ControllerState {
     pub(super) last_maintenance: Option<Instant>,
 }
 
+impl Drop for ControllerState {
+    fn drop(&mut self) {
+        self.model.ready.store(false, Ordering::Release);
+    }
+}
+
 impl ControllerState {
     #[allow(dead_code)]
     pub(crate) fn new(config: ControllerConfig) -> Self {
@@ -85,6 +135,7 @@ impl ControllerState {
             cache_model: None,
             engine,
             chats: HashMap::new(),
+            model: Arc::default(),
             residency: ResidencyInventory::default(),
             residency_policy: ResidencyPolicy::default(),
             caps,

@@ -202,7 +202,6 @@ pub(crate) struct Loaded {
     /// engine is asked before a restore, so a controller-side unload is
     /// noticed too.
     resident: AtomicBool,
-    active_turns: AtomicU64,
     /// The last turn, generation, or preload — what "least recently used"
     /// orders by. `None` until first use, which sorts before any use.
     last_used: Mutex<Option<Instant>>,
@@ -214,22 +213,18 @@ pub(crate) struct ResidencyPin(Arc<Loaded>);
 
 impl Drop for ResidencyPin {
     fn drop(&mut self) {
-        self.0.active_turns.fetch_sub(1, Ordering::Release);
+        self.0.engine.controller().model.unpin();
     }
 }
 
 impl Loaded {
     pub(crate) fn pin(self: &Arc<Self>) -> Result<ResidencyPin> {
-        self.active_turns
-            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
-                n.checked_add(1).filter(|v| *v < u64::MAX)
-            })
-            .map_err(|_| Error::Busy)?;
+        self.engine.controller().model.pin()?;
         Ok(ResidencyPin(self.clone()))
     }
 
     fn idle(&self) -> bool {
-        self.active_turns.load(Ordering::Acquire) == 0
+        self.engine.controller().model.idle()
     }
 
     pub(crate) fn new(
@@ -253,7 +248,6 @@ impl Loaded {
             header,
             estimated_mb,
             resident: AtomicBool::new(true),
-            active_turns: AtomicU64::new(0),
             last_used: Mutex::new(None),
         }
     }
@@ -1502,20 +1496,13 @@ impl Runtime {
         if !loaded.source.is_local() || !loaded.is_resident() {
             return Ok(());
         }
-        loaded
-            .active_turns
-            .compare_exchange(0, u64::MAX, Ordering::Acquire, Ordering::Relaxed)
-            .map_err(|_| Error::Busy)?;
-        let result = if allowed() {
-            loaded.engine.unload_model()
-        } else {
-            Err(Error::Busy)
-        };
-        if result.is_ok() {
-            loaded.set_resident(false);
+        let _claim = loaded.engine.controller().model.claim_unload()?;
+        if !allowed() {
+            return Err(Error::Busy);
         }
-        loaded.active_turns.store(0, Ordering::Release);
-        result
+        loaded.engine.unload_model()?;
+        loaded.set_resident(false);
+        Ok(())
     }
 
     /// `model`'s entry, if it belongs to this runtime.

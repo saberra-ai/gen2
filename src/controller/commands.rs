@@ -335,6 +335,15 @@ pub(super) fn maybe_idle_unload_llm(state: &mut ControllerState) {
     if now - state.last_llm_activity_unix < timeout {
         return;
     }
+    idle_unload_llm(state, now);
+}
+
+fn idle_unload_llm(state: &mut ControllerState, now: i64) {
+    let model = state.model.clone();
+    let Ok(_claim) = model.claim_unload() else {
+        return;
+    };
+    model.ready.store(false, Ordering::Release);
     tracing::info!(
         target: "gen2::kv::keepwarm",
         idle_secs = now - state.last_llm_activity_unix,
@@ -368,6 +377,7 @@ fn maybe_wake_llm(state: &mut ControllerState) {
     };
     match reload_with_admission(state) {
         Ok(()) => {
+            state.model.ready.store(true, Ordering::Release);
             tracing::info!(
                 target: "gen2::kv::keepwarm",
                 "woke idle-unloaded LLM on demand"
@@ -425,6 +435,57 @@ fn reload_with_admission(state: &mut ControllerState) -> Result<(), LoadAttemptE
 #[cfg(test)]
 mod memory_admission_tests {
     use super::*;
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn idle_unload_and_turn_pins_exclude_each_other_before_chat_dispatch() {
+        let script = crate::test_support::Script::new();
+        let mut state = ControllerState::with_engine(
+            (script.clone().into_engine_factory())(),
+            Default::default(),
+        );
+        let path = "/synthetic/idle.gguf";
+        state
+            .engine
+            .load_model(build_load_request(path.into(), None, &Default::default()))
+            .unwrap();
+        state.residency.llm = Some(ResidentRuntime::new(RuntimeKind::Llm, path, 1, 0));
+        let model = state.model.clone();
+        model.ready.store(true, Ordering::Release);
+        let now = state.last_llm_activity_unix + 1;
+
+        model.pin().unwrap();
+        idle_unload_llm(&mut state, now);
+        assert!(script.is_loaded());
+        assert!(model.ready.load(Ordering::Acquire));
+        model.unpin();
+
+        let eviction = model.claim_unload().unwrap();
+        idle_unload_llm(&mut state, now);
+        assert_eq!(script.count("unload_model"), 0);
+        drop(eviction);
+
+        let gate = crate::test_support::Gate::new();
+        script.block_next_unload(gate.clone());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(gate.wait_until_reached());
+                let pin = model.pin();
+                gate.open();
+                assert!(matches!(pin, Err(crate::Error::Busy)));
+            });
+            idle_unload_llm(&mut state, now);
+        });
+        model.pin().unwrap();
+        assert!(!script.is_loaded());
+        assert!(!model.ready.load(Ordering::Acquire));
+        maybe_wake_llm(&mut state);
+        assert!(script.is_loaded());
+        assert!(model.ready.load(Ordering::Acquire));
+        model.unpin();
+        drop(state);
+        assert!(!model.ready.load(Ordering::Acquire));
+    }
 
     #[test]
     fn planned_load_preserves_the_refused_charge_before_allocation() {
