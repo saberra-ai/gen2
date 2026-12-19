@@ -2,13 +2,13 @@
 
 This is a development snapshot from the implementation branch based on `eddff569`. The [roadmap](embedded-inference-roadmap.md) defines release criteria. A working example or a passing fixture establishes only the behavior exercised. No Gen2 1.0 performance or platform claim is qualified yet.
 
-The [latest regression checks](#regression-checks-at-f040bfb1) cover draft selection, live pressure changes and the updated mobile builds. The [five-minute Llama run](#five-minute-llama-run-at-5a86cbd0) is the longest instrumented cycle test recorded here.
+The [latest regression checks](#regression-results-for-the-analysis-changes) cover execution analysis, load recovery and the updated mobile clients. The [five-minute Llama run](#five-minute-llama-run-at-5a86cbd0) is the longest instrumented cycle test recorded here.
 
 ## What works in the local checkout
 
 | Area | Implementation and evidence | Outstanding verification or work |
 | --- | --- | --- |
-| M0 | Frozen admission previews, reports, opt-in bounded history and [paired native pilots](../../benches/results/embedded/README.md). Both optimized follow-ups matched 20 out of 20 greedy retained and rebuilt replies. | Decode overhead was −0.84% on Qwen and −0.11% on Llama across 102 pairs each on a shared host. Repeat on idle devices before accepting overhead or tail latency. |
+| M0 | Frozen admission previews, [execution analysis and replay](#execution-analysis-and-replay), opt-in bounded history and [paired native pilots](../../benches/results/embedded/README.md). Both optimized follow-ups matched 20 out of 20 greedy retained and rebuilt replies. | Decode overhead was −0.84% on Qwen and −0.11% on Llama across 102 pairs each on a shared host. Repeat on idle devices before accepting overhead or tail latency. |
 | M1 | Capability preflight, explicit full-context request schemas, raw grammars, checked terminal responses under the validation feature and tool checks. Qwen3 passed adversarial enum, empty-domain, strict Lark and validation cases. | Validate other model families, backends, structured streaming and sustained failure workloads. A syntactically valid tool proposal still needs application authorization. |
 | M2 | Local GGUF catalog, explicit loads, deterministic alternatives, quality floors, context and memory checks, runtime-bound plans and single-charge reuse. [Live scoring](../../benches/results/embedded/README.md#quality-fixture) covered all nine examples per model. Each missed one holdout. | Model quality on held-out tasks, trusted catalog distribution and additional backends. Host-supplied scores and costs are assertions. |
 | M3 | Bounded admission, start deadlines, [live priority changes and pressure-aware prefill](#host-pressure-and-live-priority), cooperative cancellation and an optional shared GPU permit. | [Randomized Metal cancellation](../../benches/results/embedded/latency/) improved during prefill. One Llama run missed 20 ms and Qwen decode regressed. Measure long-run fairness, foreground interference, host frame timing and platform support before promising limits. |
@@ -388,6 +388,54 @@ With `llama-dflash2` enabled, the historical timing inputs selected the ordinary
 The [resident pair policy](../embedded-runtime.md#choose-whether-to-draft-on-a-loaded-pair) also has a scripted backend check. The same model kept its ledger charge through a short call, a longer call and a call where pressure rose after preview. The backend received proposals disabled, allowed and disabled respectively. A second test held the shared GPU permit while host pressure increased. The queued request switched to ordinary pulls when the controller received the permit. The tests also cover an inherited four-token cap, an explicit override and a suppressed tool set. Separate ordinary Qwen and Llama runs retained `NoPair` and reported zero drafted tokens. The live switch test compares 64-token greedy replies with pulls disabled, enabled and disabled again on a single pair. It has only compiled here.
 
 Run `cargo test --locked --features llama-dflash2 --test dflash2_public --test draft_selection --test selection`. The ignored Saluki tests require the actual pair for output parity, acceptance, cancellation and recovery. The crossover and admission tests cannot establish those properties.
+
+## Execution analysis and replay
+
+[Runtime::explain_analyze](../embedded-runtime.md#explain-a-completed-turn) at `d83bdc90` reads a single terminal entry. The analysis preserves the original report, including a partial result after refusal or receiver loss. It also carries the final admission check for each attempted commit, the frozen alternatives, recognized failure codes, dispatch and rechecked draft decisions, scheduling waits and available controller timings. A later read can pick up slot release. The existing report has the same layout. History remains opt-in. Catalog IDs and model digests can appear in diagnostic output.
+
+In the [selection tests](../../tests/selection.rs), the planner preferred Llama 3.2 3B Q4_K_M. A later reservation put it one MiB over budget. The original preview remained eligible. The commit recorded `MemoryLimit` and Gen2 loaded the approved fallback, Qwen3 0.6B Q4_K_M. In a separate context recovery, only the 2,048-token retry reached admission. Loading two catalog entries for the same file produced one resident model with distinct parent load IDs. A cloned handle kept its load ID. Reading an evicted request returned no analysis.
+
+The [admission fixture](../../benches/fixtures/embedded/admission-v1.json) contains only the preview and commit checks from a real Qwen execution on the shared Mac. Both reported a 1,332 MiB estimate and 128 MiB committed against a 4,096 MiB quota. The [replay tests](../../tests/admission_replay.rs) reproduce these two decisions, then vary the quota, process limit, residency and pressure. A separate synthetic pinned request preserves its pending capability check when the file changes. Run `cargo test --locked --test admission_replay` without weights. The pure replay also passed with only the external backend, Tokio and agent features.
+
+The [C ABI](../../bindings/gen2-ffi/README.md) at `3d054825` adds `gen2_v1_explain_analyze`. A short read holds the same serialized bytes for the retry. C11 and C++17 consumers on macOS compared the embedded report with the original for completion and cancellation. They tested pending, idle, stale and undersized reads. The external-only build passed the model-free checks. Swift and JNI clients at `b1776709` also compared the reports. The updated Swift probe passed in the iOS simulator with SDK 26.5. The stripped arm64 iOS device executable measured 46,755,600 bytes. The unsigned Android arm64 APK measured 47,323,613 bytes. Neither contains weights. No physical device was exercised.
+
+### Regression results for the analysis changes
+
+These configurations overlap. The Rust runtime was unchanged from `d83bdc90` through the package checks at `c2b69e4b`. The replay tests added at `34275ede` ran separately.
+
+| Configuration | Passed | Ignored |
+| --- | ---: | ---: |
+| Default library | 1,342 | 28 |
+| Rust documentation | 78 | 4 |
+| Selected default interfaces | 44 | 14 |
+| Combined library and selected interfaces | 1,525 | 58 |
+| External-only suite | 1,572 | 20 |
+| External-only KV tests with compression | 59 | 0 |
+| Native inference with local fixtures | 36 | 0 |
+| DFlash2 and selection with llama-dflash2 | 26 | 16 |
+
+The combined run used snapshot compression, Tokio, validation, the external API and resource auditing. The external-only suite enabled Tokio and agent support. Five additional real-model tests covered handle identity, both recovery paths, output parity and cancellation. Strict Clippy passed with defaults, resource auditing, auditing plus compression, and the selected DFlash2 tests. Rust documentation built with warnings denied. The DFlash2 runs still lack the live 27B pair.
+
+### Bounded history during eviction and recovery
+
+The [soak probe](../../benches/soak/README.md) now supports `GEN2_SOAK_ANALYSIS=1`. A shared M4 Pro ran debug builds with the local llama.cpp backend, resource auditing, a 2,048-token context and a 4,096 MiB runtime budget. Each timed cycle checked three reports in a two-entry history. An additional warmup cycle and its runtime ended before the baseline sample.
+
+| Model | Timed cycles | Analyses | Active seconds | Peak managed MiB | Teardown RSS above baseline KiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3 0.6B Q4_K_M | 9 | 27 | 8.392 | 1,557 | 15,664 |
+| Llama 3.2 3B Q4_K_M | 4 | 12 | 8.274 | 3,099 | 4,416 |
+
+Both runs returned to zero idle charges, sessions and cached KV bytes. The ten tracked owner classes balanced at teardown. RSS remained above the warmed baseline. A separate two-cycle Qwen control used the original loading path and recorded zero analyses. These short observations cannot establish leak freedom. The 24-hour and 72-hour checks rejected the short Qwen log.
+
+### Package verification after the lockfile update
+
+`810e0a8a` updated serde, serde_core and serde_derive to 1.0.230 and pin-project-lite to 0.2.19 in the runtime and C ABI lockfiles. Only their versions and checksums changed. The versions matched an independently resolved host. Both historical consumer locks still built and matched their previous Qwen responses. Ten Python unit tests and nine negative native package checks passed.
+
+The [archive consumers at c2b69e4b](../../tools/package/archive-smoke-c2b69e4b.json) used separate clean debug targets, a populated Cargo cache and seeded locks. Both returned the same greedy Qwen text. Each ran the packaged example in two processes and verified that the analysis contained the exact standalone report, successful admission and expected outcomes of `Stop` and `Cancelled`. The stripped local-only client measured 34,924,256 bytes and the default client 55,786,640 bytes. These are Mac clients, separate from the mobile apps.
+
+Two offline packaging runs and the three-crate publish dry run produced identical archive digests. The dry run verified the three crates with no yanked dependencies reported. The wrapper still warned about an unused `Mtmd` variant. No package was uploaded. Public registry installation remains unverified.
+
+The [isolated host replay](../../tools/hosts/paired-c2b69e4b.json) used the same clean revision with the local LFM2.5 1.2B Q4_K_M and speech fixtures. Both protocol checks passed. All 20 replies matched the reconstructed path, 16 turns retained state and each path processed 9,203 prompt tokens. These are within-run comparisons. The earlier replay had a different prompt total. Two loopback runs produced identical receipts for concurrent foreground chat and dictation, peer cancellation, receiver loss, permission revocation and shutdown. They used one Mac. This candidate predates the later mobile probe changes, admission replay fixture and soak option.
 
 ## Regression checks at f040bfb1
 

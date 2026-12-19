@@ -57,6 +57,27 @@ class PairedEvidence(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 paired.check_receipts(invalid, engine, flock)
 
+    def test_archive_and_host_receipts_for_execution_analysis(self):
+        here = Path(__file__).parent
+        host = json.loads((here / "paired-c2b69e4b.json").read_text())
+        archive = json.loads((here.parent / "package" / "archive-smoke-c2b69e4b.json").read_text())
+        self.assertFalse(host["gen2_dirty"])
+        self.assertEqual(host["gen2_head"], archive["release"]["head"])
+        self.assertEqual(host["native"], archive["release"]["native"])
+        self.assertGreaterEqual(host["identical_runs"], 2)
+        paired.check_receipts("\n".join(host["receipts"]), host["gen2_inventory"], host["flock"])
+        transcript = dict(field.split("=") for field in host["conversation_receipt"].split())
+        self.assertEqual(transcript["matched_rebuilt"], "20")
+        self.assertGreater(int(transcript["retained"]), 0)
+        self.assertEqual(transcript["revision_gap"], "reconstructed")
+        self.assertEqual(transcript["profile_mismatch"], "denied")
+        consumers = archive["consumers"]
+        self.assertEqual({c["profile"] for c in consumers}, {"local", "default"})
+        self.assertEqual(len({c["reply"] for c in consumers}), 1)
+        for consumer in consumers:
+            self.assertEqual(consumer["runtime_outcomes"], ["Stop", "Cancelled"])
+            self.assertTrue(consumer["cold"])
+
     def test_paired_host_and_standalone_consumers_share_the_native_build(self):
         here = Path(__file__).parent
         host = json.loads((here / "paired-record.json").read_text())
