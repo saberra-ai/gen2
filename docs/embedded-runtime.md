@@ -735,6 +735,10 @@ The host supplies non-sensitive labels for information outside the plan. Update 
 
 `compare` gives advice. Call `calibrate_verified_pair` last to opt into ranking with matched evidence. The planner checks the static winner, two eligible variants, quality floor, context, length, residency and power. EXPLAIN shows the comparison and evidence counts. Changing the request drops the comparison. Neither call generates text. Hosts that manage their own fingerprints can still call `calibrate_pair` directly.
 
+Set `first_visible_target` **before** attaching the comparison. Once the pair qualifies, `RankByFirstVisible` shows the requested time and each variant's p95 time to first text over the retained trials. Each trial includes setup and queue time once. A variant that misses the target ranks behind one that meets it. If both miss, the smaller miss wins. Equal misses and two on-time variants use the normal quality and cost ranking. The completion estimate keeps its median first-text component. Validation time affects completion only.
+
+For example, suppose the baseline reaches first text at 100 ms p95 and the alternative at 110 ms p95. The baseline wins at a 100 ms target even if the alternative usually finishes faster. At a 110 ms target both qualify on latency, so the planner can choose the faster reply at equal quality. Without matched evidence, the planner keeps the existing static estimates. A target guides selection and cannot guarantee a delivery deadline.
+
 ### Keep measured memory within the request budget
 
 Use `Calibration::record_with_memory` for a successful task with known memory scope. Keep failures and cancellations in the same window using `record`. The table retains the highest managed charge and highest process footprint independently over each profile’s last 60 observations. Include the host workload and process baseline in the profile fingerprint. A busy host can raise either value.

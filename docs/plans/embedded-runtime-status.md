@@ -686,6 +686,8 @@ With the combined features, 1,564 library, selected integration and example test
 
 ## Verified calibration profiles
 
+For a qualified load comparison with a first-visible target, the [planner](../../src/planner/selection.rs) uses p95 from each variant's retained observations to compare how far each prediction exceeds the target. The [boundary test](../../tests/verified_calibration.rs) holds quality equal, gives the challenger a better median and faster completion, and makes the baseline alone meet 100 ms p95. At 110 ms both meet the goal. These are synthetic costs. The [warm measurements](../../benches/results/embedded/latency/README.md#time-inside-the-first-token) include no whole-device energy observations and do not authorize automatic promotion.
+
 At `2311646d` the [profile checks](../../tests/verified_calibration.rs) tied held-out comparisons to verified GGUFs and planner settings. Replacing a challenger under its existing catalog ID dropped a synthetic promotion. Changing a verified draft or its width produced a separate profile. A plain draft override removed verification. Unknown comparison IDs no longer enter diagnostics through the manual API.
 
 The live CPU test loaded Qwen3 0.6B Q4_K_M at 2,048 tokens, generated twice and checked both load commits. The first was cold and the second reused the same resident model. After eviction the original cold key matched again. Both observations survived export and import without raw scope labels, prompts, paths or catalog IDs. A preview can go stale before commit. [Collection guidance](../embedded-runtime.md#bind-a-comparison-to-approved-files) covers the required host checks.

@@ -174,6 +174,13 @@ pub enum Recommendation {
         process_limit_mb: u64,
     },
     Candidate,
+    /// Qualified paired costs. Rank by p95 lateness first, then use the
+    /// ordinary quality and completion or energy criteria to break ties.
+    RankByFirstVisible {
+        target: Duration,
+        control_p95: Duration,
+        challenger_p95: Duration,
+    },
 }
 
 /// Absolute high-water marks for the entire runtime ledger and host process
@@ -558,6 +565,29 @@ pub struct CalibrationReview {
     pub applied: bool,
 }
 
+impl CalibrationReview {
+    pub(super) fn visible_p95(&self, id: &str) -> Option<Duration> {
+        let Recommendation::RankByFirstVisible {
+            control_p95,
+            challenger_p95,
+            ..
+        } = self.recommendation
+        else {
+            return None;
+        };
+        if !self.applied {
+            return None;
+        }
+        if id == self.control_id {
+            Some(control_p95)
+        } else if id == self.challenger_id {
+            Some(challenger_p95)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Pair {
     key: CalibrationKey,
@@ -571,7 +601,21 @@ impl Pair {
         table: &Calibration,
         (control_id, control): (&str, CalibrationKey),
         (challenger_id, challenger): (&str, CalibrationKey),
+        target: Option<Duration>,
     ) -> Self {
+        let mut recommendation = table.compare(control, challenger);
+        if recommendation == Recommendation::Candidate
+            && let Some(target) = target
+            && let Some((control_p95, challenger_p95)) = table
+                .first_visible_p95(control)
+                .zip(table.first_visible_p95(challenger))
+        {
+            recommendation = Recommendation::RankByFirstVisible {
+                target,
+                control_p95,
+                challenger_p95,
+            };
+        }
         Self {
             key: control,
             control_peaks: table.memory_peaks(control),
@@ -581,7 +625,7 @@ impl Pair {
                 challenger_id: challenger_id.into(),
                 control: table.estimate(control),
                 challenger: table.estimate(challenger),
-                recommendation: table.compare(control, challenger),
+                recommendation,
                 applied: false,
             },
         }
@@ -652,8 +696,10 @@ impl Pair {
             review.recommendation = limit;
         } else if !self.can_compare(plan) {
             review.recommendation = Recommendation::Incompatible;
-        } else if review.recommendation == Recommendation::Candidate
-            && let (Some(left), Some(right)) = (review.control, review.challenger)
+        } else if matches!(
+            review.recommendation,
+            Recommendation::Candidate | Recommendation::RankByFirstVisible { .. }
+        ) && let (Some(left), Some(right)) = (review.control, review.challenger)
         {
             for variant in plan.candidates.iter_mut().filter(|a| a.reasons.is_empty()) {
                 let estimate = if variant.id == review.control_id {

@@ -188,12 +188,13 @@ impl Alternative {
         }
     }
 
-    fn rank(&self, req: &Requirements) -> Rank<'_> {
+    fn rank(&self, req: &Requirements, review: Option<&super::CalibrationReview>) -> Rank<'_> {
         let lateness = match req.first_visible_target {
             None => Duration::ZERO,
-            Some(t) => self
-                .costs
-                .map_or(Duration::MAX, |c| c.first_visible.saturating_sub(t)),
+            Some(t) => review
+                .and_then(|r| r.visible_p95(&self.id))
+                .or_else(|| self.costs.map(|c| c.first_visible))
+                .map_or(Duration::MAX, |first| first.saturating_sub(t)),
         };
         let cost = match req.power {
             Power::Balanced => self
@@ -254,13 +255,16 @@ impl Explanation {
             return;
         };
         let req = &self.requirements;
+        let review = self.calibration.as_ref();
         for candidate in &mut self.candidates {
             if candidate.id != best.id
                 && candidate.reasons.is_empty()
                 && candidate.admission.is_some()
             {
-                candidate.outranked_by =
-                    Some(best.rank(req).difference(&candidate.rank(req), req.power));
+                candidate.outranked_by = Some(
+                    best.rank(req, review)
+                        .difference(&candidate.rank(req, review), req.power),
+                );
             }
         }
     }
@@ -273,7 +277,7 @@ impl Explanation {
         self.candidates
             .iter()
             .filter(|a| a.reasons.is_empty() && a.admission.is_some())
-            .min_by(|a, b| a.rank(&self.requirements).cmp(&b.rank(&self.requirements)))
+            .min_by_key(|a| a.rank(&self.requirements, self.calibration.as_ref()))
     }
 }
 

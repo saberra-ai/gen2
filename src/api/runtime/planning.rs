@@ -665,6 +665,7 @@ impl Request {
             table,
             known(control),
             known(challenger),
+            self.requirements.first_visible_target,
         ));
         self
     }

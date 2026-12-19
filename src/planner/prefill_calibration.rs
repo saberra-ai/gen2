@@ -262,7 +262,9 @@ impl PrefillCalibration {
                 }
                 Recommendation::UnmeasuredEnergy => PrefillRecommendation::UnmeasuredEnergy,
                 Recommendation::KeepControl => PrefillRecommendation::KeepControl,
-                Recommendation::Candidate => PrefillRecommendation::Candidate,
+                Recommendation::Candidate | Recommendation::RankByFirstVisible { .. } => {
+                    PrefillRecommendation::Candidate
+                }
             },
             power_saving: self.power_saving,
             prompt_tokens: control.context_tokens,

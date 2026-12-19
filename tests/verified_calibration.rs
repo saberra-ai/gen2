@@ -697,3 +697,111 @@ fn native_trials_charge_checked_output_once_and_reject_incomplete_json() {
         TrialOutcome::Recorded(Measurement::Failed)
     );
 }
+
+#[test]
+fn visible_target_uses_p95_including_setup_and_queue_without_inflating_total_cost() {
+    use gen2::planning::Preference;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, digest) = artifact(dir.path(), 4096);
+    let rt = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .catalog([("a", KvType::F16), ("b", KvType::Q8)].map(|(id, kv)| {
+            Candidate::verified_local(id, &path, digest)
+                .unwrap()
+                .gpu_layers(0)
+                .kv_type(kv)
+                .quality(Task::Assistant, 90)
+        }))
+        .build()
+        .unwrap();
+    let request = || {
+        rt.auto()
+            .context(2048)
+            .task(Task::Assistant)
+            .min_quality(85)
+            .expected_output_tokens(8)
+    };
+    let setup = |a_tail, b_tail| {
+        let mut table = Calibration::new(2);
+        for (id, typical, tail, remaining_decode_us) in [
+            ("a", 70_000, a_tail, 350_000),
+            ("b", 30_000, b_tail, 70_000),
+        ] {
+            let key = request().calibration_key(SCOPE, id).unwrap();
+            for trial in 0..60 {
+                // One outlier changes the maximum without moving p95.
+                let visible = if id == "a" && trial == 59 {
+                    200_000_u64
+                } else if trial % 10 == 0 {
+                    tail
+                } else {
+                    typical
+                };
+                table
+                    .record(
+                        key,
+                        Measurement::Success(CostSample {
+                            setup_us: 12_000,
+                            queue_us: 8_000,
+                            first_visible_us: visible - 20_000,
+                            remaining_decode_us,
+                            decode_intervals: 7,
+                            validation_us: 25_000,
+                            peak_bytes: 0,
+                            energy_microjoules: Some(100),
+                        }),
+                    )
+                    .unwrap();
+            }
+        }
+        table
+    };
+    let preview = |table: &Calibration, target| {
+        let request = request()
+            .first_visible_target(Duration::from_millis(target))
+            .calibrate_verified_pair(table, SCOPE, "a", "b")
+            .unwrap();
+        let forecast = request.explain().unwrap();
+        assert_eq!(request.plan().unwrap().explanation(), &forecast);
+        forecast
+    };
+    let table = setup(100_000, 110_000);
+    let protected = preview(&table, 100);
+    assert_eq!(protected.selected(), Some("a"));
+    let b = protected.candidates.iter().find(|v| v.id == "b").unwrap();
+    assert_eq!(b.outranked_by, Some(Preference::FirstVisibleTarget));
+    assert_eq!(b.expected_duration(8), Some(Duration::from_millis(125)));
+    let review = protected.calibration.as_ref().unwrap();
+    assert!(review.applied);
+    assert_eq!(
+        review.recommendation,
+        Recommendation::RankByFirstVisible {
+            target: Duration::from_millis(100),
+            control_p95: Duration::from_millis(100),
+            challenger_p95: Duration::from_millis(110),
+        }
+    );
+    assert!(protected.to_string().contains("RankByFirstVisible"));
+    let encoded = serde_json::to_value(&protected).unwrap();
+    assert_eq!(
+        encoded["calibration"]["recommendation"]["RankByFirstVisible"]["challenger_p95"]["nanos"],
+        110_000_000
+    );
+
+    // Both miss, both fit, and the challenger alone fits.
+    assert_eq!(preview(&table, 80).selected(), Some("a"));
+    assert_eq!(preview(&table, 110).selected(), Some("b"));
+    assert_eq!(preview(&setup(110_000, 100_000), 100).selected(), Some("b"));
+    let no_target = request()
+        .calibrate_verified_pair(&table, SCOPE, "a", "b")
+        .unwrap()
+        .explain()
+        .unwrap();
+    assert_eq!(no_target.selected(), Some("b"));
+    assert_eq!(
+        no_target.calibration.unwrap().recommendation,
+        Recommendation::Candidate
+    );
+    assert!(rt.models().is_empty());
+}
