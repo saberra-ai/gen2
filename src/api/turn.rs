@@ -2215,9 +2215,18 @@ mod tests {
 
     #[test]
     fn prefill_trials_reach_the_controller_without_history() {
-        use crate::planning::{PrefillPolicy::*, PrefillRequest};
+        use crate::planning::{
+            HostSignals, PrefillFallback, PrefillPolicy::*, PrefillRequest, Thermal,
+        };
+        use std::time::Instant;
         for policy in [Responsive, FirstText] {
-            let model = Runtime::scripted(Script::new().say(["ok"]));
+            let runtime = Runtime::builder().build().unwrap();
+            let script = Script::new().say(["ok"]);
+            let start = Gate::new();
+            let batch = Gate::new();
+            script.block_next_start(start.clone());
+            script.block_next_prefill(batch.clone());
+            let model = runtime.scripted_in(script, 1);
             let mut session = Session::new();
             let turn = model
                 .turn(&mut session)
@@ -2237,9 +2246,24 @@ mod tests {
                 input.clock.prefill_policy.get(),
                 Some(&PrefillRequest::Trial(policy))
             );
+            let clock = input.clock.clone();
             let (core, session) = pending.into_core();
             let stream = EventStream::new(core, SessionSlot::Borrowed(session));
+            assert!(start.wait_until_reached());
+            let mut sample = HostSignals::at(Instant::now());
+            sample.thermal = Some(Thermal::Serious);
+            publish_host_sample(&runtime, sample);
+            start.open();
+            assert!(batch.wait_until_reached());
+            publish_host_sample(&runtime, HostSignals::at(Instant::now()));
+            batch.open();
             assert_eq!(stream.finish().unwrap().text(), "ok");
+            model.info();
+            let stats = clock.prefill.get().unwrap();
+            assert_eq!(stats.steps, 2);
+            assert_eq!(stats.limited_requests, 1);
+            assert_eq!(stats.first_text_requests, 0);
+            assert_eq!(stats.fallback, Some(PrefillFallback::Host));
         }
     }
 

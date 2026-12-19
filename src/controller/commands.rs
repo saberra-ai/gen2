@@ -1894,7 +1894,9 @@ pub(super) fn tick_active_chats(
                     let start = chat
                         .slot
                         .as_ref()
-                        .filter(|slot| slot.observed() || plan.measuring())
+                        .filter(|slot| {
+                            slot.observed() || plan.prefill_trial || plan.prefill_review.is_some()
+                        })
                         .map(|_| Instant::now());
                     let progress = chat.session.prefill_scheduled(&chat.cancel, plan);
                     if let (Some(slot), Some(start)) = (&mut chat.slot, start) {
