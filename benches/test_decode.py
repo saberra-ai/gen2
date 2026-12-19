@@ -95,6 +95,40 @@ class DecodeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incompatible launch"):
             decode.summarize(rows)
 
+    def test_tail_run_and_replay_require_the_full_64_token_schedule(self):
+        source = Path(__file__).parent / "results/embedded/decode/qwen-history.jsonl"
+        archive = [json.loads(line) for line in source.read_text().splitlines()]
+        with self.assertRaisesRegex(ValueError, "incomplete matrix"):
+            decode.summarize(archive, tail=True)
+        replies = []
+        for row in archive:
+            if row["length"] == 64:
+                for side in row["order"]:
+                    arm = row[side]
+                    trials = arm["trials"]
+                    trials.extend(dict(trials[2], trial=i) for i in range(3, 10))
+                    replies.append(arm)
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "tail.jsonl"
+            with patch.object(decode, "launch", side_effect=replies) as launch, patch("builtins.print"):
+                decode.run(output, source, source, None, tail=True)
+            self.assertEqual(launch.call_args_list, [
+                call(source, source, None, 64, observed, scored_trials=10)
+                for observed in [False, True, True, False] * 3
+            ])
+            rows = [json.loads(line) for line in output.read_text().splitlines()]
+        metrics = decode.summarize(rows, tail=True)
+        self.assertEqual(set(metrics), {64})
+        for side in ("control", "candidate"):
+            self.assertEqual(metrics[64][side]["trials"], 60)
+        with self.assertRaisesRegex(ValueError, "incomplete matrix"):
+            decode.summarize(rows)
+        with self.assertRaisesRegex(ValueError, "launch order"):
+            decode.summarize([rows[0] | {"length": 16}, *rows[1:]], tail=True)
+        rows[-1]["candidate"]["trials"].pop()
+        with self.assertRaisesRegex(ValueError, "missing trial"):
+            decode.summarize(rows, tail=True)
+
     def test_draft_checks_capped_work_and_nested_time(self):
         source = Path(__file__).parent / "results/embedded/decode/qwen-history.jsonl"
         step = json.loads(source.read_text().splitlines()[0])["candidate"]["trials"][2]

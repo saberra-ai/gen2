@@ -3,14 +3,29 @@ import argparse
 import hashlib
 import json
 import re
+from functools import partial
 from math import ceil, isfinite
 from pathlib import Path
 from statistics import median
 import subprocess
+from typing import NamedTuple
 
 PAIRS = 6
-TRIALS = 3
-LENGTHS = (16, 64)
+
+
+class Schedule(NamedTuple):
+    lengths: tuple[int, ...]
+    trials: int
+
+    def launches(self):
+        for pair in range(PAIRS):
+            step = 1 if pair % 2 == 0 else -1
+            for tokens in self.lengths[::step]:
+                yield pair, tokens, ["control", "candidate"][::step]
+
+
+DEFAULT = Schedule((16, 64), 3)
+TAIL = Schedule((64,), 10)
 
 
 def require(ok, message):
@@ -26,8 +41,8 @@ def digest(path):
     return value.hexdigest()
 
 
-def launch(binary, model, draft, tokens, observed):
-    args = [binary, model, draft or "-", str(TRIALS), str(tokens)]
+def launch(binary, model, draft, tokens, observed, *, scored_trials=DEFAULT.trials):
+    args = [binary, model, draft or "-", str(scored_trials), str(tokens)]
     if observed:
         args.append("observe")
     result = subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE)
@@ -49,31 +64,26 @@ def launch(binary, model, draft, tokens, observed):
                 **{k: load[k] for k in ("revision", "debug", "offload", "load_s")})
 
 
-def schedule():
-    for pair in range(PAIRS):
-        step = 1 if pair % 2 == 0 else -1
-        for tokens in LENGTHS[::step]:
-            yield pair, tokens, ["control", "candidate"][::step]
-
-
 def history_enabled(info, side):
     return "control_binary" not in info and (info["draft"] is not None or side == "candidate")
 
 
-def run(output, binary, model, draft, control_binary=None):
+def run(output, binary, model, draft, control_binary=None, *, tail=False):
     require(draft is None or control_binary is None, "cannot combine draft and control binary")
     info = dict(binary=digest(binary), target=digest(model), draft=digest(draft) if draft else None)
     if control_binary is not None:
         info["control_binary"] = digest(control_binary)
         require(info["control_binary"] != info["binary"], "identical binaries")
+    schedule = TAIL if tail else DEFAULT
+    start = partial(launch, scored_trials=schedule.trials) if tail else launch
     with output.open("x") as file:
-        for pair, length, order in schedule():
+        for pair, length, order in schedule.launches():
             print(pair, length, order, flush=True)
             arms = {}
             for side in order:
                 executable = control_binary if control_binary and side == "control" else binary
-                arms[side] = launch(executable, model, draft if side == "candidate" else None,
-                                    length, history_enabled(info, side))
+                arms[side] = start(executable, model, draft if side == "candidate" else None,
+                                   length, history_enabled(info, side))
             row = dict(**info, pair=pair, length=length, order=order, **arms)
             file.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
             file.flush()
@@ -119,8 +129,9 @@ def check_step(row, length, observed, paired):
             and block_us <= work["total_us"], "invalid block clock")
 
 
-def summarize(rows):
-    expected = list(schedule())
+def summarize(rows, *, tail=False):
+    schedule = TAIL if tail else DEFAULT
+    expected = list(schedule.launches())
     require(len(rows) == len(expected), "incomplete matrix")
     start = rows[0]
     provenance = {"binary", "target", "draft"}
@@ -136,7 +147,7 @@ def summarize(rows):
     if "control_binary" in start:
         require(start["draft"] is None and start["control_binary"] != start["binary"],
                 "invalid control binary")
-    groups = {n: {"control": [], "candidate": []} for n in LENGTHS}
+    groups = {n: {"control": [], "candidate": []} for n in schedule.lengths}
     for row, (pair, length, order) in zip(rows, expected):
         require((row["pair"], row["length"], row["order"]) == (pair, length, order),
                 "wrong launch order")
@@ -148,7 +159,7 @@ def summarize(rows):
             require(arm["debug"] is False and arm["revision"] == reference["revision"]
                     and arm["offload"] == reference["offload"] and arm["observed"] is observed
                     and arm["paired"] is paired and arm["load_s"] > 0, "incompatible launch")
-            require(len(arm["trials"]) == TRIALS + 2, "missing trial")
+            require(len(arm["trials"]) == schedule.trials + 2, "missing trial")
             for index, sample in enumerate(arm["trials"]):
                 phase = ["first_request", "warmup_short", "short"][min(2, index)]
                 require(sample["trial"] == index - 2 and sample["phase"] == phase, "wrong trial")
@@ -158,7 +169,7 @@ def summarize(rows):
         for a, b in zip(row["control"]["trials"], row["candidate"]["trials"]):
             require(a["sha256"] == b["sha256"] and a["prompt_tokens"] == b["prompt_tokens"],
                     "different greedy replies or prompts")
-    return {n: {k: metrics(v) for k, v in groups[n].items()} for n in LENGTHS}
+    return {n: {k: metrics(v) for k, v in groups[n].items()} for n in schedule.lengths}
 
 
 def metrics(samples):
@@ -190,6 +201,8 @@ def main():
     parser.add_argument("file", type=Path, help="existing JSONL for replay or new JSONL with --run")
     parser.add_argument("--run", type=Path, help="path to the release dflash2_bench executable")
     parser.add_argument("--model", type=Path)
+    parser.add_argument("--tail", action="store_true",
+                        help="run or replay 60 scored trials per arm at 64 tokens")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--draft", type=Path, help="compare both paths with history enabled")
     mode.add_argument("--control-binary", type=Path, help="compare against --run with history off")
@@ -197,8 +210,9 @@ def main():
     if bool(args.run) != bool(args.model) or ((args.draft or args.control_binary) and not args.run):
         parser.error("use --run and --model together, optionally with --draft or --control-binary")
     if args.run:
-        run(args.file, args.run, args.model, args.draft, args.control_binary)
-    print(json.dumps(summarize([json.loads(line) for line in args.file.read_text().splitlines()])))
+        run(args.file, args.run, args.model, args.draft, args.control_binary, tail=args.tail)
+    rows = [json.loads(line) for line in args.file.read_text().splitlines()]
+    print(json.dumps(summarize(rows, tail=args.tail)))
 
 
 if __name__ == "__main__":
