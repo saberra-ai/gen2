@@ -29,10 +29,42 @@ use std::sync::{Arc, Weak};
 struct DFlashDecode {
     enabled: bool,
     queued: VecDeque<LlamaToken>,
+    // Already sampled, but outside the verified KV prefix.
+    correction: Option<LlamaToken>,
     anchor: Option<LlamaToken>,
     drafted: u32,
     accepted: u32,
     failed: bool,
+}
+
+#[cfg(feature = "llama-dflash2")]
+#[derive(Debug, PartialEq)]
+enum DFlashNext {
+    Verified(LlamaToken),
+    Correction(LlamaToken),
+    Sample,
+}
+
+#[cfg(feature = "llama-dflash2")]
+impl DFlashDecode {
+    fn verify_token(&mut self, proposed: LlamaToken, sampled: LlamaToken, is_end: bool) -> bool {
+        if sampled != proposed || is_end {
+            self.correction = Some(sampled);
+            return false;
+        }
+        self.queued.push_back(sampled);
+        true
+    }
+
+    fn next_action(&mut self) -> DFlashNext {
+        if let Some(token) = self.queued.pop_front() {
+            DFlashNext::Verified(token)
+        } else if let Some(token) = self.correction.take() {
+            DFlashNext::Correction(token)
+        } else {
+            DFlashNext::Sample
+        }
+    }
 }
 
 #[cfg(feature = "llama-dflash2")]
@@ -259,7 +291,7 @@ impl TokenPuller {
         }
     }
 
-    /// Sample one token from the logits at `logits_i`. With no grammar
+    /// Sample and accept one token at `logits_i`. With no grammar
     /// this is the plain `LlamaSampler::sample`. With a [`GrammarMatcher`]
     /// it masks the raw logits via llguidance (forcing schema validity),
     /// runs the base sampler chain on the masked candidates, and advances
@@ -323,6 +355,8 @@ impl TokenPuller {
                         tracing::debug!(?e, "grammar observe failed (accepting/exhausted)");
                     }
                 }
+                // Native sample accepts internally. Applying the chain alone does not.
+                sampler.accept(token);
                 Ok(token)
             }
             None => Ok(ctx_ref.with_dependent(|_, ctx| sampler.sample(ctx, logits_i))),
@@ -395,9 +429,7 @@ impl TokenPuller {
             .unwrap()
             .with_dependent(|_, ctx| ctx.mtmd_audio_next_is_text());
         let token = if wants_text {
-            let token = self.sample_one()?;
-            self.sampler.as_mut().unwrap().accept(token);
-            Some(token)
+            Some(self.sample_one()?)
         } else {
             None
         };
@@ -523,11 +555,12 @@ impl TokenPuller {
         let mut accepted = 0usize;
         for token in proposed.iter().copied() {
             let verified = self.sample_one()?;
-            if verified != token || self.bundle.model.is_eog_token(verified) {
+            if !self
+                .dflash
+                .verify_token(token, verified, self.is_text_end(verified))
+            {
                 break;
             }
-            self.sampler.as_mut().unwrap().accept(verified);
-            self.dflash.queued.push_back(verified);
             accepted += 1;
             self.logits_i += 1;
         }
@@ -586,27 +619,28 @@ impl TokenPuller {
                 self.dflash.failed = true;
                 return Err(e);
             }
-            if let Some(token) = self.dflash.queued.pop_front() {
-                return Ok(token);
-            }
-            let ctx_size = self
-                .ctx_cell
-                .as_ref()
-                .unwrap()
-                .with_dependent(|_, ctx| ctx.n_ctx()) as i32;
-            if self.cur_pos >= ctx_size {
-                return Err(ExecError::InvalidArg("DFlash2 context exhausted"));
-            }
-            let token = self.sample_one()?;
-            self.sampler.as_mut().unwrap().accept(token);
-            if !self.bundle.model.is_eog_token(token) {
+            let token = match self.dflash.next_action() {
+                DFlashNext::Verified(token) => return Ok(token),
+                DFlashNext::Correction(token) => token,
+                DFlashNext::Sample => {
+                    let ctx_size =
+                        self.ctx_cell
+                            .as_ref()
+                            .unwrap()
+                            .with_dependent(|_, ctx| ctx.n_ctx()) as i32;
+                    if self.cur_pos >= ctx_size {
+                        return Err(ExecError::InvalidArg("DFlash2 context exhausted"));
+                    }
+                    self.sample_one()?
+                }
+            };
+            if !self.is_text_end(token) {
                 // Emit the anchor before running the next block, matching llama-server TTFT.
                 self.dflash.anchor = Some(token);
             }
             return Ok(token);
         }
         let token = self.sample_one()?;
-        self.sampler.as_mut().unwrap().accept(token);
         if !self.is_text_end(token) {
             self.decode_single(token)?;
         }
@@ -899,4 +933,38 @@ fn dflash_counts_clipped_proposals_and_times_complete_blocks() {
     assert_eq!(stats.proposal_us, 12);
     assert_eq!(stats.verification_us, 23);
     assert_eq!(stats.max_block_us, 21);
+}
+
+#[cfg(all(test, feature = "llama-dflash2"))]
+#[test]
+fn dflash_emits_verified_prefix_then_correction_once() {
+    use DFlashNext::*;
+    let mut block = DFlashDecode::default();
+    assert!(block.verify_token(LlamaToken(1), LlamaToken(1), false));
+    assert!(block.verify_token(LlamaToken(2), LlamaToken(2), false));
+    assert!(!block.verify_token(LlamaToken(3), LlamaToken(4), false));
+    assert_eq!(block.next_action(), Verified(LlamaToken(1)));
+    assert_eq!(block.next_action(), Verified(LlamaToken(2)));
+    assert_eq!(block.next_action(), Correction(LlamaToken(4)));
+    assert_eq!(block.next_action(), Sample);
+}
+
+#[cfg(all(test, feature = "llama-dflash2"))]
+#[test]
+fn dflash_matching_eog_stays_out_of_verified_prefix() {
+    let mut block = DFlashDecode::default();
+    let eog = LlamaToken(9);
+    assert!(!block.verify_token(eog, eog, true));
+    assert_eq!(block.next_action(), DFlashNext::Correction(eog));
+    assert_eq!(block.next_action(), DFlashNext::Sample);
+}
+
+#[cfg(all(test, feature = "llama-dflash2"))]
+#[test]
+fn dflash_full_match_samples_after_verified_prefix() {
+    let mut block = DFlashDecode::default();
+    let token = LlamaToken(1);
+    assert!(block.verify_token(token, token, false));
+    assert_eq!(block.next_action(), DFlashNext::Verified(token));
+    assert_eq!(block.next_action(), DFlashNext::Sample);
 }
