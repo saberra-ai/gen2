@@ -28,6 +28,14 @@ The [collector](../../../../../tests/calibration_matrix/residency.rs) first pinn
 
 CPU cleared the 10% p95 improvement threshold. Its process energy exceeded the allowed 5% increase in all four windows. Both reviews returned `KeepControl`. After freezing the tables, we ran ten pairs per launch through the full catalog on receipts held out from training. All 40 answers were correct. Both policies used Metal every time. Two receipt names appeared in a preliminary pilot whose measurements were excluded. No speedup is attributable to automatic promotion here.
 
+The [detailed preview](../../../../../docs/embedded-runtime.md#inspect-a-calibration-decision) reports the exact sums behind the rounded means. Replaying the CPU-first launch with Metal as control and CPU as challenger gives the following result.
+
+```text
+Both windows (30 turns per variant) require at least 10% gain on the same metric and at most 5% regression on the other
+Window 1 (control -> challenger)   completion p95 772155 -> 359406 µs (MeetsGain)   total energy 32454243 -> 41388221 µJ (ExceedsLimit)
+Window 2 (control -> challenger)   completion p95 720052 -> 235333 µs (MeetsGain)   total energy 33523464 -> 43138430 µJ (ExceedsLimit)
+```
+
 A [separate native test](../../../../../tests/verified_calibration.rs) uses synthetic times and energy on actual load handles to force a qualified switch. It checks an intervening load or eviction before evaluation and a measured memory violation. The [shadow tests](../../../../../tests/calibration.rs) reject incomplete cold setup evidence, different environments, unmatched workloads and failed turns.
 
 ## Measurement conditions

@@ -22,8 +22,9 @@ pub(crate) use prompt_cost::{PromptDeadline, PromptHistory};
 mod calibration;
 pub(crate) use calibration::Pair;
 pub use calibration::{
-    Calibration, CalibrationKey, CalibrationReview, CostSample, Estimate, Measurement, MemoryPeaks,
-    Recommendation, ReplyForecast,
+    Calibration, CalibrationEvidence, CalibrationKey, CalibrationReview, CalibrationWindow,
+    CostChange, CostSample, Estimate, Measurement, MemoryPeaks, Recommendation, ReplyForecast,
+    WindowCosts,
 };
 mod decode;
 pub use decode::{DecodeStats, DraftStats, FirstSample};
@@ -66,8 +67,8 @@ pub use report::{
 };
 pub(crate) use report::{History, Recording};
 pub use selection::{
-    Alternative, Backend, ContextReservation, Costs, Explanation, KvType, Power, Preference,
-    Requirements, Speculation, Task,
+    Alternative, Backend, ContextReservation, Costs, DetailedExplanation, Explanation, KvType,
+    Power, Preference, Requirements, Speculation, Task,
 };
 
 /// Independent reasons a candidate cannot be admitted in the observed state.

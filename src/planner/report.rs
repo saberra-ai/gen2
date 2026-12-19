@@ -111,6 +111,9 @@ pub struct LoadCommit {
     pub attempt: u8,
     pub elapsed_us: u64,
     pub admission: LoadPreview,
+    /// Paired comparison in the frozen preview for this attempt, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calibration_evidence: Option<Box<super::CalibrationEvidence>>,
 }
 
 /// Detached observation of a terminal turn. Read again after controller
@@ -169,6 +172,9 @@ fn format_load(
         writeln!(f, "Frozen preview")?;
         write!(f, "{}", attempt.explanation)?;
         if let Some(commit) = commits.iter().find(|c| c.attempt == attempt.attempt) {
+            if let Some(evidence) = &commit.calibration_evidence {
+                write!(f, "{evidence}")?;
+            }
             let snapshot = &commit.admission.snapshot;
             writeln!(
                 f,

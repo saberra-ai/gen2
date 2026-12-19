@@ -186,6 +186,9 @@ fn collect(hints_only: bool) {
         let ([attempt], [commit]) = (load.attempts.as_slice(), load.commits.as_slice()) else {
             panic!("expected one planned load and one commit");
         };
+        let preview = req.explain_detailed().unwrap();
+        assert_eq!(preview.plan, attempt.explanation);
+        assert_eq!(preview.calibration_evidence, commit.calibration_evidence);
         let selected = attempt.explanation.selected().unwrap();
         let i = PLACEMENTS.iter().position(|id| *id == selected).unwrap();
         assert_eq!(trial.key(), keys[i]);
@@ -228,8 +231,12 @@ fn collect(hints_only: bool) {
     } else {
         calibrated(&table)
     }
-    .explain()
+    .explain_detailed()
     .unwrap();
+    if let Some(evidence) = &decision.calibration_evidence {
+        println!("{evidence}");
+    }
+    let decision = decision.plan;
     let learned = decision.selected().unwrap();
     println!(
         "{} training pairs, static {control}, candidate {learned}",
@@ -283,7 +290,7 @@ fn collect(hints_only: bool) {
 fn replay_mixed_residency() {
     use super::super::meter::Reading;
     use super::{Calibration, CalibrationResult, PLACEMENTS, Run, archive};
-    use gen2::planning::{Measurement, Recommendation};
+    use gen2::planning::{CostChange, Measurement, Recommendation};
     use serde_json::{Value, json};
 
     let dir = archive("mixed");
@@ -403,7 +410,14 @@ fn replay_mixed_residency() {
                     review["challenger"],
                     json!(table.estimate(keys[0]).unwrap())
                 );
+                let evidence = table.placement_evidence(keys[1], keys[0]).unwrap();
+                println!("{first} first\n{evidence}");
+                for window in evidence.windows {
+                    assert_eq!(window.latency, CostChange::MeetsGain);
+                    assert_eq!(window.energy, CostChange::ExceedsLimit);
+                }
                 let recommendation = table.compare_placement(keys[1], keys[0]);
+                assert_eq!(evidence.recommendation(), recommendation);
                 assert_eq!(recommendation, Recommendation::KeepControl);
                 assert_eq!(review["recommendation"], json!(recommendation));
                 assert_eq!(review["applied"], false);

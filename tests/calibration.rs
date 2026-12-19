@@ -1,4 +1,6 @@
-use gen2::planning::{Calibration, CalibrationKey, CostSample, Measurement, Recommendation};
+use gen2::planning::{
+    Calibration, CalibrationKey, CostChange, CostSample, Measurement, Recommendation,
+};
 
 fn key(id: u8) -> CalibrationKey {
     CalibrationKey {
@@ -171,11 +173,22 @@ fn energy_thresholds_use_exact_window_totals_before_rounding_for_display() {
                     .unwrap();
             }
         }
-        table.compare(key(0), key(1))
+        let evidence = table.placement_evidence(key(0), key(1)).unwrap();
+        assert_eq!(evidence.samples_per_window, 30);
+        assert_eq!(evidence.required_gain_percent, 10);
+        assert_eq!(evidence.maximum_regression_percent, 5);
+        for w in evidence.windows {
+            assert_eq!(w.control.total_energy_microjoules, u128::from(control));
+            assert_eq!(w.challenger.total_energy_microjoules, u128::from(candidate));
+            assert_eq!(w.challenger.completion_p95_us, duration);
+        }
+        assert_eq!(evidence.recommendation(), table.compare(key(0), key(1)));
+        evidence.recommendation()
     };
     // A fast variant may spend at most 5% more energy.
     assert_eq!(compare(3001, 3152, 85_000), Recommendation::KeepControl);
     assert_eq!(compare(3000, 3150, 85_000), Recommendation::Candidate);
+    assert_eq!(compare(3000, 3151, 85_000), Recommendation::KeepControl);
     // At identical latency the saving must be at least 10%.
     assert_eq!(compare(3299, 2970, 100_000), Recommendation::KeepControl);
     assert_eq!(compare(3300, 2970, 100_000), Recommendation::Candidate);
@@ -190,6 +203,12 @@ fn energy_thresholds_use_exact_window_totals_before_rounding_for_display() {
             .unwrap();
     }
     assert_eq!(table.compare(key(0), key(1)), Recommendation::Candidate);
+    let evidence = table.placement_evidence(key(0), key(1)).unwrap();
+    let value = serde_json::to_value(evidence).unwrap();
+    assert_eq!(
+        value["windows"][0]["control"]["total_energy_microjoules"],
+        (u128::from(u64::MAX) * 30).to_string()
+    );
     assert_eq!(
         table.estimate(key(1)).unwrap().costs.energy_microjoules,
         Some(u64::MAX)
@@ -436,4 +455,34 @@ fn placement_comparison_needs_the_full_cost_of_each_cold_load() {
     let mut failed = table;
     failed.record(cold, Measurement::Failed).unwrap();
     assert_eq!(failed.compare_placement(warm, cold), Unreliable);
+}
+
+#[test]
+fn gains_on_different_metrics_do_not_qualify_the_pair() {
+    let mut table = Calibration::new(2);
+    for (time, energy) in [(90_000, 105), (105_000, 90)] {
+        for _ in 0..30 {
+            table.record(key(0), sample(100_000, Some(100))).unwrap();
+            table.record(key(1), sample(time, Some(energy))).unwrap();
+        }
+    }
+    let evidence = table.placement_evidence(key(0), key(1)).unwrap();
+    assert_eq!(
+        evidence.windows.map(|w| (w.latency, w.energy)),
+        [
+            (CostChange::MeetsGain, CostChange::WithinLimit),
+            (CostChange::WithinLimit, CostChange::MeetsGain)
+        ]
+    );
+    assert_eq!(evidence.recommendation(), Recommendation::KeepControl);
+    table.record(key(0), sample(100_000, None)).unwrap();
+    assert_eq!(
+        table.placement_evidence(key(0), key(1)),
+        Err(Recommendation::UnmeasuredEnergy)
+    );
+    table.record(key(0), Measurement::Failed).unwrap();
+    assert_eq!(
+        table.placement_evidence(key(0), key(1)),
+        Err(Recommendation::Unreliable)
+    );
 }

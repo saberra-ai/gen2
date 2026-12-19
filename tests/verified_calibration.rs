@@ -763,6 +763,14 @@ fn visible_target_uses_p95_including_setup_and_queue_without_inflating_total_cos
             .calibrate_verified_pair(table, SCOPE, "a", "b")
             .unwrap();
         let forecast = request.explain().unwrap();
+        let detail = request.explain_detailed().unwrap();
+        assert_eq!(detail.plan, forecast);
+        let evidence = detail.calibration_evidence.as_deref().unwrap();
+        assert_eq!(evidence.recommendation(), Recommendation::Candidate);
+        assert_eq!(
+            request.plan().unwrap().calibration_evidence(),
+            Some(evidence)
+        );
         assert_eq!(request.plan().unwrap().explanation(), &forecast);
         forecast
     };
@@ -806,6 +814,29 @@ fn visible_target_uses_p95_including_setup_and_queue_without_inflating_total_cos
     assert_eq!(
         no_target.calibration.unwrap().recommendation,
         Recommendation::Candidate
+    );
+
+    // Both completion tails reach 475 ms, despite the different first-text tails.
+    let tied = request()
+        .calibrate_verified_pair(&setup(100_000, 380_000), SCOPE, "a", "b")
+        .unwrap();
+    let detail = tied.explain_detailed().unwrap();
+    assert_eq!(detail.plan.selected(), Some("a"));
+    assert_eq!(
+        detail.plan.calibration.as_ref().unwrap().recommendation,
+        Recommendation::KeepControl
+    );
+    assert!(detail.to_string().contains("control a -> challenger b"));
+    let evidence = detail.calibration_evidence.unwrap();
+    assert_eq!(evidence.recommendation(), Recommendation::KeepControl);
+    for w in evidence.windows {
+        assert_eq!(w.control.completion_p95_us, 475_000);
+        assert_eq!(w.challenger.completion_p95_us, 475_000);
+    }
+    let plain = request().explain_detailed().unwrap();
+    assert_eq!(
+        serde_json::to_value(&plain).unwrap(),
+        serde_json::to_value(&plain.plan).unwrap()
     );
     assert!(rt.models().is_empty());
 }
@@ -1011,6 +1042,7 @@ fn verified_comparison_matches_residency_independently_and_detects_changes() {
             })
     });
     let rt = Runtime::builder()
+        .execution_history(4)
         .resident_memory_budget_mb(4096)
         .max_active_sessions(1)
         .catalog(variants.clone())
@@ -1076,7 +1108,40 @@ fn verified_comparison_matches_residency_independently_and_detects_changes() {
         plan.ranked_completion_p95("warm"),
         Some(Duration::from_micros(83_050))
     );
-    assert_eq!(qualified.load().unwrap().id(), loaded.id());
+    let detail = qualified.explain_detailed().unwrap();
+    assert_eq!(detail.plan, plan);
+    let evidence = detail.calibration_evidence.as_deref().unwrap();
+    let mut json = serde_json::to_value(&detail).unwrap();
+    assert_eq!(
+        json.as_object_mut()
+            .unwrap()
+            .remove("calibration_evidence")
+            .unwrap(),
+        serde_json::to_value(evidence).unwrap()
+    );
+    assert_eq!(json, serde_json::to_value(&plan).unwrap());
+    let preview = qualified.plan().unwrap();
+    assert_eq!(preview.calibration_evidence(), Some(evidence));
+    let chosen = preview.load().unwrap();
+    assert_eq!(chosen.id(), loaded.id());
+    let reply = chosen
+        .generate("Say hello")
+        .greedy()
+        .reasoning(gen2::model::ThinkingMode::Off)
+        .max_tokens(8)
+        .run()
+        .unwrap();
+    let analysis = rt
+        .explain_analyze(reply.execution_report().unwrap().request_id)
+        .unwrap();
+    assert!(analysis.to_string().contains(&evidence.to_string()));
+    assert_eq!(
+        analysis.load.unwrap().commits[0]
+            .calibration_evidence
+            .as_deref(),
+        Some(evidence)
+    );
+    drop(chosen);
     let stale_cold = compare(&table);
     let other = request().candidates([cold.clone()]).load().unwrap();
     let both = scoped().explain().unwrap();
@@ -1091,6 +1156,13 @@ fn verified_comparison_matches_residency_independently_and_detects_changes() {
             .recommendation,
         Recommendation::Incompatible
     );
+    assert!(
+        stale_cold
+            .explain_detailed()
+            .unwrap()
+            .calibration_evidence
+            .is_none()
+    );
     rt.evict(&other).unwrap();
     assert_eq!(scoped().explain().unwrap().selected(), Some("warm"));
     let stale_warm = compare(&table);
@@ -1104,7 +1176,10 @@ fn verified_comparison_matches_residency_independently_and_detects_changes() {
             },
         )
         .unwrap();
-    let limited = compare(&table).explain().unwrap();
+    let detailed = compare(&table).explain_detailed().unwrap();
+    assert!(detailed.calibration_evidence.is_none());
+    assert_eq!(qualified.explain_detailed().unwrap(), detail);
+    let limited = detailed.plan;
     assert!(
         limited
             .candidates

@@ -252,6 +252,26 @@ pub struct Explanation {
     pub calibration: Option<super::CalibrationReview>,
 }
 
+/// A preview of the same frozen decision with optional paired cost evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct DetailedExplanation {
+    #[serde(flatten)]
+    pub plan: Explanation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calibration_evidence: Option<Box<super::CalibrationEvidence>>,
+}
+
+impl fmt::Display for DetailedExplanation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.plan)?;
+        if let Some(evidence) = &self.calibration_evidence {
+            write!(f, "{evidence}")?;
+        }
+        Ok(())
+    }
+}
+
 impl Serialize for Explanation {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
@@ -322,11 +342,13 @@ impl fmt::Display for Explanation {
         if let Some(review) = &self.calibration {
             writeln!(
                 f,
-                "Calibration {:?}, applied {}, successful trials {} / {}",
+                "Calibration {:?}, applied {}, successful trials {} / {} (control {} -> challenger {})",
                 review.recommendation,
                 review.applied,
                 review.control.map_or(0, |e| e.successes),
-                review.challenger.map_or(0, |e| e.successes)
+                review.challenger.map_or(0, |e| e.successes),
+                review.control_id,
+                review.challenger_id
             )?;
         }
         for a in &self.candidates {

@@ -7,8 +7,8 @@ use super::{
 };
 use crate::model::RequestCapabilities as Caps;
 use crate::planning::{
-    Alternative, Backend, Costs, Decision, Explanation, KvType, LoadSnapshot, Power, Reason,
-    Requirements, Speculation, Task,
+    Alternative, Backend, CalibrationEvidence, Costs, Decision, DetailedExplanation, Explanation,
+    KvType, LoadSnapshot, Power, Reason, Requirements, Speculation, Task,
 };
 use crate::residency_policy::ModelMemoryPlan;
 pub use calibration::{CalibrationScope, CalibrationTrial, TrialOutcome, TrialSkip};
@@ -338,6 +338,7 @@ struct Observation {
 pub struct LoadPlan {
     origin: Weak<RuntimeInner>,
     explanation: Explanation,
+    calibration_evidence: Option<Box<CalibrationEvidence>>,
     selected: Selection,
     action: Option<Degradation>,
     policy: DegradationPolicy,
@@ -355,6 +356,10 @@ impl LoadPlan {
     pub fn explanation(&self) -> &Explanation {
         &self.explanation
     }
+    pub fn calibration_evidence(&self) -> Option<&CalibrationEvidence> {
+        self.calibration_evidence.as_deref()
+    }
+
     pub fn load(&self) -> Result<Model> {
         Runtime {
             inner: self
@@ -491,6 +496,7 @@ impl Runtime {
             commits.push(crate::planning::LoadCommit {
                 attempt,
                 elapsed_us: start.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+                calibration_evidence: plan.calibration_evidence.clone(),
                 admission,
             });
         }
@@ -672,7 +678,7 @@ impl Request {
             table,
             control,
             challenger,
-            table.compare(control.1, challenger.1),
+            table.matched_evidence(control.1, challenger.1),
         )
     }
 
@@ -681,7 +687,7 @@ impl Request {
         table: &crate::planning::Calibration,
         control: (&str, crate::planning::CalibrationKey),
         challenger: (&str, crate::planning::CalibrationKey),
-        recommendation: crate::planning::Recommendation,
+        assessment: std::result::Result<CalibrationEvidence, crate::planning::Recommendation>,
     ) -> Self {
         self.frozen.take();
         let known = |(id, key)| {
@@ -697,7 +703,7 @@ impl Request {
             known(control),
             known(challenger),
             self.requirements.first_visible_target,
-            recommendation,
+            assessment,
         ));
         self
     }
@@ -705,6 +711,21 @@ impl Request {
     pub fn explain(&self) -> Result<Explanation> {
         Ok(self.observe()?.explanation.clone())
     }
+
+    fn evidence_for(&self, plan: &Explanation) -> Option<Box<CalibrationEvidence>> {
+        self.calibration.as_ref()?.evidence_for(plan)
+    }
+
+    /// Inspect the cost windows behind an applicable calibration review.
+    /// Reuses the frozen catalog observation shared with explain() and plan().
+    pub fn explain_detailed(&self) -> Result<DetailedExplanation> {
+        let plan = self.explain()?;
+        Ok(DetailedExplanation {
+            calibration_evidence: self.evidence_for(&plan),
+            plan,
+        })
+    }
+
     pub fn plan(&self) -> Result<LoadPlan> {
         let observation = self.observe()?;
         let selected = observation.selected.clone().ok_or_else(|| {
@@ -715,6 +736,7 @@ impl Request {
             })
         })?;
         Ok(LoadPlan {
+            calibration_evidence: self.evidence_for(&observation.explanation),
             origin: Arc::downgrade(&self.runtime.inner),
             explanation: observation.explanation.clone(),
             selected,

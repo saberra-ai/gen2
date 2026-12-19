@@ -276,6 +276,7 @@ impl Request {
         next.retain_candidates(eligible);
         let observation = next.evaluate_catalog(Some((action, primary)))?;
         Ok(observation.selected.map(|selected| LoadPlan {
+            calibration_evidence: None,
             selected,
             origin: Arc::downgrade(&self.runtime.inner),
             explanation: observation.explanation,

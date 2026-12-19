@@ -1,6 +1,8 @@
 //! Local shadow comparisons. The host supplies qualified outcomes and owns persistence.
+mod evidence;
 use super::{Costs, ExecutionReport, Outcome};
 use crate::{Error, Result};
+pub use evidence::{CalibrationEvidence, CalibrationWindow, CostChange, WindowCosts};
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, time::Duration};
 
@@ -477,10 +479,20 @@ impl Calibration {
     /// A shadow recommendation on two held-out windows. The caller must
     /// independently check quality and availability before promoting a variant.
     pub fn compare(&self, control: CalibrationKey, candidate: CalibrationKey) -> Recommendation {
+        self.matched_evidence(control, candidate)
+            .map(|e| e.recommendation())
+            .unwrap_or_else(|reason| reason)
+    }
+
+    pub(crate) fn matched_evidence(
+        &self,
+        control: CalibrationKey,
+        candidate: CalibrationKey,
+    ) -> std::result::Result<CalibrationEvidence, Recommendation> {
         if control.warm != candidate.warm {
-            return Recommendation::Incompatible;
+            return Err(Recommendation::Incompatible);
         }
-        self.compare_placement(control, candidate)
+        self.placement_evidence(control, candidate)
     }
 
     /// Compare distinct configurations at their respective load states. When
@@ -492,6 +504,18 @@ impl Calibration {
         control: CalibrationKey,
         candidate: CalibrationKey,
     ) -> Recommendation {
+        self.placement_evidence(control, candidate)
+            .map(|e| e.recommendation())
+            .unwrap_or_else(|reason| reason)
+    }
+
+    /// Inspect the two windows used by [Self::compare_placement]. Returns the
+    /// reason the comparison was unavailable if either profile cannot qualify.
+    pub fn placement_evidence(
+        &self,
+        control: CalibrationKey,
+        candidate: CalibrationKey,
+    ) -> std::result::Result<CalibrationEvidence, Recommendation> {
         use Recommendation::*;
         if control.variant == candidate.variant
             || (CalibrationKey {
@@ -500,14 +524,14 @@ impl Calibration {
                 ..control
             }) != candidate
         {
-            return Incompatible;
+            return Err(Incompatible);
         }
         let (Some(left), Some(right)) = (self.observations(control), self.observations(candidate))
         else {
-            return InsufficientEvidence;
+            return Err(InsufficientEvidence);
         };
         if left.len() != HISTORY || right.len() != HISTORY {
-            return InsufficientEvidence;
+            return Err(InsufficientEvidence);
         }
         let successes = |rows: &VecDeque<Record>| {
             rows.iter()
@@ -523,38 +547,20 @@ impl Calibration {
         let l = successes(left);
         let r = successes(right);
         if l.len() != HISTORY || r.len() != HISTORY {
-            return Unreliable;
+            return Err(Unreliable);
         }
         if control.warm != candidate.warm {
             let cold = if control.warm { &r } else { &l };
             if cold.iter().any(|s| s.setup_us == 0) {
-                return InsufficientEvidence;
+                return Err(InsufficientEvidence);
             }
         }
-        let mut latency = true;
-        let mut energy = true;
-        for (a, b) in l
-            .as_chunks::<WINDOW>()
-            .0
-            .iter()
-            .zip(r.as_chunks::<WINDOW>().0)
-        {
-            // Both windows have the same length. Compare total energy to
-            // avoid changing a promotion decision by rounding either mean.
-            let Some((ea, eb)) = total_energy(a).zip(total_energy(b)) else {
-                return UnmeasuredEnergy;
-            };
-            let ta = u128::from(percentile(a, |s| s.duration().unwrap(), 95));
-            let tb = u128::from(percentile(b, |s| s.duration().unwrap(), 95));
-            let within = |base: u128, new: u128, percent: u128| new * 100 <= base * percent;
-            latency &= within(ta, tb, 90) && within(ea, eb, 105);
-            energy &= within(ea, eb, 90) && within(ta, tb, 105);
-        }
-        if latency || energy {
-            Candidate
-        } else {
-            KeepControl
-        }
+        let (l1, l2) = l.split_at(WINDOW);
+        let (r1, r2) = r.split_at(WINDOW);
+        Ok(CalibrationEvidence::new([
+            CalibrationWindow::measure(l1, r1)?,
+            CalibrationWindow::measure(l2, r2)?,
+        ]))
     }
 
     fn archive_version(&self) -> u8 {
@@ -661,6 +667,7 @@ pub(crate) struct Pair {
     challenger_warm: bool,
     control_peaks: Option<MemoryPeaks>,
     challenger_peaks: Option<MemoryPeaks>,
+    evidence: Option<Box<CalibrationEvidence>>,
     review: CalibrationReview,
 }
 
@@ -670,8 +677,12 @@ impl Pair {
         (control_id, control): (&str, CalibrationKey),
         (challenger_id, challenger): (&str, CalibrationKey),
         target: Option<Duration>,
-        mut recommendation: Recommendation,
+        assessment: std::result::Result<CalibrationEvidence, Recommendation>,
     ) -> Self {
+        let (mut recommendation, evidence) = match assessment {
+            Ok(data) => (data.recommendation(), Some(Box::new(data))),
+            Err(reason) => (reason, None),
+        };
         if recommendation == Recommendation::Candidate
             && let Some(target) = target
             && let Some((control_p95, challenger_p95)) = table
@@ -685,6 +696,7 @@ impl Pair {
             };
         }
         Self {
+            evidence,
             control_key: control,
             challenger_warm: challenger.warm,
             control_peaks: table.memory_peaks(control),
@@ -697,6 +709,18 @@ impl Pair {
                 recommendation,
                 applied: false,
             },
+        }
+    }
+
+    pub(crate) fn evidence_for(
+        &self,
+        plan: &super::Explanation,
+    ) -> Option<Box<CalibrationEvidence>> {
+        match plan.calibration.as_ref()?.recommendation {
+            Recommendation::KeepControl
+            | Recommendation::Candidate
+            | Recommendation::RankByFirstVisible { .. } => self.evidence.clone(),
+            _ => None,
         }
     }
 

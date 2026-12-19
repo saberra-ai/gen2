@@ -745,6 +745,8 @@ On a shared M4 Pro, [two fresh processes](../../benches/results/embedded/energy/
 
 A [mixed-residency test](../../benches/results/embedded/energy/mixed/README.md) kept the CPU placement resident and evicted Metal before every request. The two verified comparisons correctly kept the original control. Speed improved on CPU, but its measured process energy exceeded the allowed increase. In a separate comparison, supplying the old warm costs only for resident models selected CPU and cut caller p95 from 518 to 208 ms and from 497 to 180 ms. Process energy rose 25% and 32%. All 120 receipt values matched their expected items. The workload, power measurement and hardware limit these results to an explicit deployment choice.
 
+[`Request::explain_detailed`](../embedded-runtime.md#inspect-a-calibration-decision) and the corresponding load commit expose both 30-turn windows. The [replay](../../tests/calibration_matrix/residency.rs) checks all four p95 gains and energy vetoes from the recorded trials. The [boundary tests](../../tests/calibration.rs) cover one microjoule over the allowed total and improvements on different metrics across the windows.
+
 ## One-token completion
 
 The [whole-turn forecast](../embedded-runtime.md#forecast-a-complete-reply) includes work after a one-token answer. For a qualified pair in balanced mode, the planner ranks one-token completion by measured p95 after first-visible lateness and quality. A [verified catalog test](../../tests/verified_calibration.rs) checks the selected plan, the first-text override, power saving and EXPLAIN using synthetic measurements.

@@ -850,6 +850,22 @@ Use `Calibration::compare_placement` to preview evidence when one variant is res
 
 The lower-level `compare` and `calibrate_pair` calls still require both profiles to have the same residency. A review of `KeepControl` leaves the catalog policy in effect. It can occur even if the alternative is faster, for example when its process energy exceeds the allowed increase.
 
+### Inspect a calibration decision
+
+Call `explain_detailed` on the calibrated request to inspect the same frozen preview as `explain`. Each window shows the control and challenger in that order. Both windows must show `MeetsGain` for the same metric. An `ExceedsLimit` on either metric in either window vetoes promotion. `WithinLimit` means the cost stayed within tolerance but missed the required gain.
+
+```rust
+let detail = planned.explain_detailed()?;
+println!("{detail}");
+let load = planned.plan()?;
+assert_eq!(load.calibration_evidence(), detail.calibration_evidence.as_deref());
+```
+
+The [mixed-residency replay](../benches/results/embedded/energy/mixed/README.md#when-both-states-have-verified-observations) shows a faster challenger that used too much process energy. The comparison uses exact totals across 30 successes per variant. JSON encodes each energy sum as a decimal string because a sum can exceed 64 bits. Completion p95 is in microseconds. Use `Calibration::placement_evidence` to inspect a pair offline.
+
+A cost recommendation can still lose on the first-visible target or quality. Read `detail.plan.selected()` for the final choice. The windows are absent when the comparison is unavailable, incompatible or superseded by a memory limit. With execution history enabled, `explain_analyze` includes the frozen comparison on the corresponding load commit. No raw samples or profile fingerprints travel with it.
+
+
 Set `first_visible_target` **before** attaching the comparison. Once the pair qualifies, `RankByFirstVisible` shows the requested time and each variant's p95 time to first text over the retained trials. Each trial includes setup and queue time once. A variant that misses the target ranks behind one that meets it. If both miss, the smaller miss wins. Equal misses and two on-time variants use the normal quality and cost ranking. Validation time affects completion only.
 
 For a qualified pair in balanced mode, Gen2 breaks ties on first-text lateness and quality using the observed p95 through completion. This applies to every expected output length. Each observation counts setup, queueing, first text, remaining decode and terminal validation once. Qualification checks two 30-observation windows separately. Ranking pools the 60 observations from the same output bucket. Inspect `decision.ranked_completion_p95(id)` or, when the review is applied in balanced mode, its `p95_us` in JSON.

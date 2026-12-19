@@ -137,7 +137,7 @@ impl Request {
             table,
             (control, left),
             (challenger, right),
-            table.compare_placement(left, right),
+            table.placement_evidence(left, right),
         ))
     }
 }
@@ -383,6 +383,7 @@ mod tests {
                 snapshot_release: None,
             }],
             commits: vec![LoadCommit {
+                calibration_evidence: None,
                 attempt: 1,
                 elapsed_us: 77,
                 admission,
