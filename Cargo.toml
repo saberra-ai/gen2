@@ -83,6 +83,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 byteorder = "1.5"
 bytes = "1.12.1"
+lz4_flex = { version = "=0.13.1", optional = true, default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 encoding_rs = "0.8.42"
 sha2 = "0.11"
 hex = "0.4"
@@ -218,6 +219,7 @@ name = "bench_table"
 harness = false
 
 [features]
+snapshot-compression = ["dep:lz4_flex"]
 # llama.cpp is the default because GGUF is what most people point this crate
 # at first, and a default that cannot open a `.gguf` fails at
 # `Engine::load` — the first line a new consumer writes — with an error about

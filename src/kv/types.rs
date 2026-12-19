@@ -70,6 +70,8 @@ pub struct KvCachePolicy {
     pub(crate) retention: std::time::Duration,
     pub(crate) disabled: bool,
     pub(crate) shared_prompts: bool,
+    #[cfg(feature = "snapshot-compression")]
+    pub(crate) compression: Option<super::KvCompression>,
 }
 
 impl KvCachePolicy {
@@ -90,6 +92,8 @@ impl KvCachePolicy {
             retention: std::time::Duration::from_secs(3600),
             disabled: false,
             shared_prompts: false,
+            #[cfg(feature = "snapshot-compression")]
+            compression: None,
         }
     }
 
@@ -106,6 +110,14 @@ impl KvCachePolicy {
     /// encryption. One namespace should have one active runtime owner.
     pub fn with_disk(mut self, directory: impl Into<std::path::PathBuf>, max_bytes: u64) -> Self {
         self.disk = Some((directory.into(), max_bytes));
+        self
+    }
+
+    /// Attempt lossless compression of cold disk copies when measured
+    /// round-trip savings justify it and scratch fits the cache budget.
+    #[cfg(feature = "snapshot-compression")]
+    pub fn with_compression(mut self, costs: super::KvCompression) -> Self {
+        self.compression = Some(costs);
         self
     }
 
@@ -155,6 +167,7 @@ pub struct KvCacheStats {
     pub tokens_skipped: u64,
     pub saves: u64,
     pub bytes_saved: u64,
+    pub compressed_bytes_saved: u64,
     pub copy_time: std::time::Duration,
     pub evictions: u64,
     pub misses: u64,

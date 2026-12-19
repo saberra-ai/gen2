@@ -45,6 +45,23 @@ pub struct Costs {
     pub energy_microjoules: Option<u64>,
 }
 
+/// Host counts for the fully templated input and maximum output, including
+/// reasoning, control tokens and tool definitions where applicable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct ContextReservation {
+    pub prompt_tokens: u32,
+    pub output_tokens: u32,
+}
+
+impl ContextReservation {
+    pub(crate) fn total(self) -> Option<u32> {
+        if self.prompt_tokens == 0 || self.output_tokens == 0 {
+            return None;
+        }
+        self.prompt_tokens.checked_add(self.output_tokens)
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct Requirements {
     pub task: Option<Task>,
@@ -53,6 +70,7 @@ pub struct Requirements {
     pub memory_budget_mb: Option<u64>,
     pub context: Option<u32>,
     pub context_at_least: Option<u32>,
+    pub reservation: Option<ContextReservation>,
     pub backend: Option<Backend>,
     pub gpu_layers: Option<u32>,
     pub kv_type: Option<KvType>,

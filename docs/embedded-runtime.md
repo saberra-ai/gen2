@@ -75,6 +75,12 @@ A pause holds running background turns at cooperative boundaries while allowing 
 
 `Runtime::admission_ledger()` reports managed charges. Embeddings and rerankers reserve working memory through their last handle. The ledger counts a cloned handle once. Use a separate process memory measurement to detect underestimated native allocations.
 
+### Compress cold snapshots
+
+Enable the optional `snapshot-compression` feature and use `KvCachePolicy::with_disk(...).with_compression(costs)`. Supply `gen2::advanced::runtime::KvCompression` from measurements on the target device. Use combined encode and decode time in microseconds per uncompressed MiB, combined read and write time in the same units and the estimated percentage of bytes saved. Gen2 skips encoding unless the expected I/O savings exceed the codec time. It also checks the actual compressed length before writing.
+
+The cache budget covers the uncompressed snapshot, encoded buffer and LZ4 dictionary. Restore admits both buffers together before decoding, checks the resulting length and verifies the ordinary snapshot checksums. A budget miss leaves the file available for a larger cache. A corrupt snapshot falls back to history. Keep sensitive snapshots in a private directory. Compression provides no confidentiality.
+
 ### Authorize a single fallback
 
 `request.load()` commits only the selected configuration. To handle a lost admission race, pass a policy to the frozen request. A policy only acts during model loading. It cannot replay partial output, issue tools or change a running conversation.
@@ -96,7 +102,9 @@ fn load(request: &Request) -> gen2::Result<gen2::Model> {
 }
 ```
 
-A fresh preview already considers every approved model. Recovery can follow a failed admission at commit or a typed backend allocation failure. It keeps the context and requirements, reevaluates eligible alternatives and starts at most one more load. Explicit model pins prevent a smaller-model substitution. A start deadline and a shared cancellation flag guard both attempts. An in-flight native load may finish after the deadline.
+A fresh preview already considers every approved model. Recovery can follow a failed admission at commit or a typed backend allocation failure. It rechecks requirements and starts at most one more load. Explicit model pins prevent a smaller-model substitution. A start deadline and a shared cancellation flag guard both attempts. An in-flight native load may finish after the deadline.
+
+`context(n)` fixes the context. To allow a smaller window, use `context_window(preferred, full_prompt_tokens, reserved_output_tokens)` and include `Degradation::ReduceContext` in the policy. For example, `context_window(8192, 1536, 512).context_at_least(4096)` permits 4096 tokens after a memory refusal. Both counts must be positive. Supply safe upper bounds across all eligible tokenizers, including the template, tools, reasoning and control tokens. The planner cannot infer these from a load request. It never trims the conversation. Use `request.recovery_plan(&policy)` to inspect a smaller window after the initial preview refused admission. The preview makes no reservation.
 
 ## Evaluate the policy
 

@@ -626,3 +626,105 @@ fn approved_hub_variant_needs_exact_cached_bytes_before_it_can_be_planned() {
         assert!(reference.unwrap().reference().ends_with(".gguf"));
     }
 }
+
+#[test]
+fn context_recovery_requires_a_complete_bounded_reservation() {
+    use gen2::planning::{Degradation, DegradationPolicy};
+    let d = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(d.path());
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(8192)
+        .max_active_sessions(1)
+        .build()
+        .unwrap();
+    let request = || runtime.load_with(&path).gpu_layers(0);
+    for (input, output) in [(0, 512), (4096, 0), (3900, 200), (u32::MAX, 1)] {
+        let plan = request()
+            .context_window(4096, input, output)
+            .explain()
+            .unwrap();
+        assert_eq!(plan.selected(), None);
+        assert!(plan.candidates[0].reasons.contains(&Reason::Context));
+    }
+    let cost = |size| {
+        request().context(size).explain().unwrap().candidates[0]
+            .admission
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .memory
+            .total_mb
+    };
+    let small = cost(2048);
+    assert!(cost(32768) > small);
+    let policy = DegradationPolicy::new([Degradation::ReduceContext]);
+    let bounded = || {
+        request()
+            .context_window(32768, 1536, 512)
+            .memory_budget_mb(small)
+    };
+    assert!(bounded().plan().is_err());
+    let alternative = bounded().recovery_plan(&policy).unwrap().unwrap();
+    assert_eq!(alternative.explanation().requirements.context, Some(2048));
+    assert!(
+        bounded()
+            .context(32768)
+            .recovery_plan(&policy)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        bounded()
+            .context_at_least(32768)
+            .recovery_plan(&policy)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        bounded()
+            .recovery_plan(&Default::default())
+            .unwrap()
+            .is_none()
+    );
+    assert!(runtime.models().is_empty());
+}
+
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn context_recovery_loads_only_the_authorized_window_on_a_real_model() {
+    use gen2::planning::{Degradation, DegradationPolicy, LoadStatus};
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(8192)
+        .max_active_sessions(1)
+        .build()
+        .unwrap();
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let request = || runtime.load_with(&path).gpu_layers(0);
+    let small = request().context(2048).explain().unwrap().candidates[0]
+        .admission
+        .as_ref()
+        .unwrap()
+        .snapshot
+        .memory
+        .total_mb;
+    let bounded = request()
+        .context_window(16384, 1536, 512)
+        .memory_budget_mb(small);
+    assert!(bounded.load().is_err());
+    let report = bounded.load_with_policy(&DegradationPolicy::new([Degradation::ReduceContext]));
+    let model = report.result.unwrap();
+    assert_eq!(report.attempts.len(), 2);
+    assert_eq!(report.attempts[0].status, LoadStatus::Denied);
+    assert_eq!(report.attempts[1].action, Some(Degradation::ReduceContext));
+    assert_eq!(report.attempts[1].status, LoadStatus::Loaded);
+    assert_eq!(model.memory_plan().unwrap().context_tokens, 2048);
+    assert_eq!(runtime.models().len(), 1);
+    assert!(
+        !model
+            .generate("Name a river in Egypt.")
+            .max_tokens(32)
+            .text()
+            .unwrap()
+            .is_empty()
+    );
+}

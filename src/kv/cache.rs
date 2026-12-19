@@ -317,15 +317,33 @@ impl Cache {
             return;
         }
         if let Some((root, limit)) = &policy.disk {
-            if let Some(space) = limit.checked_sub(size) {
+            let stored = bytes.as_ref();
+            #[cfg(feature = "snapshot-compression")]
+            let packed = policy.compression.and_then(|costs| {
+                let available = policy
+                    .memory
+                    .checked_sub(state.stats.memory_bytes)?
+                    .checked_sub(size)?;
+                costs.pack(stored, available)
+            });
+            #[cfg(feature = "snapshot-compression")]
+            let stored = packed.as_deref().unwrap_or(stored);
+            let stored_size = stored.len() as u64;
+            if let Some(space) = limit.checked_sub(stored_size) {
                 let write = || -> anyhow::Result<u64> {
                     let dir = Directory::lock(root, &policy.namespace)?;
                     let evicted = dir.trim(space, policy.retention)?;
-                    codec::write_to_path(&dir.path(&key), &bytes)?;
+                    codec::write_to_path(&dir.path(&key), stored)?;
                     Ok(evicted)
                 };
                 match write() {
-                    Ok(count) => state.stats.evictions += count,
+                    Ok(count) => {
+                        state.stats.evictions += count;
+                        state.stats.compressed_bytes_saved = state
+                            .stats
+                            .compressed_bytes_saved
+                            .saturating_add(size - stored_size);
+                    }
                     Err(_) => state.miss(KvMiss::Storage),
                 }
             } else {
@@ -383,6 +401,19 @@ impl Cache {
                     return Ok(None);
                 }
                 let bytes = codec::read_limited(&path, size)?;
+                #[cfg(feature = "snapshot-compression")]
+                let bytes = match super::compression::unpack(bytes, |peak| {
+                    peak <= policy.memory && state.make_room(peak, &policy)
+                }) {
+                    Ok(raw) => raw,
+                    Err(reason) => {
+                        state.miss(reason);
+                        if reason == KvMiss::Corrupt {
+                            std::fs::remove_file(path)?;
+                        }
+                        return Ok(None);
+                    }
+                };
                 let valid = codec::parse_blob(&bytes).ok().is_some_and(|(header, _)| {
                     let age = chrono::Utc::now()
                         .timestamp_micros()
@@ -500,6 +531,44 @@ mod tests {
         cache.disable();
         cache.save([5; 32], "disabled", 2, 4096, |_| panic!("disabled"));
         assert_eq!(cache.reserved_mb(), 0);
+    }
+
+    #[cfg(feature = "snapshot-compression")]
+    #[test]
+    fn cold_snapshot_reopens_losslessly_and_checks_both_buffers_before_expansion() {
+        let root = tempfile::tempdir().unwrap();
+        let policy = KvCachePolicy::memory("cold", 128 * 1024)
+            .with_disk(root.path(), 2048)
+            .with_compression(super::super::KvCompression {
+                codec_us_per_mib: 100,
+                storage_us_per_mib: 1000,
+                estimated_savings_percent: 50,
+            });
+        let key = Cache::key(&policy, [5; 32], "id");
+        let path = Directory::lock(root.path(), "cold").unwrap().path(&key);
+        let cache = Cache::new(Some(policy.clone())).unwrap();
+        let blob = snapshot();
+        cache.save([5; 32], "id", 0, 4096, |_| Some(blob.clone()));
+        let mut packed = fs::read(&path).unwrap();
+        assert!(packed.len() < blob.len());
+        assert_eq!(
+            cache.stats().compressed_bytes_saved,
+            (blob.len() - packed.len()) as u64
+        );
+        let open = || Cache::new(Some(policy.clone())).unwrap();
+        assert_eq!(read(&open(), "id").as_deref(), Some(blob.as_ref()));
+        let mut small = policy.clone();
+        small.memory = (blob.len() + packed.len() - 1) as u64;
+        let tight = Cache::new(Some(small)).unwrap();
+        assert!(read(&tight, "id").is_none());
+        assert_eq!(tight.stats().last_miss, Some(KvMiss::Budget));
+        assert!(path.exists());
+        packed[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&path, &packed).unwrap();
+        assert!(read(&open(), "id").is_none());
+        fs::write(&path, &packed[..10]).unwrap();
+        assert!(read(&open(), "id").is_none());
+        assert!(!path.exists());
     }
 
     #[test]

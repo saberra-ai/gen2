@@ -1,4 +1,8 @@
 mod codec;
+#[cfg(feature = "snapshot-compression")]
+mod compression;
+#[cfg(feature = "snapshot-compression")]
+pub use compression::KvCompression;
 pub mod store;
 mod types;
 

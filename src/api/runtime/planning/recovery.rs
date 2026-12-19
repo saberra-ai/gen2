@@ -13,6 +13,7 @@ pub enum Degradation {
     Cpu,
     DisableSpeculation,
     SmallerModel,
+    ReduceContext,
 }
 
 /// A single invocation can make at most one additional load, before any generation.
@@ -120,6 +121,9 @@ impl Request {
                     explanation,
                     status: LoadStatus::Denied,
                 });
+                if let Some(plan) = self.recovery_plan(policy)? {
+                    return self.retry(plan, Degradation::ReduceContext, policy, attempts);
+                }
                 return Err(error);
             }
         };
@@ -139,28 +143,95 @@ impl Request {
             let Some(plan) = self.alternative(action, &primary)? else {
                 continue;
             };
-            let next = self.runtime.commit_plan(&plan, policy);
-            attempts.push(LoadAttempt {
-                attempt: 2,
-                action: Some(action),
-                explanation: plan.explanation,
-                status: LoadStatus::classify(&next),
-            });
-            return next;
+            return self.retry(plan, action, policy, attempts);
         }
         result
     }
 
-    fn alternative(&self, action: Degradation, primary: &LoadPlan) -> Result<Option<LoadPlan>> {
-        let binding = &primary.selected.binding;
-        let mut next = Self {
+    fn retry(
+        &self,
+        plan: LoadPlan,
+        action: Degradation,
+        policy: &DegradationPolicy,
+        attempts: &mut Vec<LoadAttempt>,
+    ) -> Result<Model> {
+        let next = self.runtime.commit_plan(&plan, policy);
+        attempts.push(LoadAttempt {
+            attempt: 2,
+            action: Some(action),
+            explanation: plan.explanation,
+            status: LoadStatus::classify(&next),
+        });
+        next
+    }
+
+    /// Preview a smaller window after a memory refusal, without loading or
+    /// reserving anything. A still-eligible primary plan takes precedence.
+    pub fn recovery_plan(&self, policy: &DegradationPolicy) -> Result<Option<LoadPlan>> {
+        use crate::planning::Reason;
+        policy.check()?;
+        if !policy.actions.contains(&Degradation::ReduceContext) {
+            return Ok(None);
+        }
+        let primary = self.observe()?;
+        if primary.selected.is_some() {
+            return Ok(None);
+        }
+        self.reduced_window(|candidate| {
+            primary.explanation.candidates.iter().any(|a| {
+                a.id == candidate.id
+                    && !a.reasons.is_empty()
+                    && a.reasons.iter().all(|reason| {
+                        matches!(
+                            reason,
+                            Reason::MemoryLimit | Reason::ProcessLimit | Reason::MemoryPressure
+                        )
+                    })
+            })
+        })
+    }
+
+    fn reduced_window(
+        &self,
+        eligible: impl Fn(&super::Candidate) -> bool,
+    ) -> Result<Option<LoadPlan>> {
+        let req = &self.requirements;
+        let Some(tokens) = req.reservation.and_then(|s| s.total()) else {
+            return Ok(None);
+        };
+        let floor = tokens.max(req.context_at_least.unwrap_or_default());
+        if req.context.is_none_or(|n| floor >= n) {
+            return Ok(None);
+        }
+        let mut next = self.fresh_request();
+        next.candidates.retain(eligible);
+        if next.candidates.is_empty() {
+            return Ok(None);
+        }
+        next.requirements.context = Some(floor);
+        if next.observe()?.selected.is_none() {
+            return Ok(None);
+        }
+        next.plan().map(Some)
+    }
+
+    fn fresh_request(&self) -> Self {
+        Self {
             runtime: self.runtime.clone(),
             candidates: self.candidates.clone(),
             pinned: self.pinned,
             requirements: self.requirements.clone(),
             frozen: OnceLock::new(),
             calibration: None,
-        };
+        }
+    }
+
+    fn alternative(&self, action: Degradation, primary: &LoadPlan) -> Result<Option<LoadPlan>> {
+        let binding = &primary.selected.binding;
+        if action == Degradation::ReduceContext {
+            return self.reduced_window(|c| Some(c.id.as_str()) == primary.explanation.selected());
+        }
+        let mut next = self.fresh_request();
         match action {
             Degradation::Cpu if binding.gpu.is_none() => {
                 next.candidates

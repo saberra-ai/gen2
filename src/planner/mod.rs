@@ -22,8 +22,8 @@ pub(crate) use report::Delivery;
 pub use report::{ExecutionReport, Outcome, RequestId, TurnPlan};
 pub(crate) use report::{History, Recording};
 pub use selection::{
-    Alternative, Backend, Costs, Explanation, KvType, Power, Preference, Requirements, Speculation,
-    Task,
+    Alternative, Backend, ContextReservation, Costs, Explanation, KvType, Power, Preference,
+    Requirements, Speculation, Task,
 };
 
 /// Independent reasons a candidate cannot be admitted in the observed state.

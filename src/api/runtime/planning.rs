@@ -399,8 +399,24 @@ impl Request {
         self.change(|r| r.backend = Some(backend))
     }
     pub fn context(self, n: u32) -> Self {
-        self.change(|r| r.context = Some(n))
+        self.change(|r| {
+            r.context = Some(n);
+            r.reservation = None;
+        })
     }
+    /// Permit a smaller window only with an explicit ReduceContext policy.
+    /// Supply the full rendered prompt count for the selected tokenizer and
+    /// the maximum generated token count. Use upper bounds across variants.
+    pub fn context_window(self, preferred: u32, prompt_tokens: u32, output_tokens: u32) -> Self {
+        self.change(|r| {
+            r.context = Some(preferred);
+            r.reservation = Some(crate::planning::ContextReservation {
+                prompt_tokens,
+                output_tokens,
+            });
+        })
+    }
+
     pub fn context_at_least(self, n: u32) -> Self {
         self.change(|r| r.context_at_least = Some(n))
     }
@@ -590,6 +606,13 @@ impl Request {
         let system = &mut settings.system;
         system.gpu_layers = a.gpu_layers;
         system.ctx_size = req.context.or(system.ctx_size).or(req.context_at_least);
+        if let Some(reservation) = req.reservation
+            && reservation
+                .total()
+                .is_none_or(|n| system.ctx_size.is_none_or(|size| size < n))
+        {
+            return Err(Reason::Context);
+        }
         if system
             .ctx_size
             .is_some_and(|n| n == 0 || info.train_context.is_some_and(|limit| n > limit))
