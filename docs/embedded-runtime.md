@@ -97,6 +97,20 @@ The caller can observe a terminal event while the controller is still releasing 
 
 On Metal, ordinary adaptive text prefill waits for outstanding work between unfinished batches. Measure both the native submission and the `prefill_wait` span. A GPU call can still outlast a cancellation deadline. The [randomized cancellation probe](../benches/results/embedded/latency/) reports slot release and caller completion separately.
 
+### Inspect scheduling under host pressure
+
+Use `turn.explain_schedule()` to preview the current host policy. With execution history enabled, `runtime.schedule_plan(id)` returns the sample used at dispatch. The controller checks the latest policy again before choosing work, including after a potentially slow start. A later signal can affect the next batch. It cannot interrupt a running native call.
+
+| Current signal | Optional preload and snapshot preparation | Adaptive text prefill | Background work |
+| --- | --- | --- | --- |
+| No recent restriction | Allowed | Backend sizing | Allowed |
+| Fair thermal state | Deferred | Up to eight tokens on llama.cpp | Allowed |
+| Serious or critical thermal state, constrained or higher memory pressure, power saving, pause or app in background | Deferred | Up to eight tokens on llama.cpp | Deferred |
+
+A local turn also refuses admission under emergency memory pressure. The eight-token suggestion matches the initial probe used for long prompts. Shortening a batch can increase time to first text and can affect numerical results. Fixed batches, aligned prefix copies and synchronous backends retain their existing behavior. The 16 ms target is advisory.
+
+After slot release, `runtime.prefill_stats(id)` summarizes cooperative calls for a retained request. It returns `None` if none ran. Compare `limited_requests` (steps requesting a ceiling) with `limited_steps` (adaptive batches reporting counts under that request) and `max_limited_tokens` (largest reported count). `over_target_steps` and `max_step_us` measure controller wall time including backend waits. A missing token count cannot establish that the backend honored a limit.
+
 ### Keep shared work scoped
 
 A retained text turn renders the full new transcript and compares token IDs against the actual prefill and sampled IDs. A template can rewrite the end of the previous turn. `KvReuse::WarmAppend(n)` and `KvReuse::ExactRestore(n)` count only tokens retained. The backend trims an incompatible tail or rebuilds if it cannot confirm the native position. It evaluates at least the last token for logits.

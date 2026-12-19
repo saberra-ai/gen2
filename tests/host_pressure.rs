@@ -104,3 +104,90 @@ fn native_utilities_share_one_charge_per_engine_until_the_last_handle_drops() {
     drop(reranker);
     assert_eq!(runtime.working_memory_reserved_mb(), 0);
 }
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires a local PIO_TEST_MODEL GGUF"]
+fn native_pressure_limits_adaptive_prefill_on_cold_and_warm_inputs() {
+    use gen2::{Session, advanced::runtime::KvReuse, model::ThinkingMode};
+    let rt = Runtime::builder()
+        .execution_history(4)
+        .max_active_sessions(1)
+        .build()
+        .unwrap();
+    let model = rt
+        .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
+        .context(2048)
+        .load()
+        .unwrap();
+    eprintln!("offload={:?}", model.info().offload);
+    let mut control = None;
+    for limited in [false, true, true, false] {
+        let mut chat = Session::new();
+        let mut replies = Vec::new();
+        for warm in [false, true] {
+            let mut sample = HostSignals::at(Instant::now());
+            if limited {
+                sample.thermal = Some(Thermal::Serious);
+            }
+            assert!(rt.update_host_signals(sample));
+            let prompt = format!(
+                "{}\nWhat is the code word? One word only.",
+                "The code word is river. ".repeat(if warm { 28 } else { 64 })
+            );
+            let turn = model
+                .turn(&mut chat)
+                .user(prompt)
+                .reasoning(ThinkingMode::Off)
+                .greedy()
+                .max_tokens(8);
+            let id = turn.request_id().unwrap();
+            let plan = turn.explain_schedule();
+            assert_eq!(plan.adaptive_prefill_limit.is_some(), limited);
+            let response = turn.run().unwrap();
+            let report = response.execution_report().unwrap();
+            assert_eq!(Some(plan), rt.schedule_plan(id));
+            if warm {
+                assert!(
+                    matches!(report.kv_reuse, Some(KvReuse::WarmAppend(n)) if n > 0),
+                    "{:?}",
+                    report.kv_reuse
+                );
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while rt.controller_timing(id).unwrap().slot_released_us.is_none() {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let stats = rt.prefill_stats(id).unwrap();
+            assert_eq!(
+                stats.steps,
+                rt.controller_timing(id).unwrap().cooperative_steps
+            );
+            assert!(stats.steps > 1);
+            assert_eq!(stats.adaptive_steps, stats.steps);
+            if limited {
+                assert_eq!(stats.limited_requests, stats.steps);
+                assert_eq!(stats.limited_steps, stats.steps);
+                assert!(
+                    (1..=plan.adaptive_prefill_limit.unwrap().get())
+                        .contains(&stats.max_limited_tokens)
+                );
+            } else {
+                assert_eq!(stats.limited_requests, 0);
+                assert_eq!(stats.limited_steps, 0);
+            }
+            assert!(!response.text().trim().is_empty());
+            replies.push(response.text());
+            eprintln!(
+                "prefill={}",
+                serde_json::json!({"limited":limited,"warm":warm,"elapsed_us":report.elapsed_us,"first_visible_us":report.first_visible_us,"stats":stats})
+            );
+        }
+        if let Some(expected) = &control {
+            assert_eq!(expected, &replies);
+        } else {
+            control = Some(replies);
+        }
+    }
+}

@@ -98,8 +98,8 @@ impl Observation {
 }
 
 impl Signals {
-    pub(crate) fn allows_background(&self) -> bool {
-        self.state(Instant::now()).allows_background()
+    pub(crate) fn schedule(&self) -> crate::planning::SchedulePlan {
+        self.state(Instant::now()).schedule()
     }
 
     fn update(&self, sample: HostSignals, now: Instant) -> bool {
@@ -148,7 +148,8 @@ impl Runtime {
         if accepted
             && !(Observation { sample, hold: None })
                 .state(now)
-                .allows_background()
+                .schedule()
+                .prewarm_allowed
         {
             self.inner.kv_cache.interrupt_prewarm();
         }
@@ -202,6 +203,33 @@ mod tests {
         assert_eq!(
             signals.state(t + Duration::from_secs(37)),
             HostState::default()
+        );
+    }
+
+    #[test]
+    fn thermal_schedule_changes_expire_and_never_admit_stale_work() {
+        let signals = Signals::default();
+        let now = Instant::now();
+        let default = signals.state(now).schedule();
+        assert!(default.background_allowed && default.prewarm_allowed);
+        assert_eq!(default.adaptive_prefill_limit, None);
+        let mut sample = HostSignals::at(now);
+        sample.thermal = Some(Thermal::Fair);
+        assert!(signals.update(sample, now));
+        let fair = signals.state(now).schedule();
+        assert!(fair.background_allowed && !fair.prewarm_allowed);
+        assert_eq!(fair.adaptive_prefill_limit.unwrap().get(), 8);
+        let later = now + Duration::from_secs(1);
+        sample.observed_at = later;
+        sample.thermal = Some(Thermal::Serious);
+        assert!(signals.update(sample, later));
+        assert!(!signals.update(HostSignals::at(now), later));
+        let serious = signals.state(later).schedule();
+        assert!(!serious.background_allowed && !serious.prewarm_allowed);
+        assert_eq!(serious.adaptive_prefill_limit, fair.adaptive_prefill_limit);
+        assert_eq!(
+            signals.state(later + Duration::from_secs(31)).schedule(),
+            default
         );
     }
 }

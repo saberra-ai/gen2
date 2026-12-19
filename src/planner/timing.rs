@@ -46,6 +46,8 @@ pub struct ControllerClock {
     pub(crate) dispatch: OnceLock<Instant>,
     pub(crate) queue_delay: OnceLock<u64>,
     pub(crate) cancel: OnceLock<Instant>,
+    pub(crate) schedule: OnceLock<super::SchedulePlan>,
+    pub(crate) prefill: OnceLock<Box<super::PrefillStats>>,
     started: OnceLock<Instant>,
     steps: AtomicU64,
     prefill_us: AtomicU64,
@@ -65,7 +67,7 @@ impl ControllerClock {
             return None;
         }
         self.started.get_or_init(Instant::now);
-        Some(Slot(self))
+        Some(Slot(self, Default::default()))
     }
 
     pub(crate) fn snapshot(&self) -> ControllerTiming {
@@ -86,24 +88,32 @@ impl ControllerClock {
 }
 
 #[derive(Debug)]
-pub(crate) struct Slot(Arc<ControllerClock>);
+pub(crate) struct Slot(Arc<ControllerClock>, super::PrefillStats);
 
 impl Slot {
     pub(crate) fn resume(&self) -> Option<&super::ResumeRequest> {
         self.0.resume.get().map(Box::as_ref)
     }
 
-    pub(crate) fn step(&self, start: Instant) {
-        self.0.prefill_us.fetch_add(
-            micros(start, Instant::now()).unwrap_or(0),
-            Ordering::Relaxed,
-        );
+    pub(crate) fn step(
+        &mut self,
+        start: Instant,
+        plan: super::SchedulePlan,
+        tokens: Option<usize>,
+    ) {
+        let elapsed = micros(start, Instant::now()).unwrap_or(0);
+        self.1.observe(plan, elapsed, tokens);
+        self.0.prefill_us.fetch_add(elapsed, Ordering::Relaxed);
         self.0.steps.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.released.get_or_init(Instant::now);
+        let released = Instant::now();
+        if self.1.steps != 0 {
+            let _ = self.0.prefill.set(Box::new(self.1));
+        }
+        let _ = self.0.released.set(released);
     }
 }

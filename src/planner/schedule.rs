@@ -1,0 +1,95 @@
+use super::{HostState, Thermal};
+use serde::Serialize;
+use std::num::NonZeroUsize;
+
+pub(crate) const PREFILL_TARGET_US: u64 = 16_000;
+pub(crate) const PROBE_TOKENS: usize = 8;
+
+/// Scheduling advice for the next safe boundary. The host observation is
+/// frozen in EXPLAIN and sampled again by the controller between steps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct SchedulePlan {
+    pub host: HostState,
+    pub prewarm_allowed: bool,
+    pub background_allowed: bool,
+    /// Advisory for adaptive prompt batches. Fixed and aligned batches keep
+    /// their existing shape. None leaves batch sizing to the backend.
+    pub adaptive_prefill_limit: Option<NonZeroUsize>,
+    pub target_step_us: u64,
+}
+
+impl HostState {
+    pub fn schedule(self) -> SchedulePlan {
+        let background_allowed = self.allows_background();
+        let prewarm_allowed = background_allowed && self.thermal < Some(Thermal::Fair);
+        SchedulePlan {
+            host: self,
+            prewarm_allowed,
+            background_allowed,
+            adaptive_prefill_limit: if prewarm_allowed {
+                None
+            } else {
+                NonZeroUsize::new(PROBE_TOKENS)
+            },
+            target_step_us: PREFILL_TARGET_US,
+        }
+    }
+}
+
+/// Aggregate only completed controller calls for one request, including
+/// calls returning errors. No prompt text or per-token trace is retained.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct PrefillStats {
+    pub steps: u64,
+    pub max_step_us: u64,
+    pub over_target_steps: u64,
+    pub limited_requests: u64,
+    /// Successful adaptive batches for which token counts were supplied.
+    pub adaptive_steps: u64,
+    pub max_adaptive_tokens: usize,
+    /// Adaptive batches with token counts while a limit was requested.
+    pub limited_steps: u64,
+    pub max_limited_tokens: usize,
+}
+
+impl PrefillStats {
+    pub(crate) fn observe(&mut self, plan: SchedulePlan, elapsed_us: u64, tokens: Option<usize>) {
+        self.steps += 1;
+        self.max_step_us = self.max_step_us.max(elapsed_us);
+        self.over_target_steps += u64::from(elapsed_us > plan.target_step_us);
+        let limited = plan.adaptive_prefill_limit.is_some();
+        self.limited_requests += u64::from(limited);
+        if let Some(tokens) = tokens {
+            self.adaptive_steps += 1;
+            self.max_adaptive_tokens = self.max_adaptive_tokens.max(tokens);
+            if limited {
+                self.limited_steps += 1;
+                self.max_limited_tokens = self.max_limited_tokens.max(tokens);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_prefill_limit_request_is_distinct_from_measured_batches() {
+    let mut stats = PrefillStats::default();
+    let normal = HostState::default().schedule();
+    let hot = HostState {
+        thermal: Some(Thermal::Serious),
+        ..Default::default()
+    }
+    .schedule();
+    stats.observe(normal, 16_000, Some(32));
+    stats.observe(hot, 16_001, None);
+    stats.observe(hot, 4_000, Some(7));
+    assert_eq!(stats.steps, 3);
+    assert_eq!(stats.max_step_us, 16_001);
+    assert_eq!(stats.over_target_steps, 1);
+    assert_eq!(stats.limited_requests, 2);
+    assert_eq!(stats.adaptive_steps, 2);
+    assert_eq!(stats.limited_steps, 1);
+    assert_eq!(stats.max_adaptive_tokens, 32);
+    assert_eq!(stats.max_limited_tokens, 7);
+}

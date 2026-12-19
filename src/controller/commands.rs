@@ -1611,7 +1611,7 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 pub(super) fn tick_active_chats(
     state: &mut ControllerState,
     tick_busy: Duration,
-    background: bool,
+    plan: crate::planning::SchedulePlan,
 ) {
     let generation_timeout = state.generation_timeout();
     let due = state
@@ -1644,7 +1644,7 @@ pub(super) fn tick_active_chats(
     let metrics_ref = metrics.as_ref();
     let keys = scheduler::tick_order(&scheduler::views(&state.chats))
         .into_iter()
-        .find(|id| state.chats[id].can_tick(background))
+        .find(|id| state.chats[id].can_tick(plan.background_allowed))
         .into_iter();
     let mut to_remove: Vec<String> = Vec::new();
 
@@ -1677,11 +1677,13 @@ pub(super) fn tick_active_chats(
                 let receiver = receiver.clone();
                 let step = catch_unwind(AssertUnwindSafe(|| {
                     let start = chat.slot.as_ref().map(|_| Instant::now());
-                    let progress = chat.session.prefill_step(&chat.cancel);
-                    if let (Some(slot), Some(start)) = (&chat.slot, start) {
-                        slot.step(start);
+                    let progress = chat
+                        .session
+                        .prefill_batch(&chat.cancel, plan.adaptive_prefill_limit);
+                    if let (Some(slot), Some(start)) = (&mut chat.slot, start) {
+                        slot.step(start, plan, progress.as_ref().ok().and_then(|(_, n)| *n));
                     }
-                    if progress?.is_pending() {
+                    if progress?.0.is_pending() {
                         return Ok(false);
                     }
                     let spec = chat.last_gen_spec.clone();

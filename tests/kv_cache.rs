@@ -153,6 +153,11 @@ fn native_restore_matches_live_append_and_rejects_an_edited_assistant() {
         assert_eq!(before, reader.kv_cache_stats());
         assert_eq!(reader.kv_cache_stats().memory_bytes, 0);
         let mut signal = HostSignals::at(std::time::Instant::now());
+        signal.thermal = Some(gen2::planning::Thermal::Fair);
+        assert!(reader.update_host_signals(signal));
+        assert!(reader.host_state().allows_background());
+        assert_eq!(hint.prepare().status, PrewarmStatus::HostBusy);
+        let mut signal = HostSignals::at(std::time::Instant::now());
         signal.paused = true;
         assert!(reader.update_host_signals(signal));
         assert_eq!(hint.prepare().status, PrewarmStatus::HostBusy);
@@ -299,6 +304,9 @@ fn scoped_prompt_checkpoint_matches_cold_forks() {
     let mut chat = Session::new().with_system("Be concise.");
     let id = chat.push_user("The code word is river. ".repeat(48));
     let expected = run(chat.fork());
+    let mut signal = gen2::planning::HostSignals::at(std::time::Instant::now());
+    signal.thermal = Some(gen2::planning::Thermal::Serious);
+    assert!(runtime.update_host_signals(signal));
     let (left, right) = std::thread::scope(|scope| {
         let a = scope.spawn(|| run(chat.fork()));
         let b = scope.spawn(|| run(chat.fork_at(id).unwrap()));
@@ -306,6 +314,25 @@ fn scoped_prompt_checkpoint_matches_cold_forks() {
     });
     assert_eq!(left, expected);
     assert_eq!(right, expected);
+    for report in &runtime.execution_reports()[1..] {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while runtime
+            .controller_timing(report.request_id)
+            .unwrap()
+            .slot_released_us
+            .is_none()
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let stats = runtime.prefill_stats(report.request_id).unwrap();
+        assert!(stats.limited_requests > 0);
+        assert_eq!(stats.adaptive_steps, 0);
+        assert_eq!(stats.limited_steps, 0);
+    }
+    assert!(
+        runtime.update_host_signals(gen2::planning::HostSignals::at(std::time::Instant::now()))
+    );
     let stats = runtime.kv_cache_stats();
     assert_eq!(stats.shared_prompts, 2, "{stats:?}");
     assert!(stats.tokens_skipped > 0);

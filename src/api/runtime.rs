@@ -918,6 +918,36 @@ impl Runtime {
         Some(self.inner.history.as_ref()?.clock(id)?.snapshot())
     }
 
+    /// The host scheduling decision at dispatch for a retained request.
+    /// Later updates can change individual steps without changing this record.
+    pub fn schedule_plan(
+        &self,
+        id: crate::planning::RequestId,
+    ) -> Option<crate::planning::SchedulePlan> {
+        self.inner
+            .history
+            .as_ref()?
+            .clock(id)?
+            .schedule
+            .get()
+            .copied()
+    }
+
+    /// Cooperative prompt work for a retained request after its controller
+    /// slot has been released. Absent if no prompt step ran.
+    pub fn prefill_stats(
+        &self,
+        id: crate::planning::RequestId,
+    ) -> Option<crate::planning::PrefillStats> {
+        self.inner
+            .history
+            .as_ref()?
+            .clock(id)?
+            .prefill
+            .get()
+            .map(|stats| **stats)
+    }
+
     /// Dispatch-time decision for a retained request that considered scoped
     /// restore with supplied costs. See the report's KV reuse for the outcome.
     pub fn resume_plan(
@@ -1149,7 +1179,7 @@ impl Runtime {
     /// room, as a turn would.
     pub fn preload(&self, model: &Model) -> Result<()> {
         let loaded = self.own(model)?;
-        if !loaded.is_resident() && !self.host_state().allows_background() {
+        if !loaded.is_resident() && !self.host_state().schedule().prewarm_allowed {
             return Err(Error::Busy);
         }
         self.restore(model.id(), loaded)?;

@@ -201,6 +201,17 @@ pub trait BackendSession: std::fmt::Debug {
         Ok(std::task::Poll::Ready(()))
     }
 
+    /// A cooperative step with a suggested token ceiling. Return the number
+    /// actually submitted when adaptive sizing applies. A fixed batch or a
+    /// backend without this control leaves the count absent.
+    fn prefill_batch(
+        &self,
+        cancel: &AtomicBool,
+        _limit: Option<std::num::NonZeroUsize>,
+    ) -> Result<(std::task::Poll<()>, Option<usize>), ExecError> {
+        self.prefill_step(cancel).map(|progress| (progress, None))
+    }
+
     /// Backends with multiple native steps per pull can poll between them.
     fn pull_cancellable(
         &self,

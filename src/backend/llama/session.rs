@@ -1,4 +1,4 @@
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -315,10 +315,9 @@ impl TextPrefill {
         cancel: &AtomicBool,
         adaptive: bool,
     ) -> Result<i32, ExecError> {
-        let adaptive = adaptive && !self.aligned_batches;
         let metal = adaptive && ctx.borrow_owner().offload.backend.as_deref() == Some("MTL");
         let single_batch = if metal && pos > 0 { 64 } else { 32 };
-        const PROBE_TOKENS: usize = 8;
+        use crate::planning::PROBE_TOKENS;
         if adaptive && self.cursor == 0 && self.tokens.len() > single_batch {
             self.limit = self.limit.min(PROBE_TOKENS);
         }
@@ -549,14 +548,23 @@ pub(crate) fn tokenize_chat_prompt(
 }
 
 impl Session {
-    fn advance_prefill(&self, cancel: &AtomicBool, adaptive: bool) -> Result<Poll<()>, ExecError> {
+    fn advance_prefill(
+        &self,
+        cancel: &AtomicBool,
+        adaptive: bool,
+        limit: Option<NonZeroUsize>,
+    ) -> Result<(Poll<()>, Option<usize>), ExecError> {
         let mut guard = self.state.lock();
         let state = guard
             .as_mut()
             .ok_or(ExecError::InvalidArg("session already consumed"))?;
         let Some(prompt) = state.prefill.as_mut() else {
-            return Ok(Poll::Ready(()));
+            return Ok((Poll::Ready(()), None));
         };
+        let adaptive = adaptive && !prompt.aligned_batches;
+        if adaptive && let Some(limit) = limit {
+            prompt.limit = prompt.limit.min(limit.get());
+        }
         let count = match prompt.step(&mut state.ctx_cell, state.cur_pos, cancel, adaptive) {
             Ok(count) => count,
             Err(error) => {
@@ -565,9 +573,10 @@ impl Session {
                 return Err(error);
             }
         };
+        let adaptive_tokens = adaptive.then_some(count as usize);
         state.cur_pos += count;
         if prompt.cursor < prompt.tokens.len() {
-            return Ok(Poll::Pending);
+            return Ok((Poll::Pending, adaptive_tokens));
         }
         state.logits_i = count - 1;
         let prompt_tokens = prompt.tokens.len();
@@ -577,11 +586,11 @@ impl Session {
             session_id: self.id,
             prompt_tokens,
         });
-        Ok(Poll::Ready(()))
+        Ok((Poll::Ready(()), adaptive_tokens))
     }
 
     pub(super) fn finish_prefill(&self, cancel: &AtomicBool) -> Result<(), ExecError> {
-        while self.advance_prefill(cancel, false)?.is_pending() {}
+        while self.advance_prefill(cancel, false, None)?.0.is_pending() {}
         Ok(())
     }
 
@@ -2195,7 +2204,15 @@ impl BackendSession for Session {
             .is_some_and(|state| state.prefill.is_some())
     }
     fn prefill_step(&self, cancel: &AtomicBool) -> Result<Poll<()>, ExecError> {
-        self.advance_prefill(cancel, true)
+        self.advance_prefill(cancel, true, None)
+            .map(|(progress, _)| progress)
+    }
+    fn prefill_batch(
+        &self,
+        cancel: &AtomicBool,
+        limit: Option<NonZeroUsize>,
+    ) -> Result<(Poll<()>, Option<usize>), ExecError> {
+        self.advance_prefill(cancel, true, limit)
     }
     fn pull_cancellable(
         &self,

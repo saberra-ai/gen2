@@ -1241,7 +1241,7 @@ fn run_loop_with_engine(
                 idle.min(deadline.saturating_duration_since(Instant::now()))
             })
         };
-        let background = policy.signals.allows_background();
+        let background = policy.signals.schedule().background_allowed;
         let runnable = state.chats.values().any(|chat| chat.can_tick(background));
         let admitted = pending.iter().any(|job| job.ready(background));
         if !runnable
@@ -1310,7 +1310,8 @@ fn run_loop_with_engine(
             Err(RecvTimeoutError::Timeout) => {}
         }
 
-        let background = policy.signals.allows_background();
+        let mut plan = policy.signals.schedule();
+        let background = plan.background_allowed;
         let mut permit = None;
         if let Some(client) = &mut client {
             if (pending.iter().any(|job| job.ready(background))
@@ -1342,12 +1343,13 @@ fn run_loop_with_engine(
                 .then(|| pending.iter().position(|job| job.ready(background)))
                 .flatten()
             });
-        if let Some(job) = first.and_then(|i| pending.remove(i))
-            && let ControlFlow::Break = commands::dispatch_cmd(job.dequeue(), &mut state)
-        {
-            break;
+        if let Some(job) = first.and_then(|i| pending.remove(i)) {
+            if let ControlFlow::Break = commands::dispatch_cmd(job.dequeue(), &mut state) {
+                break;
+            }
+            plan = policy.signals.schedule();
         }
-        commands::tick_active_chats(&mut state, Duration::ZERO, background);
+        commands::tick_active_chats(&mut state, Duration::ZERO, plan);
         if state.idle_unloaded_llm.is_some() {
             ready.store(false, Release);
         }

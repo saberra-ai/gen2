@@ -785,6 +785,17 @@ impl BackendSession for FakeSession {
         self.prefill.lock().unwrap().is_some()
     }
 
+    fn prefill_batch(
+        &self,
+        cancel: &AtomicBool,
+        limit: Option<std::num::NonZeroUsize>,
+    ) -> Result<(std::task::Poll<()>, Option<usize>), ExecError> {
+        if limit.is_some() {
+            self.script.record("limited_prompt_batch");
+        }
+        self.prefill_step(cancel).map(|progress| (progress, None))
+    }
+
     fn prefill_step(&self, cancel: &AtomicBool) -> Result<std::task::Poll<()>, ExecError> {
         let mut pending = self.prefill.lock().unwrap();
         if let Some((gate, started)) = pending.as_mut() {

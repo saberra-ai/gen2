@@ -1,4 +1,4 @@
-const SLICE_US: u128 = 16_000;
+const SLICE_US: u128 = crate::planning::PREFILL_TARGET_US as u128;
 
 pub(super) fn next_limit(count: usize, elapsed_us: u128, capacity: usize) -> usize {
     let scaled = count as u128 * SLICE_US;

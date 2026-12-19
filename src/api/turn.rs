@@ -287,6 +287,12 @@ impl<'a> Turn<'a> {
         self.observation.as_ref().map(|(id, _)| *id)
     }
 
+    /// Preview scheduling advice without dispatch. The controller can
+    /// revise this plan at a safe boundary if the host updates its signals.
+    pub fn explain_schedule(&self) -> crate::planning::SchedulePlan {
+        self.model.runtime().host_state().schedule()
+    }
+
     /// Preview the request without restoring weights, staging input, or invoking the controller.
     pub fn explain(&self) -> crate::planning::TurnPlan {
         crate::planning::TurnPlan {
@@ -578,11 +584,13 @@ impl<'a> Turn<'a> {
     }
 
     fn dispatch(self, microphone: bool) -> Result<Dispatch<'a>> {
+        let schedule = self.explain_schedule();
         let recording =
             self.observation
                 .as_ref()
                 .zip(self.model.history())
                 .map(|((id, clock), history)| {
+                    let _ = clock.schedule.set(schedule);
                     crate::planning::Recording::start(
                         Arc::clone(history),
                         *id,
@@ -612,10 +620,9 @@ impl<'a> Turn<'a> {
         {
             return Err(Error::DeadlineExceeded);
         }
-        let host = self.model.runtime().host_state();
-        if (self.priority == crate::Priority::Background && !host.allows_background())
+        if (self.priority == crate::Priority::Background && !schedule.background_allowed)
             || (self.model.loaded().source.is_local()
-                && host.pressure == Some(crate::planning::Pressure::Emergency))
+                && schedule.host.pressure == Some(crate::planning::Pressure::Emergency))
         {
             return Err(Error::Busy);
         }
@@ -1710,6 +1717,66 @@ mod tests {
                 after_pause.open();
                 assert_eq!(background.finish().unwrap().text(), "onetwo");
             }
+        }
+    }
+
+    #[test]
+    fn host_pressure_replans_only_the_next_cooperative_step() {
+        use crate::planning::{HostSignals, Thermal};
+        use std::time::Instant;
+        for history in [0, 4] {
+            let script = Script::new().say(["ok"]);
+            let runtime = Runtime::builder()
+                .execution_history(history)
+                .build()
+                .unwrap();
+            let model = runtime.scripted_in(script.clone(), 1);
+            let mut session = Session::new();
+            let gate = Gate::new();
+            script.block_next_prefill(gate.clone());
+            let turn = model.turn(&mut session).user("first");
+            let stream = turn.stream().unwrap();
+            assert!(gate.wait_until_reached());
+            let mut sample = HostSignals::at(Instant::now());
+            sample.thermal = Some(Thermal::Serious);
+            assert!(runtime.update_host_signals(sample));
+            gate.open();
+            let response = stream.finish().unwrap();
+            assert_eq!(response.text(), "ok");
+            assert_eq!(script.count("prompt_batch"), 2);
+            assert_eq!(script.count("limited_prompt_batch"), 1);
+            if history > 0 {
+                let report = response.execution_report().unwrap();
+                let frozen = runtime.schedule_plan(report.request_id).unwrap();
+                assert_eq!(frozen.host.thermal, None);
+                assert!(frozen.background_allowed);
+                let deadline = Instant::now() + std::time::Duration::from_secs(2);
+                while runtime
+                    .controller_timing(report.request_id)
+                    .unwrap()
+                    .slot_released_us
+                    .is_none()
+                {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                let stats = runtime.prefill_stats(report.request_id).unwrap();
+                assert_eq!(stats.steps, 2);
+                assert_eq!(stats.limited_requests, 1);
+                assert_eq!(stats.adaptive_steps, 0);
+            }
+            let gate = Gate::new();
+            script.block_next_prefill(gate.clone());
+            let turn = model.turn(&mut session).user("append");
+            assert_eq!(turn.explain_schedule().host.thermal, Some(Thermal::Serious));
+            let stream = turn.stream().unwrap();
+            assert!(gate.wait_until_reached());
+            assert!(runtime.update_host_signals(HostSignals::at(Instant::now())));
+            gate.open();
+            assert_eq!(stream.finish().unwrap().text(), "ok");
+            assert_eq!(script.count("append_messages"), 1);
+            assert_eq!(script.count("prompt_batch"), 4);
+            assert_eq!(script.count("limited_prompt_batch"), 2);
         }
     }
 

@@ -311,7 +311,7 @@ impl Prewarm {
         if self.revoked.load(Ordering::Acquire) {
             return Err(PrewarmStatus::Revoked);
         }
-        if !self.runtime.host_state().allows_background() {
+        if !self.runtime.host_state().schedule().prewarm_allowed {
             return Err(PrewarmStatus::HostBusy);
         }
         Ok(())
