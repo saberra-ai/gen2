@@ -114,6 +114,7 @@ impl Buffer {
 struct Conversation {
     runtime: Runtime,
     latest: Option<RequestId>,
+    pending_analysis: Option<String>,
     request: Request,
     model: Option<Model>,
     session: Arc<Mutex<Session>>,
@@ -257,6 +258,7 @@ pub unsafe extern "C" fn gen2_v1_open(path: *const c_char, budget_mb: u64, conte
             request,
             runtime,
             latest: None,
+            pending_analysis: None,
             model: None,
             session: Arc::new(Mutex::new(Session::new())),
             active: None,
@@ -367,6 +369,35 @@ pub unsafe extern "C" fn gen2_v1_report(id: u64, out: *mut c_char, cap: usize) -
 }
 
 /// # Safety
+/// out must be writable for cap bytes or null for a size query.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_explain_analyze(id: u64, out: *mut c_char, cap: usize) -> Reply {
+    boundary(|| {
+        access(id, |c| {
+            let buf = unsafe { Buffer::new(out, cap) }?;
+            if c.active.is_some() {
+                return Ok(status(PENDING));
+            }
+            let json = match c.pending_analysis.take() {
+                Some(json) => json,
+                None => {
+                    let Some(analysis) = c.latest.and_then(|key| c.runtime.explain_analyze(key))
+                    else {
+                        return Ok(status(IDLE));
+                    };
+                    serde_json::to_string(&analysis).map_err(failure)?
+                }
+            };
+            let reply = buf.write(OK, &json);
+            if reply.code == SHORT {
+                c.pending_analysis = Some(json);
+            }
+            Ok(reply)
+        })
+    })
+}
+
+/// # Safety
 /// prompt must be null or a readable NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gen2_v1_start(id: u64, prompt: *const c_char, tokens: u32) -> Reply {
@@ -388,6 +419,7 @@ pub unsafe extern "C" fn gen2_v1_start(id: u64, prompt: *const c_char, tokens: u
                 tokens,
             )?;
             c.latest = worker.request_id;
+            c.pending_analysis = None;
             c.active = Some(worker);
             Ok(status(OK))
         })

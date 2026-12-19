@@ -33,6 +33,14 @@ execution report. It follows the same size query convention as
 `gen2_v1_explain` and remains available until another turn starts or the
 handle closes. The report excludes prompt and response text.
 
+Use `gen2_v1_explain_analyze` after draining to inspect the same turn with
+its planned load, final admission check, scheduling decisions and available
+controller timings. The version 1 JSON embeds the original report under
+`report`. A short read pins the serialized bytes until a successful copy,
+a new turn or close. A fresh query after a complete read may include later
+slot-release timings. Applications using this additional symbol must link
+a build that exports it. Earlier v1 libraries only expose the report.
+
 The caller owns all output buffers. If allocation fails after a size
 query, retry the read later or close. Fallible registry reservation and
 worker creation report `GEN2_RESOURCE`. Rust allocator exhaustion and
@@ -40,7 +48,7 @@ native aborts remain process fatal.
 
 | ABI | Host | Backend | Coverage |
 | --- | --- | --- | --- |
-| 1 | macOS 26.3 arm64, C11 and C++17 | llama.cpp, Qwen3 0.6B Q4_K_M | Local text, planner JSON, severe pressure admission, cancellation, execution reports, shutdown races |
+| 1 | macOS 26.3 arm64, C11 and C++17 | llama.cpp, Qwen3 0.6B Q4_K_M | Local text, planner JSON, severe pressure admission, cancellation, execution reports, analysis JSON, shutdown races |
 
 The consumers use POSIX threads. Other platforms remain unverified.
 Version 1 accepts one installed model per handle. It omits catalog

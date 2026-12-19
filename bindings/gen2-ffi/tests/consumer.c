@@ -73,6 +73,8 @@ int main(int argc, char **argv) {
     char buf[16384];
     gen2_host_signals host = { GEN2_MEMORY_NORMAL, GEN2_THERMAL_NOMINAL, 0, 1, 0 };
     assert(gen2_v1_report(h, NULL, 0).code == GEN2_IDLE);
+    assert(gen2_v1_explain_analyze(h, NULL, 0).code == GEN2_IDLE);
+    assert(gen2_v1_explain_analyze(h, NULL, 1).code == GEN2_INVALID);
     host.paused = 2;
     assert(gen2_v1_signals(h, host).code == GEN2_INVALID);
     host.paused = 0;
@@ -100,12 +102,14 @@ int main(int argc, char **argv) {
         uint64_t model = open_model(argv[1]);
         assert(model != h && gen2_v1_cancel(h).code == GEN2_STALE);
         assert(gen2_v1_report(h, NULL, 0).code == GEN2_STALE);
+        assert(gen2_v1_explain_analyze(h, NULL, 0).code == GEN2_STALE);
         assert(gen2_v1_signals(h, host).code == GEN2_STALE);
         assert(gen2_v1_load(model).code == GEN2_OK);
         char previous_id[64] = {0};
         for (int turn = 0; turn < 2; ++turn) {
             assert(gen2_v1_start(model, "Say hello", 16).code == GEN2_OK);
             assert(gen2_v1_report(model, NULL, 0).code == GEN2_PENDING);
+            assert(gen2_v1_explain_analyze(model, NULL, 0).code == GEN2_PENDING);
             assert(gen2_v1_start(model, "busy", 8).code == GEN2_BUSY);
             if (turn) assert(gen2_v1_cancel(model).code == GEN2_OK);
             int events = 0;
@@ -141,6 +145,20 @@ int main(int argc, char **argv) {
                     }
                     memcpy(previous_id, id, digits);
                     previous_id[digits] = 0;
+                    r = gen2_v1_explain_analyze(model, NULL, 0);
+                    assert(r.code == GEN2_SHORT && r.value > strlen(buf));
+                    char *analysis = (char *)malloc(r.value);
+                    assert(analysis);
+                    analysis[0] = '!';
+                    gen2_result short_read = gen2_v1_explain_analyze(model, analysis, r.value - 1);
+                    assert(short_read.code == GEN2_SHORT && short_read.value == r.value);
+                    assert(analysis[0] == '!');
+                    assert(gen2_v1_explain_analyze(model, analysis, r.value).code == GEN2_OK);
+                    assert(strstr(analysis, buf));
+                    assert(strstr(analysis, "\"commits\":[{") && strstr(analysis, "installed"));
+                    assert(!strstr(analysis, argv[1]) && !strstr(analysis, "Say hello"));
+                    free(analysis);
+                    assert(gen2_v1_explain_analyze(model, NULL, 0).code == GEN2_SHORT);
                     break;
                 }
                 assert(r.code == GEN2_EVENT && strstr(buf, "text"));

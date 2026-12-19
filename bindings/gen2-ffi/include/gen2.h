@@ -46,6 +46,10 @@ gen2_result gen2_v1_signals(uint64_t handle, gen2_host_signals sample);
 /* Content-free JSON for the most recently started turn. PENDING until
  * drained. IDLE if no report is available. Reads do not consume it. */
 gen2_result gen2_v1_report(uint64_t handle, char *out, size_t cap);
+/* Same availability as report. Returns the full execution analysis.
+ * SHORT pins this snapshot until a successful read, next start or close.
+ * Later reads may include newly available controller timings. */
+gen2_result gen2_v1_explain_analyze(uint64_t handle, char *out, size_t cap);
 /* Start returns after worker setup. Poll never waits for inference.
  * EVENT carries {"text":"..."}. DONE carries {"finish":"..."}.
  * Drain until DONE or negative failure before starting another turn.
