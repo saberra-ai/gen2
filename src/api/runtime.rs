@@ -1339,8 +1339,6 @@ impl Runtime {
         if loaded.is_resident() && loaded.engine.is_model_loaded() {
             return Ok(());
         }
-        // Either evicted here, or unloaded below the facade (the
-        // controller's idle unload, say). Same restore.
         loaded.set_resident(false);
         if matches!(reason, RestoreReason::Preload) && !self.host_state().schedule().prewarm_allowed
         {
