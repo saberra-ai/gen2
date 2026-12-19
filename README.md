@@ -561,10 +561,11 @@ gen2 against `llama-bench` built from the same llama.cpp commit the crate links,
 <!-- bench:begin -->
 | Model | Machine | tg128 gen2 (tok/s) | tg128 llama-bench (tok/s) | tg128 ratio | pp512 gen2 (tok/s) † | pp512 llama-bench (tok/s) | pp512 ratio † | TTFT (ms) | llama.cpp | Date |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| Llama-3.2-3B-Instruct Q4_K_M | Apple M4 Pro, 64 GB, macOS 26.3 (25D125) | 94.0 ± 0.8 | 101.1 ± 0.2 | 0.93 | 1057 ± 13 | 1110 ± 0 | 0.95 | 486.1 ± 6.1 | b10405 `e79e4bf6` | 2026-09-04 |
-| Qwen3-0.6B Q4_K_M | Apple M4 Pro, 64 GB, macOS 26.3 (25D125) | 294.4 ± 4.1 | 310.2 ± 1.7 | 0.95 | 5656 ± 16 | 5923 ± 5 | 0.95 | 90.7 ± 0.3 | b10405 `e79e4bf6` | 2026-09-04 |
+| Llama-3.2-3B-Instruct Q4_K_M | Apple M4 Pro, 64 GB, macOS 26.3 (25D125) | 70.3 ± 3.5 | 76.5 ± 3.0 | 0.92 | 92 ± 3 | 953 ± 15 | 0.10 | 5597.8 ± 168.7 | `8642541b` | 2026-12-19 |
 
 Median ± sample standard deviation over n=5 repetitions after one warmup, greedy, batch 1, both sides on the same GGUF and the same llama.cpp commit. Ratio is gen2 ÷ llama-bench. † pp512 through gen2 includes chat template + session setup, so it is reported, not targeted. TTFT is gen2's prefill-start-to-first-token; llama-bench has no equivalent. Raw samples, machine fingerprint and model hash: `benches/results/`.
+
+2 result files marked `valid: false` (throttled or noisy) are not shown.
 <!-- bench:end -->
 
 ## Backends
