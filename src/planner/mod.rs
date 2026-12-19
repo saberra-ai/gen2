@@ -19,6 +19,8 @@ pub use calibration::{
     Calibration, CalibrationKey, CalibrationReview, CostSample, Estimate, Measurement, MemoryPeaks,
     Recommendation,
 };
+mod decode;
+pub use decode::{DecodeStats, DraftStats};
 mod draft;
 pub(crate) use draft::DraftRequest;
 pub use draft::{DraftCosts, DraftPlan, DraftReason};

@@ -1717,6 +1717,21 @@ pub(super) fn expire_generation(
 /// pressure is still noticed promptly, rare enough to be free.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
 
+fn pull_event(
+    puller: &mut crate::generation::TokenPuller,
+    stats: Option<&mut crate::planning::DecodeStats>,
+) -> std::thread::Result<Option<Result<TokenEvent, ExecError>>> {
+    let Some(stats) = stats else {
+        return catch_unwind(AssertUnwindSafe(|| puller.next()));
+    };
+    let start = Instant::now();
+    let event = catch_unwind(AssertUnwindSafe(|| {
+        puller.0.next_observed(&mut stats.draft)
+    }));
+    stats.observe(start.elapsed().as_micros().try_into().unwrap_or(u64::MAX));
+    event
+}
+
 pub(super) fn tick_active_chats(
     state: &mut ControllerState,
     tick_busy: Duration,
@@ -1890,7 +1905,10 @@ pub(super) fn tick_active_chats(
                     ChatRunState::Generating { puller, .. } => puller,
                     _ => continue,
                 };
-                catch_unwind(AssertUnwindSafe(|| puller.next()))
+                pull_event(
+                    puller,
+                    chat.slot.as_mut().and_then(crate::planning::Slot::decode),
+                )
             };
             if chat.cancel.load(Ordering::Acquire) {
                 to_remove.push(id);
@@ -2135,5 +2153,69 @@ mod ladder_tests {
         ] {
             assert!(!load_error_is_fatal(&e), "{e:?} must be retryable");
         }
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+    use crate::backend::{TokenPuller, TokenPullerDyn};
+    use crate::planning::{DecodeStats, DraftStats};
+
+    struct Ordinary(bool);
+
+    impl TokenPullerDyn for Ordinary {
+        fn next_event(&mut self) -> Option<Result<TokenEvent, ExecError>> {
+            assert!(!self.0);
+            self.0 = true;
+            Some(Err(ExecError::ModelNotLoaded))
+        }
+    }
+
+    #[test]
+    fn observed_pulls_count_errors_and_panics_without_changing_results() {
+        let mut puller = TokenPuller(Box::new(Ordinary(false)));
+        let mut stats = DecodeStats::default();
+        assert!(matches!(
+            pull_event(&mut puller, Some(&mut stats)),
+            Ok(Some(Err(ExecError::ModelNotLoaded)))
+        ));
+        assert!(pull_event(&mut puller, Some(&mut stats)).is_err());
+        assert_eq!(stats.pulls, 2);
+        assert!(stats.first_us <= stats.max_us && stats.max_us <= stats.total_us);
+        assert!(stats.draft.is_none());
+    }
+
+    struct Speculative;
+
+    impl TokenPullerDyn for Speculative {
+        fn next_event(&mut self) -> Option<Result<TokenEvent, ExecError>> {
+            None
+        }
+
+        fn next_observed(
+            &mut self,
+            draft: &mut Option<DraftStats>,
+        ) -> Option<Result<TokenEvent, ExecError>> {
+            let stats = draft.get_or_insert_default();
+            stats.blocks += 1;
+            stats.proposed += 3;
+            stats.verified += 2;
+            stats.accepted += 1;
+            self.next_event()
+        }
+    }
+
+    #[test]
+    fn observed_terminal_pull_retains_draft_work() {
+        let mut puller = TokenPuller(Box::new(Speculative));
+        let mut stats = DecodeStats::default();
+        assert!(pull_event(&mut puller, Some(&mut stats)).unwrap().is_none());
+        assert_eq!(stats.pulls, 1);
+        let draft = stats.draft.unwrap();
+        assert_eq!(
+            (draft.blocks, draft.proposed, draft.verified, draft.accepted),
+            (1, 3, 2, 1)
+        );
     }
 }

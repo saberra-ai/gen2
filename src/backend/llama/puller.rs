@@ -18,6 +18,7 @@ use crate::backend::common::stop_matcher::StopMatcher;
 use crate::engine::ExecError;
 use crate::engine::{ExecutionStats, HookBus, HookEvent};
 use crate::generation::{GenSpec, OutputMode, SpeechChunk, TokenEvent};
+use crate::planning::DraftStats;
 use std::collections::VecDeque;
 
 use parking_lot::Mutex;
@@ -32,6 +33,25 @@ struct DFlashDecode {
     drafted: u32,
     accepted: u32,
     failed: bool,
+}
+
+#[cfg(feature = "llama-dflash2")]
+fn record_dflash_block(
+    stats: &mut DraftStats,
+    proposed: usize,
+    verified: usize,
+    accepted: usize,
+    proposal_us: u64,
+    verification_us: u64,
+) {
+    debug_assert!(accepted <= verified && verified <= proposed);
+    stats.blocks += 1;
+    stats.proposed += proposed as u64;
+    stats.verified += verified as u64;
+    stats.accepted += accepted as u64;
+    stats.proposal_us += proposal_us;
+    stats.verification_us += verification_us;
+    stats.max_block_us = stats.max_block_us.max(proposal_us + verification_us);
 }
 
 enum ReplyDecoder {
@@ -432,8 +452,13 @@ impl TokenPuller {
     }
 
     #[cfg(feature = "llama-dflash2")]
-    fn verify_dflash_block(&mut self, anchor: LlamaToken) -> Result<(), ExecError> {
+    fn verify_dflash_block(
+        &mut self,
+        anchor: LlamaToken,
+        draft: Option<&mut Option<DraftStats>>,
+    ) -> Result<(), ExecError> {
         use super::session::DepCtx;
+        use std::time::Instant;
         let draft_model = self
             .bundle
             .draft
@@ -448,33 +473,39 @@ impl TokenPuller {
         if self.cur_pos as usize + draft_model.block_size > ctx_size {
             return self.decode_single(anchor);
         }
-        let mut proposed = self
-            .ctx_cell
-            .as_mut()
-            .unwrap()
-            .with_dependent_mut(|_, ctx| {
-                match ctx {
-                    DepCtx::DFlash2(spec) => {
-                        ExecError::check_cancelled(&self.cancel)?;
-                        let proposed =
-                            super::timed("draft", || spec.draft(self.cur_pos, anchor, &[]));
-                        ExecError::check_cancelled(&self.cancel)?;
-                        let proposed = proposed.map_err(|e| ExecError::Other(e.into()))?;
-                        // Drafting writes a temporary noise block. As in llama-server,
-                        // remove it before injecting the verified target features.
-                        spec.draft_context_mut()
-                            .kv_cache_seq_rm(0, Some(self.cur_pos as u32), None)
-                            .map_err(|e| ExecError::Other(e.into()))?;
-                        Ok(proposed)
+        let (mut proposed, timing) =
+            self.ctx_cell
+                .as_mut()
+                .unwrap()
+                .with_dependent_mut(|_, ctx| {
+                    match ctx {
+                        DepCtx::DFlash2(spec) => {
+                            ExecError::check_cancelled(&self.cancel)?;
+                            // Include cleanup of the temporary noise block in proposal time.
+                            let timer = draft.map(|stats| (stats, Instant::now()));
+                            let proposed =
+                                super::timed("draft", || spec.draft(self.cur_pos, anchor, &[]));
+                            ExecError::check_cancelled(&self.cancel)?;
+                            let proposed = proposed.map_err(|e| ExecError::Other(e.into()))?;
+                            // Drafting writes a temporary noise block. As in llama-server,
+                            // remove it before injecting the verified target features.
+                            spec.draft_context_mut()
+                                .kv_cache_seq_rm(0, Some(self.cur_pos as u32), None)
+                                .map_err(|e| ExecError::Other(e.into()))?;
+                            let timing =
+                                timer.map(|(stats, t)| (stats, t.elapsed().as_micros() as u64));
+                            Ok((proposed, timing))
+                        }
+                        _ => Err(ExecError::InvalidArg("no DFlash2 context")),
                     }
-                    _ => Err(ExecError::InvalidArg("no DFlash2 context")),
-                }
-            })?;
+                })?;
         let drafted = proposed.len();
         self.dflash.drafted = self.dflash.drafted.saturating_add(drafted as u32);
         if let Some(limit) = self.max_tokens {
             proposed.truncate(limit.saturating_sub(self.produced));
         }
+        // Verification covers batch construction, target decode, sampling and rollback.
+        let verification = timing.map(|(stats, us)| (stats, us, Instant::now()));
         self.batch = LlamaBatch::new(proposed.len() + 1, 1);
         self.batch
             .add(anchor, self.cur_pos, &[0], true)
@@ -522,6 +553,17 @@ impl TokenPuller {
             })?;
         self.cur_pos = keep;
         self.dflash.accepted = self.dflash.accepted.saturating_add(accepted as u32);
+        if let Some((stats, proposal_us, start)) = verification {
+            let verification_us = start.elapsed().as_micros() as u64;
+            record_dflash_block(
+                stats.get_or_insert_default(),
+                drafted,
+                proposed.len(),
+                accepted,
+                proposal_us,
+                verification_us,
+            );
+        }
         Ok(())
     }
 
@@ -532,11 +574,14 @@ impl TokenPuller {
         extra_end == Some(token) || self.bundle.model.is_eog_token(token)
     }
 
-    fn next_token(&mut self) -> Result<LlamaToken, ExecError> {
+    fn next_token(
+        &mut self,
+        _draft: Option<&mut Option<DraftStats>>,
+    ) -> Result<LlamaToken, ExecError> {
         #[cfg(feature = "llama-dflash2")]
         if self.dflash.enabled {
             if let Some(anchor) = self.dflash.anchor.take()
-                && let Err(e) = self.verify_dflash_block(anchor)
+                && let Err(e) = self.verify_dflash_block(anchor, _draft)
             {
                 self.dflash.failed = true;
                 return Err(e);
@@ -694,6 +739,15 @@ impl Iterator for TokenPuller {
     type Item = Result<TokenEvent, ExecError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        self.pull_next(None)
+    }
+}
+
+impl TokenPuller {
+    fn pull_next(
+        &mut self,
+        mut draft: Option<&mut Option<DraftStats>>,
+    ) -> Option<Result<TokenEvent, ExecError>> {
         // Outer loop handles stop-matcher hold-back: if a sampled token
         // ends up held (partial-match suffix), we sample again rather
         // than return `None` early. Same pattern as the MLX puller.
@@ -737,7 +791,7 @@ impl Iterator for TokenPuller {
             // GrammarMatcher is present — see `sample_one`).
             let step = self.start_speech().and_then(|()| match self.reply_decoder {
                 ReplyDecoder::Speech => self.step_speech(),
-                _ => self.next_token().map(Some),
+                _ => self.next_token(draft.as_deref_mut()).map(Some),
             });
             let token = match step {
                 Ok(Some(token)) => token,
@@ -822,4 +876,27 @@ impl crate::backend::traits::TokenPullerDyn for TokenPuller {
     fn next_event(&mut self) -> Option<Result<TokenEvent, ExecError>> {
         <Self as Iterator>::next(self)
     }
+
+    #[cfg(feature = "llama-dflash2")]
+    fn next_observed(
+        &mut self,
+        draft: &mut Option<DraftStats>,
+    ) -> Option<Result<TokenEvent, ExecError>> {
+        self.pull_next(Some(draft))
+    }
+}
+
+#[cfg(all(test, feature = "llama-dflash2"))]
+#[test]
+fn dflash_counts_clipped_proposals_and_times_complete_blocks() {
+    let mut stats = DraftStats::default();
+    record_dflash_block(&mut stats, 5, 5, 3, 4, 17);
+    record_dflash_block(&mut stats, 5, 2, 2, 8, 6);
+    assert_eq!(stats.blocks, 2);
+    assert_eq!(stats.proposed, 10);
+    assert_eq!(stats.verified, 7);
+    assert_eq!(stats.accepted, 5);
+    assert_eq!(stats.proposal_us, 12);
+    assert_eq!(stats.verification_us, 23);
+    assert_eq!(stats.max_block_us, 21);
 }

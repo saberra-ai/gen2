@@ -280,6 +280,14 @@ pub trait BackendSession: std::fmt::Debug {
 /// controller's `run_loop`.
 pub trait TokenPullerDyn {
     fn next_event(&mut self) -> Option<Result<TokenEvent, ExecError>>;
+
+    /// Advance once, accumulating completed draft blocks for an observed turn.
+    fn next_observed(
+        &mut self,
+        _draft: &mut Option<crate::planning::DraftStats>,
+    ) -> Option<Result<TokenEvent, ExecError>> {
+        self.next_event()
+    }
 }
 
 /// KV cache save/load — optional capability on [`BackendSession`].

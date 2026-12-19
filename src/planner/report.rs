@@ -130,6 +130,9 @@ pub struct ExecutionAnalysis {
     pub controller: super::ControllerTiming,
     pub schedule: Option<super::SchedulePlan>,
     pub prefill: Option<super::PrefillStats>,
+    /// Published on slot release if the controller pulled any events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode: Option<super::DecodeStats>,
     pub yields: Option<super::YieldStats>,
     pub resume: Option<super::ResumePlan>,
     pub draft_at_dispatch: Option<super::DraftPlan>,
@@ -248,6 +251,26 @@ impl fmt::Display for ExecutionAnalysis {
                 stats.steps, stats.first_text_requests, stats.max_step_us, stats.over_target_steps
             )?;
         }
+        if let Some(stats) = self.decode {
+            writeln!(
+                f,
+                "Decode {} pulls   Total {} µs   First {} µs   Longest {} µs",
+                stats.pulls, stats.total_us, stats.first_us, stats.max_us
+            )?;
+            if let Some(draft) = stats.draft {
+                writeln!(
+                    f,
+                    "DFlash2 {} blocks   Proposed {}   Verified {}   Accepted {}   Proposal {} µs   Verification {} µs   Longest block {} µs",
+                    draft.blocks,
+                    draft.proposed,
+                    draft.verified,
+                    draft.accepted,
+                    draft.proposal_us,
+                    draft.verification_us,
+                    draft.max_block_us
+                )?;
+            }
+        }
         if let Some(y) = self.yields {
             writeln!(
                 f,
@@ -339,6 +362,7 @@ impl History {
             controller: clock.snapshot(),
             schedule: clock.schedule.get().copied(),
             prefill: clock.prefill.get().map(|stats| **stats),
+            decode: clock.decode.get().map(|stats| **stats),
             yields: clock.yields.get().copied(),
             resume: clock.resume.get().and_then(|r| r.plan.get()).copied(),
             draft_at_dispatch: draft.map(|r| r.initial),
@@ -624,9 +648,14 @@ mod tests {
             Some(crate::kv::KvReuse::Miss(crate::kv::KvMiss::Unsupported))
         );
         assert_eq!(runtime.execution_report(refused).unwrap().kv_reuse, None);
-        assert_eq!(
-            runtime.explain_analyze(refused).unwrap().failure_code,
-            Some("invalid_request")
+        let refusal = runtime.explain_analyze(refused).unwrap();
+        assert_eq!(refusal.failure_code, Some("invalid_request"));
+        assert!(refusal.decode.is_none());
+        assert!(
+            serde_json::to_value(refusal)
+                .unwrap()
+                .get("decode")
+                .is_none()
         );
         assert_eq!(runtime.explain_analyze(dropped).unwrap().failure_code, None);
         assert!(

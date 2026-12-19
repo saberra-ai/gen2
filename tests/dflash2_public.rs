@@ -112,7 +112,11 @@ mod live {
                 max_tokens: width,
             });
         }
-        Runtime::builder().settings(settings).build().unwrap()
+        Runtime::builder()
+            .settings(settings)
+            .execution_history(1)
+            .build()
+            .unwrap()
     }
 
     #[test]
@@ -197,7 +201,39 @@ mod live {
                 .max_tokens(64)
                 .draft_costs(resident_profile(forecast));
             assert_eq!(turn.explain_draft().unwrap().choice, choice);
+            let id = turn.request_id().unwrap();
             let reply = turn.run().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while runtime
+                .controller_timing(id)
+                .unwrap()
+                .slot_released_us
+                .is_none()
+            {
+                assert!(std::time::Instant::now() < deadline, "slot still held");
+                std::thread::yield_now();
+            }
+            let analysis = runtime.explain_analyze(id).unwrap();
+            let draft = analysis.decode.unwrap().draft;
+            if choice == Speculation::DFlash2 {
+                let draft = draft.unwrap();
+                assert!(draft.blocks > 0);
+                assert_eq!(
+                    draft.proposed,
+                    u64::from(reply.stats.execution().spec_drafted)
+                );
+                assert_eq!(
+                    draft.accepted,
+                    u64::from(reply.stats.execution().spec_accepted)
+                );
+                assert!(draft.accepted <= draft.verified && draft.verified <= draft.proposed);
+                assert!(draft.proposal_us > 0 && draft.verification_us > 0);
+                assert!(
+                    (1..=draft.proposal_us + draft.verification_us).contains(&draft.max_block_us)
+                );
+            } else {
+                assert!(draft.is_none());
+            }
             assert_eq!(reply.usage.completion_tokens, 64);
             assert_eq!(
                 reply.stats.execution().spec_drafted > 0,

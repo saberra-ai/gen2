@@ -1,12 +1,17 @@
 //! Run with --no-default-features --features llama-dflash2,metal.
-//! Arguments: target.gguf draft.gguf|- [trials=2] [output_tokens=128].
+//! Arguments: target.gguf draft.gguf|- [trials=2] [output_tokens=128] [observe].
 use gen2::{
     Runtime,
     advanced::generation::{DFlash2Config, Settings, ThinkingMode},
     event::Event,
 };
 use serde_json::json;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+#[cfg(feature = "backend-llamacpp")]
+const REVISION: &str = env!("GEN2_LLAMA_REVISION");
+#[cfg(not(feature = "backend-llamacpp"))]
+const REVISION: &str = "unknown";
 
 const PROMPT: &str = "Write a complete Python implementation of a thread-safe LRU cache with get, put, eviction, capacity validation and unit tests. Explain the design briefly, then provide the full code.";
 
@@ -16,6 +21,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let draft = args.get(2).ok_or("draft GGUF or '-' required")?;
     let trials: usize = args.get(3).map(|s| s.parse()).transpose()?.unwrap_or(2);
     let limit: usize = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(128);
+    let observed = match args.get(5).map(String::as_str) {
+        None => false,
+        Some("observe") if args.len() == 6 => true,
+        _ => return Err("expected optional 'observe' after output_tokens".into()),
+    };
     if trials == 0 || limit < 2 {
         return Err("trials >= 1 and output_tokens >= 2 required".into());
     }
@@ -34,13 +44,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_tokens: 5,
         });
     }
-    let runtime = Runtime::builder().settings(settings).build()?;
+    let runtime = Runtime::builder()
+        .settings(settings)
+        .execution_history(usize::from(observed))
+        .build()?;
     let start = Instant::now();
     let model = runtime.load(target)?;
+    let load_s = start.elapsed().as_secs_f64();
     println!(
         "BENCH_JSON {}",
-        json!({"phase":"load", "load_s":start.elapsed().as_secs_f64(),
-        "backend":"gen2-embedded-847f447", "model":target, "draft_model":draft,
+        json!({"phase":"load", "load_s":load_s,
+        "revision":REVISION, "debug":cfg!(debug_assertions), "observed":observed,
+        "offload":format!("{:?}", model.info().offload),
+        "backend":format!("gen2-embedded-{}", &REVISION[..7]), "model":target, "draft_model":draft,
         "load_definition":"Runtime.load weights only; context creation and prefill belong to TTFT"})
     );
     for trial in -2..trials as i32 {
@@ -73,16 +89,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if n != limit as u32 || reply.reasoning().is_some_and(|s| !s.is_empty()) {
             return Err("unexpected token count or thinking channel".into());
         }
-        println!(
-            "BENCH_JSON {}",
-            json!({"phase":if trial == -2 {"first_request"} else if trial == -1 {"warmup_short"} else {"short"},
+        let mut row = json!({"phase":if trial == -2 {"first_request"} else if trial == -1 {"warmup_short"} else {"short"},
             "trial":trial, "wall_s":wall, "ttft_visible_ms":first*1000.0,
             "prompt_tokens":reply.usage.prompt_tokens, "generated_tokens":n,
             "decode_tps":(n-1) as f64/(last-first), "end_to_end_tps":n as f64/wall,
             "timings":{"draft_n":stats.spec_drafted,"draft_n_accepted":stats.spec_accepted},
             "thinking_requested":false,"thinking_actual":false,"output_text":reply.text(),
-            "chunk_intervals_ms":arrival.windows(2).map(|w|(w[1]-w[0])*1000.0).collect::<Vec<_>>() })
-        );
+            "chunk_intervals_ms":arrival.windows(2).map(|w|(w[1]-w[0])*1000.0).collect::<Vec<_>>() });
+        if observed {
+            let report = reply.execution_report().ok_or("missing execution report")?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let analysis = loop {
+                if let Some(a) = runtime.explain_analyze(report.request_id)
+                    && a.controller.slot_released_us.is_some()
+                {
+                    break a;
+                }
+                if Instant::now() >= deadline {
+                    return Err("controller release measurement timed out".into());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            let decode = analysis.decode.ok_or("missing decode stats")?;
+            if decode.pulls == 0 || report.completion_tokens != Some(n) {
+                return Err("missing pulls or inconsistent completion count".into());
+            }
+            match decode.draft {
+                None if stats.spec_drafted == 0 && stats.spec_accepted == 0 => {}
+                Some(d)
+                    if draft != "-"
+                        && d.blocks > 0
+                        && d.proposed > 0
+                        && d.proposed == u64::from(stats.spec_drafted)
+                        && d.accepted == u64::from(stats.spec_accepted)
+                        && d.accepted <= d.verified
+                        && d.verified <= d.proposed => {}
+                _ => {
+                    return Err(
+                        "draft activity disagrees with configuration or terminal counts".into(),
+                    );
+                }
+            }
+            row["decode"] = json!(decode);
+            row["yields"] = json!(analysis.yields);
+            row["kv_reuse"] = json!(report.kv_reuse);
+            row["outcome"] = json!(report.outcome);
+            row["longest_text_gap_us"] = json!(report.longest_text_gap_us);
+        }
+        println!("BENCH_JSON {row}");
     }
     Ok(())
 }

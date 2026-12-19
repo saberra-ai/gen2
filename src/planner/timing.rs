@@ -44,6 +44,7 @@ pub struct ControllerClock {
     pub(crate) output_slots: OnceLock<Arc<AtomicUsize>>,
     #[cfg(feature = "validation")]
     pub(crate) validation: OnceLock<Arc<super::ValidationTrace>>,
+    pub(crate) decode: OnceLock<Box<super::DecodeStats>>,
     pub(crate) yields: OnceLock<YieldStats>,
     pub(crate) priority: OnceLock<super::PriorityHandle>,
     pub(crate) refused_start: OnceLock<()>,
@@ -83,6 +84,7 @@ impl ControllerClock {
         Some(Slot {
             clock: self,
             prefill: Default::default(),
+            decode: None,
             waiting: None,
             yields: Default::default(),
         })
@@ -133,6 +135,7 @@ pub(crate) enum YieldReason {
 pub(crate) struct Slot {
     clock: Arc<ControllerClock>,
     prefill: super::PrefillStats,
+    decode: Option<Box<super::DecodeStats>>,
     waiting: Option<(YieldReason, Instant)>,
     yields: YieldStats,
 }
@@ -157,6 +160,13 @@ impl Slot {
 
     pub(crate) fn observed(&self) -> bool {
         self.clock.dispatch.get().is_some()
+    }
+
+    pub(crate) fn decode(&mut self) -> Option<&mut super::DecodeStats> {
+        if !self.observed() {
+            return None;
+        }
+        Some(self.decode.get_or_insert_default().as_mut())
     }
 
     pub(crate) fn prefill_policy(&self) -> super::PrefillPolicy {
@@ -195,6 +205,9 @@ impl Drop for Slot {
         if self.prefill.steps != 0 {
             let _ = self.clock.prefill.set(Box::new(self.prefill));
         }
+        if let Some(stats) = self.decode.take() {
+            let _ = self.clock.decode.set(stats);
+        }
         if self.observed() {
             self.wait_for(None, || released);
             let _ = self.clock.yields.set(self.yields);
@@ -207,6 +220,31 @@ impl Drop for Slot {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn decode_publishes_once_at_release_only_for_observed_pulls() {
+        let clock = Arc::new(ControllerClock::default());
+        clock.dispatch.set(Instant::now()).unwrap();
+        let mut slot = clock.clone().acquire().unwrap();
+        for us in [0, 23, 7] {
+            slot.decode().unwrap().observe(us);
+        }
+        assert!(clock.decode.get().is_none());
+        drop(slot);
+        let stats = clock.decode.get().unwrap();
+        assert_eq!(
+            (stats.pulls, stats.first_us, stats.max_us, stats.total_us),
+            (3, 0, 23, 30)
+        );
+        assert_eq!(stats.draft, None);
+
+        let clock = Arc::new(ControllerClock::default());
+        clock.prefill_policy.set(Default::default()).unwrap();
+        let mut slot = clock.clone().acquire().unwrap();
+        assert!(slot.decode().is_none());
+        drop(slot);
+        assert!(clock.decode.get().is_none());
+    }
 
     #[test]
     fn yield_stats_bill_each_interval_once_even_after_repeated_polls() {
