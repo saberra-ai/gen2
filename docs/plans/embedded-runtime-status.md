@@ -49,9 +49,17 @@ For ordinary cooperative prefill, the implementation uses C when the prompt exce
 
 A separate two-model test compared greedy replies with and without the shared GPU permit. On Qwen and Llama together, three completion times were 576, 538 and 542 ms without the permit and 554, 537 and 490 ms with it. Replies matched. Three samples cannot establish a scheduling advantage. The permit remains optional.
 
+## Verification at 8c6fe880
+
+The selected library and integration suites passed 1,467 tests with 44 ignored. Two explicit GGUF runs passed 17 integration tests and six native library tests from that ignored set. The other 21 ignored library cases remain outside this count. The separate contention checks and quality scoring runs above are individual experiments. They do not qualify a release matrix.
+
+Two further debug workload runs replayed 49 admission decisions each. The Qwen3 and Llama runs each matched all 20 greedy retained replies to rebuilt replies after the scheduler changes. These used the feature set below and supplement the earlier optimized pilots.
+
+The all-target Clippy run with the features below passed with vendor warnings. A separate build with no default features compiled. The external API validation tests passed, and the C11 and C++17 external-backend consumers passed against the standalone ABI build.
+
 ## Repeat the checks
 
-Start with the pinned submodule and approved local files. Use the smaller Qwen artifact for `PIO_TEST_MODEL` and the larger Llama artifact for `PIO_TEST_SECOND_MODEL`. Tests that need a real model are opt-in. Do not count an ignored test as a pass.
+Start with the pinned submodule and approved local files. Use the smaller Qwen artifact for `PIO_TEST_MODEL` and the larger Llama artifact for `PIO_TEST_SECOND_MODEL`. For the utility ledger check, set `GEN2_TEST_EMBEDDER` to the Qwen3 Embedding 0.6B Q8_0 GGUF and `GEN2_TEST_RERANKER` to the BGE reranker v2 M3 Q4_K_M GGUF. Tests that need a real model are opt-in. Do not count an ignored test as a pass.
 
 ```sh
 git submodule update --init -- vendor/llama-cpp-sys-2/llama.cpp
@@ -62,7 +70,7 @@ cargo test --locked --features "$features" --lib \
   --test request_capabilities --test request_schema --test selection \
   --test session_store --test validated -- --test-threads=2
 cargo test --locked --features "$features" --test selection --test request_schema \
-  --test execution_planner --test kv_cache --test request_capabilities \
+  --test execution_planner --test host_pressure --test kv_cache --test request_capabilities \
   -- --ignored --test-threads=1
 cargo test --locked --features "$features" --lib -- native_two_controller_compute_permit_comparison \
   native_prefill_cancel strict_controller_pause incremental_prefill_matches strict_native_preparation \
