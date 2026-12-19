@@ -242,6 +242,7 @@ pub struct Turn<'a> {
     session: &'a mut Session,
     resume_costs: Option<crate::planning::ResumeCosts>,
     draft_policy: Option<DraftPolicy>,
+    prefill_request: Option<Box<crate::planning::PrefillRequest>>,
     staged: Vec<Message>,
     options: GenerationOptions,
     tool_choice: ToolChoice,
@@ -279,6 +280,7 @@ impl<'a> Turn<'a> {
             schema_prepared: false,
             resume_costs: None,
             draft_policy: None,
+            prefill_request: None,
             observation: model.history().map(|h| (h.next(), Arc::default())),
             priority: crate::Priority::default(),
             priority_handle: Default::default(),
@@ -291,6 +293,30 @@ impl<'a> Turn<'a> {
     /// Live appends and independent shared prompt matches remain eligible.
     pub fn resume_costs(mut self, costs: crate::planning::ResumeCosts) -> Self {
         self.resume_costs = Some(costs);
+        self
+    }
+
+    /// Run one arm of a prefill comparison on resident ordinary text with
+    /// a positive explicit output cap. Scheduling constraints still apply.
+    /// The last prefill builder on this turn wins.
+    pub fn prefill_trial(mut self, policy: crate::planning::PrefillPolicy) -> Self {
+        self.prefill_request = Some(Box::new(crate::planning::PrefillRequest::Trial(policy)));
+        self
+    }
+
+    /// Freeze prefill evidence for this model and workload. Use the same
+    /// explicit output cap as the trials. The step budget applies to measured
+    /// performance and does not guarantee a deadline for future batches.
+    /// The last prefill builder on this turn wins.
+    pub fn calibrated_prefill(
+        mut self,
+        profile: &crate::planning::PrefillCalibration,
+        max_step: std::time::Duration,
+    ) -> Self {
+        self.prefill_request = Some(Box::new(crate::planning::PrefillRequest::Calibrated(
+            profile.snapshot(self.model),
+            max_step,
+        )));
         self
     }
 
@@ -368,23 +394,37 @@ impl<'a> Turn<'a> {
             .is_none()
     }
 
-    fn prefill_policy(&self, microphone: bool) -> crate::planning::PrefillPolicy {
-        use crate::planning::PrefillPolicy;
-        let policy = self.model.runtime().prefill_policy();
-        if policy == PrefillPolicy::Responsive || microphone || self.draft_policy.is_some() {
-            return PrefillPolicy::Responsive;
-        }
-        let spec = self.generation_spec();
-        if self.ordinary_text(&spec)
-            && matches!(
-                spec.speculative,
-                None | Some(crate::backend::common::speculative::SpeculativeMode::Off)
-            )
-        {
-            policy
-        } else {
-            PrefillPolicy::Responsive
-        }
+    fn schedule_at(
+        &self,
+        priority: crate::Priority,
+        microphone: bool,
+        requires_restore: bool,
+    ) -> crate::planning::SchedulePlan {
+        use crate::planning::PrefillRequest;
+        let runtime = self.model.runtime();
+        let request = self
+            .prefill_request
+            .as_deref()
+            .copied()
+            .unwrap_or_else(|| PrefillRequest::Fixed(runtime.prefill_policy()));
+        let residency_generation = self.model.loaded().residency_generation();
+        let eligible = request != PrefillRequest::default()
+            && !matches!(request, PrefillRequest::Calibrated(r, _) if r.residency_generation != residency_generation)
+            && !microphone
+            && self.draft_policy.is_none()
+            && (matches!(request, PrefillRequest::Fixed(_))
+                || (!requires_restore && self.options.max_tokens.is_some_and(|n| n > 0)))
+            && {
+                let spec = self.generation_spec();
+                self.ordinary_text(&spec)
+                    && matches!(
+                        spec.speculative,
+                        None | Some(crate::backend::common::speculative::SpeculativeMode::Off)
+                    )
+            };
+        let mut plan = runtime.host_state().schedule();
+        plan.residency_generation = residency_generation;
+        plan.for_request(request, priority, eligible, self.options.max_tokens)
     }
 
     fn plan_draft(
@@ -406,6 +446,8 @@ impl<'a> Turn<'a> {
         } else if microphone
             || !self.ordinary_text(spec)
             || (requires_restore && !matches!(policy, DraftPolicy::Estimated { review: None, .. }))
+            || matches!(policy, DraftPolicy::Estimated { review: Some(r), .. }
+                if r.residency_generation != self.model.loaded().residency_generation())
         {
             Some(DraftReason::Incompatible)
         } else if spec.temperature != Some(0.0) {
@@ -431,11 +473,11 @@ impl<'a> Turn<'a> {
     /// Preview scheduling advice without dispatch. The controller can
     /// revise this plan at a safe boundary if the host updates its signals.
     pub fn explain_schedule(&self) -> crate::planning::SchedulePlan {
-        self.model
-            .runtime()
-            .host_state()
-            .schedule()
-            .for_prefill(self.prefill_policy(false), self.current_priority())
+        self.schedule_at(
+            self.current_priority(),
+            false,
+            self.model.loaded().requires_restore(),
+        )
     }
 
     /// Preview the request without restoring weights, staging input, or invoking the controller.
@@ -764,19 +806,13 @@ impl<'a> Turn<'a> {
 
     fn dispatch(self, microphone: bool) -> Result<Dispatch<'a>> {
         let priority = self.current_priority();
-        let policy = self.prefill_policy(microphone);
-        let schedule = self
-            .model
-            .runtime()
-            .host_state()
-            .schedule()
-            .for_prefill(policy, priority);
         // Pin before freezing the plan. Defer a pin error to the usual
         // admission point so rejected turns still get a report.
         let residency = DispatchResidency {
             pin: self.model.loaded().pin(),
             requires_restore: self.model.loaded().requires_restore(),
         };
+        let schedule = self.schedule_at(priority, microphone, residency.requires_restore);
         let mut recording =
             self.observation
                 .as_ref()
@@ -791,14 +827,7 @@ impl<'a> Turn<'a> {
                         clock.clone(),
                     )
                 });
-        let result = self.begin_dispatch(
-            microphone,
-            schedule,
-            priority,
-            policy,
-            residency,
-            &mut recording,
-        );
+        let result = self.begin_dispatch(microphone, schedule, priority, residency, &mut recording);
         if let (Err(error), Some(recording)) = (&result, recording.as_mut()) {
             recording.fail(error);
         }
@@ -810,14 +839,14 @@ impl<'a> Turn<'a> {
         microphone: bool,
         schedule: crate::planning::SchedulePlan,
         priority: crate::Priority,
-        policy: crate::planning::PrefillPolicy,
         residency: DispatchResidency,
         recording: &mut Option<Box<crate::planning::Recording>>,
     ) -> Result<Dispatch<'a>> {
         let mut spec = self.generation_spec();
         let draft = self.plan_draft(&spec, schedule.host, microphone, residency.requires_restore);
         let mut clock = recording.as_ref().map(|r| r.clock.clone());
-        if policy == crate::planning::PrefillPolicy::FirstText {
+        let policy = schedule.prefill_request();
+        if policy != crate::planning::PrefillRequest::default() {
             let _ = clock
                 .get_or_insert_with(Arc::default)
                 .prefill_policy
@@ -2182,6 +2211,114 @@ mod tests {
             .get_controller_metrics()
             .unwrap();
         assert_eq!(metrics.receiver_disconnects, 1);
+    }
+
+    #[test]
+    fn prefill_trials_reach_the_controller_without_history() {
+        use crate::planning::{PrefillPolicy::*, PrefillRequest};
+        for policy in [Responsive, FirstText] {
+            let model = Runtime::scripted(Script::new().say(["ok"]));
+            let mut session = Session::new();
+            let turn = model
+                .turn(&mut session)
+                .user("hello")
+                .prefill_trial(FirstText)
+                .prefill_trial(policy)
+                .max_tokens(8);
+            assert!(turn.request_id().is_none());
+            let schedule = turn.explain_schedule();
+            assert!(schedule.prefill_trial);
+            assert_eq!(schedule.prefill_policy, policy);
+            let Dispatch::Started(pending) = turn.dispatch(false).unwrap() else {
+                panic!("expected a running turn");
+            };
+            let input = pending.settled.pending_input.as_ref().unwrap();
+            assert_eq!(
+                input.clock.prefill_policy.get(),
+                Some(&PrefillRequest::Trial(policy))
+            );
+            let (core, session) = pending.into_core();
+            let stream = EventStream::new(core, SessionSlot::Borrowed(session));
+            assert_eq!(stream.finish().unwrap().text(), "ok");
+        }
+    }
+
+    #[test]
+    fn unqualified_prefill_uses_responsive_and_the_last_builder_wins() {
+        use crate::planning::{PrefillCalibration, PrefillPolicy::*};
+        let runtime = Runtime::builder()
+            .execution_history(2)
+            .prefill_policy(FirstText)
+            .build()
+            .unwrap();
+        let model = runtime.scripted_in(Script::new(), 1);
+        let profile = PrefillCalibration::new(&model).unwrap();
+        let mut session = Session::new();
+        let turn = model
+            .turn(&mut session)
+            .max_tokens(8)
+            .prefill_trial(FirstText)
+            .calibrated_prefill(&profile, std::time::Duration::from_millis(16));
+        drop(profile);
+        let plan = turn.explain_schedule();
+        assert!(!plan.prefill_trial);
+        assert_eq!(plan.prefill_policy, Responsive);
+        let plan = turn.prefill_trial(FirstText).explain_schedule();
+        assert!(plan.prefill_trial);
+        assert_eq!(plan.prefill_policy, FirstText);
+    }
+
+    #[test]
+    fn prefill_trials_require_resident_ordinary_text_and_a_positive_explicit_cap() {
+        use crate::planning::{PrefillPolicy::*, PrefillRequest, SchedulePlan};
+        let runtime = Runtime::builder()
+            .prefill_policy(FirstText)
+            .build()
+            .unwrap();
+        let model = runtime.scripted_in(Script::new(), 1);
+        let mut session = Session::new();
+        let fallback = |plan: SchedulePlan| {
+            assert_eq!(plan.prefill_policy, Responsive);
+            assert_eq!(plan.prefill_request(), PrefillRequest::default());
+        };
+        fn trial<'a>(model: &'a Model, session: &'a mut Session) -> Turn<'a> {
+            model.turn(session).prefill_trial(FirstText)
+        }
+        fallback(trial(&model, &mut session).explain_schedule());
+        fallback(trial(&model, &mut session).max_tokens(0).explain_schedule());
+        fallback(
+            trial(&model, &mut session)
+                .max_tokens(8)
+                .tools_override(tools())
+                .explain_schedule(),
+        );
+        fallback(
+            trial(&model, &mut session)
+                .max_tokens(8)
+                .draft_trial(crate::planning::Speculation::Off)
+                .explain_schedule(),
+        );
+        fallback(
+            trial(&model, &mut session)
+                .max_tokens(8)
+                .full_context()
+                .explain_schedule(),
+        );
+        fallback(trial(&model, &mut session).max_tokens(8).schedule_at(
+            crate::Priority::Foreground,
+            true,
+            false,
+        ));
+        fallback(trial(&model, &mut session).max_tokens(8).schedule_at(
+            crate::Priority::Foreground,
+            false,
+            true,
+        ));
+        let fixed = model
+            .turn(&mut session)
+            .schedule_at(crate::Priority::Foreground, false, true);
+        assert_eq!(fixed.prefill_policy, FirstText);
+        assert!(!fixed.prefill_trial);
     }
 
     #[test]

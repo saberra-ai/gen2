@@ -212,6 +212,12 @@ pub trait BackendSession: std::fmt::Debug {
         self.prefill_step(cancel).map(|progress| (progress, None))
     }
 
+    /// Current position and remaining input for a synchronized adaptive
+    /// Metal batch. Other paths cannot contribute evidence to that profile.
+    fn measured_prefill_window(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     /// Apply live scheduling advice to one cooperative prompt batch.
     /// Backends without policy support keep their existing ceiling behavior.
     fn prefill_scheduled(

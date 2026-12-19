@@ -15,6 +15,8 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct DraftReview {
+    #[serde(skip)]
+    pub(crate) residency_generation: u64,
     pub pairs: usize,
     pub recommendation: Recommendation,
     pub work: DraftStats,
@@ -27,6 +29,7 @@ pub struct DraftReview {
 pub struct DraftCalibration {
     history: Weak<History>,
     model_id: u64,
+    residency_generation: u64,
     power_saving: Option<bool>,
     output_tokens: u32,
     workload: Option<(u32, Option<KvReuse>)>,
@@ -54,6 +57,7 @@ impl DraftCalibration {
         Ok(Self {
             history: Arc::downgrade(history),
             model_id: model.id().0,
+            residency_generation: model.loaded().residency_generation(),
             power_saving: model.runtime().host_state().power_saving,
             output_tokens,
             workload: None,
@@ -96,6 +100,11 @@ impl DraftCalibration {
         accepted: bool,
         energy_microjoules: Option<[u64; 2]>,
     ) -> Result<()> {
+        if !accepted {
+            self.reset();
+            self.last = self.last.max(Some(ordinary.max(drafted)));
+            return Err(invalid());
+        }
         if ordinary == drafted || self.last.is_some_and(|id| ordinary.min(drafted) <= id) {
             return Err(invalid());
         }
@@ -103,13 +112,15 @@ impl DraftCalibration {
         let a = history.analysis(ordinary).ok_or_else(invalid)?;
         let b = history.analysis(drafted).ok_or_else(invalid)?;
         let trials = [&a, &b];
-        if trials
-            .iter()
-            .any(|t| t.report.plan.model_id != self.model_id)
-        {
+        if trials.iter().any(|t| {
+            t.report.plan.model_id != self.model_id
+                || t.schedule
+                    .is_none_or(|s| s.residency_generation != self.residency_generation)
+        }) {
             return Err(invalid());
         }
-        if !accepted
+        if a.report.outcome != b.report.outcome
+            || a.report.completion_tokens != b.report.completion_tokens
             || trials.iter().any(|t| {
                 t.failure_code.is_some()
                     || !matches!(t.report.outcome, Outcome::Stop | Outcome::Length)
@@ -128,7 +139,6 @@ impl DraftCalibration {
         if self.workload.is_some_and(|w| w != scope)
             || (a.draft.ok_or_else(invalid)?.reason == DraftReason::Trial)
                 != (b.draft.ok_or_else(invalid)?.reason == DraftReason::Trial)
-            || a.report.outcome != b.report.outcome
             || b.report.prompt_tokens != Some(prompt)
             || b.report.kv_reuse != scope.1
             || matches!(scope.1, Some(KvReuse::ExactRestore(_)))
@@ -229,6 +239,7 @@ impl DraftCalibration {
             work.max_block_us = work.max_block_us.max(w.max_block_us);
         }
         DraftReview {
+            residency_generation: self.residency_generation,
             pairs: self.work.len(),
             recommendation,
             work,
@@ -244,6 +255,7 @@ impl DraftCalibration {
     ) -> (DraftCosts, DraftReview) {
         let mut review = self.review();
         if model.id().0 != self.model_id
+            || model.loaded().residency_generation() != self.residency_generation
             || model
                 .history()
                 .is_none_or(|h| !self.history.ptr_eq(&Arc::downgrade(h)))

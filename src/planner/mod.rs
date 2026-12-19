@@ -32,8 +32,12 @@ mod validation;
 pub(crate) use validation::ValidationTrace;
 #[cfg(feature = "validation")]
 pub use validation::{ValidationKind, ValidationOutcome, ValidationReport};
+mod prefill_calibration;
 mod report;
+pub use prefill_calibration::{PrefillCalibration, PrefillRecommendation, PrefillReview};
 mod schedule;
+pub use schedule::PrefillFallback;
+pub(crate) use schedule::PrefillRequest;
 #[cfg(feature = "backend-llamacpp")]
 pub(crate) use schedule::{PREFILL_TARGET_US, PROBE_TOKENS};
 pub use schedule::{PrefillPolicy, PrefillStats, PriorityHandle, SchedulePlan};

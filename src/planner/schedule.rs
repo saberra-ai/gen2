@@ -1,4 +1,4 @@
-use super::{HostState, Thermal};
+use super::{HostState, PrefillRecommendation, PrefillReview, Thermal};
 use crate::Priority;
 use serde::Serialize;
 use std::num::NonZeroUsize;
@@ -6,6 +6,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 /// A last-value update for exactly one invocation. Clones address the same
 /// turn. Keeping a handle alive retains no model, session or controller.
@@ -53,6 +54,32 @@ pub enum PrefillPolicy {
     FirstText,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PrefillRequest {
+    Fixed(PrefillPolicy),
+    Trial(PrefillPolicy),
+    Calibrated(PrefillReview, Duration),
+}
+
+impl Default for PrefillRequest {
+    fn default() -> Self {
+        Self::Fixed(PrefillPolicy::Responsive)
+    }
+}
+
+/// Why an explicit trial or measured batch plan yielded to responsive sizing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum PrefillFallback {
+    Incompatible,
+    Unqualified,
+    StepBudget,
+    Host,
+    Contention,
+    Unsupported,
+    PromptShape,
+}
+
 /// Scheduling advice for the next safe boundary. The host observation is
 /// frozen in EXPLAIN and sampled again by the controller between steps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -67,6 +94,19 @@ pub struct SchedulePlan {
     /// Requested behavior. Backend support and batch alignment determine actual use.
     pub prefill_policy: PrefillPolicy,
     pub target_step_us: u64,
+    /// Whether this is an explicit comparison arm.
+    pub prefill_trial: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_review: Option<PrefillReview>,
+    /// App tolerance for measured batch wall time. This is not a deadline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_budget_us: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_fallback: Option<PrefillFallback>,
+    #[serde(skip)]
+    requested: PrefillPolicy,
+    #[serde(skip)]
+    pub(crate) residency_generation: u64,
 }
 
 impl HostState {
@@ -84,12 +124,19 @@ impl HostState {
             },
             prefill_policy: PrefillPolicy::Responsive,
             target_step_us: PREFILL_TARGET_US,
+            prefill_trial: false,
+            prefill_review: None,
+            prefill_budget_us: None,
+            prefill_fallback: None,
+            requested: PrefillPolicy::Responsive,
+            residency_generation: 0,
         }
     }
 }
 
 impl SchedulePlan {
     pub(crate) fn for_prefill(mut self, policy: PrefillPolicy, priority: Priority) -> Self {
+        self.requested = policy;
         self.prefill_policy =
             if priority == Priority::Foreground && self.adaptive_prefill_limit.is_none() {
                 policy
@@ -97,6 +144,74 @@ impl SchedulePlan {
                 PrefillPolicy::Responsive
             };
         self
+    }
+
+    pub(crate) fn for_request(
+        mut self,
+        request: PrefillRequest,
+        priority: Priority,
+        eligible: bool,
+        cap: Option<usize>,
+    ) -> Self {
+        use PrefillFallback::*;
+        let policy = match request {
+            PrefillRequest::Fixed(policy) => {
+                return if eligible {
+                    self.for_prefill(policy, priority)
+                } else {
+                    self
+                };
+            }
+            PrefillRequest::Trial(policy) => {
+                self.prefill_trial = true;
+                policy
+            }
+            PrefillRequest::Calibrated(review, budget) => {
+                self.prefill_review = Some(review);
+                self.prefill_budget_us = Some(budget.as_micros().try_into().unwrap_or(u64::MAX));
+                PrefillPolicy::FirstText
+            }
+        };
+        self.prefill_fallback = if !eligible {
+            Some(Incompatible)
+        } else if priority != Priority::Foreground || self.adaptive_prefill_limit.is_some() {
+            Some(Host)
+        } else if let PrefillRequest::Calibrated(r, budget) = request {
+            if r.recommendation != PrefillRecommendation::Candidate {
+                Some(Unqualified)
+            } else if r.output_cap != cap {
+                Some(Incompatible)
+            } else if r.power_saving != self.host.power_saving {
+                Some(Host)
+            } else if r.max_step_us == 0 || Duration::from_micros(r.max_step_us) > budget {
+                Some(StepBudget)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if self.prefill_fallback.is_none() {
+            self = self.for_prefill(policy, priority);
+        }
+        self
+    }
+
+    pub(crate) fn prefill_request(&self) -> PrefillRequest {
+        if self.prefill_fallback.is_some() {
+            return PrefillRequest::default();
+        }
+        if let (Some(r), Some(us)) = (self.prefill_review, self.prefill_budget_us) {
+            PrefillRequest::Calibrated(r, Duration::from_micros(us))
+        } else if self.prefill_trial {
+            PrefillRequest::Trial(self.requested)
+        } else {
+            PrefillRequest::Fixed(self.requested)
+        }
+    }
+
+    pub(crate) fn measuring(&self) -> bool {
+        (self.prefill_trial || self.prefill_review.is_some()) && self.prefill_fallback.is_none()
     }
 }
 
@@ -117,11 +232,73 @@ pub struct PrefillStats {
     /// Adaptive batches with token counts while a limit was requested.
     pub limited_steps: u64,
     pub max_limited_tokens: usize,
+    /// Adaptive Metal steps with synchronization through the final batch.
+    pub measured_steps: u64,
+    pub measured_tokens: usize,
+    /// First live veto. Subsequent batches stay responsive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<PrefillFallback>,
 }
 
 impl PrefillStats {
+    pub(super) fn at_boundary(
+        &self,
+        plan: SchedulePlan,
+        request: PrefillRequest,
+        quiet: bool,
+        window: impl FnOnce() -> Option<(usize, usize)>,
+    ) -> SchedulePlan {
+        use PrefillFallback::*;
+        if let PrefillRequest::Fixed(policy) = request {
+            return if quiet {
+                plan.for_prefill(policy, Priority::Foreground)
+            } else {
+                plan
+            };
+        }
+        let cap = match request {
+            PrefillRequest::Calibrated(r, _) => r.output_cap,
+            _ => None,
+        };
+        let mut next = plan.for_request(request, Priority::Foreground, true, cap);
+        next.prefill_fallback = self.fallback.or(next.prefill_fallback).or_else(|| {
+            if !quiet {
+                return Some(Contention);
+            }
+            let Some((position, remaining)) = window() else {
+                return Some(Unsupported);
+            };
+            if let PrefillRequest::Calibrated(r, budget) = request {
+                if Duration::from_micros(self.max_step_us) > budget {
+                    return Some(StepBudget);
+                }
+                // Compare the entire observed trajectory. Re-evaluating only
+                // the total prompt length could apply a cold plan to a fork.
+                if self.measured_steps != self.steps
+                    || (r.retained_tokens as usize).checked_add(self.measured_tokens)
+                        != Some(position)
+                    || position.checked_add(remaining) != Some(r.prompt_tokens as usize)
+                {
+                    return Some(PromptShape);
+                }
+            }
+            None
+        });
+        if next.prefill_fallback.is_some() {
+            next.prefill_policy = PrefillPolicy::Responsive;
+        }
+        next
+    }
+
     pub(crate) fn observe(&mut self, plan: SchedulePlan, elapsed_us: u64, tokens: Option<usize>) {
         self.steps += 1;
+        self.fallback = self.fallback.or(plan.prefill_fallback);
+        if let Some(count) = tokens
+            && plan.measuring()
+        {
+            self.measured_steps += 1;
+            self.measured_tokens = self.measured_tokens.saturating_add(count);
+        }
         self.max_step_us = self.max_step_us.max(elapsed_us);
         self.over_target_steps += u64::from(elapsed_us > plan.target_step_us);
         self.first_text_requests += u64::from(plan.prefill_policy == PrefillPolicy::FirstText);
@@ -180,4 +357,104 @@ fn a_prefill_limit_request_is_distinct_from_measured_batches() {
     assert_eq!(stats.limited_steps, 1);
     assert_eq!(stats.max_adaptive_tokens, 32);
     assert_eq!(stats.max_limited_tokens, 7);
+}
+
+#[cfg(test)]
+mod measured {
+    use super::*;
+
+    fn eligible() -> PrefillRequest {
+        let profile = PrefillReview {
+            recommendation: PrefillRecommendation::Candidate,
+            pairs: 60,
+            residency_generation: 0,
+            power_saving: None,
+            prompt_tokens: 2155,
+            retained_tokens: 2048,
+            output_cap: Some(4),
+            max_step_us: 20_000,
+        };
+        PrefillRequest::Calibrated(profile, Duration::from_millis(20))
+    }
+
+    #[test]
+    fn match_both_depth_and_remaining_tokens_at_every_boundary() {
+        let plan = HostState::default().schedule();
+        let preview = plan.for_request(eligible(), Priority::Foreground, true, Some(4));
+        assert_eq!(preview.prefill_policy, PrefillPolicy::FirstText);
+        let request = preview.prefill_request();
+        let mut stats = PrefillStats::default();
+        let first = stats.at_boundary(plan, request, true, || Some((2048, 107)));
+        assert!(first.measuring());
+        stats.observe(first, 20_000, Some(64));
+        for window in [(2111, 44), (2112, 42), (2048, 107)] {
+            let next = stats.at_boundary(plan, request, true, || Some(window));
+            assert_eq!(next.prefill_policy, PrefillPolicy::Responsive);
+            assert_eq!(next.prefill_fallback, Some(PrefillFallback::PromptShape));
+        }
+        let next = stats.at_boundary(plan, request, true, || Some((2112, 43)));
+        assert_eq!(next.prefill_policy, PrefillPolicy::FirstText);
+        stats.observe(next, 17_000, Some(43));
+        assert_eq!((stats.measured_steps, stats.measured_tokens), (2, 107));
+        assert_eq!(stats.fallback, None);
+    }
+
+    #[test]
+    fn live_veto_cannot_restart_measured_sizing() {
+        use PrefillFallback::*;
+        let normal = HostState::default().schedule();
+        let request = eligible();
+        let hot = HostState {
+            thermal: Some(Thermal::Fair),
+            ..Default::default()
+        }
+        .schedule();
+        let power = HostState {
+            power_saving: Some(false),
+            ..Default::default()
+        }
+        .schedule();
+        let stats = PrefillStats::default();
+        let first = stats.at_boundary(normal, request, true, || Some((2048, 107)));
+        let mut over = stats;
+        over.observe(first, 20_001, Some(64));
+        for (mut stats, veto, reason) in [
+            (
+                stats,
+                stats.at_boundary(normal, request, false, || panic!()),
+                Contention,
+            ),
+            (
+                stats,
+                stats.at_boundary(hot, request, true, || panic!()),
+                Host,
+            ),
+            (
+                stats,
+                stats.at_boundary(power, request, true, || panic!()),
+                Host,
+            ),
+            (
+                stats,
+                stats.at_boundary(normal, request, true, || None),
+                Unsupported,
+            ),
+            (
+                over,
+                over.at_boundary(normal, request, true, || Some((2112, 43))),
+                StepBudget,
+            ),
+        ] {
+            assert_eq!(veto.prefill_fallback, Some(reason));
+            assert_eq!(veto.prefill_policy, PrefillPolicy::Responsive);
+            assert!(!veto.measuring());
+            stats.observe(veto, 5_000, Some(8));
+            let next = stats.at_boundary(normal, request, true, || panic!());
+            assert_eq!(next.prefill_fallback, Some(reason));
+            assert_eq!(next.prefill_policy, PrefillPolicy::Responsive);
+        }
+        let denied = normal.for_request(request, Priority::Foreground, true, Some(5));
+        assert_eq!(denied.prefill_fallback, Some(Incompatible));
+        assert_eq!(denied.prefill_request(), PrefillRequest::default());
+    }
 }

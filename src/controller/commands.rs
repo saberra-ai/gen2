@@ -1797,6 +1797,7 @@ pub(super) fn tick_active_chats(
     state: &mut ControllerState,
     tick_busy: Duration,
     plan: crate::planning::SchedulePlan,
+    queue: &super::queue::Queue,
 ) -> Option<Instant> {
     let mut foreground_completion = None;
     let generation_timeout = state.generation_timeout();
@@ -1847,6 +1848,21 @@ pub(super) fn tick_active_chats(
             matches!(chat.workload, WorkloadKind::PrimaryChat)
                 && chat.can_tick(plan.background_allowed)
         });
+    // Inspect contention only when the chosen turn asks for special sizing.
+    let quiet = selected.as_ref().is_some_and(|id| {
+        let chat = &state.chats[id];
+        matches!(chat.state, ChatRunState::Preparing { .. })
+            && matches!(chat.workload, WorkloadKind::PrimaryChat)
+            && chat
+                .slot
+                .as_ref()
+                .is_some_and(|s| s.prefill_policy() != Default::default())
+            && !state
+                .chats
+                .iter()
+                .any(|(other, c)| other != id && c.should_tick())
+            && !queue.contended()
+    });
     let keys = selected.into_iter();
     let mut to_remove: Vec<String> = Vec::new();
 
@@ -1871,10 +1887,15 @@ pub(super) fn tick_active_chats(
             } = chat.state
             {
                 let step = catch_unwind(AssertUnwindSafe(|| {
+                    let plan = chat.slot.as_ref().map_or(plan, |slot| {
+                        slot.prefill_schedule(plan, quiet, || {
+                            chat.session.0.measured_prefill_window()
+                        })
+                    });
                     let start = chat
                         .slot
                         .as_ref()
-                        .filter(|slot| slot.observed())
+                        .filter(|slot| slot.observed() || plan.measuring())
                         .map(|_| Instant::now());
                     let progress = chat.session.prefill_scheduled(&chat.cancel, plan);
                     if let (Some(slot), Some(start)) = (&mut chat.slot, start) {
@@ -2139,8 +2160,9 @@ fn host_handoff_requires_delivery_of_the_foreground_reply() {
             &mut state,
         );
         let plan = crate::planning::HostState::default().schedule();
+        let queue = super::queue::Queue::new(Default::default());
         let completions = (0..3)
-            .filter_map(|_| tick_active_chats(&mut state, Duration::ZERO, plan))
+            .filter_map(|_| tick_active_chats(&mut state, Duration::ZERO, plan, &queue))
             .count();
         let delivered = events.try_iter().any(|e| matches!(e, ControllerEvent::Eos));
         assert_eq!(delivered, capacity > 0);

@@ -202,6 +202,8 @@ pub(crate) struct Loaded {
     /// engine is asked before a restore, so a controller-side unload is
     /// noticed too.
     resident: AtomicBool,
+    /// Local handles can outlive the weights they were calibrated against.
+    residency_generation: AtomicU64,
     /// The last turn, generation, or preload — what "least recently used"
     /// orders by. `None` until first use, which sorts before any use.
     last_used: Mutex<Option<Instant>>,
@@ -248,6 +250,7 @@ impl Loaded {
             header,
             estimated_mb,
             resident: AtomicBool::new(true),
+            residency_generation: AtomicU64::new(0),
             last_used: Mutex::new(None),
         }
     }
@@ -275,7 +278,14 @@ impl Loaded {
         self.source.is_local() && (!self.is_resident() || !self.engine.controller().model_ready())
     }
 
+    pub(crate) fn residency_generation(&self) -> u64 {
+        self.residency_generation.load(Ordering::Acquire)
+    }
+
     fn set_resident(&self, resident: bool) {
+        if resident {
+            self.residency_generation.fetch_add(1, Ordering::Release);
+        }
         self.resident.store(resident, Ordering::SeqCst);
     }
 }
@@ -2189,6 +2199,72 @@ mod tests {
                 .is_err()
         );
         assert_eq!(calibration.review().pairs, 0);
+    }
+
+    #[test]
+    fn resident_profiles_expire_on_reload_including_prebuilt_turns() {
+        use crate::{
+            Session,
+            planning::{
+                DraftCalibration, DraftReason, PrefillCalibration, PrefillFallback,
+                PrefillRecommendation,
+            },
+        };
+        let rt = Runtime::builder().execution_history(4).build().unwrap();
+        let mut entry = Loaded::new(
+            Engine::scripted(Script::new().say(["hello"])),
+            None,
+            ModelSourceKind::LocalFile,
+            None,
+            1,
+        );
+        entry.draft_configured = true;
+        let model = rt.register(entry);
+        let draft = DraftCalibration::new(&model, 4).unwrap();
+        let prefill = PrefillCalibration::new(&model).unwrap();
+        let mut a = Session::new();
+        let mut b = Session::new();
+        let step = std::time::Duration::from_millis(50);
+        let turn = model
+            .turn(&mut a)
+            .user("hi")
+            .greedy()
+            .max_tokens(4)
+            .calibrated_prefill(&prefill, step);
+        let other = model
+            .turn(&mut b)
+            .greedy()
+            .max_tokens(4)
+            .calibrated_draft(&draft, None);
+        assert_eq!(
+            turn.explain_schedule().prefill_fallback,
+            Some(PrefillFallback::Unqualified)
+        );
+        assert_eq!(
+            other.explain_draft().unwrap().reason,
+            DraftReason::Unqualified
+        );
+        rt.evict(&model).unwrap();
+        rt.preload(&model).unwrap();
+        assert!(!turn.explain().requires_restore);
+        assert_eq!(
+            other.explain_draft().unwrap().reason,
+            DraftReason::Incompatible
+        );
+        assert_eq!(
+            turn.explain_schedule().prefill_fallback,
+            Some(PrefillFallback::Incompatible)
+        );
+        assert_eq!(
+            prefill.snapshot(&model).recommendation,
+            PrefillRecommendation::Incompatible
+        );
+        let id = turn.request_id().unwrap();
+        turn.run().unwrap();
+        assert_eq!(
+            rt.schedule_plan(id).unwrap().prefill_fallback,
+            Some(PrefillFallback::Incompatible)
+        );
     }
 
     #[test]

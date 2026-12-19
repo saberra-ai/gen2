@@ -54,7 +54,7 @@ pub struct ControllerClock {
     pub(crate) dispatch: OnceLock<Instant>,
     pub(crate) queue_delay: OnceLock<u64>,
     pub(crate) cancel: OnceLock<Instant>,
-    pub(crate) prefill_policy: OnceLock<super::PrefillPolicy>,
+    pub(crate) prefill_policy: OnceLock<super::PrefillRequest>,
     pub(crate) schedule: OnceLock<super::SchedulePlan>,
     pub(crate) draft: OnceLock<Box<super::DraftRequest>>,
     pub(crate) prefill: OnceLock<Box<super::PrefillStats>>,
@@ -169,8 +169,18 @@ impl Slot {
         Some(self.decode.get_or_insert_default().as_mut())
     }
 
-    pub(crate) fn prefill_policy(&self) -> super::PrefillPolicy {
+    pub(crate) fn prefill_policy(&self) -> super::PrefillRequest {
         self.clock.prefill_policy.get().copied().unwrap_or_default()
+    }
+
+    pub(crate) fn prefill_schedule(
+        &self,
+        plan: super::SchedulePlan,
+        quiet: bool,
+        window: impl FnOnce() -> Option<(usize, usize)>,
+    ) -> super::SchedulePlan {
+        self.prefill
+            .at_boundary(plan, self.prefill_policy(), quiet, window)
     }
 
     pub(crate) fn priority(&self) -> Option<crate::Priority> {

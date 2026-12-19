@@ -1,0 +1,482 @@
+use super::{
+    Calibration, CalibrationKey, ExecutionAnalysis, History, Measurement, Outcome, PrefillPolicy,
+    PrefillStats, Recommendation, RequestId, calibration::HISTORY,
+};
+use crate::{Error, Model, Priority, Result, kv::KvReuse};
+use serde::Serialize;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+};
+
+/// Outcome of comparing time to first text and per-turn energy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum PrefillRecommendation {
+    Incompatible,
+    InsufficientEvidence,
+    Unreliable,
+    UnmeasuredEnergy,
+    KeepControl,
+    Candidate,
+}
+
+/// Two rolling windows of matched, synchronized Metal prompt trials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct PrefillReview {
+    #[serde(skip)]
+    pub(crate) residency_generation: u64,
+    pub pairs: usize,
+    pub recommendation: PrefillRecommendation,
+    pub power_saving: Option<bool>,
+    /// Full context at the start of decode, including retained tokens.
+    pub prompt_tokens: u32,
+    pub retained_tokens: u32,
+    pub output_cap: Option<usize>,
+    /// Longest FirstText batch across all retained trials.
+    pub max_step_us: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Workload {
+    prompt: u32,
+    retained: u32,
+    cap: u32,
+}
+
+/// Local to one resident model, power mode and workload. Recording never
+/// submits a request or persists observations.
+pub struct PrefillCalibration {
+    history: Weak<History>,
+    model_id: u64,
+    residency_generation: u64,
+    power_saving: Option<bool>,
+    workload: Option<Workload>,
+    last: Option<RequestId>,
+    table: Calibration,
+    maxima: VecDeque<u64>,
+}
+
+fn invalid() -> Error {
+    Error::InvalidRequest("expected fresh, matched adaptive Metal prefill trials".into())
+}
+
+impl PrefillCalibration {
+    /// Enable execution history and retain both reports through slot release.
+    pub fn new(model: &Model) -> Result<Self> {
+        let history = model.history().ok_or_else(|| {
+            Error::InvalidRequest("prefill calibration requires request history".into())
+        })?;
+        Ok(Self {
+            history: Arc::downgrade(history),
+            model_id: model.id().0,
+            residency_generation: model.loaded().residency_generation(),
+            power_saving: model.runtime().host_state().power_saving,
+            workload: None,
+            last: None,
+            table: Calibration::new(2),
+            maxima: VecDeque::new(),
+        })
+    }
+
+    /// Discard evidence while keeping previously consumed IDs ineligible.
+    pub fn reset(&mut self) {
+        self.table.reset();
+        self.maxima.clear();
+        self.workload = None;
+    }
+
+    /// Record two explicit trials from this runtime in either execution order.
+    /// Both IDs must follow all previously recorded IDs. Energy is per turn,
+    /// in Responsive, FirstText order. Acceptance attests matching inputs,
+    /// retained prefix and settings, equivalent output quality, and acceptable
+    /// memory use. Reports contain token counts only. Rejection or failure
+    /// clears prior evidence.
+    pub fn record_pair(
+        &mut self,
+        responsive: RequestId,
+        first_text: RequestId,
+        accepted: bool,
+        energy_microjoules: Option<[u64; 2]>,
+    ) -> Result<()> {
+        // Host rejection is authoritative even after a report has expired.
+        if !accepted {
+            self.reset();
+            self.last = self.last.max(Some(responsive.max(first_text)));
+            return Err(invalid());
+        }
+        let history = self.history.upgrade().ok_or_else(invalid)?;
+        let a = history.analysis(responsive).ok_or_else(invalid)?;
+        let b = history.analysis(first_text).ok_or_else(invalid)?;
+        self.record_trials(&a, &b, energy_microjoules)
+    }
+
+    fn record_trials(
+        &mut self,
+        a: &ExecutionAnalysis,
+        b: &ExecutionAnalysis,
+        energy_microjoules: Option<[u64; 2]>,
+    ) -> Result<()> {
+        let responsive = a.report.request_id;
+        let first_text = b.report.request_id;
+        if responsive == first_text || self.last.is_some_and(|id| responsive.min(first_text) <= id)
+        {
+            return Err(invalid());
+        }
+        let trials = [a, b];
+        if trials.iter().any(|t| {
+            t.report.plan.model_id != self.model_id
+                || t.schedule
+                    .is_none_or(|s| s.residency_generation != self.residency_generation)
+        }) {
+            return Err(invalid());
+        }
+        let last = Some(responsive.max(first_text));
+        if trials.iter().any(|t| {
+            t.failure_code.is_some() || !matches!(t.report.outcome, Outcome::Stop | Outcome::Length)
+        }) {
+            self.reset();
+            self.last = last;
+            return Err(invalid());
+        }
+        let prompt = a.report.prompt_tokens.ok_or_else(invalid)?;
+        let retained = match a.report.kv_reuse {
+            Some(KvReuse::Cold) => 0,
+            Some(KvReuse::WarmAppend(n)) if n > 0 => u32::try_from(n).map_err(|_| invalid())?,
+            _ => return Err(invalid()),
+        };
+        let cap = a
+            .report
+            .plan
+            .max_tokens
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(invalid)?;
+        let workload = Workload {
+            prompt,
+            retained,
+            cap,
+        };
+        let remaining = prompt.checked_sub(retained).ok_or_else(invalid)?;
+        if remaining <= 64
+            || cap == 0
+            || self.workload.is_some_and(|w| w != workload)
+            || b.report.prompt_tokens != Some(prompt)
+            || b.report.kv_reuse != a.report.kv_reuse
+            || b.report.plan.max_tokens != Some(cap as usize)
+            || a.report.completion_tokens.is_none_or(|n| n > cap)
+            || a.schedule.map(|s| s.host) != b.schedule.map(|s| s.host)
+            || energy_microjoules.is_some_and(|e| e.contains(&0))
+        {
+            return Err(invalid());
+        }
+        if b.report.outcome != a.report.outcome
+            || b.report.completion_tokens != a.report.completion_tokens
+        {
+            self.reset();
+            self.last = last;
+            return Err(invalid());
+        }
+        let (left, _) = self.measure(
+            a,
+            PrefillPolicy::Responsive,
+            remaining,
+            energy_microjoules.map(|e| e[0]),
+        )?;
+        let (right, max) = self.measure(
+            b,
+            PrefillPolicy::FirstText,
+            remaining,
+            energy_microjoules.map(|e| e[1]),
+        )?;
+        self.workload = Some(workload);
+        self.table.record(self.key(false), left)?;
+        self.table.record(self.key(true), right)?;
+        if self.maxima.len() == HISTORY {
+            self.maxima.pop_front();
+        }
+        self.maxima.push_back(max);
+        self.last = last;
+        Ok(())
+    }
+
+    fn measure(
+        &self,
+        trial: &ExecutionAnalysis,
+        policy: PrefillPolicy,
+        remaining: u32,
+        energy: Option<u64>,
+    ) -> Result<(Measurement, u64)> {
+        let r = &trial.report;
+        let schedule = trial.schedule.ok_or_else(invalid)?;
+        let stats = trial.prefill.ok_or_else(invalid)?;
+        if !schedule.prefill_trial
+            || schedule.prefill_fallback.is_some()
+            || schedule.prefill_policy != policy
+            || schedule.host.power_saving != self.power_saving
+            || !schedule.prewarm_allowed
+            || schedule.adaptive_prefill_limit.is_some()
+            || r.plan.priority != Priority::Foreground
+            || r.plan.requires_restore
+            || r.plan.full_context
+            || r.plan.grammar
+            || trial.controller.slot_released_us.is_none()
+            || trial
+                .yields
+                .is_none_or(|y| y.host_us != 0 || y.gpu_permit_us != 0 || y.other_turn_us != 0)
+            || trial
+                .decode
+                .is_none_or(|d| d.pulls == 0 || d.draft.is_some())
+            || !fully_measured(stats, policy, remaining)
+        {
+            return Err(invalid());
+        }
+        let Some(Measurement::Success(mut sample)) =
+            Measurement::visible_text(r, true, 0, 0, energy)
+        else {
+            return Err(invalid());
+        };
+        if r.first_visible_us.is_none_or(|us| us < stats.max_step_us) {
+            return Err(invalid());
+        }
+        // Compare submission through first visible delivery, including queueing.
+        sample.remaining_decode_us = 0;
+        sample.decode_intervals = 0;
+        Ok((Measurement::Success(sample), stats.max_step_us))
+    }
+
+    fn key(&self, first_text: bool) -> CalibrationKey {
+        CalibrationKey {
+            environment: [0; 32],
+            workload: [0; 32],
+            variant: [u8::from(first_text); 32],
+            context_tokens: self.workload.map_or(0, |w| w.prompt),
+            output_tokens: self.workload.map_or(0, |w| w.cap),
+            warm: self.workload.is_some_and(|w| w.retained > 0),
+            power_saving: self.power_saving == Some(true),
+        }
+    }
+
+    pub fn review(&self) -> PrefillReview {
+        let control = self.key(false);
+        let candidate = self.key(true);
+        PrefillReview {
+            residency_generation: self.residency_generation,
+            pairs: self.maxima.len(),
+            recommendation: match self.table.compare(control, candidate) {
+                Recommendation::Incompatible => PrefillRecommendation::Incompatible,
+                Recommendation::InsufficientEvidence => PrefillRecommendation::InsufficientEvidence,
+                Recommendation::Unreliable | Recommendation::MemoryLimit { .. } => {
+                    PrefillRecommendation::Unreliable
+                }
+                Recommendation::UnmeasuredEnergy => PrefillRecommendation::UnmeasuredEnergy,
+                Recommendation::KeepControl => PrefillRecommendation::KeepControl,
+                Recommendation::Candidate => PrefillRecommendation::Candidate,
+            },
+            power_saving: self.power_saving,
+            prompt_tokens: control.context_tokens,
+            retained_tokens: self.workload.map_or(0, |w| w.retained),
+            output_cap: self.workload.map(|w| w.cap as usize),
+            max_step_us: self.maxima.iter().copied().max().unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn snapshot(&self, model: &Model) -> PrefillReview {
+        let mut review = self.review();
+        if model.id().0 != self.model_id
+            || model.loaded().residency_generation() != self.residency_generation
+            || model.runtime().host_state().power_saving != self.power_saving
+            || model
+                .history()
+                .is_none_or(|h| !self.history.ptr_eq(&Arc::downgrade(h)))
+        {
+            review.recommendation = PrefillRecommendation::Incompatible;
+        }
+        review
+    }
+}
+
+fn fully_measured(stats: PrefillStats, policy: PrefillPolicy, remaining: u32) -> bool {
+    stats.steps > 0
+        && stats.max_step_us > 0
+        && stats.fallback.is_none()
+        && stats.limited_requests == 0
+        && stats.adaptive_steps == stats.steps
+        && stats.measured_steps == stats.steps
+        && stats.measured_tokens == remaining as usize
+        && match policy {
+            PrefillPolicy::Responsive => stats.first_text_requests == 0,
+            PrefillPolicy::FirstText => {
+                stats.first_text_requests == stats.steps
+                    && stats.max_adaptive_tokens == 64
+                    && stats.steps == u64::from(remaining.div_ceil(64))
+            }
+        }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planning::{ControllerTiming, DecodeStats, ExecutionReport, HostState, TurnPlan};
+
+    fn trial(history: &History, policy: PrefillPolicy) -> ExecutionAnalysis {
+        let fast = policy == PrefillPolicy::FirstText;
+        let mut schedule = HostState::default()
+            .schedule()
+            .for_prefill(policy, Priority::Foreground);
+        schedule.prefill_trial = true;
+        let steps = if fast { 2 } else { 8 };
+        ExecutionAnalysis {
+            version: 1,
+            report: ExecutionReport {
+                version: 1,
+                request_id: history.next(),
+                plan: TurnPlan {
+                    priority: Priority::Foreground,
+                    has_start_deadline: false,
+                    version: 1,
+                    model_id: 1,
+                    session_revision: 1,
+                    active_messages: 2,
+                    staged_messages: 1,
+                    max_tokens: Some(4),
+                    full_context: false,
+                    grammar: false,
+                    requires_restore: false,
+                    load: None,
+                },
+                outcome: Outcome::Length,
+                elapsed_us: if fast { 3000 } else { 2000 },
+                queue_delay_us: Some(100),
+                first_visible_us: Some(if fast { 900 } else { 1000 }),
+                first_reasoning_us: None,
+                first_tool_call_us: None,
+                text_events: 4,
+                longest_text_gap_us: None,
+                backend_first_token_us: None,
+                prompt_tokens: Some(1124),
+                completion_tokens: Some(4),
+                kv_reuse: Some(KvReuse::WarmAppend(1024)),
+            },
+            #[cfg(feature = "validation")]
+            validation: None,
+            failure_code: None,
+            load: None,
+            controller: ControllerTiming {
+                slot_released_us: Some(3100),
+                ..Default::default()
+            },
+            schedule: Some(schedule),
+            prefill: Some(PrefillStats {
+                steps,
+                max_step_us: 100,
+                first_text_requests: if fast { steps } else { 0 },
+                adaptive_steps: steps,
+                max_adaptive_tokens: if fast { 64 } else { 16 },
+                measured_steps: steps,
+                measured_tokens: 100,
+                ..Default::default()
+            }),
+            decode: Some(DecodeStats {
+                pulls: 5,
+                ..Default::default()
+            }),
+            yields: Some(Default::default()),
+            resume: None,
+            draft_at_dispatch: None,
+            draft: None,
+        }
+    }
+
+    fn profile(history: &Arc<History>) -> PrefillCalibration {
+        PrefillCalibration {
+            history: Arc::downgrade(history),
+            model_id: 1,
+            residency_generation: 0,
+            power_saving: None,
+            workload: None,
+            last: None,
+            table: Calibration::new(2),
+            maxima: VecDeque::new(),
+        }
+    }
+
+    #[test]
+    fn both_windows_need_energy_and_compare_first_text_even_with_slower_decode() {
+        use PrefillRecommendation::*;
+        let history = History::new(2).unwrap();
+        let mut calibration = profile(&history);
+        for i in 0..=HISTORY {
+            let mut b = trial(&history, PrefillPolicy::FirstText);
+            let a = trial(&history, PrefillPolicy::Responsive);
+            if i == 0 {
+                b.prefill.as_mut().unwrap().max_step_us = 300;
+            }
+            calibration
+                .record_trials(&a, &b, (i > 0).then_some([100, 105]))
+                .unwrap();
+            let review = calibration.review();
+            if i + 1 < HISTORY {
+                assert_eq!(review.recommendation, InsufficientEvidence);
+            } else if i + 1 == HISTORY {
+                assert_eq!(review.recommendation, UnmeasuredEnergy);
+                assert_eq!(review.max_step_us, 300);
+            } else {
+                assert_eq!(review.recommendation, Candidate);
+                assert_eq!(review.max_step_us, 100);
+                assert_eq!(review.pairs, HISTORY);
+            }
+        }
+        let a = trial(&history, PrefillPolicy::Responsive);
+        let b = trial(&history, PrefillPolicy::FirstText);
+        assert!(
+            calibration
+                .record_pair(a.report.request_id, b.report.request_id, false, None)
+                .is_err()
+        );
+        assert_eq!(calibration.review().pairs, 0);
+        assert!(calibration.record_trials(&a, &b, None).is_err());
+    }
+
+    #[test]
+    fn outcome_mismatch_invalidates_prior_pairs() {
+        let history = History::new(2).unwrap();
+        let mut calibration = profile(&history);
+        let mut pair = |outcome| {
+            let a = trial(&history, PrefillPolicy::Responsive);
+            let mut b = trial(&history, PrefillPolicy::FirstText);
+            b.report.outcome = outcome;
+            calibration.record_trials(&a, &b, None)
+        };
+        pair(Outcome::Length).unwrap();
+        assert!(pair(Outcome::Stop).is_err());
+        assert_eq!(calibration.review().pairs, 0);
+    }
+
+    #[test]
+    fn require_matched_prefix_and_all_synchronized_batches() {
+        let history = History::new(2).unwrap();
+        let mut calibration = profile(&history);
+        let a = trial(&history, PrefillPolicy::Responsive);
+        let b = trial(&history, PrefillPolicy::FirstText);
+        let changes: [fn(&mut ExecutionAnalysis); 8] = [
+            |t| t.report.kv_reuse = Some(KvReuse::WarmAppend(1023)),
+            |t| t.schedule.as_mut().unwrap().residency_generation += 1,
+            |t| t.schedule.as_mut().unwrap().prefill_trial = false,
+            |t| t.prefill.as_mut().unwrap().measured_steps -= 1,
+            |t| t.prefill.as_mut().unwrap().measured_tokens -= 1,
+            |t| t.prefill.as_mut().unwrap().first_text_requests -= 1,
+            |t| t.prefill.as_mut().unwrap().max_adaptive_tokens = 63,
+            |t| t.prefill.as_mut().unwrap().limited_requests = 1,
+        ];
+        for change in changes {
+            let mut bad = b.clone();
+            change(&mut bad);
+            assert!(calibration.record_trials(&a, &bad, None).is_err());
+        }
+        assert_eq!(calibration.review().pairs, 0);
+        calibration.record_trials(&a, &b, None).unwrap();
+        calibration.reset();
+        assert!(calibration.record_trials(&a, &b, None).is_err());
+    }
+}

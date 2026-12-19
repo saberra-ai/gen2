@@ -1526,19 +1526,7 @@ fn run_loop_with_engine(
             refresh_active_turns(&mut state, !pending.is_empty());
             plan = policy.signals.schedule();
         }
-        if policy.prefill_policy == crate::planning::PrefillPolicy::FirstText {
-            let mut active = state.chats.values().filter(|chat| chat.should_tick());
-            if let Some(chat) = active.next()
-                && matches!(chat.state, ChatRunState::Preparing { .. })
-                && matches!(chat.workload, WorkloadKind::PrimaryChat)
-                && let Some(slot) = &chat.slot
-                && active.next().is_none()
-                && !queue.contended()
-            {
-                plan = plan.for_prefill(slot.prefill_policy(), Priority::Foreground);
-            }
-        }
-        let completion = commands::tick_active_chats(&mut state, Duration::ZERO, plan);
+        let completion = commands::tick_active_chats(&mut state, Duration::ZERO, plan, &queue);
         if let Some(permit) = &mut permit {
             permit.foreground_completion = completion;
         }

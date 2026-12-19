@@ -227,6 +227,21 @@ impl fmt::Display for ExecutionAnalysis {
                 plan.target_step_us,
                 plan.background_allowed
             )?;
+            if let Some(r) = plan.prefill_review {
+                writeln!(
+                    f,
+                    "Prefill calibration {:?}   {} pairs   Retained {} of {} tokens   Longest {} µs   Budget {} µs",
+                    r.recommendation,
+                    r.pairs,
+                    r.retained_tokens,
+                    r.prompt_tokens,
+                    r.max_step_us,
+                    plan.prefill_budget_us.unwrap_or_default()
+                )?;
+            }
+            if let Some(reason) = plan.prefill_fallback {
+                writeln!(f, "Prefill fallback at dispatch {reason:?}")?;
+            }
         }
         if let Some(plan) = self.resume {
             writeln!(
@@ -262,6 +277,16 @@ impl fmt::Display for ExecutionAnalysis {
                 "Prefill {} steps   FirstText requests {}   Longest {} µs   Over target {}",
                 stats.steps, stats.first_text_requests, stats.max_step_us, stats.over_target_steps
             )?;
+            if stats.measured_steps > 0 {
+                writeln!(
+                    f,
+                    "Synchronized prefill {} steps   {} tokens",
+                    stats.measured_steps, stats.measured_tokens
+                )?;
+            }
+            if let Some(reason) = stats.fallback {
+                writeln!(f, "Live prefill fallback {reason:?}")?;
+            }
         }
         if let Some(stats) = self.decode {
             writeln!(

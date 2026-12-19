@@ -316,6 +316,7 @@ impl TextPrefill {
         cancel: &AtomicBool,
         batch: Batch,
         metal: bool,
+        measure: bool,
     ) -> Result<i32, ExecError> {
         let adaptive = batch != Batch::Fixed;
         let single_batch = if metal && pos > 0 { 64 } else { 32 };
@@ -341,7 +342,7 @@ impl TextPrefill {
             // Bound speculative work between yields. Ordinary aligned capture
             // needs one synchronization to measure the complete prefix.
             if metal
-                && end < self.tokens.len()
+                && (end < self.tokens.len() || measure)
                 && self
                     .capture
                     .as_ref()
@@ -559,6 +560,7 @@ impl Session {
         &self,
         cancel: &AtomicBool,
         batch: Batch,
+        measure: bool,
     ) -> Result<(Poll<()>, Option<usize>), ExecError> {
         let mut guard = self.state.lock();
         let state = guard
@@ -572,7 +574,14 @@ impl Session {
             || (batch != Batch::Fixed && !prompt.aligned_batches))
             && state.ctx_cell.borrow_owner().offload.backend.as_deref() == Some("MTL");
         let batch = batch.resolve(prompt.aligned_batches, metal);
-        let count = match prompt.step(&mut state.ctx_cell, state.cur_pos, cancel, batch, metal) {
+        let count = match prompt.step(
+            &mut state.ctx_cell,
+            state.cur_pos,
+            cancel,
+            batch,
+            metal,
+            measure,
+        ) {
             Ok(count) => count,
             Err(error) => {
                 super::timed("prefill_cleanup", || *guard = None);
@@ -597,7 +606,11 @@ impl Session {
     }
 
     pub(super) fn finish_prefill(&self, cancel: &AtomicBool) -> Result<(), ExecError> {
-        while self.advance_prefill(cancel, Batch::Fixed)?.0.is_pending() {}
+        while self
+            .advance_prefill(cancel, Batch::Fixed, false)?
+            .0
+            .is_pending()
+        {}
         Ok(())
     }
 
@@ -2235,7 +2248,7 @@ impl BackendSession for Session {
             .is_some_and(|state| state.prefill.is_some())
     }
     fn prefill_step(&self, cancel: &AtomicBool) -> Result<Poll<()>, ExecError> {
-        self.advance_prefill(cancel, Batch::Responsive(None))
+        self.advance_prefill(cancel, Batch::Responsive(None), false)
             .map(|(progress, _)| progress)
     }
     fn prefill_batch(
@@ -2243,14 +2256,36 @@ impl BackendSession for Session {
         cancel: &AtomicBool,
         limit: Option<NonZeroUsize>,
     ) -> Result<(Poll<()>, Option<usize>), ExecError> {
-        self.advance_prefill(cancel, Batch::Responsive(limit))
+        self.advance_prefill(cancel, Batch::Responsive(limit), false)
     }
+    fn measured_prefill_window(&self) -> Option<(usize, usize)> {
+        let reuse = self.kv_reuse();
+        let guard = self.state.lock();
+        let state = guard.as_ref()?;
+        let p = state.prefill.as_ref()?;
+        let position = usize::try_from(state.cur_pos).ok()?;
+        let retained = match reuse {
+            KvReuse::Cold => 0,
+            KvReuse::WarmAppend(n) => n,
+            _ => return None,
+        };
+        if p.aligned_batches
+            || p.capture.is_some()
+            || p.capacity < 64
+            || state.ctx_cell.borrow_owner().offload.backend.as_deref() != Some("MTL")
+            || retained.checked_add(p.cursor)? != position
+        {
+            return None;
+        }
+        Some((position, p.tokens.len().checked_sub(p.cursor)?))
+    }
+
     fn prefill_scheduled(
         &self,
         cancel: &AtomicBool,
         plan: crate::planning::SchedulePlan,
     ) -> Result<(Poll<()>, Option<usize>), ExecError> {
-        self.advance_prefill(cancel, Batch::scheduled(plan))
+        self.advance_prefill(cancel, Batch::scheduled(plan), plan.measuring())
     }
     fn pull_cancellable(
         &self,
