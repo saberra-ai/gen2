@@ -89,6 +89,10 @@ Use `cargo test --locked --test calibration decode_forecast -- --nocapture` to r
 
 This holds out a process launch with a repeated prompt. The numbers exclude setup, first visible latency, validation, failures and cancellation. No unseen prompt family, new device or alternative policy was tested. Both recordings lack energy samples and cannot promote a configuration.
 
+### Forecast independent generations
+
+The [one-shot trials](generation/README.md) show why a resident model with cold KV can still have two different setup costs. They compare a pooled median with separate forecasts for creating and reusing a cleared native context.
+
 ### Forecast unseen text previews
 
 On 2026-12-19 the [preview test](../../../tests/latency_forecast.rs) ran against

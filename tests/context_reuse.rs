@@ -243,3 +243,6 @@ fn preview_never_claims_a_spare_or_overrides_a_host_veto() {
     assert_eq!(runtime.stats().estimated_resident_mb, 0);
     assert_eq!(runtime.execution_reports().len(), 4);
 }
+
+#[path = "context_reuse/forecast.rs"]
+mod forecast;

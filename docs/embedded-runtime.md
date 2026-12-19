@@ -865,7 +865,7 @@ The helper records host or structural rejection as failure and cancellation sepa
 
 ### Record a verified trial
 
-Use `request.calibration_trial(scope)` when you want one clean observation from a real turn. Enable execution history and register a digest-verified local model. Give the request a task and expected output length. The planner checks eligibility and commits the selected load. It starts no background generation. The trial owns the handle and issues one turn through `trial.turn(&mut session)?`. It accepts only the report for that turn in its own runtime.
+Use `request.calibration_trial(scope)` when you want one clean observation from a real turn. Enable execution history and register a digest-verified local model. Give the request a task and expected output length. The planner checks eligibility and commits the selected load. It starts no background generation. The trial owns the handle. Choose `trial.turn(&mut session)?` for a conversation or `trial.generate(input)?` for an independent answer. Each trial issues exactly one request and accepts only that request’s report. Dropping the builder consumes the opportunity.
 
 Try the [invoice example](../examples/validated_stream.rs) with the SHA-256 digest from your approved model manifest. The second argument enables trial collection. With just the path, the example still reports turn timing. The 13-token expectation comes from one Qwen fixture. Set your own expectation from prior observations.
 
@@ -885,7 +885,39 @@ Use a new request for each trial. After consuming the response, call `trial.reco
 
 Recording or skipping closes the trial. A pre-dispatch cancellation, missing history or disabled table cannot add an observation. A successful turn with a changed host observation, different residency, a restore or a measured scheduling wait cannot train this profile. For example, `TrialSkip::Consumer` identifies a full output queue. Subtracting such a wait from total time would still leave the first-token and decode split uncertain.
 
-Use this path for ordinary visible text and checked JSON with one token per delivery. Raw grammars, speculative pairs and tool proposals require other measurements. Label overrides, cache use and workload in the scope. A slow reader can still affect wall time without filling the queue. Host comparisons at planning, dispatch and recording cannot detect every transient change. For intentionally contended workloads, keep a separate profile and use the explicit measurement helpers above.
+Use the conversation path for ordinary visible text and checked JSON with one token per delivery. Raw grammars, speculative pairs and tool proposals require other measurements. Label overrides, cache use and workload in the scope. A slow reader can still affect wall time without filling the queue. Host comparisons at planning, dispatch and recording cannot detect every transient change. For intentionally contended workloads, keep a separate profile and use the explicit measurement helpers above.
+
+### Forecast independent generations
+
+Two requests can both have resident weights and cold KV, yet only one pays to create a native context. A verified generation records which path it took. The [paired forecast experiment](../benches/results/embedded/generation/README.md) shows how pooling the paths affected short-response estimates.
+
+```rust
+use gen2::model::ThinkingMode;
+use gen2::planning::{GenerationContext, MemoryPeaks, TrialOutcome};
+
+let mut trial = request.calibration_trial(scope)?;
+let base = trial.key();
+let answer = trial.generate("Name the capital of Japan in one word.")?
+    .greedy()
+    .reasoning(ThinkingMode::Off)
+    .max_tokens(8)
+    .run()?;
+let accepted = answer.text().trim() == "Tokyo";
+let outcome = trial.record(&mut table, accepted, None, MemoryPeaks::default())?;
+if let TrialOutcome::Recorded(_) = outcome {
+    let key = trial.recorded_key().unwrap();
+    let observed = table.reply_forecast(key);
+    let fresh = table.reply_forecast(base.for_generation(GenerationContext::Created));
+    let reused = table.reply_forecast(base.for_generation(GenerationContext::Reused));
+    eprintln!("Observed {observed:?}   Fresh {fresh:?}   Reused {reused:?}");
+}
+```
+
+Handle `Pending` and `Skipped` as [above](#record-a-verified-trial). Always derive a generation key from the **base** key. `trial.key()` stays unchanged. `trial.recorded_key()` is available only after a write. It equals the base for a conversation. Give the table room for each distinct profile, including cold and resident model loads. Each forecast needs 30 successful observations for that exact key.
+
+For one-shot trials use ordinary visible text. `analysis.generation_context()` reports `Created`, `Reused` or `Unobserved` for an independent request. It returns `None` on a conversation or absent schedule. Use the final analysis after controller release. A successful cost needs an unambiguous native operation and cold KV. Ambiguous failures or cancellations can be counted separately under `Unobserved`. Grammar and validation measurements need the conversation path.
+
+A preview of `TryReuse` grants permission. It cannot tell you whether a compatible spare will be available at dispatch. When the next allocation is uncertain, retain both estimates. The runtime does not promote a placement from a predicted hit. Keep the same device, model, workload and effective sampling and batching settings when comparing these estimates.
 
 ### Bind a comparison to approved files
 
