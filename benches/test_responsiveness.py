@@ -37,6 +37,22 @@ class ResponsivenessTests(unittest.TestCase):
                 finally:
                     obj[key] = original
 
+    def test_peer_cancellation_keeps_submission_and_release_separate(self):
+        rows = records("llama-device-2.jsonl")
+        result = responsiveness.fairness(rows)
+        self.assertEqual(result["peer_steps_after_terminal_sample"], 15)
+        self.assertEqual(result["peer_cancel_at_least_20ms"], 4)
+        self.assertNotIn("cancel_call_p95_us", result)
+        for i, row in enumerate(rows):
+            row["loaded"]["cancel_call_us"] = 1000 if not i else i
+        self.assertEqual(responsiveness.fairness(rows)["cancel_call_p95_us"], 19)
+        rows[1]["loaded"]["cancel_call_us"] = -1
+        with self.assertRaisesRegex(ValueError, "cancel call"):
+            responsiveness.fairness(rows)
+        del rows[1]["loaded"]["cancel_call_us"]
+        with self.assertRaisesRegex(ValueError, "cancel call"):
+            responsiveness.fairness(rows)
+
     def test_peer_progress_requires_two_advancing_peers_between_foreground_batches(self):
         rows = records("llama-fairness-1.jsonl")
         metrics = responsiveness.fairness(rows)
@@ -92,6 +108,20 @@ class ResponsivenessTests(unittest.TestCase):
         prefill = responsiveness.cancellation(rows, 30)["prefill"]
         self.assertEqual(prefill["release_p95_us"], 17717)
         self.assertEqual(prefill["native_peaks_us"]["prefill_wait"], 17422)
+
+    def test_cancel_call_ends_before_finish_and_excludes_both_warmups(self):
+        rows = records("qwen-cancel-2.jsonl")
+        for row in rows:
+            row["cancel_call_us"] = 100 if not row["trial"] else row["trial"]
+        result = responsiveness.cancellation(rows, 30)
+        for phase in ("prefill", "decode"):
+            self.assertEqual(result[phase]["cancel_call_p95_us"], 29)
+        rows[-1]["cancel_call_us"] = rows[-1]["terminal_us"] + 1
+        with self.assertRaisesRegex(ValueError, "cancel call"):
+            responsiveness.cancellation(rows, 30)
+        del rows[-1]["cancel_call_us"]
+        with self.assertRaisesRegex(ValueError, "cancel call"):
+            responsiveness.cancellation(rows, 30)
 
     def test_missing_or_reordered_cancellations(self):
         rows = records("llama-cancel-1.jsonl")

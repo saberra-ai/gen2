@@ -568,7 +568,7 @@ impl Session {
         let count = match prompt.step(&mut state.ctx_cell, state.cur_pos, cancel, adaptive) {
             Ok(count) => count,
             Err(error) => {
-                *guard = None;
+                super::timed("prefill_cleanup", || *guard = None);
                 self.stop();
                 return Err(error);
             }

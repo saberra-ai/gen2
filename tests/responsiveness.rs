@@ -128,6 +128,7 @@ fn randomized_cancel() {
             std::thread::sleep(Duration::from_micros(offset_us));
             let start = Instant::now();
             stop.cancel();
+            let cancel_call_us = start.elapsed().as_micros();
             let response = stream.finish().unwrap();
             let terminal_us = start.elapsed().as_micros() as u64;
             let report = response.execution_report().unwrap();
@@ -145,7 +146,8 @@ fn randomized_cancel() {
             let sample = json!({
                 "phase":phase,"trial":trial,"after":after,"offset_us":offset_us,
                 "waited_us":start.duration_since(boundary).as_micros(),
-                "release_us":release_us,"terminal_us":terminal_us,"peak_us":native,
+                "cancel_call_us":cancel_call_us, "release_us":release_us,
+                "terminal_us":terminal_us,"peak_us":native,
                 "steps":stop.controller_timing().unwrap().cooperative_steps
             });
             writeln!(output, "{sample}").unwrap();

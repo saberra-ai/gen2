@@ -120,9 +120,11 @@ fn measure(model: &Model, peer_model: &Model, count: usize, words: usize) -> (St
     let response = stream.finish().unwrap();
     let terminal = start.elapsed().as_micros();
     let at_terminal: Vec<_> = handles.iter().map(steps).collect();
+    let cancel = Instant::now();
     for peer in &handles {
         peer.cancel();
     }
+    let cancel_call_us = cancel.elapsed().as_micros();
     let report = response.execution_report().unwrap();
     assert!(matches!(report.outcome, Outcome::Length | Outcome::Stop));
     assert!(report.first_reasoning_us.is_none());
@@ -151,7 +153,7 @@ fn measure(model: &Model, peer_model: &Model, count: usize, words: usize) -> (St
         response.text(),
         json!({
             "caller_visible_us":visible, "caller_terminal_us":terminal,
-            "foreground":foreground, "peers":background
+            "foreground":foreground, "peers":background, "cancel_call_us":cancel_call_us
         }),
     )
 }

@@ -21,12 +21,21 @@ def p95(values):
     return sorted(values)[ceil(0.95 * len(values)) - 1]
 
 
+def cancel_calls(samples):
+    if not any("cancel_call_us" in s for s in samples):
+        return []
+    calls = [s.get("cancel_call_us") for s in samples]
+    require(all(type(t) is int and t >= 0 for t in calls), "missing or invalid cancel call")
+    return calls
+
+
 def cancellation(rows, trials):
     result = {}
     remaining = iter(rows)
     require(len(rows) == 2 * (trials + 1), "expected both phases including warmups")
+    calls = iter(cancel_calls(rows))
     for phase in ("prefill", "decode"):
-        peaks, releases, terminals = {}, [], []
+        peaks, releases, terminals, submissions = {}, [], [], []
         for i in range(trials + 1):
             row = next(remaining)
             require(row["phase"] == phase and row["trial"] == i, "phase or trial order")
@@ -37,6 +46,10 @@ def cancellation(rows, trials):
                 require(row["steps"] >= row["after"], "prefill cancelled too soon")
             require(phase in row["peak_us"], "missing native call")
             require(positive(row["terminal_us"]) and positive(row["release_us"]), "invalid clock")
+            if (call := next(calls, None)) is not None:
+                require(call <= row["terminal_us"], "cancel call exceeds finish")
+                if i:
+                    submissions.append(call)
             for name, duration in row["peak_us"].items():
                 require(type(duration) is int and duration >= 0, "invalid native clock")
                 if i:
@@ -46,6 +59,8 @@ def cancellation(rows, trials):
                 releases.append(row["release_us"])
         result[phase] = dict(release_p95_us=p95(releases), terminal_p95_us=p95(terminals),
                              native_peaks_us=peaks)
+        if submissions:
+            result[phase]["cancel_call_p95_us"] = p95(submissions)
     return result
 
 
@@ -241,9 +256,16 @@ def fairness(rows):
     if device:
         peers = [r["loaded"]["peers"][0] for r in rows[1:]]
         steps = [p["steps_at_fg_terminal"] - p["after_first_fg_steps"] for p in peers]
+        releases = [p["final"]["controller"]["cancel_to_release_us"] for p in peers]
+        if calls := cancel_calls([r["loaded"] for r in rows]):
+            result["cancel_call_p95_us"] = p95(calls[1:])
         result.update(gpu_permit_p95_us=p95(waits), peer_min_steps=min(steps),
                       peer_median_steps=median(steps),
-                      peer_cancel_p95_us=p95([p["final"]["controller"]["cancel_to_release_us"] for p in peers]))
+                      peer_steps_after_terminal_sample=sum(
+                          p["final"]["controller"]["cooperative_steps"] - p["steps_at_fg_terminal"]
+                          for p in peers),
+                      peer_cancel_at_least_20ms=sum(t >= 20_000 for t in releases),
+                      peer_cancel_p95_us=p95(releases))
     else:
         result["other_turn_p95_us"] = p95(waits)
     return result
