@@ -222,7 +222,8 @@ jobs:
       - run: cargo test --no-default-features --features backend-external-api,tokio,agent
 
       - name: Check bounded snapshot compression
-        run: cargo test --locked --no-default-features --features backend-external-api,snapshot-compression --lib kv::
+        run: |
+          cargo test --locked --no-default-features --features backend-external-api,snapshot-compression --lib kv::
       - name: Check terminal validation over loopback
         run: cargo test --locked --no-default-features --features backend-external-api,validation --test validated
       - name: Exercise C11, C++17 and Python consumers
