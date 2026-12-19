@@ -9,7 +9,7 @@ This is a development snapshot from the implementation branch based on `eddff569
 | M0 | Frozen admission previews, reports, opt-in bounded history and [paired native pilots](../../benches/results/embedded/README.md). Both optimized follow-ups matched 20 out of 20 greedy retained and rebuilt replies. | Decode overhead was −0.84% on Qwen and −0.11% on Llama across 102 pairs each on a shared host. Repeat on idle devices before accepting overhead or tail latency. |
 | M1 | Capability preflight, explicit full-context request schemas, raw grammars, checked terminal responses under the validation feature and tool checks. Qwen3 passed adversarial enum, empty-domain, strict Lark and validation cases. | Validate other model families, backends, structured streaming and sustained failure workloads. A syntactically valid tool proposal still needs application authorization. |
 | M2 | Local GGUF catalog, explicit loads, deterministic alternatives, quality floors, context and memory checks, runtime-bound plans and single-charge reuse. [Live scoring](../../benches/results/embedded/README.md#quality-fixture) covered all nine examples per model. Each missed one holdout. | Model quality on held-out tasks, trusted catalog distribution and additional backends. Host-supplied scores and costs are assertions. |
-| M3 | Bounded admission, start deadlines, foreground priority, cooperative native text prefill and optional shared GPU permit. | Initial cancellation measurements missed the target. The smaller first batch met it in two short runs at one prefill boundary. Measure long-run fairness, foreground interference, host frame timing and platform support before promising limits. |
+| M3 | Bounded admission, start deadlines, foreground priority, cooperative native text prefill and optional shared GPU permit. | Initial cancellation measurements missed the target. Two short runs met it at one prefill boundary. Later measurements missed it at both the first and sixth boundaries. Measure long-run fairness, foreground interference, host frame timing and platform support before promising limits. |
 | M4 | Scoped snapshots, miss reasons, warm append receipts and [persistent histories](../../tests/session_store.rs). CPU Qwen native restore matched live continuation and refused an edited assistant history. Two concurrent forks reused 512 input tokens in total and matched cold greedy output under aligned prefill. | Long-idle resumption, device-specific copy costs and broader native parity. |
 | M5 | Pressure samples with expiry, idle eviction, active model pins, checked reservations and opt-in load recovery. Qwen embeddings and BGE reranking shared one ledger and released both charges. A live race forced one authorized smaller model. A separate Qwen run recovered from a 16,384-token refusal with a 2,048-token window covering the declared input and output. The defaults refused. | Optional LZ4 disk compression passed synthetic round-trip and budget tests. Check native compression costs, additional fault categories, every allocation and cleanup path, and [72-hour qualification](../../benches/soak/README.md). Two smoke cycles returned to zero owned charges. |
 | M6 | Bounded device profiles, explicit import and export, separate cancellations and failures, and opt-in two-window comparisons with ranking tests. | The [held-out launch](../../benches/results/embedded/README.md#check-a-frozen-forecast) yielded 7.23% and 9.10% median absolute percentage error for repeated decode only. Measure energy and end-to-end error on held-out prompts and devices. The DFlash2 crossover test uses historical cost inputs. The required 27B pair has not been measured here. |
@@ -37,7 +37,7 @@ The stripped debug consumers measured 34,383,192 bytes on iOS and 44,476,008 byt
 
 ## Package and host checks at 3ae6ff99
 
-The [archive record](../../tools/package/archive-smoke.json) identifies the three staged packages and the Qwen3 0.6B Q4_K_M fixture. Cargo compiled each package in a clean checkout. The archive hashes matched a second offline packaging run. Cargo warned that the lockfile still includes yanked releases of serde, serde_core, serde_derive and pin-project-lite. These tests used the existing lock and cached dependencies. They do not qualify an unseeded installation.
+The [archive record](../../tools/package/archive-smoke.json) identifies the three staged packages and the Qwen3 0.6B Q4_K_M fixture. Cargo compiled each package in a clean checkout. The archive hashes matched a second offline packaging run. Cargo warned that the lockfile still includes yanked releases of serde, serde_core, serde_derive and pin-project-lite. These tests used the existing lock and cached dependencies. A separate offline resolution without the seeded lock selected serde 1.0.230 and pin-project-lite 0.2.19. That graph has not been qualified by execution.
 
 | Standalone host | Cold debug build | Stripped bytes | Process launch through reply and shutdown |
 | --- | ---: | ---: | ---: |
@@ -61,6 +61,26 @@ The same debug workload ran 20 trials per phase in each launch. The cancellation
 For ordinary cooperative prefill, the implementation uses C when the prompt exceeds 32 tokens. Shorter prompts keep their existing batch limit. The shorter time target increased median batch counts from 30–31 to 111–116. The smaller initial batch used 32–36 steps. It traded a possible increase in long-prompt latency for a faster first cancellation opportunity. The measurements do not cover arbitrary cancellation offsets, other hardware or a sustained thermal load. A change in batch shape can affect greedy decoding. Shared prompt reuse retains its aligned batches.
 
 A separate two-model test compared greedy replies with and without the shared GPU permit. On Qwen and Llama together, three completion times were 576, 538 and 542 ms without the permit and 554, 537 and 490 ms with it. Replies matched. Three samples cannot establish a scheduling advantage. The permit remains optional.
+
+## Recovery from slow prefill at 92e6d544
+
+The old controller rounded a fractional estimate down even when a batch finished below its 16 ms target. At one token per batch this could prevent growth indefinitely. The revised calculation rounds up below the target and down above it. Capacity, the eight-token probe and the maximum twofold change per step remain unchanged.
+
+We used `live_long_prefill_first_visible` in the debug test profile, with one warmup and a fresh 1,300-word input per call. The shared M4 Pro was also compiling software. Each variant checked repeatable greedy text within its own run.
+
+| GGUF | Trials per variant | Median steps before and after | Median first visible before and after |
+| --- | ---: | ---: | ---: |
+| Llama 3.2 3B Q4_K_M | 3 | 1,331 → 537 | 15.16 s → 8.68 s |
+| Qwen3 0.6B Q4_K_M | 10 | 39 → 38 | 663 ms → 673 ms |
+
+Cancellation to slot release **worsened in the first paired comparison**. After the first prefill step, p95 over 20 trials rose from 24.43 to 37.61 ms on Qwen and from 53.57 to 68.18 ms on Llama. The revised controller ran first in each cancellation pair. A separate 20-trial run measured two different prefill boundaries.
+
+| GGUF | Setup | After one step | After six steps | Decode |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3 0.6B | 10.46 ms | 31.20 ms | 49.28 ms | 5.40 ms |
+| Llama 3.2 3B | 8.95 ms | 50.26 ms | 39.39 ms | 19.16 ms |
+
+These fixed cancellation points do not establish random-arrival latency. Neither model qualifies for the 20 ms target. Repeat under controlled load before attributing the difference to the policy. The regression run passed 1,469 tests, with 44 ignored and 23 selected native cases rerun successfully. Native incremental and synchronous greedy token parity passed.
 
 ## Verification at 8c6fe880
 
