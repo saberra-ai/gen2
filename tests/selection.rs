@@ -61,6 +61,10 @@ fn candidate_order_cannot_change_the_selected_configuration() {
             .min_quality(80);
         let decision = request.explain().unwrap();
         assert_eq!(decision.selected(), Some("first"));
+        assert_eq!(
+            serde_json::to_value(&decision).unwrap()["selected"],
+            "first"
+        );
         let reasons = |id: &str| {
             decision
                 .candidates
@@ -1408,6 +1412,10 @@ fn failed_load_diagnostics_exclude_paths_and_unknown_filters_without_history() {
     let req = rt.load_with(&path).quantization(secret);
     let preview = req.explain().unwrap();
     assert_eq!(preview.candidates[0].reasons, [Reason::Quantization]);
+    assert_eq!(
+        serde_json::to_value(&preview).unwrap().get("selected"),
+        Some(&serde_json::Value::Null)
+    );
     assert!(!format!("{preview:?}").contains(secret));
     assert_eq!(
         rt.load_with(&path)

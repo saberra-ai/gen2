@@ -213,7 +213,7 @@ impl Alternative {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Explanation {
     pub version: u8,
     pub pinned: bool,
@@ -221,6 +221,29 @@ pub struct Explanation {
     pub requirements: Requirements,
     pub candidates: Vec<Alternative>,
     pub calibration: Option<super::CalibrationReview>,
+}
+
+impl Serialize for Explanation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let Self {
+            version,
+            pinned,
+            host,
+            requirements,
+            candidates,
+            calibration,
+        } = self;
+        let mut plan = serializer.serialize_struct("Explanation", 7)?;
+        plan.serialize_field("version", version)?;
+        plan.serialize_field("pinned", pinned)?;
+        plan.serialize_field("host", host)?;
+        plan.serialize_field("requirements", requirements)?;
+        plan.serialize_field("candidates", candidates)?;
+        plan.serialize_field("calibration", calibration)?;
+        plan.serialize_field("selected", &self.selected())?;
+        plan.end()
+    }
 }
 
 impl Explanation {
