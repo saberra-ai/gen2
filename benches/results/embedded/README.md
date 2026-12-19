@@ -121,7 +121,7 @@ To capture a new run, set `PIO_TEST_MODEL` and choose a new output path.
 ```sh
 GEN2_FORECAST_OUTPUT="$(mktemp -d)/preview.json" cargo test --locked \
   --features snapshot-compression,tokio,validation,backend-external-api \
-  --test latency_forecast -- --ignored --nocapture
+  --test latency_forecast -- live_preview_forecast --ignored --nocapture
 ```
 
 ## Quality fixture

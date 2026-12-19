@@ -1,7 +1,8 @@
-use gen2::planning::{Calibration, CalibrationKey, CostSample, Measurement};
+use gen2::planning::{Calibration, CalibrationKey, CostSample, Measurement, Outcome};
 use serde::{Deserialize, Serialize};
 
 const TOKENS: u32 = 16;
+const LIMIT: u32 = 64;
 const TRAIN: [&str; 10] = [
     "a lighthouse",
     "an orchard",
@@ -33,24 +34,50 @@ struct Latency {
     complete_us: u64,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+struct Reply {
+    tokens: u32,
+    time: Latency,
+}
+
 fn predict(training: &[Latency]) -> Latency {
+    let rows = training
+        .iter()
+        .map(|&time| Reply {
+            tokens: TOKENS,
+            time,
+        })
+        .collect::<Vec<_>>();
+    predict_replies(&rows).1
+}
+
+fn predict_replies(training: &[Reply]) -> (u32, Latency, Latency) {
+    assert_eq!(training.len(), 30);
+    let mut lengths = training.iter().map(|r| r.tokens).collect::<Vec<_>>();
+    lengths.sort_unstable();
+    assert!(lengths.iter().all(|n| (1..=LIMIT).contains(n)));
+    let tokens = lengths[(lengths.len() - 1) / 2];
     let key = CalibrationKey {
         environment: [1; 32],
         workload: [2; 32],
         variant: [3; 32],
         context_tokens: 2048,
-        output_tokens: TOKENS,
+        output_tokens: tokens,
         warm: true,
         power_saving: false,
     };
     let mut table = Calibration::new(1);
-    for row in training {
+    for &Reply {
+        time: row,
+        tokens: observed,
+    } in training
+    {
         let sample = CostSample {
             setup_us: 0,
             queue_us: 0,
             first_visible_us: row.visible_us,
             remaining_decode_us: row.complete_us.checked_sub(row.visible_us).unwrap(),
-            decode_intervals: TOKENS - 1,
+            decode_intervals: observed - 1,
             validation_us: 0,
             peak_bytes: 0,
             energy_microjoules: None,
@@ -59,10 +86,11 @@ fn predict(training: &[Latency]) -> Latency {
     }
     let estimate = table.estimate(key).unwrap();
     assert_eq!(estimate.successes, 30);
-    Latency {
+    let forecast = |n| Latency {
         visible_us: estimate.costs.first_visible.as_micros() as u64,
-        complete_us: estimate.expected_duration(TOKENS).unwrap().as_micros() as u64,
-    }
+        complete_us: estimate.expected_duration(n).unwrap().as_micros() as u64,
+    };
+    (tokens, forecast(tokens), forecast(LIMIT))
 }
 
 fn errors(prediction: Latency, held_out: &[Latency]) -> (f64, f64) {
@@ -102,11 +130,62 @@ fn first_delivery_and_completion_use_disjoint_intervals() {
 #[test]
 #[ignore = "requires PIO_TEST_MODEL and a fresh GEN2_FORECAST_OUTPUT path"]
 fn live_preview_forecast() {
-    use gen2::{Event, Runtime, Session, model::ThinkingMode, planning::Outcome};
+    capture("GEN2_FORECAST_OUTPUT", TOKENS, Outcome::Length, |measure| {
+        let preview = |topic: &str, style: &str| {
+            measure(format!(
+                "Write a long, detailed {style} about {topic}. Use at least 200 words."
+            ))
+            .time
+        };
+        preview("a tower", "story");
+        let mut train = Vec::new();
+        for style in ["story", "essay", "description"] {
+            train.extend(TRAIN.map(|topic| preview(topic, style)));
+        }
+        let prediction = predict(&train);
+        let test = UNSEEN.map(|topic| preview(topic, "letter"));
+        println!("median errors {:?}", errors(prediction, &test));
+        serde_json::json!({"version": 1, "tokens": TOKENS, "train": train, "prediction": prediction, "test": test})
+    });
+}
+
+#[test]
+#[ignore = "requires PIO_TEST_MODEL and a fresh GEN2_REPLY_OUTPUT path"]
+fn live_reply_forecast() {
+    capture("GEN2_REPLY_OUTPUT", LIMIT, Outcome::Stop, |measure| {
+        let reply = |topic: &str, style: &str| {
+            measure(format!(
+                "Write one short {style} sentence about {topic}. Return only the sentence."
+            ))
+        };
+        reply("a tower", "cheerful");
+        let mut train = Vec::new();
+        for style in ["cheerful", "descriptive", "mysterious"] {
+            train.extend(TRAIN.map(|topic| reply(topic, style)));
+        }
+        let (tokens, prediction, ceiling) = predict_replies(&train);
+        let test = UNSEEN.map(|topic| reply(topic, "humorous"));
+        let times = test.map(|r| r.time);
+        println!(
+            "median errors {:?}, limit {:?}",
+            errors(prediction, &times),
+            errors(ceiling, &times)
+        );
+        serde_json::json!({"version": 2, "limit": LIMIT, "tokens": tokens, "train": train, "prediction": prediction, "ceiling": ceiling, "test": test})
+    });
+}
+
+fn capture(
+    output_var: &str,
+    limit: u32,
+    finish: Outcome,
+    run: impl FnOnce(&dyn Fn(String) -> Reply) -> serde_json::Value,
+) {
+    use gen2::{Event, Runtime, Session, model::ThinkingMode};
     use sha2::{Digest, Sha256};
     use std::{env, fs::File, io::Read, time::Instant};
     let path = env::var_os("PIO_TEST_MODEL").unwrap();
-    let output = env::var_os("GEN2_FORECAST_OUTPUT").unwrap();
+    let output = env::var_os(output_var).unwrap();
     let mut hash = Sha256::new();
     let mut file = File::open(&path).unwrap();
     let mut buffer = vec![0; 1024 * 1024];
@@ -119,9 +198,7 @@ fn live_preview_forecast() {
     }
     let runtime = Runtime::builder().execution_history(1).build().unwrap();
     let model = runtime.load_with(&path).context(2048).load().unwrap();
-    let measure = |topic: &str, style: &str| {
-        let prompt =
-            format!("Write a long, detailed {style} about {topic}. Use at least 200 words.");
+    let measure = |prompt: String| {
         let mut session = Session::new();
         let start = Instant::now();
         let mut stream = model
@@ -129,7 +206,7 @@ fn live_preview_forecast() {
             .user(prompt)
             .greedy()
             .reasoning(ThinkingMode::Off)
-            .max_tokens(TOKENS as usize)
+            .max_tokens(limit as usize)
             .stream()
             .unwrap();
         let mut first = None;
@@ -144,30 +221,30 @@ fn live_preview_forecast() {
         let response = stream.finish().unwrap();
         let complete = start.elapsed();
         let report = response.execution_report().unwrap();
-        assert_eq!(report.outcome, Outcome::Length);
-        assert_eq!(report.completion_tokens, Some(TOKENS));
-        assert_eq!(report.text_events, u64::from(TOKENS));
+        let tokens = report.completion_tokens.unwrap();
+        assert_eq!(report.outcome, finish);
+        assert!((1..=limit).contains(&tokens));
+        if finish == Outcome::Length {
+            assert_eq!(tokens, limit);
+        }
+        assert_eq!(report.text_events, u64::from(tokens));
         assert!(report.first_reasoning_us.is_none() && report.first_tool_call_us.is_none());
-        Latency {
-            visible_us: first.unwrap().as_micros() as u64,
-            complete_us: complete.as_micros() as u64,
+        Reply {
+            tokens,
+            time: Latency {
+                visible_us: first.unwrap().as_micros() as u64,
+                complete_us: complete.as_micros() as u64,
+            },
         }
     };
-    measure("a tower", "story");
-    let mut train = Vec::new();
-    for style in ["story", "essay", "description"] {
-        train.extend(TRAIN.map(|topic| measure(topic, style)));
-    }
-    let prediction = predict(&train);
-    let test = UNSEEN.map(|topic| measure(topic, "letter"));
-    let record = serde_json::json!({
-        "version": 1, "artifact": hex::encode(hash.finalize()),
-        "native": include_str!("../vendor/llama-cpp-sys-2/native-revision").trim(),
-        "offload": model.info().offload, "context": model.info().context_window,
-        "tokens": TOKENS, "train": train, "prediction": prediction, "test": test,
-    });
+    let mut record = run(&measure);
+    record["artifact"] = hex::encode(hash.finalize()).into();
+    record["native"] = include_str!("../vendor/llama-cpp-sys-2/native-revision")
+        .trim()
+        .into();
+    record["offload"] = serde_json::json!(model.info().offload);
+    record["context"] = model.info().context_window.into();
     serde_json::to_writer_pretty(File::create_new(output).unwrap(), &record).unwrap();
-    println!("median errors {:?}", errors(prediction, &test));
 }
 
 #[test]
@@ -198,4 +275,36 @@ fn replay_frozen_preview_forecasts() {
         assert!((visible - expected.0).abs() < 0.005);
         assert!((complete - expected.1).abs() < 0.005);
     }
+}
+
+#[test]
+fn variable_reply_length_is_estimated_without_using_the_limit_as_a_label() {
+    let training = (0..30)
+        .map(|i| {
+            let tokens = if i < 20 { 5 } else { 21 };
+            Reply {
+                tokens,
+                time: Latency {
+                    visible_us: 100,
+                    complete_us: 100 + u64::from(tokens - 1) * 20,
+                },
+            }
+        })
+        .collect::<Vec<_>>();
+    let (tokens, forecast, ceiling) = predict_replies(&training);
+    assert_eq!(tokens, 5);
+    assert_eq!(
+        forecast,
+        Latency {
+            visible_us: 100,
+            complete_us: 180
+        }
+    );
+    assert_eq!(
+        ceiling,
+        Latency {
+            visible_us: 100,
+            complete_us: 1360
+        }
+    );
 }
