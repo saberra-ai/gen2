@@ -384,3 +384,71 @@ impl Request {
         Ok(Some(plan))
     }
 }
+
+#[cfg(all(test, feature = "backend-llamacpp"))]
+mod tests {
+    use super::*;
+    use crate::{
+        api::runtime::planning::{Engine, Loaded, ModelSourceKind},
+        engine::ExecError,
+        test_support::{Script, local_gguf::hybrid_header},
+    };
+
+    fn scripted_model(rt: &Runtime, plan: &LoadPlan, script: Script) -> Model {
+        let binding = plan.binding().clone();
+        let mut loaded = Loaded::new(
+            Engine::scripted(script.context(binding.context as usize)),
+            None,
+            ModelSourceKind::LocalFile,
+            None,
+            binding.charge,
+        );
+        loaded.binding = Some(binding);
+        rt.register(loaded)
+    }
+
+    #[test]
+    fn planned_restore_retries_only_typed_capacity_failure() {
+        for allocation in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = hybrid_header(dir.path());
+            let rt = Runtime::builder()
+                .max_active_sessions(1)
+                .resident_memory_budget_mb(8192)
+                .build()
+                .unwrap();
+            let request = rt.load_with(&path).context_window(4096, 1536, 512);
+            let script = Script::new();
+            let original = scripted_model(&rt, &request.plan().unwrap(), script.clone());
+            rt.evict(&original).unwrap();
+            let small = rt.load_with(&path).context(2048).plan().unwrap();
+            let fallback = scripted_model(&rt, &small, Script::new());
+            let script = script.failing_load(move || {
+                if allocation {
+                    ExecError::OutOfMemory("buffer".into())
+                } else {
+                    ExecError::InvalidModelFile("out of memory".into())
+                }
+            });
+            let policy = DegradationPolicy::new([Degradation::ReduceContext]);
+            let report = request.load_with_policy(&policy);
+            assert_eq!(script.count("reload_model"), 1);
+            assert_eq!(rt.residency().resident(), vec![fallback.id()]);
+            assert_eq!(
+                rt.admission_ledger().unwrap().total_mb,
+                Some(small.binding().charge)
+            );
+            if allocation {
+                assert_eq!(report.attempts[0].status, LoadStatus::AllocationFailed);
+                assert_eq!(report.attempts.len(), 2);
+                assert_eq!(report.attempts[1].action, Some(Degradation::ReduceContext));
+                assert_eq!(report.attempts[1].status, LoadStatus::Loaded);
+                assert_eq!(report.result.unwrap().id(), fallback.id());
+            } else {
+                assert!(matches!(report.result, Err(Error::Load(_))));
+                assert_eq!(report.attempts.len(), 1);
+                assert_eq!(report.attempts[0].status, LoadStatus::Failed);
+            }
+        }
+    }
+}

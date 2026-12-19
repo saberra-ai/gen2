@@ -293,7 +293,7 @@ impl Script {
         self
     }
 
-    /// Fail every `load_model`.
+    /// Fail every load and reload.
     pub fn failing_load(self, error: impl Fn() -> ExecError + Send + Sync + 'static) -> Self {
         self.inner.lock().unwrap().load_result = Some(Box::new(error));
         self
@@ -498,6 +498,9 @@ impl Backend for FakeBackend {
 
     fn reload_model(&self) -> Result<(), ExecError> {
         self.script.record("reload_model");
+        if let Some(fail) = self.script.inner.lock().unwrap().load_result.as_ref() {
+            return Err(fail());
+        }
         // Like llama.cpp: the last load request survives an unload, so a
         // reload restores the weights. Only an engine that never loaded
         // has nothing to reload.

@@ -394,6 +394,46 @@ mod memory_admission_tests {
     use super::*;
 
     #[test]
+    fn planned_load_preserves_the_refused_charge_before_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::test_support::local_gguf::hybrid_header(dir.path());
+        let script = crate::test_support::Script::new();
+        let mut state = ControllerState::with_engine(
+            (script.clone().into_engine_factory())(),
+            crate::controller::ControllerConfig {
+                resident_memory_budget_mb: Some(0),
+                ..Default::default()
+            },
+        );
+        let settings = crate::engine::Settings::default();
+        let expected = crate::residency_policy::inspect_gguf_plan(
+            &path,
+            &settings,
+            state.config.max_active_chats,
+            0,
+        )
+        .unwrap()
+        .unwrap()
+        .total_mb;
+        let (resp, rx) = std::sync::mpsc::channel();
+        let _ = handle_model_command(
+            &mut state,
+            ControllerCmd::LoadPlannedModel {
+                model_path: path,
+                settings,
+                resp,
+            },
+        );
+        let err = rx.recv().unwrap().unwrap_err();
+        assert!(
+            matches!(err, crate::Error::ResourceLimit { requested_mb } if requested_mb == expected),
+            "{err:?}"
+        );
+        assert_eq!(script.count("load_model"), 0);
+        assert!(state.residency.llm.is_none());
+    }
+
+    #[test]
     fn refused_reload_does_not_allocate_and_keeps_identity_for_retry() {
         let script = crate::test_support::Script::new();
         let mut state = ControllerState::with_engine(
