@@ -28,6 +28,12 @@ cargo run --locked --example embedded_runtime -- "$GEN2_DEFAULT_MODEL" "$data" "
 GEN2_CANCEL_AFTER_TEXT=1 cargo run --locked --example embedded_runtime -- "$GEN2_DEFAULT_MODEL" "$data" "Count to 100."
 ```
 
+## Choose the application's prompt context
+
+For local llama.cpp, use `Runtime::builder().include_meta(false).build()?` if the host supplies its own identity and context. This omits the built-in Pio Chat identity, device and date. Host instructions, personas and the model's own template remain in effect. When using advanced settings, call `include_meta` after `settings`. The default remains enabled for compatibility. The legacy `PIO_DISABLE_META_PROMPT=1` process override still takes precedence.
+
+Test your task with both settings. In a [small digit-copy comparison](../benches/results/embedded/latency/README.md#first-text-and-completion-for-one-token-replies), removing the built-in prompt shortened correct Llama turns but eliminated all correct answers on the unseen Qwen cases.
+
 ## Make the load decision explicit
 
 `Runtime::builder().catalog(...)` takes host-approved local variants. Give each variant a unique, log-safe ID. Use `Candidate::quality(task, score)` for a host-supplied score between 0 and 100. A task plus `min_quality` rejects unscored variants. The host approves each artifact and supplies its expected SHA-256. Use `Candidate::verified_local(id, path, digest)` to hash the installed file once at registration. `Candidate::local` trusts the host's own verification. Both recheck file metadata between approval and use. Keep weights immutable in a trusted directory.
@@ -739,6 +745,23 @@ let decision = request.explain()?;
 
 The reservation still covers up to 64 output tokens. The forecast changes how Gen2 ranks candidates with known costs. EXPLAIN shows the assumed length and each available completion estimate. A length observation alone cannot authorize a draft model or promote a calibrated variant. The [frozen reply forecasts](../tests/latency_forecast.rs) use this same estimator.
 
+### Forecast a complete reply
+
+For another turn with the same input profile, `reply_forecast` reports first text and completion separately. It uses the most recent 60 attempts and requires at least 30 successful measurements. The two medians and two p95 values come from observed elapsed times. Each completion includes setup, queueing, the wait for first output, all remaining generation work and any measured validation. Failures and cancellations have separate counts.
+
+```rust
+use gen2::planning::{Calibration, CalibrationKey};
+
+fn show_timings(table: &Calibration, key: CalibrationKey) {
+    if let Some(times) = table.reply_forecast(key) {
+        println!("First text p95 {:?}, completion p95 {:?}, {} failures",
+            times.first_visible_p95, times.completion_p95, times.failures);
+    }
+}
+```
+
+Use `table.estimate(key).and_then(|e| e.expected_duration(tokens))` to extrapolate to a different length. That linear model multiplies the per-token cost by the number of intervals after first text. At one token it drops the wait for a natural stop. In the [digit experiment](../benches/results/embedded/latency/README.md#first-text-and-completion-for-one-token-replies), timing errors fell when estimates included this wait. Historical p95 is a ranking signal. In one Llama run only 14 of the next 34 correct replies finished by that time. Check task success separately. A forecast can exist for a model that fails half the examples.
+
 ## Evaluate the policy
 
 [The embedded benchmark](../benches/results/embedded/README.md) records paired attempts. [The synthetic scorecard](../benches/fixtures/quality/v1.jsonl) separates qualification from held-out tasks. Run `python3 benches/quality.py run.json --baseline previous-score.json` to require review of changed answers. Each run supplies a `variant` with `sha256`, `template_sha256`, `quantization`, `backend`, `reasoning`, and `native_revision`. Supply one `answers` entry per case ID with a status and the completed value. Valid statuses are `completed`, `refused`, `invalid`, `cancelled` and `failed`. A completed null tool proposal means the model correctly abstained when no action was warranted.
@@ -801,11 +824,15 @@ let decision = planned.explain()?;
 
 `calibration_key` uses the EXPLAIN snapshot. Gen2 includes the native revision, target and draft digests, draft width, placement, KV and batch settings, concurrency, context, residency, expected length, power mode and runtime sampling defaults. Catalog aliases with identical bytes and settings can share evidence. A replacement file under the same ID gets a different profile. An unverified file, missing task or length, empty scope label or conflicting host power signal returns an error.
 
+Verified workload fingerprints now include the effective built-in prompt setting. Older archives remain readable. Recollect verified samples because the previous keys could combine runs with and without the process override. Keep the environment fixed during planning and execution.
+
 The host supplies non-sensitive labels for information outside the plan. Update them for changes to the OS, driver, application and runtime builds, system prompt version, cache regime, workload, per-turn overrides and validation. Use a fresh request for each observation. Check the actual load commit and turn before recording a sample. If admission races with eviction or another load, discard a sample whose residency differs from the preview. Count setup once for the invocation that incurred it. Later turns on the same handle share its load trace.
 
 `compare` gives advice. Call `calibrate_verified_pair` last to opt into ranking with matched evidence. The planner checks the static winner, two eligible variants, quality floor, context, length, residency and power. EXPLAIN shows the comparison and evidence counts. Changing the request drops the comparison. Neither call generates text. Hosts that manage their own fingerprints can still call `calibrate_pair` directly.
 
 Set `first_visible_target` **before** attaching the comparison. Once the pair qualifies, `RankByFirstVisible` shows the requested time and each variant's p95 time to first text over the retained trials. Each trial includes setup and queue time once. A variant that misses the target ranks behind one that meets it. If both miss, the smaller miss wins. Equal misses and two on-time variants use the normal quality and cost ranking. The completion estimate keeps its median first-text component. Validation time affects completion only.
+
+For a qualified pair in balanced mode with `expected_output_tokens(1)`, Gen2 ranks options with equal target lateness and quality using the measured p95 through completion, including any terminal validation. Qualification checks two windows separately. Ranking pools their 60 observations. Inspect `decision.ranked_completion_p95(id)` or the applied review's `p95_us` in JSON. Power saving continues to compare energy. Without a qualified comparison the planner keeps the static cost model.
 
 For example, suppose the baseline reaches first text at 100 ms p95 and the alternative at 110 ms p95. The baseline wins at a 100 ms target even if the alternative usually finishes faster. At a 110 ms target both qualify on latency, so the planner can choose the faster reply at equal quality. Without matched evidence, the planner keeps the existing static estimates. A target guides selection and cannot guarantee a delivery deadline.
 

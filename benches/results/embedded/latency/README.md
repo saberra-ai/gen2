@@ -462,6 +462,67 @@ for model in llama qwen; do
 done
 ```
 
+## First text and completion for one-token replies
+
+On this digit-copy task, Llama completed the correct answer sooner when the host disabled Gen2's built-in Pio context. Qwen answered **none of the four unseen digits correctly** with that setting. The default stays unchanged. A fast first token alone would miss both the cost of stopping and the quality regression.
+
+The [probe](../../../../tests/reply_completion.rs) asks “The code is 6. Reply with the single digit and nothing else.” with a varying digit. Each launch got a fresh runtime and a resident, verified model. Each turn started a new session, used greedy sampling, disabled thinking and had an eight-token cap. All turns emitted one text event and one token and stopped naturally. Each file contains the actual synthetic answers. A wrong digit counts as a failed measurement even if the turn stopped normally.
+
+After one warmup, the first 60 turns cycled through digits 0–5. The test froze the linear and [empirical forecasts](../../../../docs/embedded-runtime.md#forecast-a-complete-reply) before the next 34 turns, which cycled through digits 6–9. These are **four distinct checks** repeated eight or nine times each. The first 60 and last 34 counts below exclude warmup. Each table entry gives launch 1 then launch 2.
+
+| Model and built-in context | Input tokens | Correct / 60 | Correct / 34 | First text p95 (ms) | Completion p50 (ms) | Completion p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Llama on [1](llama-digit-true-1.jsonl), [2](llama-digit-true-2.jsonl) | 82 | 60, 60 | 34, 34 | 212.0, 215.3 | 217.2, 220.4 | 222.4, 225.3 |
+| Llama off [1](llama-digit-false-1.jsonl), [2](llama-digit-false-2.jsonl) | 50 | 60, 60 | 34, 34 | 127.4, 133.8 | 135.4, 140.9 | 137.5, 143.9 |
+| Qwen on [1](qwen-digit-true-1.jsonl), [2](qwen-digit-true-2.jsonl) | 68 | 30, 30 | 17, 17 | 54.1, 54.3 | 55.6, 56.0 | 57.1, 57.4 |
+| Qwen off [1](qwen-digit-false-1.jsonl), [2](qwen-digit-false-2.jsonl) | 27 | 20, 20 | 0, 0 | — | — | — |
+
+Timing columns cover only correct checks. The caller clock runs from before turn construction through the first nonempty text delta or through stream completion. It excludes model loading, request setup before the turn and the test's answer check. Times for failed turns remain in the files. With the built-in prompt, Qwen answered 7 and 8 correctly but returned 1 for 6 and 9. Without it, Qwen returned 1 on every check. No Qwen launch would qualify a promotion. The disabled case also fell short of the 30 successes needed for a forecast.
+
+### Error against caller completion
+
+The forecasts use the execution report clock from the training turns. The linear calculation for a single token ends at median first text. The empirical calculation uses median whole-turn time. We scored both against the later caller clock. Each number is the median absolute percentage error across correct checks in that launch.
+
+| Model and built-in context | Linear error | Empirical error |
+| --- | ---: | ---: |
+| Llama on | 7.12%, 6.66% | 2.54%, 2.02% |
+| Llama off | 7.24%, 7.91% | 0.67%, 0.79% |
+| Qwen on | 5.44%, 6.23% | 0.64%, 0.56% |
+
+The historical p95 was less reliable as a limit on future latency. With the built-in prompt, 14/34 and 25/34 correct Llama checks finished within the training p95. With it disabled, 34/34 and 28/34 did. On Qwen with the prompt, the counts were 15/17 and 17/17. These compare the caller's completion clock against the frozen training report p95.
+
+The planner's one-token duration tie-breaker uses the observed **p95** through completion over the 60 pooled measurements for a qualified pair. Qualification checks each 30-sample window separately. The [ranking test](../../../../tests/verified_calibration.rs) uses synthetic timings and energy to check that distinction. These live runs supplied no energy readings and did not switch models. Neither a general task accuracy claim nor a decode throughput improvement follows from this test.
+
+For longer replies, [replaying](../../../../tests/latency_forecast.rs) the four [naturally stopped sentence runs](../README.md#forecast-short-replies-that-end-naturally) gave mixed results. With empirical medians, Qwen's errors were 10.19% and 9.80% versus 12.47% and 9.37% with the length model. Llama's were 7.00% and 11.94% versus 7.01% and 11.94%. These are retrospective comparisons on existing data.
+
+### Repeat the digit comparison
+
+The series ran on one shared 64 GB M4 Pro on AC power, with 29 of 29 layers on Metal, context 2048 and native revision `8642541b255bfb5dc39cd351a178be09013a55d6`. Release test binary SHA-256 was `37dc6e36c0e690a9d9b58211c49480d1b2900bfceff83f62817dd11087a997f7`. The built-in prompt includes the device and local date, so even the token counts can change. The first pilot stopped on an incorrect Qwen response. Subsequent pilots recorded misses and tested the process override. The table uses only the eight launches with the explicit runtime setting, in the order below.
+
+Use the pinned [model files](../../../fixtures/embedded/models.json) and set `QWEN` and `LLAMA` to their local paths. Run from the repository root with the process override unset.
+
+```sh
+out=$(mktemp -d)
+for pair in qwen-true llama-false llama-true qwen-false qwen-false llama-true llama-false qwen-true; do
+    model=${pair%-*}
+    id=qwen3-0.6b
+    file="$QWEN"
+    if [ "$model" = llama ]; then
+        id=llama-3.2-3b-instruct
+        file="$LLAMA"
+    fi
+    label="$model-digit-${pair#*-}"
+    run=1
+    if [ -f "$out/$label-1.jsonl" ]; then run=2; fi
+    GEN2_FIRST_TEXT_MODEL="$id" PIO_TEST_MODEL="$file" GEN2_DIGIT_META="${pair#*-}" \
+        GEN2_COMPLETION_OUTPUT="$out/$label-$run.jsonl" \
+        cargo test --locked --offline --release --features validation \
+        --test reply_completion -- --ignored --exact forecast_naturally_stopped_digits \
+        --nocapture --test-threads=1
+done
+python3 -B benches/responsiveness.py "$out"/*.jsonl
+```
+
 ## Forecasting the time left for input preparation
 
 A worker can take a [publication deadline](../../../../docs/embedded-runtime.md#decide-whether-a-hint-has-time-to-finish). The planner estimates the work left after setup, rendering and token checks. Its clock runs from that decision through the checkpoint copy, including parent restore when applicable. The worker clock runs from the call through return, including setup and cleanup. Neither clock measures time to first text.

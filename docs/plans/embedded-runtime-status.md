@@ -735,6 +735,12 @@ cargo test --locked --test latency_forecast -- native_sampled_memory --ignored -
 cargo test --locked --lib -- snapshot_tracks_released_pages --ignored --test-threads=1
 ```
 
+## One-token completion
+
+The [whole-turn forecast](../embedded-runtime.md#forecast-a-complete-reply) includes work after a one-token answer. For a qualified pair in balanced mode, the planner ranks one-token completion by measured p95 after first-visible lateness and quality. A [verified catalog test](../../tests/verified_calibration.rs) checks the selected plan, the first-text override, power saving and EXPLAIN using synthetic measurements.
+
+[Eight live Metal launches](../../benches/results/embedded/latency/README.md#first-text-and-completion-for-one-token-replies) repeated four unseen digit prompts. Llama answered every check correctly. Its median caller completion ranged from 217 to 220 ms with Gen2's built-in prompt and 135 to 141 ms without it. Qwen answered half correctly with the prompt and none without. The [runtime setting](../embedded-runtime.md#choose-the-applications-prompt-context) is opt-in. Verified keys now isolate the effective setting, including the legacy process override. Previously generated verified keys require fresh evidence. Energy and live variant promotion remain untested here.
+
 ## Decode work and sampling
 
 The [first-sample measurements](../../benches/results/embedded/latency/README.md#time-inside-the-first-token) include every measured group from three processes per model. On Llama the first sampling call took a median 87.4% of the wait for text. It includes waiting for outstanding prompt logits. Advancing the context took a median 1.14 ms. Even subtracting that interval on every turn left first-text p95 at 102.4 ms. Gen2 still advances the context before delivering a token. The 100 ms target remains open on the reference Llama model. The launches shared a machine with other workloads.

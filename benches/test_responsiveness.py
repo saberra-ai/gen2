@@ -89,6 +89,42 @@ class ResponsivenessTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "wrong policy"):
                     responsiveness.measured_prefill(rows)
 
+    def test_digit_completion_verifies_prompt_settings_accuracy_and_forecast(self):
+        for model, enabled, prompt, successes, hits, coverage in (
+            ("qwen", "true", 68, 30, 17, [15, 17]), ("qwen", "false", 27, 20, 0, [None, None]),
+            ("llama", "true", 82, 60, 34, [14, 25]), ("llama", "false", 50, 60, 34, [34, 28]),
+        ):
+            for run in (1, 2):
+                name = f"{model}-digit-{enabled}-{run}.jsonl"
+                with self.subTest(name=name):
+                    result = responsiveness.digit_completion(records(name))
+                    self.assertEqual(result["device"], "Apple M4 Pro")
+                    self.assertEqual(result["native"], "8642541b255bfb5dc39cd351a178be09013a55d6")
+                    self.assertEqual(result["meta"], enabled == "true")
+                    self.assertEqual(result["prompt"], prompt)
+                    self.assertEqual((result["training"], result["correct"]), (successes, hits))
+                    self.assertEqual("empirical_mdape" in result, hits > 0)
+                    self.assertEqual(result.get("within_p95"), coverage[run - 1])
+
+    def test_digit_replay_refuses_forged_accuracy_and_leaked_forecast(self):
+        rows = records("qwen-digit-true-1.jsonl")
+        for obj, key, value, reason in (
+            (rows[63], "answer", "6", "verdict"),
+            (rows[4], "measurement", rows[2]["measurement"], "incorrect reply"),
+            (rows[2]["measurement"]["Success"], "remaining_decode_us", 0, "timing split"),
+            (rows[62]["forecast"]["completion_p95"], "nanos", 1, "forecast"),
+            (rows[62]["forecast"], "failures", 0, "forecast"),
+            (rows[62], "linear_us", 1, "forecast"),
+        ):
+            with self.subTest(key=key):
+                original = obj[key]
+                obj[key] = value
+                try:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        responsiveness.digit_completion(rows)
+                finally:
+                    obj[key] = original
+
     def test_archived_deadline_runs_match_the_documented_device_and_revision(self):
         for name, model in (("qwen", "qwen3-0.6b"), ("llama", "llama-3.2-3b-instruct")):
             with self.subTest(model=model):

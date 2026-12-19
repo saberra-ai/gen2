@@ -900,9 +900,75 @@ def checked_labels(rows):
                 first_setup_us=first["grammar_setup_us"], **times)
 
 
+def digit_completion(rows):
+    """Re-score the held-out digits and freeze both forecasts at trial 60."""
+    require(len(rows) == 97, "incomplete digit series")
+    header, frozen = rows[0], rows[62]
+    model, meta = header["model"], header["meta"]
+    device = header["offload"]
+    pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
+    require(type(meta) is bool and model in ("qwen3-0.6b", "llama-3.2-3b-instruct")
+            and header["sha256"] == pins[model]["sha256"] and header["debug"] is False
+            and header["warm"] is True and header["context"] == 2048 and header["expected"] == 1
+            and re.fullmatch("[0-9a-f]{40}", header["native"]) and device["device"]
+            and device["backend"] == "MTL" and device["layers"] == device["total"] == 29,
+            "digit provenance")
+    train, check = rows[2:62], rows[63:]
+    prompt = rows[1]["prompt"]
+    for i, row in enumerate([rows[1], *train, *check]):
+        require(row["trial"] == i and row["tokens"] == row["events"] == 1
+                and row["outcome"] == "Stop" and row["prompt"] == prompt and positive(prompt),
+                "unexpected digit trial")
+        want = max(i - 1, 0) % 6 if i <= 60 else 6 + (i - 61) % 4
+        correct = row["answer"].strip() == str(want)
+        require(row["correct"] is correct, "digit verdict")
+        first, end = row["report_first_us"], row["report_elapsed_us"]
+        require(0 < first <= row["first_us"] <= row["elapsed_us"]
+                and first < end <= row["elapsed_us"], "digit clocks")
+        if not correct:
+            require(row["measurement"] == "Failed", "incorrect reply trained timing")
+            continue
+        sample = row["measurement"]["Success"]
+        require(sample["setup_us"] == sample["validation_us"] == sample["decode_intervals"] == 0
+                and 0 <= sample["queue_us"] <= first
+                and sample["queue_us"] + sample["first_visible_us"] == first
+                and sample["remaining_decode_us"] == end - first
+                and sample["energy_microjoules"] is None, "digit timing split")
+
+    def duration(us):
+        return dict(secs=us // 1_000_000, nanos=(us % 1_000_000) * 1000)
+
+    starts = [r["report_first_us"] for r in train if r["correct"]]
+    ends = [r["report_elapsed_us"] for r in train if r["correct"]]
+    linear = median_low(starts) if starts else None
+    forecast = None
+    if len(ends) >= 30:
+        forecast = dict(successes=len(ends), failures=60 - len(ends), cancellations=0,
+                        first_visible_p50=duration(linear), first_visible_p95=duration(p95(starts)),
+                        completion_p50=duration(median_low(ends)), completion_p95=duration(p95(ends)))
+    require(frozen == dict(forecast=forecast, linear_us=linear), "digit forecast differs from training")
+    correct = [r for r in check if r["correct"]]
+    metrics = dict(model=model, meta=meta, device=device["device"], native=header["native"],
+                   prompt=prompt, training=len(starts), correct=len(correct))
+    if correct:
+        metrics.update(first_p95_us=p95([r["first_us"] for r in correct]),
+                       complete_p50_us=median(r["elapsed_us"] for r in correct),
+                       complete_p95_us=p95([r["elapsed_us"] for r in correct]))
+        if forecast:
+            def error(prediction):
+                return median(abs(prediction - r["elapsed_us"]) * 100 / r["elapsed_us"] for r in correct)
+            limit = p95(ends)
+            metrics.update(linear_mdape=error(linear), empirical_mdape=error(median_low(ends)),
+                           training_p95_us=limit,
+                           within_p95=sum(r["elapsed_us"] <= limit for r in correct))
+    return metrics
+
+
 def summarize(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     require(rows, "empty file")
+    if "meta" in rows[0] and "expected" in rows[0]:
+        return dict(file=path.name, metrics=digit_completion(rows))
     if "selected" in rows[0] and "validation" in rows[0]:
         return dict(file=path.name, trials=60, metrics=checked_labels(rows))
     if "responsive" in rows[0] and "first_text" in rows[0]:
