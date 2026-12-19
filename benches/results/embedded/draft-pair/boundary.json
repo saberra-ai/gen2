@@ -1,0 +1,82 @@
+[
+  {
+    "task": 4,
+    "rows": 1,
+    "position": 61,
+    "plain_id": 1431,
+    "other_id": 6857,
+    "plain_score": 21.41394,
+    "other_score": 21.409784,
+    "sampled_id": 1431
+  },
+  {
+    "task": 4,
+    "rows": 2,
+    "position": 61,
+    "plain_id": 1431,
+    "other_id": 6857,
+    "plain_score": 21.414417,
+    "other_score": 21.40966,
+    "sampled_id": 1431
+  },
+  {
+    "task": 4,
+    "rows": 3,
+    "position": 61,
+    "plain_id": 1431,
+    "other_id": 6857,
+    "plain_score": 21.413069,
+    "other_score": 21.464209,
+    "sampled_id": 6857
+  },
+  {
+    "task": 4,
+    "rows": 5,
+    "position": 61,
+    "plain_id": 1431,
+    "other_id": 6857,
+    "plain_score": 21.413069,
+    "other_score": 21.464209,
+    "sampled_id": 6857
+  },
+  {
+    "task": 5,
+    "rows": 1,
+    "position": 123,
+    "plain_id": 1035,
+    "other_id": 374,
+    "plain_score": 31.440296,
+    "other_score": 31.435303,
+    "sampled_id": 1035
+  },
+  {
+    "task": 5,
+    "rows": 2,
+    "position": 123,
+    "plain_id": 1035,
+    "other_id": 374,
+    "plain_score": 31.44147,
+    "other_score": 31.436655,
+    "sampled_id": 1035
+  },
+  {
+    "task": 5,
+    "rows": 3,
+    "position": 123,
+    "plain_id": 1035,
+    "other_id": 374,
+    "plain_score": 31.416687,
+    "other_score": 31.476883,
+    "sampled_id": 374
+  },
+  {
+    "task": 5,
+    "rows": 5,
+    "position": 123,
+    "plain_id": 1035,
+    "other_id": 374,
+    "plain_score": 31.416687,
+    "other_score": 31.476883,
+    "sampled_id": 374
+  }
+]

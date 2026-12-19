@@ -845,11 +845,17 @@ For sparse constraints the llama.cpp backend now builds candidates in vocabulary
 
 On the shared M4 Pro, [240 forced waits](../../benches/results/embedded/grammar/README.md#cancellation-during-vocabulary-preparation) released the sole controller slot before the worker finished. Cancellation to release p95 was 4.722 ms on Qwen and 4.528 ms on Llama. In each of 20 fresh processes, a subsequent checked turn claimed the same factory under power saving. No second build occurred. The test forces the wait at the final host check. Time inside the indivisible factory build, ordinary decode cancellation and broader device qualification remain separate.
 
+### Serial drafting with a smaller model
+
+The [native Qwen3 comparison](../../benches/results/embedded/draft-pair/README.md) used the same 4B target for all 96 requests. A 0.6B model proposed up to one, two or four tokens. One proposal preserved every answer but missed the speed threshold. Wider batches changed 18 of the 72 drafted replies. A target-only replay of ordinary prefixes reproduced both first differences without drafting or removing cache entries. These results exclude the tested pair from automatic selection and provide no DFlash2 qualification.
+
 ## DFlash2 selection
 
 The [resident profile](../embedded-runtime.md#qualify-a-fixed-length-workload-on-a-resident-pair) collects paired turns on one loaded model. The application verifies task success, output equivalence and memory use and supplies energy readings. Gen2 checks the recorded decisions, controller release, output length, cache status and draft work. A request that needs a reload is ineligible even when the runtime still accounts for the weights. This profile covers fixed-length greedy text with one visible token per event.
 
 The [synthetic history test](../../src/planner/report.rs) exercises two windows of 30 pairs. A window with no accepted proposals kept the control. Rolling in productive work permitted drafting. A first-text target between the median and p95 blocked it. A later power-mode change also blocked it. Missing energy prevented promotion and a rejected pair cleared the profile. These measurements test the decision rules. Live qualification requires an approved target and draft.
+
+The [optional decode step limit](../embedded-runtime.md#bound-the-observed-cost-of-a-draft-step) tests the longest full backend pull in the drafted arm. A scripted turn with 20 µs inside a block and 31 µs in the full pull declined a 30 µs budget. When the outlier expired, a fresh turn accepted the 30 µs maximum. The pending turn kept its original decision through dispatch. These synthetic observations test planner behavior only.
 
 With `llama-dflash2` enabled, the historical timing inputs selected the ordinary entry at 14 tokens and its paired alternative at 15. Adding 500 ms of setup moved the boundary to 35 and 36. A first-visible target of 800 ms favored the ordinary entry at 100 tokens. A budget fitting only the target rejected the draft. Schema, grammar, cooperative prefill and snapshot requirements also kept the ordinary option. The test registered both variants against a sparse target and a separate sparse draft without running generation. Another test replaced a verified draft and checked the fresh preview and frozen load both refused it.
 
