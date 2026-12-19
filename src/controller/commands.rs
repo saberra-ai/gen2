@@ -1848,7 +1848,6 @@ pub(super) fn tick_active_chats(
             matches!(chat.workload, WorkloadKind::PrimaryChat)
                 && chat.can_tick(plan.background_allowed)
         });
-    // Inspect contention only when the chosen turn asks for special sizing.
     let quiet = selected.as_ref().is_some_and(|id| {
         let chat = &state.chats[id];
         matches!(chat.state, ChatRunState::Preparing { .. })

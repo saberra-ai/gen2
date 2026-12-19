@@ -203,6 +203,16 @@ fn measured_metal_batches() {
     } else {
         assert_eq!(check.analysis.schedule.unwrap().prefill_policy, Responsive);
     }
+    let interactive = measured(128, Duration::from_millis(20));
+    assert_eq!(interactive.text, check.text);
+    let interactive_plan = interactive.analysis.schedule.unwrap();
+    if review.recommendation == PrefillRecommendation::Candidate && review.max_step_us <= 20_000 {
+        assert_eq!(interactive_plan.prefill_policy, FirstText);
+        assert!(interactive.analysis.prefill.unwrap().first_text_requests > 0);
+    } else {
+        assert_eq!(interactive_plan.prefill_policy, Responsive);
+        assert_eq!(interactive.analysis.prefill.unwrap().first_text_requests, 0);
+    }
     let warm = |p| {
         let mut session = Session::new();
         sample(&model, &meter, &mut session, 128, Arm::Trial(Responsive));
@@ -225,7 +235,7 @@ fn measured_metal_batches() {
         output,
         "{}",
         json!({"matched":check.summary(),"edited":changed.summary(),"zero_budget":denied.summary(),
-            "warm_responsive":a.summary(),"warm_first_text":b.summary()})
+            "interactive":interactive.summary(),"warm_responsive":a.summary(),"warm_first_text":b.summary()})
     )
     .unwrap();
 }

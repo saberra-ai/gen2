@@ -202,7 +202,6 @@ pub(crate) struct Loaded {
     /// engine is asked before a restore, so a controller-side unload is
     /// noticed too.
     resident: AtomicBool,
-    /// Local handles can outlive the weights they were calibrated against.
     residency_generation: AtomicU64,
     /// The last turn, generation, or preload — what "least recently used"
     /// orders by. `None` until first use, which sorts before any use.

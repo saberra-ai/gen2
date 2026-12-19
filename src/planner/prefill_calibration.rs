@@ -100,7 +100,6 @@ impl PrefillCalibration {
         accepted: bool,
         energy_microjoules: Option<[u64; 2]>,
     ) -> Result<()> {
-        // Host rejection is authoritative even after a report has expired.
         if !accepted {
             self.reset();
             self.last = self.last.max(Some(responsive.max(first_text)));
@@ -231,18 +230,10 @@ impl PrefillCalibration {
         {
             return Err(invalid());
         }
-        let Some(Measurement::Success(mut sample)) =
-            Measurement::visible_text(r, true, 0, 0, energy)
-        else {
-            return Err(invalid());
-        };
         if r.first_visible_us.is_none_or(|us| us < stats.max_step_us) {
             return Err(invalid());
         }
-        // Compare submission through first visible delivery, including queueing.
-        sample.remaining_decode_us = 0;
-        sample.decode_intervals = 0;
-        Ok((Measurement::Success(sample), stats.max_step_us))
+        Ok((first_text_cost(r, energy)?, stats.max_step_us))
     }
 
     fn key(&self, first_text: bool) -> CalibrationKey {
@@ -294,6 +285,17 @@ impl PrefillCalibration {
         }
         review
     }
+}
+
+fn first_text_cost(report: &super::ExecutionReport, energy: Option<u64>) -> Result<Measurement> {
+    let Some(Measurement::Success(mut sample)) =
+        Measurement::visible_text(report, true, 0, 0, energy)
+    else {
+        return Err(invalid());
+    };
+    sample.remaining_decode_us = 0;
+    sample.decode_intervals = 0;
+    Ok(Measurement::Success(sample))
 }
 
 fn fully_measured(stats: PrefillStats, policy: PrefillPolicy, remaining: u32) -> bool {

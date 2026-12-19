@@ -241,6 +241,12 @@ pub struct PrefillStats {
 }
 
 impl PrefillStats {
+    fn matches_prompt(&self, review: PrefillReview, position: usize, remaining: usize) -> bool {
+        self.measured_steps == self.steps
+            && (review.retained_tokens as usize).checked_add(self.measured_tokens) == Some(position)
+            && position.checked_add(remaining) == Some(review.prompt_tokens as usize)
+    }
+
     pub(super) fn at_boundary(
         &self,
         plan: SchedulePlan,
@@ -272,13 +278,7 @@ impl PrefillStats {
                 if Duration::from_micros(self.max_step_us) > budget {
                     return Some(StepBudget);
                 }
-                // Compare the entire observed trajectory. Re-evaluating only
-                // the total prompt length could apply a cold plan to a fork.
-                if self.measured_steps != self.steps
-                    || (r.retained_tokens as usize).checked_add(self.measured_tokens)
-                        != Some(position)
-                    || position.checked_add(remaining) != Some(r.prompt_tokens as usize)
-                {
+                if !self.matches_prompt(r, position, remaining) {
                     return Some(PromptShape);
                 }
             }
