@@ -96,6 +96,22 @@ Zero GPU layers selects CPU. A positive count pins the exact offload. A CPU-only
 
 Q8 changes the target's key and value cache. The planner rounds context up to the native 256-token allocation and charges Q8 on recognized, block-aligned Llama, Qwen2 and Qwen3 layouts. On these dense architectures, a known key or value head width that is not divisible by 32 excludes Q8. Unqualified layouts retain the F16 estimate pending native checks. Draft memory is separate. Explicitly disabling flash attention excludes Q8 because native quantized values require it. The default lets llama.cpp choose attention automatically.
 
+### Price a load separately from a resident hit
+
+When only the warm measurement is known, attach it with `Candidate::resident_costs`. A fresh request will leave that configuration's estimate unknown after eviction. Use `cold_costs` when the model needs loading. Include the load in the cold first-visible time and energy. Both estimates should cover the same task, device and configuration.
+
+```rust
+use gen2::planning::{Candidate, Costs};
+
+fn with_measurements(model: Candidate, loaded: Costs, load_and_run: Costs) -> Candidate {
+    model.resident_costs(loaded).cold_costs(load_and_run)
+}
+```
+
+The existing `costs` setter writes both estimates. The last setter for each state wins. When first-visible lateness and quality tie, an unknown cost ranks behind a known one. When both are unknown, residency, memory and stable ID break the tie. A fresh EXPLAIN reports the state for each inspected configuration. A frozen plan keeps its original choice through commit. Start a new request to reconsider after an eviction.
+
+See [one resident model and one reload](../benches/results/embedded/energy/mixed/README.md) for an example where applying a warm estimate to every request picked the slower configuration.
+
 ## Stream a checked result
 
 Enable the `validation` feature. The [offline example](../examples/validated_stream.rs) plans an extraction, restricts the result to three order references and checks the selected reference against the message. It writes provisional text and diagnostics to stderr. Only the accepted reference reaches stdout.
@@ -829,6 +845,10 @@ Verified workload fingerprints now include the effective built-in prompt setting
 The host supplies non-sensitive labels for information outside the plan. Update them for changes to the OS, driver, application and runtime builds, system prompt version, cache regime, workload, per-turn overrides and validation. Use a fresh request for each observation. Check the actual load commit and turn before recording a sample. If admission races with eviction or another load, discard a sample whose residency differs from the preview. Count setup once for the invocation that incurred it. Later turns on the same handle share its load trace.
 
 `compare` gives advice. Call `calibrate_verified_pair` last to opt into ranking with matched evidence. The planner checks the static winner, two eligible variants, quality floor, context, length, residency and power. EXPLAIN shows the comparison and evidence counts. Changing the request drops the comparison. Neither call generates text. Hosts that manage their own fingerprints can still call `calibrate_pair` directly.
+
+Use `Calibration::compare_placement` to preview evidence when one variant is resident and the other requires a load. `calibrate_verified_pair` checks the actual residency of each configuration independently when evaluating the request. Each cold observation in a mixed comparison must include a nonzero setup interval. Use verified trials to include the load commit. For manually recorded observations the host is responsible for timing the load accurately. The normal quality, timing, energy, memory and two-window checks still apply. A measured overrun can exclude a matching configuration even when the other cannot be compared.
+
+The lower-level `compare` and `calibrate_pair` calls still require both profiles to have the same residency. A review of `KeepControl` leaves the catalog policy in effect. It can occur even if the alternative is faster, for example when its process energy exceeds the allowed increase.
 
 Set `first_visible_target` **before** attaching the comparison. Once the pair qualifies, `RankByFirstVisible` shows the requested time and each variant's p95 time to first text over the retained trials. Each trial includes setup and queue time once. A variant that misses the target ranks behind one that meets it. If both miss, the smaller miss wins. Equal misses and two on-time variants use the normal quality and cost ranking. Validation time affects completion only.
 

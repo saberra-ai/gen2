@@ -122,6 +122,8 @@ impl Request {
     }
 
     /// Compare two verified variants using the current load settings and host scope.
+    /// A resident variant can compete with one that needs loading when the
+    /// cold measurements include setup. Both residency states must still match.
     pub fn calibrate_verified_pair(
         self,
         table: &Calibration,
@@ -131,7 +133,12 @@ impl Request {
     ) -> Result<Self> {
         let left = self.calibration_key(scope, control)?;
         let right = self.calibration_key(scope, challenger)?;
-        Ok(self.calibrate_pair(table, (control, left), (challenger, right)))
+        Ok(self.attach_calibration(
+            table,
+            (control, left),
+            (challenger, right),
+            table.compare_placement(left, right),
+        ))
     }
 }
 

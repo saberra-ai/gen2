@@ -987,3 +987,142 @@ fn verified_profiles_follow_effective_meta_prompt() {
         std::env::var("PIO_DISABLE_META_PROMPT").as_deref() == Ok("1")
     );
 }
+
+#[test]
+#[ignore = "requires the pinned Qwen3-0.6B-Q4_K_M in PIO_TEST_MODEL"]
+fn verified_comparison_matches_residency_independently_and_detects_changes() {
+    use gen2::planning::{Costs, MemoryPeaks, Reason};
+    use std::time::Duration;
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let digest = hex::decode("ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let variants = [("cold", KvType::F16, 1), ("warm", KvType::Q8, 2)].map(|(id, kv, ms)| {
+        Candidate::verified_local(id, &path, digest)
+            .unwrap()
+            .gpu_layers(0)
+            .kv_type(kv)
+            .quality(Task::Assistant, 95)
+            .costs(Costs {
+                first_visible: Duration::from_millis(ms),
+                per_token: Duration::from_millis(1),
+                energy_microjoules: None,
+            })
+    });
+    let rt = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .max_active_sessions(1)
+        .catalog(variants.clone())
+        .build()
+        .unwrap();
+    let request = || trial_request(&rt).min_quality(90);
+    let [cold, warm] = variants;
+    let estimated = |ms| Costs {
+        first_visible: Duration::from_millis(ms),
+        per_token: Duration::from_millis(1),
+        energy_microjoules: None,
+    };
+    let scoped = || {
+        request().candidates([
+            cold.clone().cold_costs(estimated(150)),
+            warm.clone().resident_costs(estimated(5)),
+        ])
+    };
+    let before = scoped().explain().unwrap();
+    assert_eq!(before.candidates[1].costs, Some(estimated(2)));
+    let loaded = request().candidates([warm.clone()]).load().unwrap();
+    let mixed = scoped().explain().unwrap();
+    assert_eq!(mixed.candidates[0].costs, Some(estimated(150)));
+    assert_eq!(mixed.candidates[1].costs, Some(estimated(5)));
+    assert_eq!(mixed.selected(), Some("warm"));
+    assert!(mixed.to_string().contains("Weights  resident"));
+    assert!(mixed.to_string().contains("Weights  load required"));
+    let keys = ["cold", "warm"].map(|id| request().calibration_key(SCOPE, id).unwrap());
+    assert!(!keys[0].warm && keys[1].warm);
+    assert_eq!(request().explain().unwrap().selected(), Some("cold"));
+    let mut table = Calibration::new(2);
+    let cost = |setup_us| CostSample {
+        setup_us,
+        first_visible_us: 10_000,
+        queue_us: 1_000,
+        remaining_decode_us: 70_000,
+        decode_intervals: 7,
+        validation_us: 2_000,
+        peak_bytes: 0,
+        energy_microjoules: Some(100),
+    };
+    for _ in 0..60 {
+        table
+            .record(keys[0], Measurement::Success(cost(100_000)))
+            .unwrap();
+        table
+            .record(keys[1], Measurement::Success(cost(50)))
+            .unwrap();
+    }
+    let compare = |table: &Calibration| {
+        request()
+            .calibrate_verified_pair(table, SCOPE, "cold", "warm")
+            .unwrap()
+    };
+    let qualified = compare(&table);
+    let plan = qualified.explain().unwrap();
+    assert_eq!(plan.selected(), Some("warm"));
+    assert_eq!(
+        plan.ranked_completion_p95("cold"),
+        Some(Duration::from_micros(183_000))
+    );
+    assert_eq!(
+        plan.ranked_completion_p95("warm"),
+        Some(Duration::from_micros(83_050))
+    );
+    assert_eq!(qualified.load().unwrap().id(), loaded.id());
+    let stale_cold = compare(&table);
+    let other = request().candidates([cold.clone()]).load().unwrap();
+    let both = scoped().explain().unwrap();
+    assert_eq!(both.candidates[0].costs, Some(estimated(1)));
+    assert_eq!(both.selected(), Some("cold"));
+    assert_eq!(
+        stale_cold
+            .explain()
+            .unwrap()
+            .calibration
+            .unwrap()
+            .recommendation,
+        Recommendation::Incompatible
+    );
+    rt.evict(&other).unwrap();
+    assert_eq!(scoped().explain().unwrap().selected(), Some("warm"));
+    let stale_warm = compare(&table);
+    table
+        .record_with_memory(
+            keys[1],
+            cost(50),
+            MemoryPeaks {
+                managed_bytes: Some(4097 * 1024 * 1024),
+                process_bytes: None,
+            },
+        )
+        .unwrap();
+    let limited = compare(&table).explain().unwrap();
+    assert!(
+        limited
+            .candidates
+            .iter()
+            .find(|a| a.id == "warm")
+            .unwrap()
+            .reasons
+            .contains(&Reason::MeasuredMemoryLimit)
+    );
+    assert_eq!(limited.selected(), Some("cold"));
+    rt.evict(&loaded).unwrap();
+    assert_eq!(
+        stale_warm
+            .explain()
+            .unwrap()
+            .calibration
+            .unwrap()
+            .recommendation,
+        Recommendation::Incompatible
+    );
+}

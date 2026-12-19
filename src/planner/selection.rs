@@ -369,6 +369,12 @@ impl fmt::Display for Explanation {
                 writeln!(f, "Expected completion {duration:?}")?;
             }
             if let Some(p) = &a.admission {
+                let state = if a.resident {
+                    "resident"
+                } else {
+                    "load required"
+                };
+                writeln!(f, "Weights  {state}")?;
                 writeln!(f, "{p}")?;
             }
         }

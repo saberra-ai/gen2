@@ -364,3 +364,76 @@ fn empirical_completion_keeps_each_reply_together_even_without_a_second_token() 
     }
     assert!(table.reply_forecast(key).is_none());
 }
+
+#[test]
+fn placement_comparison_needs_the_full_cost_of_each_cold_load() {
+    use Recommendation::*;
+    let warm = key(1);
+    let cold = CalibrationKey {
+        warm: false,
+        ..key(2)
+    };
+    let build = |setup, missing| {
+        let mut table = Calibration::new(2);
+        for i in 0..60 {
+            table.record(warm, sample(100_000, Some(100))).unwrap();
+            let Measurement::Success(mut row) = sample(60_000, Some(100)) else {
+                unreachable!()
+            };
+            row.setup_us = if missing == Some(i) { 0 } else { setup };
+            table.record(cold, Measurement::Success(row)).unwrap();
+        }
+        table
+    };
+    let table = build(20_000, None);
+    assert_eq!(table.compare(warm, cold), Incompatible);
+    assert_eq!(table.compare_placement(warm, cold), Candidate);
+    assert_eq!(table.compare_placement(cold, warm), KeepControl);
+    assert_eq!(table.estimate(cold).unwrap().p95_us, 79_000);
+
+    let slower = build(70_000, None);
+    assert_eq!(slower.compare_placement(warm, cold), KeepControl);
+    assert_eq!(slower.compare_placement(cold, warm), Candidate);
+    for index in [0, 59] {
+        let incomplete = build(20_000, Some(index));
+        assert_eq!(
+            incomplete.compare_placement(warm, cold),
+            InsufficientEvidence
+        );
+        assert_eq!(
+            incomplete.compare_placement(cold, warm),
+            InsufficientEvidence
+        );
+    }
+    for incompatible in [
+        CalibrationKey {
+            variant: warm.variant,
+            ..cold
+        },
+        CalibrationKey {
+            context_tokens: 2048,
+            ..cold
+        },
+        CalibrationKey {
+            environment: [6; 32],
+            ..cold
+        },
+        CalibrationKey {
+            workload: [6; 32],
+            ..cold
+        },
+        CalibrationKey {
+            power_saving: true,
+            ..cold
+        },
+        CalibrationKey {
+            output_tokens: 32,
+            ..cold
+        },
+    ] {
+        assert_eq!(table.compare_placement(warm, incompatible), Incompatible);
+    }
+    let mut failed = table;
+    failed.record(cold, Measurement::Failed).unwrap();
+    assert_eq!(failed.compare_placement(warm, cold), Unreliable);
+}

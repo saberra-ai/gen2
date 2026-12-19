@@ -92,7 +92,8 @@ pub struct Candidate {
     gpu_layers: Option<u32>,
     kv_type: Option<KvType>,
     scores: BTreeMap<Task, u8>,
-    costs: Option<Costs>,
+    cold_costs: Option<Costs>,
+    resident_costs: Option<Costs>,
 }
 
 impl Candidate {
@@ -108,7 +109,8 @@ impl Candidate {
             gpu_layers: None,
             kv_type: None,
             scores: BTreeMap::new(),
-            costs: None,
+            cold_costs: None,
+            resident_costs: None,
         }
     }
 
@@ -200,8 +202,22 @@ impl Candidate {
         Ok(self)
     }
 
-    pub fn costs(mut self, costs: Costs) -> Self {
-        self.costs = Some(costs);
+    /// Set the same static estimate for a new load and a resident hit.
+    /// A later state-specific setter replaces only that state's estimate.
+    pub fn costs(self, costs: Costs) -> Self {
+        self.cold_costs(costs).resident_costs(costs)
+    }
+
+    /// Apply this estimate only when loading the weights is necessary.
+    /// Include the load in first-visible time and any energy estimate.
+    pub fn cold_costs(mut self, costs: Costs) -> Self {
+        self.cold_costs = Some(costs);
+        self
+    }
+
+    /// Apply this estimate only to a matching resident handle.
+    pub fn resident_costs(mut self, costs: Costs) -> Self {
+        self.resident_costs = Some(costs);
         self
     }
 }
@@ -647,10 +663,25 @@ impl Request {
     /// attests that both fingerprints describe the current device, task and
     /// catalog variants. Changing the request invalidates this comparison.
     pub fn calibrate_pair(
+        self,
+        table: &crate::planning::Calibration,
+        control: (&str, crate::planning::CalibrationKey),
+        challenger: (&str, crate::planning::CalibrationKey),
+    ) -> Self {
+        self.attach_calibration(
+            table,
+            control,
+            challenger,
+            table.compare(control.1, challenger.1),
+        )
+    }
+
+    fn attach_calibration(
         mut self,
         table: &crate::planning::Calibration,
         control: (&str, crate::planning::CalibrationKey),
         challenger: (&str, crate::planning::CalibrationKey),
+        recommendation: crate::planning::Recommendation,
     ) -> Self {
         self.frozen.take();
         let known = |(id, key)| {
@@ -666,6 +697,7 @@ impl Request {
             known(control),
             known(challenger),
             self.requirements.first_visible_target,
+            recommendation,
         ));
         self
     }
@@ -780,7 +812,7 @@ impl Request {
                 id: candidate.id.clone(),
                 verified_sha256: candidate.digest.map(hex::encode),
                 quality: req.task.and_then(|t| candidate.scores.get(&t).copied()),
-                costs: candidate.costs,
+                costs: candidate.cold_costs,
                 validation: Duration::ZERO,
                 quantization: None,
                 gpu_layers: candidate.gpu_layers.or(gpu),
@@ -1040,6 +1072,9 @@ impl Request {
             .matching(&binding)
             .map_err(|_| Reason::InvalidArtifact)?
             .is_some_and(|(_, m)| m.is_resident());
+        if a.resident {
+            a.costs = c.resident_costs;
+        }
         snapshot.already_resident = a.resident;
         snapshot.quota_mb = cap;
         a.admission = Some(snapshot.into());

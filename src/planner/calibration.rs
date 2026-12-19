@@ -477,10 +477,26 @@ impl Calibration {
     /// A shadow recommendation on two held-out windows. The caller must
     /// independently check quality and availability before promoting a variant.
     pub fn compare(&self, control: CalibrationKey, candidate: CalibrationKey) -> Recommendation {
+        if control.warm != candidate.warm {
+            return Recommendation::Incompatible;
+        }
+        self.compare_placement(control, candidate)
+    }
+
+    /// Compare distinct configurations at their respective load states. When
+    /// one is resident, every successful cold trial must include its measured
+    /// load cost. This only recommends a comparison. The request still checks
+    /// the live state of each variant before applying it.
+    pub fn compare_placement(
+        &self,
+        control: CalibrationKey,
+        candidate: CalibrationKey,
+    ) -> Recommendation {
         use Recommendation::*;
-        if control == candidate
+        if control.variant == candidate.variant
             || (CalibrationKey {
                 variant: candidate.variant,
+                warm: candidate.warm,
                 ..control
             }) != candidate
         {
@@ -508,6 +524,12 @@ impl Calibration {
         let r = successes(right);
         if l.len() != HISTORY || r.len() != HISTORY {
             return Unreliable;
+        }
+        if control.warm != candidate.warm {
+            let cold = if control.warm { &r } else { &l };
+            if cold.iter().any(|s| s.setup_us == 0) {
+                return InsufficientEvidence;
+            }
         }
         let mut latency = true;
         let mut energy = true;
@@ -635,7 +657,8 @@ impl CalibrationReview {
 
 #[derive(Clone)]
 pub(crate) struct Pair {
-    key: CalibrationKey,
+    control_key: CalibrationKey,
+    challenger_warm: bool,
     control_peaks: Option<MemoryPeaks>,
     challenger_peaks: Option<MemoryPeaks>,
     review: CalibrationReview,
@@ -647,8 +670,8 @@ impl Pair {
         (control_id, control): (&str, CalibrationKey),
         (challenger_id, challenger): (&str, CalibrationKey),
         target: Option<Duration>,
+        mut recommendation: Recommendation,
     ) -> Self {
-        let mut recommendation = table.compare(control, challenger);
         if recommendation == Recommendation::Candidate
             && let Some(target) = target
             && let Some((control_p95, challenger_p95)) = table
@@ -662,7 +685,8 @@ impl Pair {
             };
         }
         Self {
-            key: control,
+            control_key: control,
+            challenger_warm: challenger.warm,
             control_peaks: table.memory_peaks(control),
             challenger_peaks: table.memory_peaks(challenger),
             review: CalibrationReview {
@@ -677,11 +701,17 @@ impl Pair {
     }
 
     fn matches_profile(&self, variant: &super::Alternative) -> bool {
-        variant.resident == self.key.warm
-            && variant
-                .admission
-                .as_ref()
-                .is_some_and(|p| p.snapshot.memory.context_tokens == self.key.context_tokens)
+        let warm = if variant.id == self.review.control_id {
+            self.control_key.warm
+        } else if variant.id == self.review.challenger_id {
+            self.challenger_warm
+        } else {
+            return false;
+        };
+        variant.resident == warm
+            && variant.admission.as_ref().is_some_and(|p| {
+                p.snapshot.memory.context_tokens == self.control_key.context_tokens
+            })
     }
 
     fn matches_request(&self, plan: &super::Explanation) -> bool {
@@ -693,8 +723,8 @@ impl Pair {
             && present(&self.review.control_id)
             && present(&self.review.challenger_id)
             && req.min_quality.is_some()
-            && req.expected_output_tokens == Some(self.key.output_tokens)
-            && saving == self.key.power_saving
+            && req.expected_output_tokens == Some(self.control_key.output_tokens)
+            && saving == self.control_key.power_saving
             && plan.host.power_saving.is_none_or(|power| power == saving)
     }
 
@@ -727,10 +757,7 @@ impl Pair {
         let mut eligible = plan.candidates.iter().filter(|a| a.reasons.is_empty());
         plan.selected() == Some(self.review.control_id.as_str())
             && eligible.clone().count() == 2
-            && eligible.all(|a| {
-                (a.id == self.review.control_id || a.id == self.review.challenger_id)
-                    && self.matches_profile(a)
-            })
+            && eligible.all(|a| self.matches_profile(a))
     }
 
     pub(crate) fn evaluate(&self, plan: &mut super::Explanation) {

@@ -1485,3 +1485,37 @@ fn disabled_flash_attention_refuses_quantized_values_before_admission() {
     }
     assert!(runtime.models().is_empty());
 }
+
+#[test]
+fn resident_only_costs_cannot_make_a_cold_load_look_fast() {
+    use gen2::planning::Costs;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(dir.path());
+    let runtime = Runtime::new().unwrap();
+    let cost = |ms| Costs {
+        first_visible: Duration::from_millis(ms),
+        per_token: Duration::from_millis(1),
+        energy_microjoules: Some(ms),
+    };
+    let plan = runtime
+        .auto()
+        .context(2048)
+        .candidates([
+            Candidate::local("a", &path).resident_costs(cost(1)),
+            Candidate::local("b", &path)
+                .cold_costs(cost(50))
+                .resident_costs(cost(2)),
+            Candidate::local("c", &path)
+                .cold_costs(cost(1))
+                .costs(cost(100)),
+        ])
+        .explain()
+        .unwrap();
+    assert_eq!(plan.selected(), Some("b"));
+    assert!(plan.candidates.iter().all(|a| !a.resident));
+    assert_eq!(
+        plan.candidates.iter().map(|a| a.costs).collect::<Vec<_>>(),
+        [None, Some(cost(50)), Some(cost(100))]
+    );
+}
