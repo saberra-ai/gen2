@@ -192,7 +192,6 @@ struct ResultRow {
     model_name: String,
     quant: String,
     llama_cpp_commit: String,
-    build_number: u64,
     gen2_tg: (f64, f64),
     ref_tg: (f64, f64),
     gen2_pp: (f64, f64),
@@ -266,7 +265,6 @@ fn parse_result(path: &Path) -> Result<ResultRow, String> {
         model_name: str_at(&v["model"]["name"], "model.name")?,
         quant: str_at(&v["model"]["quant"], "model.quant")?,
         llama_cpp_commit: str_at(&v["llama_cpp"]["commit"], "llama_cpp.commit")?,
-        build_number: v["llama_cpp"]["build_number"].as_u64().unwrap_or(0),
         gen2_tg: stat(&v["runs"]["gen2"]["tg"])
             .map_err(|e| format!("{}: gen2.tg {e}", path.display()))?,
         ref_tg: stat(&v["runs"]["reference"]["tg"])
@@ -305,7 +303,7 @@ fn render(rows: &[&ResultRow], invalid: usize) -> String {
             let tg_ratio = r.gen2_tg.0 / r.ref_tg.0.max(f64::MIN_POSITIVE);
             let pp_ratio = r.gen2_pp.0 / r.ref_pp.0.max(f64::MIN_POSITIVE);
             out.push_str(&format!(
-                "| {} {} | {} | {} | {} | {:.2} | {} | {} | {:.2} | {} | b{} `{}` | {} |\n",
+                "| {} {} | {} | {} | {} | {:.2} | {} | {} | {:.2} | {} | `{}` | {} |\n",
                 r.model_name,
                 r.quant,
                 labels[r.machine_slug.as_str()],
@@ -316,7 +314,6 @@ fn render(rows: &[&ResultRow], invalid: usize) -> String {
                 pm(r.ref_pp, 0),
                 pp_ratio,
                 pm(r.ttft_ms, 1),
-                r.build_number,
                 &r.llama_cpp_commit[..8.min(r.llama_cpp_commit.len())],
                 r.date,
             ));

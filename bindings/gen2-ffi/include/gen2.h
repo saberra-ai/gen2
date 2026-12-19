@@ -32,7 +32,8 @@ gen2_result gen2_v1_open(const char *gguf, uint64_t budget_mb, uint32_t context)
 gen2_result gen2_v1_explain(uint64_t handle, char *out, size_t cap);
 gen2_result gen2_v1_load(uint64_t handle);
 /* Submit a full current observation. Boolean fields accept 0 or 1.
- * UNKNOWN clears the corresponding reading. A BUSY result means the
+ * UNKNOWN clears a reading. Elevated memory pressure can remain in
+ * effect for five seconds during recovery. A BUSY result means the
  * observation was not applied. Retry with the current state. */
 enum { GEN2_MEMORY_UNKNOWN, GEN2_MEMORY_NORMAL, GEN2_MEMORY_CONSTRAINED,
        GEN2_MEMORY_SEVERE, GEN2_MEMORY_EMERGENCY };

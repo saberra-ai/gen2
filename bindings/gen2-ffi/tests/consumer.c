@@ -102,6 +102,7 @@ int main(int argc, char **argv) {
         assert(gen2_v1_report(h, NULL, 0).code == GEN2_STALE);
         assert(gen2_v1_signals(h, host).code == GEN2_STALE);
         assert(gen2_v1_load(model).code == GEN2_OK);
+        char previous_id[64] = {0};
         for (int turn = 0; turn < 2; ++turn) {
             assert(gen2_v1_start(model, "Say hello", 16).code == GEN2_OK);
             assert(gen2_v1_report(model, NULL, 0).code == GEN2_PENDING);
@@ -126,7 +127,20 @@ int main(int argc, char **argv) {
                     assert(gen2_v1_report(model, buf, r.value).code == GEN2_OK);
                     assert(strstr(buf, "request_id") && strstr(buf, "outcome"));
                     assert(!strstr(buf, "Say hello"));
-                    if (turn) assert(strstr(buf, "Cancelled"));
+                    char repeated[sizeof buf];
+                    assert(gen2_v1_report(model, repeated, sizeof repeated).code == GEN2_OK);
+                    assert(strcmp(buf, repeated) == 0);
+                    const char *id = strstr(buf, "\"request_id\":");
+                    assert(id);
+                    id += strlen("\"request_id\":");
+                    size_t digits = strspn(id, "0123456789");
+                    assert(digits > 0 && digits < sizeof previous_id);
+                    if (turn) {
+                        assert(strstr(buf, "Cancelled"));
+                        assert(digits != strlen(previous_id) || strncmp(id, previous_id, digits));
+                    }
+                    memcpy(previous_id, id, digits);
+                    previous_id[digits] = 0;
                     break;
                 }
                 assert(r.code == GEN2_EVENT && strstr(buf, "text"));

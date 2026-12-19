@@ -16,6 +16,17 @@ class RegistryTest(unittest.TestCase):
         verify_dependencies(self.manifest, self.expected)
         verify_lock(self.lock, self.expected, {"gen2-llama-cpp-sys-2": "abc"})
 
+    def test_missing_metal(self):
+        self.manifest["package"] = {"name": "gen2-llama-cpp-2"}
+        with self.assertRaises(ValueError):
+            verify_dependencies(self.manifest, self.expected)
+        from registry import APPLE
+        self.manifest["target"] = {APPLE: {"dependencies": {"llama-cpp-sys-2": self.edge}}}
+        with self.assertRaises(ValueError):
+            verify_dependencies(self.manifest, self.expected)
+        self.edge["features"] = ["metal"]
+        verify_dependencies(self.manifest, self.expected)
+
     def test_stock_target(self):
         self.manifest["target"] = {"cfg(os)": {"dependencies": {
             "llama-cpp-sys-2": {"version": "=0.1.156"}}}}

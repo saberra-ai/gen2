@@ -90,7 +90,10 @@ nothing).
 
 ## Files
 
-The generator reads only `parity/`. Earlier runs directly under
+The generator reads only `parity/`. New runs store model basenames and
+known process names without local paths or other processes’ arguments.
+The Git revision identifies llama.cpp. CMake build numbers in the raw
+output can differ between shallow and full clones. Earlier runs directly under
 `m4pro-14c-64g/` used a different native revision. They remain available
 for historical comparisons. Embedded runtime and audio results use separate schemas.
 

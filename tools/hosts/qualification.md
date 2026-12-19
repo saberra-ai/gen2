@@ -35,3 +35,22 @@ The original Pio and Flock checkouts were untouched.
 | LFM2.5-1.2B-Instruct Q4_K_M | `856aeee6d85ac684b1db8dee48795b44fc06731ecda03aee36ece682413a9b9a` |
 | Bark ONNX manifest | `8cd94f24f677b74f9e92306039491f23e3e22863205e59a5bdda322026f98f8c` |
 | ONNX Runtime 1.24.4 | `f958c8c8f50a787f64cd13aa5f07710b97075d9869c6983dc0001d2452100eaa` |
+
+## Replay with the packaged fork names
+
+The isolated consumer resolved a clean Gen2 checkout at
+`3ae6ff9936ca8731e07d72f84a99ddeb6937c82d`. The peer probe and runtime
+shared one native provider. The two host unit tests and the explicit
+post-admission smoke test passed. All 20 rebuilt replies matched the
+retained path, with 16 appends and 7,691 prompt tokens on each side.
+The test validated a tool proposal, reconstructed a revision gap and
+rejected a profile mismatch. Dictation, context overflow, partial
+cancellation, interruption, receiver drop, pressure and byte limits
+passed. This replay used the same model and speech fixture as above.
+
+| Input | SHA-256 |
+| --- | --- |
+| Engine source inventory | `a2dc61478aee2a6f479dc33030c9d65430b33f796cabb16a422cc5f884c2c46e` |
+| Host patch | `a51a5c72d965b3c1f610dfd0ebdb3f1f234d5cd0dd038566e7f80e17dceabaeb` |
+| Host lockfile | `d502faca02036d0a280bf3edde49884b663e5c955f90862bd8a1f02e63e7652d` |
+| Native package manifest | `0e3bb7f2073ef63b394aa572ade06f7cc8db156632d2a191a7a64ce7c177d8fe` |

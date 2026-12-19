@@ -9,6 +9,8 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 SYS = "llama-cpp-sys-2"
+APPLE = 'cfg(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "arm64")))'
+
 WRAPPER = "llama-cpp-2"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 
@@ -19,6 +21,10 @@ def require(condition, message):
 
 
 def verify_dependencies(manifest, expected):
+    if manifest.get("package", {}).get("name") == "gen2-" + WRAPPER:
+        edge = manifest.get("target", {}).get(APPLE, {}).get("dependencies", {}).get(SYS)
+        require(isinstance(edge, dict) and "metal" in edge.get("features", []),
+                "Apple silicon must enable Metal on the native fork")
     for alias, (package, version) in expected.items():
         require(alias in manifest["dependencies"], f"missing dependency {alias}")
         for section in [manifest, *manifest.get("target", {}).values()]:
@@ -71,6 +77,8 @@ def git(path, *args):
 
 def verify(root, directory):
     head = git(root, "rev-parse", "HEAD")
+    require(not git(root, "status", "--porcelain", "--untracked-files=no"),
+            "release source must match HEAD")
     native = root / "vendor" / SYS / "llama.cpp"
     revision = (native.parent / "native-revision").read_text().strip()
     require(git(native, "rev-parse", "HEAD") == revision
@@ -102,8 +110,15 @@ def verify(root, directory):
                               "llama.cpp/common/parsers/sources.cmake",
                               "llama.cpp/ggml/src/ggml-version.h.in",
                               "llama.cpp/src/llama-version.h.in"])
-            for name in files:
-                require(read(name) == (path / name).read_bytes(), f"changed {package}/{name}")
+            members = {m.name.removeprefix(prefix + "/") for m in cargo if m.isfile()}
+            require(set(files + ["Cargo.toml.orig"]) <= members, f"incomplete {package}")
+            for member in cargo.getmembers():
+                name = member.name.removeprefix(prefix + "/")
+                if not member.isfile() or name in {"Cargo.lock", "Cargo.toml", ".cargo_vcs_info.json"}:
+                    continue
+                source = path / ("Cargo.toml" if name == "Cargo.toml.orig" else name)
+                require(source.resolve().is_relative_to(path.resolve()), f"invalid {name}")
+                require(read(name) == source.read_bytes(), f"changed {package}/{name}")
         checksums[package] = sha256(archive.read_bytes()).hexdigest()
         archives[package] = dict(version=version, sha256=checksums[package])
         required[alias] = (package, version)

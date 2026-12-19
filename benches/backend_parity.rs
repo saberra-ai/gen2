@@ -764,7 +764,11 @@ impl Reference {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let command = format!("{} {}", self.binary.display(), args.join(" "));
+        let filename = model
+            .file_name()
+            .ok_or("missing model filename")?
+            .to_string_lossy();
+        let command = format!("llama-bench -m {filename} {}", args[2..].join(" "));
         let out = Command::new(&self.binary)
             .args(&args)
             .output()
@@ -776,12 +780,13 @@ impl Reference {
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
-        let rows: Vec<Value> = serde_json::from_slice(&out.stdout)
+        let mut rows: Vec<Value> = serde_json::from_slice(&out.stdout)
             .map_err(|e| format!("llama-bench -o json was not a JSON array: {e}"))?;
         if rows.is_empty() {
             return Err("llama-bench produced no rows".into());
         }
-        for row in &rows {
+        for row in &mut rows {
+            row["model_filename"] = json!(filename);
             let commit = row["build_commit"].as_str().unwrap_or("");
             if commit.len() < 7 || !self.pinned_commit.starts_with(commit) {
                 return Err(format!(
@@ -1074,7 +1079,6 @@ impl Machine {
 }
 
 struct ModelFile {
-    path: PathBuf,
     file: String,
     slug: String,
     name: String,
@@ -1120,7 +1124,6 @@ impl ModelFile {
         }
         let sha256 = hex::encode(hasher.finalize());
         Ok(Self {
-            path: path.to_path_buf(),
             file,
             slug,
             name,
@@ -1132,7 +1135,7 @@ impl ModelFile {
 
     fn to_json(&self, reference: &ReferenceRows) -> Value {
         json!({
-            "path": self.path.display().to_string(),
+            "path": self.file,
             "file": self.file,
             "name": self.name,
             "quant": self.quant,
@@ -1171,8 +1174,8 @@ impl Gen2Build {
 
 /// Other compilers or benchmarks on the machine while this ran. Recorded, not
 /// acted on: the operator decides, the file says.
-fn concurrent_load() -> Vec<String> {
-    let Some(list) = sh("ps", &["-axo", "pid=,ppid=,command="]) else {
+fn concurrent_load() -> Vec<&'static str> {
+    let Some(list) = sh("ps", &["-axo", "pid=,ppid=,comm="]) else {
         return Vec::new();
     };
     let procs: Vec<(u32, u32, &str)> = list
@@ -1181,7 +1184,7 @@ fn concurrent_load() -> Vec<String> {
             let mut it = l.split_whitespace();
             let pid = it.next()?.parse().ok()?;
             let ppid = it.next()?.parse().ok()?;
-            let cmd = l.splitn(3, char::is_whitespace).nth(2).unwrap_or("").trim();
+            let cmd = Path::new(it.next()?).file_name()?.to_str()?;
             Some((pid, ppid, cmd))
         })
         .collect();
@@ -1197,25 +1200,22 @@ fn concurrent_load() -> Vec<String> {
         family.push(ppid);
         cur = ppid;
     }
-    let interesting = [
-        "cargo build",
-        "cargo test",
-        "cargo bench",
-        "rustc ",
+    [
+        "cargo",
+        "rustc",
         "clang",
+        "clang++",
         "cmake",
         "llama-bench",
-        "ollama run",
-    ];
-    procs
-        .iter()
-        .filter(|(pid, ppid, cmd)| {
-            !family.contains(pid)
-                && !family.contains(ppid)
-                && interesting.iter().any(|k| cmd.contains(k))
-        })
-        .map(|(_, _, cmd)| cmd.chars().take(120).collect::<String>())
-        .collect()
+        "ollama",
+    ]
+    .into_iter()
+    .filter(|name| {
+        procs
+            .iter()
+            .any(|(pid, ppid, cmd)| !family.contains(pid) && !family.contains(ppid) && cmd == name)
+    })
+    .collect()
 }
 
 fn utc_now() -> String {
