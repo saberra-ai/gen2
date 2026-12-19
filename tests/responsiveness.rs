@@ -92,7 +92,7 @@ fn randomized_cancel() {
     for phase in ["prefill", "decode"] {
         let mut releases = Vec::new();
         let mut terminals = Vec::new();
-        let mut peak = 0;
+        let mut peaks = BTreeMap::<String, u64>::new();
         for trial in 0..=trials {
             let after = rng.random_range(1..=6u64);
             let offset_us = rng.random_range(0..16000u64);
@@ -150,13 +150,16 @@ fn randomized_cancel() {
             });
             writeln!(output, "{sample}").unwrap();
             if trial != 0 {
-                peak = peak.max(native[phase]);
+                for (name, us) in native {
+                    let peak = peaks.entry(name).or_default();
+                    *peak = (*peak).max(us);
+                }
                 releases.push(release_us);
                 terminals.push(terminal_us);
             }
         }
         println!(
-            "{phase} trials={trials} release_p95_us={} terminal_p95_us={} longest_us={peak}",
+            "{phase} trials={trials} release_p95_us={} terminal_p95_us={} native_peaks_us={peaks:?}",
             p95(&mut releases),
             p95(&mut terminals)
         );
