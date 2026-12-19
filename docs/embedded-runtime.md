@@ -294,6 +294,41 @@ A pause holds running background turns at cooperative boundaries while allowing 
 
 `Runtime::admission_ledger()` reports managed charges. Embeddings and rerankers reserve working memory through their last handle. The ledger counts a cloned handle once. Use a separate process memory measurement to detect underestimated native allocations.
 
+### Prepare a known prompt before a request
+
+Use this when a host can predict which local text context a user will need. Opening a document is one example. The app can prepare the stable conversation while the user reads. The actual question can arrive later.
+
+For llama.cpp, configure `Runtime::builder().kv_cache(KvCachePolicy::memory("profile-1", 128 * 1024 * 1024).with_shared_prompts())` with a private namespace. The example reserves 128 MiB of cache capacity. Give preparation an idle context slot. A hint cannot wake an evicted model, displace an idle session, or consume another namespace's bytes. A runtime can retain one speculative checkpoint at a time, shared with [disk preparation](#prepare-a-saved-conversation-on-a-worker).
+
+```rust
+use gen2::{Model, Session, model::ThinkingMode, planning::{PromptHint, PromptStatus}};
+
+fn on_document_open(model: &Model, history: &Session) -> Option<PromptHint> {
+    let hint = model.prompt_hint().reasoning(ThinkingMode::Off);
+    if hint.explain(history) != PromptStatus::Eligible {
+        return None;
+    }
+    let report = hint.prepare(history);
+    (report.status == PromptStatus::Prepared).then_some(hint)
+}
+
+fn on_question(model: &Model, history: &mut Session, question: &str,
+               hint: Option<PromptHint>) -> gen2::Result<String> {
+    let reply = model.turn(history).user(question)
+        .reasoning(ThinkingMode::Off).run()?;
+    drop(hint);
+    Ok(reply.text())
+}
+```
+
+Run both callbacks off the UI thread. `prepare` blocks its caller until the controller releases the temporary session. If the user submits a question early, dispatch the real turn immediately using an independent copy of the committed history. The queued or active hint can yield to real work. A running native batch can still take time to finish. Hold the hint through consumption and drop it if the prediction changes. An `Arc<PromptHint>` also allows another thread to call `revoke()`. Repeating preparation on the same hint returns its original report, or `Busy` while work is in progress. Create a fresh hint for new history.
+
+The controller renders the history with and without the assistant generation suffix. It evaluates the common tokens through the last whole batch, reserving the last input token for logits. No token is sampled. No message is appended and no cache file is written by preparation. A changed transcript, template or execution configuration can make a candidate unusable. The real turn checks the actual rendered token IDs and the native restore position. An exact continuation takes priority. Strict requests, tools, media and draft model execution are excluded.
+
+`Prepared` reports a publication, with the prefix length and byte count at that time. It cannot guarantee a future hit. Check `hint.timing()` for the preparation work and `KvReuse::SharedPrompt(n)` on the real turn for actual reuse. `runtime.kv_cache_stats().prompt` distinguishes offers, successful restores and discarded tokens. A host restriction, cache clear, expiry or withdrawal invalidates an unused hint. Published checkpoints share the cache budget with ordinary entries. A hint cannot evict a live entry to make room.
+
+Measure time from hint creation to completed preparation, the interval until the real request, and time from request to first text. Count abandoned predictions too. Only use hints when work can finish in spare time. See [measured lead time and unused work](../benches/results/embedded/latency/README.md#preparing-a-known-prompt).
+
 ### Prepare a saved conversation on a worker
 
 When a host expects a conversation to reopen, it can stage an existing disk snapshot. Configure a private namespace with `KvCachePolicy::memory(...).with_disk(...)` and load the same model. Reopen the logical history first. The handle captures the session ID without borrowing the conversation.

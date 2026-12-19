@@ -11,6 +11,52 @@ def records(name):
 
 
 class ResponsivenessTests(unittest.TestCase):
+    def test_prepared_prompt_compares_fresh_shared_ready_and_withdrawn(self):
+        rows = records("qwen-prompt-routes.jsonl")
+        result = responsiveness.prompt_routes(rows)
+        self.assertEqual(result["ready"]["skipped"], 704 * 20)
+        self.assertEqual(result["ready"]["first_under_100ms"], 20)
+        self.assertEqual(result["completion_wins"], 20)
+        self.assertEqual(result["ready"]["total_under_100ms"], 14)
+        self.assertEqual(result["ready"]["serial_total_median_us"], 386463)
+        self.assertGreater(result["ready"]["total_p95_us"], result["ready"]["first_p95_us"])
+        self.assertGreater(result["ready"]["after_first_median_us"], 0)
+        self.assertEqual(result["withdrawn"]["unused"], 704 * 20)
+        self.assertEqual(result["withdrawn"]["skipped"], 0)
+        self.assertGreater(result["ready"]["serial_first_median_us"], result["ready"]["first_median_us"])
+        for arm in rows[2]["prompt_routes"]:
+            arm["outcome"] = "Length"
+        with self.assertRaisesRegex(ValueError, "correct natural stop"):
+            responsiveness.prompt_routes(rows)
+        for arm in rows[2]["prompt_routes"]:
+            arm["outcome"] = "Stop"
+        trial = rows[2]
+        samples = {s["route"]: s for s in trial["prompt_routes"]}
+        ready = samples["ready"]
+        withdrawn = samples["withdrawn"]
+        for obj, key, value, reason in (
+            (trial, "match", False, "different prompt replies"),
+            (trial, "sha256", "wrong", "mixed prompt runs"),
+            (trial, "limit", 8, "mixed prompt runs"),
+            (ready, "correct", False, "correct natural stop"),
+            (samples["shared"], "prepare", ready["prepare"], "ordinary preparation"),
+            (samples["ordinary"], "route", "shared", "route order"),
+            (ready["prepare"]["result"], "bytes", trial["budget"] + 1, "publication"),
+            (ready["prepare"]["timing"], "cooperative_steps", 0, "preparation clock"),
+            (ready, "reuse", "Cold", "use or withdrawal"),
+            (withdrawn, "discarded", 0, "use or withdrawal"),
+            (withdrawn, "unused", 0, "use or withdrawal"),
+            (withdrawn, "offered", 1, "use or withdrawal"),
+        ):
+            with self.subTest(key=key):
+                old = obj[key]
+                obj[key] = value
+                try:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        responsiveness.prompt_routes(rows)
+                finally:
+                    obj[key] = old
+
     def test_first_text_requires_a_verified_pair_and_actual_batches(self):
         rows = records("llama-first-text.jsonl")
         metrics = responsiveness.first_text(rows)

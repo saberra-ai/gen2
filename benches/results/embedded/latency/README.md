@@ -251,3 +251,48 @@ GEN2_CANCEL_FIRST_TEXT=1 PIO_SCHEDULER_TRIALS=30 GEN2_LATENCY_OUTPUT=first-text.
   cargo test --release --locked --offline --features validation --test responsiveness -- --ignored --test-threads=1
 python3 -B benches/responsiveness.py responsive.jsonl first-text.jsonl
 ```
+
+## Preparing a known prompt
+
+The [release probe](../../../../tests/prompt_latency.rs) tests an app that knows the conversation before the user types the next question. With each pinned GGUF, two runtimes held identical model weights on Metal with 29 of 29 layers offloaded, two session slots, 4,096 tokens of context and `FirstText` enabled. Each comparison used four routes. We rotated the starting route and reversed the order after every four trials. Each route occupied each position four to six times across 20 measured comparisons. Trial zero was warmup.
+
+* **Ordinary** disabled the scoped cache. This route could use 64-token adaptive batches.
+* **Shared** enabled ordinary input checkpoints with a 128 MiB memory limit and began empty. Shared prompts use aligned batches up to 32 tokens to maintain reproducibility.
+* **Ready** used the same shared configuration after the worker prepared the known input. The real turn consumed the verified checkpoint.
+* **Withdrawn** completed preparation, revoked the hint and checked that memory usage returned to zero. The request then ran with an empty shared cache.
+
+Before each route, the test cleared the scoped cache and reconstructed the same serialized history. A system message and a user message gave a code word and 704 repetitions of another word. Only the actual turn supplied the question. The limit was 64 output tokens with greedy sampling and thinking off. Every route had to stop naturally and return the same text as the others. After removing punctuation and case differences, the only accepted answers were “river” and “the code word is river”. An earlier eight-token limit cut off the Qwen run at the budget boundary. We excluded those timings and repeated both models. [Replay](../../../responsiveness.py) also checks matching usage and finish reasons, actual reuse, checkpoint bytes, completed batch counts, discarded work and ordering. The files store timings, counters and the results of both answer checks. They omit the conversation.
+
+Both caller clocks start immediately before turn construction. The first ends at the first nonempty text delta. The second ends when the stream finishes. Both exclude earlier worker time. The worker interval starts at `prepare` and includes controller slot release. The serial figure adds worker time to stream completion within each trial before taking the median. It estimates the cost of starting preparation after the question arrives.
+
+| Model and route | Median first text (ms) | p95 first text (ms) | Median total (ms) | p95 total (ms) | Median worker (ms) | Median serial total (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Qwen](qwen-prompt-routes.jsonl) ordinary | 235.8 | 256.4 | 265.6 | 288.3 | — | — |
+| Qwen shared | 309.7 | 332.2 | 340.3 | 371.1 | — | — |
+| Qwen ready | 67.3 | 80.9 | 98.1 | 116.3 | 289.0 | 386.5 |
+| Qwen withdrawn | 305.4 | 326.8 | 335.2 | 357.2 | 289.2 | 630.5 |
+| [Llama](llama-prompt-routes.jsonl) ordinary | 916.2 | 1,024.8 | 992.5 | 1,103.9 | — | — |
+| Llama shared | 1,037.5 | 1,133.8 | 1,113.5 | 1,218.8 | — | — |
+| Llama ready | 92.0 | 98.1 | 167.8 | 178.4 | 992.8 | 1,156.6 |
+| Llama withdrawn | 1,061.4 | 1,166.3 | 1,141.1 | 1,251.2 | 1,004.0 | 2,127.0 |
+
+All 40 comparisons matched across all four routes. Every prepared request beat its ordinary counterpart on first text and completion. With preparation, 20 of 20 Qwen and 19 of 20 Llama requests delivered first text within 100 ms. The entire answer arrived in under 100 ms for 14 of 20 Qwen and 0 of 20 Llama requests.
+
+Qwen reused 704 of 748 tokens and generated eight. Llama reused 736 of 766 and generated seven. Checkpoints occupied 77.01 and 80.51 MiB respectively. Withdrawing all 20 predictions per model discarded 14,080 and 14,720 prepared tokens.
+
+From first text to stream completion, Qwen took a median 29.6 ms on the ordinary route and 29.7 ms on the ready route. Llama took 77.3 and 75.2 ms respectively. These intervals include delivery and teardown. Most of the saving came before the first text. The [64-token test](#time-to-first-text) measures sustained delivery separately.
+
+Worker p95 was 310.6 ms on Qwen and 1,042.3 ms on Llama. Starting preparation after submission increased median wait on both. Enabling shared prompts also made cold turns slower. As a rough estimate, a mix of ready hits and cold shared misses beats ordinary mean completion time above 31% hits on Qwen and 13% on Llama. The threshold is `(shared mean − ordinary mean) / (shared mean − ready mean)` using the replay's `total_mean_us`. This assumes preparation runs entirely in spare time. It excludes energy, contention and interrupted work. Measure actual lead times and miss costs in the host before enabling hints.
+
+The binary SHA-256 was `2f24f4c7c8080fa55e4eeaadead37f3649c1da56dd482c47df8371eb60db9e94` with the runtime at `54e8901e`. The shared M4 Pro's one-minute load average was 10.30 before Qwen, 8.24 between models and 4.85 after Llama. These are repeated short questions on one machine. The sample cannot qualify the 2,048-token retained-history target or predict a deployment hit rate.
+
+Run the following from the repository root with the pinned GGUF in `PIO_TEST_MODEL`. Give each run a fresh output path. For Llama use `GEN2_FIRST_TEXT_MODEL=llama-3.2-3b-instruct`.
+
+```sh
+PIO_SCHEDULER_TRIALS=20 GEN2_FIRST_TEXT_MODEL=qwen3-0.6b \
+GEN2_PROMPT_OUTPUT=qwen-prompt-routes.jsonl cargo test --release --locked --offline \
+  --features validation --test prompt_latency -- --ignored --test-threads=1
+python3 -B benches/responsiveness.py qwen-prompt-routes.jsonl
+cargo test --release --locked --offline --features validation \
+  --test prompt_hint -- --ignored --test-threads=1
+```

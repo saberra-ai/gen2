@@ -347,11 +347,86 @@ def first_text(rows):
     return result
 
 
+def prompt_routes(rows):
+    """Replay rotating cold, ready and withdrawn routes for one pinned GGUF."""
+    require(len(rows) >= 21, "need at least 20 measured prompt comparisons")
+    first = rows[0]
+    pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
+    require(first["model"] in pins and first["sha256"] == pins[first["model"]]["sha256"]
+            and metal(first["offload"]) and first["debug"] is False and first["native"]
+            and first["budget"] == 128 * 1024 * 1024 and first["limit"] == 64, "prompt provenance")
+    names = ["ordinary", "shared", "ready", "withdrawn"]
+    groups = {name: [] for name in names}
+    for trial, row in enumerate(rows):
+        require(row["trial"] == trial and all(row[k] == first[k] for k in
+                ("model", "sha256", "offload", "debug", "native", "budget", "limit")), "mixed prompt runs")
+        arms = row["prompt_routes"]
+        i = trial % 4
+        order = names[i:] + names[:i]
+        if trial // 4 % 2:
+            order.reverse()
+        require([a["route"] for a in arms] == order, "prompt route order")
+        require(row["match"] is True and all(a[k] == arms[0][k] for a in arms
+                for k in ("tokens", "prompt", "outcome")), "different prompt replies or work")
+        require(positive(arms[0]["prompt"]) and positive(arms[0]["tokens"])
+                and arms[0]["tokens"] < first["limit"] and arms[0]["outcome"] == "Stop"
+                and all(a["correct"] is True for a in arms), "expected a correct natural stop")
+        for name, sample in zip(order, arms):
+            require(positive(sample["first_us"]) and sample["first_us"] <= sample["total_us"],
+                    "visible prompt clock")
+            prep = sample["prepare"]
+            ready, discarded = name == "ready", name == "withdrawn"
+            n = 0
+            if name in ("ordinary", "shared"):
+                require(prep is None, "ordinary preparation")
+            else:
+                result, timing = prep["result"], prep["timing"]
+                n = result["tokens"]
+                require(result["status"] == "Prepared" and 704 <= n < sample["prompt"]
+                        and 0 < result["bytes"] <= row["budget"], "prompt publication")
+                require(timing["cooperative_steps"] * 32 == n and timing["cancel_to_release_us"] is None
+                        and positive(timing["cooperative_prefill_us"])
+                        and 0 <= timing["started_us"] <= timing["slot_released_us"] <= prep["us"]
+                        and timing["cooperative_prefill_us"] <= timing["slot_released_us"],
+                        "prompt preparation clock")
+            require(sample["reuse"] == ({"SharedPrompt": n} if ready else "Cold")
+                    and sample["offered"] == int(ready) and sample["discarded"] == int(discarded)
+                    and sample["skipped"] == (n if ready else 0)
+                    and sample["unused"] == (n if discarded else 0), "prompt use or withdrawal")
+            if trial:
+                groups[name].append(sample)
+    result = {}
+    for name, group in groups.items():
+        times = [s["first_us"] for s in group]
+        stats = dict(first_median_us=median(times), first_p95_us=p95(times),
+                     total_median_us=median(s["total_us"] for s in group),
+                     total_p95_us=p95([s["total_us"] for s in group]),
+                     total_mean_us=mean(s["total_us"] for s in group),
+                     after_first_median_us=median(s["total_us"] - s["first_us"] for s in group),
+                     first_under_100ms=sum(t < 100_000 for t in times),
+                     total_under_100ms=sum(s["total_us"] < 100_000 for s in group))
+        if name in ("ready", "withdrawn"):
+            stats.update(prepare_median_us=median(s["prepare"]["us"] for s in group),
+                         prepare_p95_us=p95([s["prepare"]["us"] for s in group]),
+                         serial_first_median_us=median(s["prepare"]["us"] + s["first_us"] for s in group),
+                         serial_total_median_us=median(s["prepare"]["us"] + s["total_us"] for s in group),
+                         peak_bytes=max(s["prepare"]["result"]["bytes"] for s in group),
+                         skipped=sum(s["skipped"] for s in group), unused=sum(s["unused"] for s in group))
+        result[name] = stats
+    result["ready_wins"] = sum(a["first_us"] < b["first_us"]
+                               for a, b in zip(groups["ready"], groups["ordinary"]))
+    result["completion_wins"] = sum(a["total_us"] < b["total_us"]
+                                    for a, b in zip(groups["ready"], groups["ordinary"]))
+    return result
+
+
 def summarize(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     require(rows, "empty file")
     if path.name == "host-pressure.jsonl":
         return dict(file=path.name, metrics=pressure(rows))
+    if "prompt_routes" in rows[0]:
+        return dict(file=path.name, trials=len(rows) - 1, metrics=prompt_routes(rows))
     if "fast_first" in rows[0]:
         return dict(file=path.name, trials=len(rows) // 4 - 1, metrics=first_text(rows))
     if "loaded_first" in rows[0]:
