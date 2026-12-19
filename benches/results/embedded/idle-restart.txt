@@ -1,0 +1,31 @@
+gen2=6d0fd9d2a9f3277236e6e7a572636ca25ab0d177 binary_sha256=c7750195e8c2c2bdb6a7157d9f5d468999e80d3d02ddd5f3876aea7ad95b5177
+
+running 1 test
+closed=SystemTime { tv_sec: 1797669151, tv_nsec: 162535000 } model=ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a native=8642541b255bfb5dc39cd351a178be09013a55d6
+test native_idle_resume ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.65s
+
+running 1 test
+phase=resume elapsed_s=7202 model=ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a native=8642541b255bfb5dc39cd351a178be09013a55d6
+histories=100 hot_limit=3 native_sessions=1 reuse=Miss(Expired) reply_matched=true saved=true
+histories=500 hot_limit=3 native_sessions=1 reuse=ExactRestore(58) reply_matched=true saved=true
+test native_idle_resume ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.74s
+
+gen2=17bcc1d8a32b2603f59bf298a0a0410f6f0a83d8 binary_sha256=f11ac58142a6c774afb336a6760c6dc0698a9a49c967da0d354e21be800dc6f1
+
+running 1 test
+closed=SystemTime { tv_sec: 1797676189, tv_nsec: 460013000 } model=ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a native=8642541b255bfb5dc39cd351a178be09013a55d6
+test native_idle_resume ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.25s
+
+running 1 test
+phase=smoke elapsed_s=3 model=ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a native=8642541b255bfb5dc39cd351a178be09013a55d6
+histories=100 hot_limit=3 native_sessions=1 reuse=Miss(Expired) reply_matched=true saved=true
+histories=500 hot_limit=3 native_sessions=1 reuse=ExactRestore(58) reply_matched=true saved=true
+test native_idle_resume ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.53s
