@@ -1,16 +1,15 @@
-diff --git a/native/Cargo.toml b/native/Cargo.toml
-index 1d88504c..67809072 100644
---- a/native/Cargo.toml
-+++ b/native/Cargo.toml
-@@ -3,6 +3,8 @@ resolver = "3"
- members = ["pio-gen2", "pio-flock", "pio-app-host", "pio-tauri", "pio-secure-profile", "pio-auth", "pio-mcp", "pio-peer-probe"]
+diff --git a/native/pio-peer-probe/Cargo.toml b/native/pio-peer-probe/Cargo.toml
+--- a/native/pio-peer-probe/Cargo.toml
++++ b/native/pio-peer-probe/Cargo.toml
+@@ -19,7 +19,7 @@
+ sha2 = { version = "0.10", optional = true }
+ # Select Metal only for the llama.cpp test backend, without resolving Gen2's
+ # optional mistral.rs accelerator stack. This is not a production Mac host.
+-llama-cpp-2 = { version = "=0.1.156", optional = true, features = ["metal"] }
++llama-cpp-2 = { package = "gen2-llama-cpp-2", path = "../../../pio-gen2/vendor/llama-cpp-2", optional = true, features = ["metal"] }
 
- [patch.crates-io]
-+llama-cpp-2 = { path = "../../pio-gen2/vendor/llama-cpp-2" }
-+llama-cpp-sys-2 = { path = "../../pio-gen2/vendor/llama-cpp-sys-2" }
- openssl-src = { path = "../vendor/openssl-src" }
-
- # Bundle verification reads over 2 GiB. Keep the cryptographic implementation
+ [[example]]
+ name = "reverse_host"
 diff --git a/native/pio-app-host/src/runtime.rs b/native/pio-app-host/src/runtime.rs
 index dc260808..433fdbda 100644
 --- a/native/pio-app-host/src/runtime.rs

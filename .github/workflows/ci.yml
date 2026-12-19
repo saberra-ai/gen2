@@ -307,13 +307,6 @@ jobs:
 
   # Whether this could be published at all.
   #
-  # crates.io does not accept a package whose dependencies resolve only to git
-  # repositories. The root crate's no longer do — the backend that needed one
-  # moved to the unpublished companion under `crates/` — and this keeps it
-  # that way: the check is cheap and the answer only changes when the
-  # manifest does.
-  # A hard gate since S1.4: every dependency resolves from crates.io, and a
-  # change that reintroduces a git-only one fails here rather than at release.
   publishable:
     runs-on: ubuntu-latest
     steps:
@@ -327,8 +320,11 @@ jobs:
       - name: Check the registry package without uploading
         shell: bash
         run: |
-          cargo package --list
-          cargo publish --dry-run
+          crates=(-p gen2-llama-cpp-sys-2 -p gen2-llama-cpp-2 -p gen2)
+          python3 -B -m unittest discover -s tools/package -p test_registry.py
+          cargo package --list --locked "${crates[@]}"
+          cargo publish --dry-run --locked "${crates[@]}"
+          python3 -B tools/package/registry.py
 
   # A build with no backend feature must compile and its plugin seam must
   # work: a consumer that brings its own backend through

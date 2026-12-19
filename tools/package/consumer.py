@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tarfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from time import monotonic
@@ -62,12 +63,39 @@ def media_bytes(path):
     return size
 
 
+def exercise_runtime(package, reference):
+    example = Path("examples/embedded_runtime.rs")
+    example.parent.mkdir(exist_ok=True)
+    shutil.copyfile(package / example, example)
+    subprocess.run(["cargo", "build", "--offline", "--locked", "--example", example.stem],
+                   check=True)
+    binary = Path("target/debug/examples") / example.stem
+    outcomes = []
+    for cancel in (False, True):
+        env = os.environ.copy()
+        env.pop("GEN2_CANCEL_AFTER_TEXT", None)
+        if cancel:
+            env["GEN2_CANCEL_AFTER_TEXT"] = "1"
+        prompt = "Count from 1 to 100." if cancel else "Say hello."
+        reply = subprocess.run([binary, reference, "state", prompt], env=env,
+                               check=True, text=True, capture_output=True, timeout=120)
+        reports = [json.loads(line) for line in reply.stderr.splitlines()
+                   if line.startswith('{"version":') and '"outcome":' in line]
+        expected = {"Cancelled"} if cancel else {"Stop", "Length"}
+        if (len(reports) != 1 or reports[0]["outcome"] not in expected
+                or not reply.stdout.strip()):
+            raise RuntimeError(f"unexpected runtime response: {reply.stderr[-1000:]}")
+        outcomes.append(reports[0]["outcome"])
+    return outcomes
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", choices=PROFILES)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--reuse", action="store_true", help="allow a warm target")
+    parser.add_argument("--archives", action="store_true", help="consume the three verified .crate archives")
     args = parser.parse_args()
     profile = args.profile
     work = args.directory.resolve()
@@ -79,13 +107,40 @@ def main():
     shutil.copyfile(HERE / ("remote.rs" if profile == "remote" else "main.rs"), "src/main.rs")
     features = PROFILES[profile]
     options = "" if features is None else f", default-features = false, features = {json.dumps(features)}"
+    dependency = f"path = {json.dumps(str(ROOT))}"
+    patches = ""
+    packages = {}
+    runtime_example = args.archives and profile in ("local", "default")
+    if args.archives:
+        if args.reuse:
+            parser.error("--archives needs a fresh directory")
+        from registry import verify
+        directory = ROOT / "target/package"
+        release = verify(ROOT, directory)
+        for name, info in release["archives"].items():
+            version = info["version"]
+            ident = f"{name}-{version}"
+            archive = directory / f"{ident}.crate"
+            destination = work / "packages" / info["sha256"]
+            destination.mkdir(parents=True)
+            with tarfile.open(archive) as package:
+                package.extractall(destination, filter="data")
+            path = destination / ident
+            packages[name] = path
+            if name == "gen2":
+                dependency = f'version = "={version}"'
+            patches += f"{name} = {{ path = {json.dumps(str(path))} }}\n"
+        patches = "[patch.crates-io]\n" + patches
+        if runtime_example:
+            patches += '\n[dev-dependencies]\nserde_json = "1"\n'
     Path("Cargo.toml").write_text(f"""[workspace]
 [package]
 name = "host"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
-gen2 = {{ path = {json.dumps(str(ROOT))}{options} }}
+gen2 = {{ {dependency}{options} }}
+{patches}
 [profile.dev]
 debug = 0
 strip = true
@@ -118,13 +173,15 @@ strip = true
         if profile == "remote":
             if name in tree:
                 raise RuntimeError(f"unexpected {name}")
-        elif str(ROOT / "vendor" / name) not in tree:
-            raise RuntimeError(f"missing vendored {name}")
+        elif str(packages.get("gen2-" + name, ROOT / "vendor" / name)) not in tree:
+            raise RuntimeError(f"missing expected {name}")
     deps = (run("llvm-readelf", "-d", binary) if profile == "android"
             else run("otool", "-L", binary))
     result = dict(profile=profile, target=target or run("rustc", "-vV").split("host: ")[1].split()[0],
                   mode=mode, cold=cold, build_s=elapsed, stripped_bytes=binary.stat().st_size,
                   dynamic=deps.splitlines()[1:], prebuilt="GEN2_LLAMA_PREBUILT" in os.environ)
+    if args.archives:
+        result["release"] = release
     if profile != "android":
         result["image_mtmd_live_bytes"] = media_bytes(Path(f"{profile}.map"))
     if not target:
@@ -137,6 +194,8 @@ strip = true
         start = monotonic()
         result["reply"] = run(binary, reference)
         result["reply_s"] = monotonic() - start
+    if runtime_example:
+        result["runtime_outcomes"] = exercise_runtime(packages["gen2"], reference)
     print(json.dumps(result))
 
 

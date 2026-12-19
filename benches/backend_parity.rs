@@ -362,7 +362,11 @@ fn run() -> Result<ExitCode, String> {
         println!("\nGEN2_BENCH_NO_WRITE set; not writing a result file.");
         return Ok(ExitCode::SUCCESS);
     }
-    let dir = root.join("benches").join("results").join(&machine.slug);
+    let dir = root
+        .join("benches")
+        .join("results")
+        .join("parity")
+        .join(&machine.slug);
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let file = dir.join(format!(
         "{}-{}-{}.json",
@@ -695,6 +699,9 @@ impl Reference {
             .parse::<u64>()
             .map_err(|e| format!("bad build_number in pin: {e}"))?;
         let manifest = sys_version_in_manifest(root)?;
+        if option_env!("GEN2_LLAMA_REVISION") != Some(pinned_commit.as_str()) {
+            return Err("reference pin differs from the linked Gen2 native revision".into());
+        }
         if manifest != sys_version {
             return Err(format!(
                 "Cargo.toml pins llama-cpp-sys-2 {manifest} but the reference was built for \

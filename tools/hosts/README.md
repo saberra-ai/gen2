@@ -48,7 +48,8 @@ Builds use one job and default to `target/hosts`. You can set
 With local OpenSSL 3, set `OPENSSL_NO_VENDOR=1` and `OPENSSL_DIR` to its prefix.
 
 The patch is for this isolated consumer only. It updates the CUDA feature
-name, unifies the native llama dependency, shares the missing native request
+name, directs the optional peer probe to the same Gen2 wrapper as the runtime,
+shares the missing native request
 projection between local and remote paths, maps transcription to
 `fulltext` and ports preserved context to `Turn::full_context()`. The Pio
 fallback grammar uses strict native decoding with native tools suppressed.

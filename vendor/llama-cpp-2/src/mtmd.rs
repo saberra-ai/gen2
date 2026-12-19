@@ -10,11 +10,11 @@ use std::ptr::NonNull;
 use std::slice;
 use std::sync::{Mutex, MutexGuard};
 
-use crate::context::LlamaContext;
 pub use crate::context::mtmd_audio::{
     MtmdAudioGenerationError, MtmdAudioOutputMode, MtmdAudioStep, MtmdPcmChunk,
 };
 pub use crate::context::mtmd_input::MtmdAudioInputError;
+use crate::context::LlamaContext;
 use crate::model::LlamaModel;
 use crate::token::LlamaToken;
 

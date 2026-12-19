@@ -10,7 +10,7 @@ import sys
 
 SYS = Path(__file__).resolve().parent
 NATIVE = SYS / "llama.cpp"
-COMMIT = "8642541b255bfb5dc39cd351a178be09013a55d6"
+COMMIT = (SYS / "native-revision").read_text().strip()
 LIBRARIES = (
     "llama_cpp_sys_2_common_wrapper", "mtmd", "vendor-hash", "llama-common",
     "llama-common-base", "llama", "ggml", "ggml-base",
@@ -37,6 +37,8 @@ def digest(path):
 
 
 def identity():
+    check((SYS.parent / "llama-cpp-2/Cargo.toml").is_file(),
+          "native import and export require a Gen2 source checkout")
     target = os.environ["TARGET"]
     deployment = os.getenv("MACOSX_DEPLOYMENT_TARGET")
     check(target == os.environ["HOST"] == "aarch64-apple-darwin", f"unsupported target {target}")

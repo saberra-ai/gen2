@@ -27,8 +27,7 @@ path = "src/lib.rs"
 # `cargo publish` sees, and cargo leaves nested packages out of the tarball.
 # Build the companion by name: `cargo build -p gen2-mlxcel`.
 [workspace]
-members = ["crates/gen2-mlxcel", "examples/laya-mobile"]
-exclude = ["vendor/llama-cpp-2", "vendor/llama-cpp-sys-2"]
+members = ["crates/gen2-mlxcel", "examples/laya-mobile", "vendor/llama-cpp-2", "vendor/llama-cpp-sys-2"]
 
 [dependencies]
 
@@ -38,8 +37,8 @@ rustfft = { version = "6", optional = true }
 hound = { version = "3.5", optional = true }
 rubato = { version = "0.16.2", default-features = false }
 # ── Inference backends (all optional; pick at least one) ────────────────────
-llama-cpp-2 = { version = "=0.1.156", path = "vendor/llama-cpp-2", features = ["mtmd", "llguidance"], optional = true }
-llama-cpp-sys-2 = { version = "=0.1.156", path = "vendor/llama-cpp-sys-2", optional = true }
+llama-cpp-2 = { version = "=0.1.156-gen2.1", package = "gen2-llama-cpp-2", path = "vendor/llama-cpp-2", features = ["mtmd", "llguidance"], optional = true }
+llama-cpp-sys-2 = { version = "=0.1.156-gen2.1", package = "gen2-llama-cpp-sys-2", path = "vendor/llama-cpp-sys-2", optional = true }
 
 # mistral.rs. Default features off: pulling its accelerator features in
 # unconditionally would make a plain `cargo build` require a GPU toolchain.
@@ -190,7 +189,6 @@ mockito = "1"
 proptest = "1"
 
 [build-dependencies]
-serde_json = "1"
 # Optional, pinned-source libsoxr/PFFFT build; never enabled by core ASR.
 cmake = { version = "0.1", optional = true }
 

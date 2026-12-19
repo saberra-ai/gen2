@@ -1,3 +1,12 @@
+# gen2-llama-cpp-2
+
+Gen2's fork of llama-cpp-2 0.1.156 uses the matching
+`gen2-llama-cpp-sys-2` native package. Use `gen2` to manage inference
+and resource limits. This low-level wrapper exposes native operations
+including DFlash2 and MTMD audio.
+
+## Upstream README
+
 # llama-cpp-rs-2
 
 [utilityai]: https://utilityai.ca

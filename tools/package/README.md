@@ -1,13 +1,42 @@
 # Check the package a host consumes
 
-Use a Git checkout with its pinned submodule. A crates.io tarball of Gen2
-drops both local wrapper paths. The published 0.1.156 wrappers lack the
-fork's audio API, including `start_mtmd_audio_input`. Use Git or a path
-dependency until matching wrappers and their native source ship on the
-registry. The registry check in CI intentionally propagates verification
-failures. Run it in a clean checkout with `cargo package --list` and
-`cargo publish --dry-run`. Inspect `target/package/gen2-*/Cargo.toml`
-and the package's Cargo.lock to see which wrappers Cargo selected.
+Use a clean checkout with its initialized llama.cpp submodule. Gen2
+depends on two exact-version forks. Cargo removes paths during packaging.
+The package names keep Cargo from substituting stock wrappers that lack
+the native audio API. The Rust imports are unchanged.
+
+Run the coordinated check with stable Cargo and Python 3.12 or newer.
+It targets the two bindings and runtime, leaving unrelated workspace
+members out. No package is uploaded.
+
+```bash
+crates=(-p gen2-llama-cpp-sys-2 -p gen2-llama-cpp-2 -p gen2)
+cargo package --list --locked "${crates[@]}"
+cargo publish --dry-run --locked "${crates[@]}"
+python3 -B tools/package/registry.py
+```
+
+The verifier reads the normalized manifests, including the Apple target
+dependency. It checks the lockfile checksums against the exact archives,
+the native revision against Git and the build inputs against the checkout.
+It requires the default `target/package` directory. A dry run checks a
+staged registry. It makes no claim about public availability or name ownership.
+
+On Apple silicon with the build dependencies cached, run a standalone
+consumer against the verified archives. Set `PIO_TEST_MODEL` to an absolute
+GGUF path. Use a fresh directory for each run.
+
+```sh
+work=$(mktemp -d)
+python3 -B tools/package/consumer.py local "$work/local" --archives
+python3 -B tools/package/consumer.py default "$work/default" --archives
+```
+
+The consumer pins Gen2 by version and patches its three packages to the
+unpacked archives. Cargo builds offline. The client runs a greedy reply,
+then compiles the packaged Rust example and checks streaming and cancellation
+reports in two processes. The generated feature tree and link map stay in
+the host directory.
 
 ## Build and reuse a local native package
 

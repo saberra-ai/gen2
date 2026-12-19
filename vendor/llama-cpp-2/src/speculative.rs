@@ -71,12 +71,16 @@ impl<'model> MtpSpeculative<'model> {
         // SAFETY: both contexts are owned here and outlive the helper handle.
         let raw = unsafe {
             llama_cpp_sys_2::llama_rs_dflash2_speculative_init(
-                target_context.context.as_ptr(), draft_context.context.as_ptr(), n_max as i32,
+                target_context.context.as_ptr(),
+                draft_context.context.as_ptr(),
+                n_max as i32,
             )
         };
         Ok(Self {
             raw: NonNull::new(raw).ok_or(MtpSpeculativeError::InitFailed)?,
-            target_context, draft_context, n_max,
+            target_context,
+            draft_context,
+            n_max,
         })
     }
 

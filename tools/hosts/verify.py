@@ -43,8 +43,8 @@ def check_graph(graph, pio, engine):
         "flock": pio / "vendor/flock/source",
         "pio-gen2": native / "pio-gen2",
         "gen2": engine,
-        "llama-cpp-2": engine / "vendor/llama-cpp-2",
-        "llama-cpp-sys-2": engine / "vendor/llama-cpp-sys-2",
+        "gen2-llama-cpp-2": engine / "vendor/llama-cpp-2",
+        "gen2-llama-cpp-sys-2": engine / "vendor/llama-cpp-sys-2",
     }
     nodes = {node["id"]: node for node in graph["resolve"]["nodes"]}
     ids = {}
@@ -53,10 +53,13 @@ def check_graph(graph, pio, engine):
         if len(matches) != 1 or Path(matches[0]["manifest_path"]).resolve() != directory / "Cargo.toml":
             raise ValueError(f"unexpected Cargo resolution for {name}")
         ids[name] = matches[0]["id"]
+    native_links = [p["id"] for p in graph["packages"] if p.get("links") == "llama"]
+    if native_links != [ids["gen2-llama-cpp-sys-2"]]:
+        raise ValueError("expected a single Gen2 native provider")
     for parent, child in [
         ("pio-flock", "flock"), ("pio-flock", "pio-app-host"),
         ("pio-app-host", "pio-gen2"), ("pio-gen2", "gen2"),
-        ("gen2", "llama-cpp-2"), ("llama-cpp-2", "llama-cpp-sys-2"),
+        ("gen2", "gen2-llama-cpp-2"), ("gen2-llama-cpp-2", "gen2-llama-cpp-sys-2"),
     ]:
         if ids[child] not in nodes[ids[parent]]["dependencies"]:
             raise ValueError(f"missing edge {parent} -> {child}")

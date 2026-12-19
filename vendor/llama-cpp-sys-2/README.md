@@ -1,5 +1,6 @@
-# llama-cpp-sys
+# gen2-llama-cpp-sys-2
 
-Raw bindings to llama.cpp with cuda support.
-
-See [llama-cpp-2](https://crates.io/crates/llama-cpp-2) for a safe API.
+Native llama.cpp bindings for Gen2. This fork of llama-cpp-sys-2 0.1.156
+builds the source included in the package. It requires a C++ toolchain,
+CMake and libclang. Use the matching `gen2-llama-cpp-2` wrapper. Cargo
+permits only one provider of the native `llama` library per dependency graph.

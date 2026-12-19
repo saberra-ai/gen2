@@ -430,10 +430,44 @@ fn native_package(action: &str, directory: &std::ffi::OsStr) {
     );
 }
 
+fn checkout_revision(source: &Path) -> Option<String> {
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .current_dir(source)
+            .args(args)
+            .output()
+            .ok()?;
+        result
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&result.stdout).trim().to_owned())
+    };
+    let repo = git(&["rev-parse", "--absolute-git-dir"])?;
+    println!("cargo:rerun-if-changed={repo}/HEAD");
+    if let Some(reference) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        println!("cargo:rerun-if-changed={repo}/{reference}");
+    }
+    git(&["rev-parse", "HEAD"])
+}
+
 fn main() {
+    let revision = include_str!("native-revision").trim();
+    println!("cargo:rerun-if-changed=native-revision");
+    assert!(revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()));
+    let source = Path::new("llama.cpp");
+    let prebuilt = env::var_os("GEN2_LLAMA_PREBUILT");
+    let checkout = source.join(".git").exists();
+    if checkout {
+        let head = checkout_revision(source).expect("cannot read llama.cpp revision");
+        assert_eq!(head, revision, "llama.cpp differs from native-revision");
+    }
+    let identified = checkout || prebuilt.is_some() || Path::new(".cargo_vcs_info.json").exists();
+    if identified {
+        println!("cargo:gen2_revision={revision}");
+    }
     println!("cargo:rerun-if-env-changed=GEN2_LLAMA_PREBUILT");
     println!("cargo:rerun-if-env-changed=GEN2_LLAMA_EXPORT");
-    if let Some(directory) = env::var_os("GEN2_LLAMA_PREBUILT") {
+    if let Some(directory) = prebuilt {
         assert!(
             env::var_os("GEN2_LLAMA_EXPORT").is_none(),
             "GEN2_LLAMA_PREBUILT conflicts with GEN2_LLAMA_EXPORT"
@@ -619,8 +653,7 @@ fn main() {
         // Extract include paths by checking compiler's environment
         // cc crate sets up MSVC environment internally
         let env_include = compiler
-            .env()
-            .iter()
+            .get_envs()
             .find(|(k, _)| k.eq_ignore_ascii_case("INCLUDE"))
             .map(|(_, v)| v);
 
@@ -707,6 +740,9 @@ fn main() {
     // Would require extra source files to pointlessly
     // be included in what's uploaded to and downloaded from
     // crates.io, so deactivating these instead
+    if identified {
+        config.define("LLAMA_BUILD_COMMIT", revision);
+    }
     config.define("LLAMA_BUILD_TESTS", "OFF");
     config.define("LLAMA_BUILD_EXAMPLES", "OFF");
     config.define("LLAMA_BUILD_SERVER", "OFF");

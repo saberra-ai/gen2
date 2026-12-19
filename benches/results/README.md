@@ -73,15 +73,13 @@ PIO_TEST_MODEL=/path/to/model.gguf cargo bench --bench backend_parity
 cargo bench --bench bench_table -- --write         # regenerate the README table
 ```
 
-`build-llama-bench.sh` resolves the llama.cpp commit from the
-`utilityai/llama-cpp-rs` tag matching the pinned crate version, proves every
-file the crate vendors is byte-identical to that commit (the crate ships a
-subset of llama.cpp without `tools/`, so the reference cannot be built from
-the registry copy itself), configures with the same cmake options the crate's
-`build.rs` uses (`GGML_NATIVE=OFF`, `GGML_OPENMP=ON`, `GGML_BLAS=OFF` and
+`build-llama-bench.sh` requires the clean llama.cpp submodule at the commit
+in `vendor/llama-cpp-sys-2/native-revision`. It builds from that checkout
+with the same CMake settings as the native package
+(`GGML_NATIVE=OFF`, `GGML_OPENMP=ON`, `GGML_BLAS=OFF` and
 `GGML_METAL=ON` on macOS, static, no curl), builds `llama-bench` into
 `target/llama-bench/`, and writes `llama-cpp-pin.txt` here. The harness reads
-the pin, checks it against `Cargo.toml`, and checks every `build_commit`
+the pin, checks the wrapper version and the linked native revision, and checks every `build_commit`
 llama-bench reports against it before recording anything. `GEN2_BENCH_CUDA=1`
 adds `GGML_CUDA=ON` for the NVIDIA row.
 
@@ -92,7 +90,11 @@ nothing).
 
 ## Files
 
-`<machine-slug>/<YYYY-MM-DD>-<gen2-sha7>-<model-slug>.json`
+The generator reads only `parity/`. Earlier runs directly under
+`m4pro-14c-64g/` used a different native revision. They remain available
+for historical comparisons. Embedded runtime and audio results use separate schemas.
+
+`parity/<machine-slug>/<YYYY-MM-DD>-<gen2-sha7>-<model-slug>.json`
 
 - `machine-slug` is derived from the chip, core count and RAM
   (`m4pro-14c-64g`), not the hostname, so a machine keeps its identity across

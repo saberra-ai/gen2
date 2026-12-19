@@ -672,10 +672,10 @@ checks exactly that. Shipping the runtime itself is the host application's job
 — Google publishes `liblitert-lm.so` for Android and a `CLiteRTLM` XCFramework
 for iOS.
 
-Publishable to crates.io: every dependency of the root crate resolves from
-the registry, and the one backend whose dependencies cannot (mlxcel) lives in
-the companion crate instead. CI runs `cargo publish --dry-run` so a release
-cannot be surprised by a regression.
+Use a checkout with its submodule initialized until the Gen2 wrapper packages
+are available on the registry. CI runs a coordinated dry run for the native
+bindings, Rust wrapper and runtime. See the [package checks](tools/package/README.md)
+for the dependency and archive checksums.
 
 ```sh
 cargo test

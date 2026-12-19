@@ -1,4 +1,4 @@
-//! The README benchmark table, generated from `benches/results/**/*.json`.
+//! The README benchmark table, generated from `benches/results/parity/**/*.json`.
 //!
 //! Humans never edit the table. Every row comes from a result file written by
 //! `benches/backend_parity.rs`, so a number in the README can be traced to
@@ -77,7 +77,12 @@ fn run(root: &Path, write: bool, check: bool, max_age_days: Option<i64>) -> Resu
         ));
     }
 
-    let results = load_results(&results_dir)?;
+    let revision = fs::read_to_string(root.join("vendor/llama-cpp-sys-2/native-revision"))
+        .map_err(|e| e.to_string())?;
+    if pin.commit != revision.trim() {
+        return Err("reference pin differs from native-revision".into());
+    }
+    let results = load_results(&results_dir.join("parity"))?;
     let mut rows = Vec::new();
     let mut invalid = 0usize;
     for r in &results {
