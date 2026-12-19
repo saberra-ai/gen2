@@ -490,7 +490,8 @@ impl<'a> Turn<'a> {
     }
 
     /// Refuse to begin work at or after this monotonic deadline.
-    /// Once admitted to the controller, use cancellation to interrupt execution.
+    /// A queued refusal leaves staged input out of the session history.
+    /// Once inference starts, use cancellation to interrupt it.
     pub fn start_before(mut self, deadline: std::time::Instant) -> Self {
         self.start_before = Some(deadline);
         self
@@ -773,6 +774,10 @@ impl<'a> Turn<'a> {
             chat = chat.system_override(Some(system));
         }
         let mut clock = recording.as_ref().map(|r| r.clock.clone());
+        let deadline = self.start_before.map(|_| super::event::PendingInput {
+            mark,
+            clock: clock.get_or_insert_with(Arc::default).clone(),
+        });
         if let Some(costs) = self.resume_costs {
             let _ = clock.get_or_insert_with(Arc::default).resume.set(Box::new(
                 crate::planning::ResumeRequest {
@@ -798,6 +803,7 @@ impl<'a> Turn<'a> {
             model,
             cancel: self.cancel,
             settled: Settled {
+                deadline,
                 pin: Some(pin),
                 recording: recording.map(|mut recording| {
                     recording.started();

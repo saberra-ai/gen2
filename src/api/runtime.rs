@@ -1844,6 +1844,7 @@ mod tests {
             assert!(when >= deadline);
             assert!(matches!(ended, Err(Error::DeadlineExceeded)));
         });
+        assert!(waiting.is_empty(), "retry would replay the refused input");
         let report = rt.execution_report(id).unwrap();
         assert_eq!(report.outcome, crate::planning::Outcome::Refused);
         assert!(report.queue_delay_us.is_some());
@@ -1859,6 +1860,107 @@ mod tests {
                 .text(),
             "next"
         );
+        assert_eq!(peer.count("start_session"), 1);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn queued_deadline_preserves_an_open_tool_call_without_reporting() {
+        use crate::{
+            Session,
+            test_support::Gate,
+            types::message::{Message, ToolCall},
+        };
+        let rt = Runtime::builder()
+            .execution_history(0)
+            .shared_gpu_permit(true)
+            .build()
+            .unwrap();
+        let gate = Gate::new();
+        let owner = Script::new().on_gpu().say(["first"]);
+        owner.block_next_prefill(gate.clone());
+        let first = rt.scripted_in(owner, 0);
+        let second = rt.scripted_in(Script::new().on_gpu().say(["next"]), 0);
+        let running = first.generate("occupy").stream().unwrap();
+        assert!(gate.wait_until_reached());
+        let mut session = Session::new();
+        session.push_user("weather?");
+        session.push(Message::assistant_tool_calls(vec![ToolCall {
+            id: "c1".into(),
+            r#type: "function".into(),
+            function: FunctionDefinition {
+                description: None,
+                name: "weather".into(),
+                arguments: serde_json::json!({}),
+            },
+        }]));
+        let original = serde_json::to_value(&session).unwrap();
+        let revision = session.revision();
+        let next_id = session.next_message_id();
+        let reply = Message::tool_result_for("c1", "clear");
+        let turn = second
+            .turn(&mut session)
+            .message(reply.clone())
+            .start_before(Instant::now() + std::time::Duration::from_millis(100));
+        assert!(turn.request_id().is_none());
+        let result = turn.stream_async().await.unwrap().finish().await;
+        gate.open();
+        assert!(matches!(result, Err(Error::DeadlineExceeded)));
+        assert_eq!(serde_json::to_value(&session).unwrap(), original);
+        assert_eq!(session.revision(), revision);
+        assert_eq!(session.next_message_id(), next_id);
+        assert_eq!(running.finish().unwrap().text(), "first");
+        assert_eq!(
+            second
+                .turn(&mut session)
+                .message(reply)
+                .run_async()
+                .await
+                .unwrap()
+                .text(),
+            "next"
+        );
+        assert_eq!(session.len(), 4);
+    }
+
+    #[test]
+    fn dropping_a_queued_stream_releases_capacity_before_the_gpu_permit() {
+        use crate::{Session, test_support::Gate};
+        let rt = Runtime::builder()
+            .queue_limits(1, 4096)
+            .execution_history(4)
+            .shared_gpu_permit(true)
+            .build()
+            .unwrap();
+        let gate = Gate::new();
+        let owner = Script::new().on_gpu().say(["first"]);
+        owner.block_next_prefill(gate.clone());
+        let first = rt.scripted_in(owner, 0);
+        let peer = Script::new().on_gpu().say(["next"]);
+        let second = rt.scripted_in(peer.clone(), 0);
+        let running = first.generate("occupy").stream().unwrap();
+        assert!(gate.wait_until_reached());
+        let mut session = Session::new();
+        let stream = second
+            .turn(&mut session)
+            .user("abandoned")
+            .stream()
+            .unwrap();
+        let wait_for = |n| {
+            let until = Instant::now() + std::time::Duration::from_secs(1);
+            while rt.gpu_permit_stats().unwrap().waiters != n {
+                assert!(Instant::now() < until, "expected {n} waiters");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        wait_for(1);
+        drop(stream);
+        wait_for(0);
+        let next = second.generate("replacement").stream().unwrap();
+        assert_eq!(peer.count("start_session"), 0);
+        gate.open();
+        assert_eq!(running.finish().unwrap().text(), "first");
+        assert_eq!(next.finish().unwrap().text(), "next");
         assert_eq!(peer.count("start_session"), 1);
     }
 
@@ -1880,6 +1982,7 @@ mod tests {
             .run()
             .unwrap_err();
         assert!(matches!(err, Error::Busy) && err.is_retryable());
+        assert!(chat.events().is_empty());
         assert!(chat.is_empty());
         let err = model
             .turn(&mut chat)

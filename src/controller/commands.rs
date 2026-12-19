@@ -1516,6 +1516,9 @@ pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> C
                 return ControlFlow::Continue;
             }
             if start_before.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                if let Some(clock) = clock {
+                    let _ = clock.refused_start.set(());
+                }
                 emit_must_deliver(
                     state.metrics.as_ref(),
                     &tx,

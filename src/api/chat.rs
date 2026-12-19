@@ -48,7 +48,7 @@ pub struct Chat<'a> {
     session: &'a mut Session,
     /// How long the transcript was before this turn added anything, so a turn
     /// refused before it runs can leave the conversation as it found it.
-    mark: usize,
+    mark: InputMark,
     spec: GenSpec,
     thinking: ThinkingMode,
     tools: Option<(Vec<ToolSpec>, String)>,
@@ -61,6 +61,20 @@ pub struct Chat<'a> {
     system_override: Option<Option<String>>,
     handler: Option<ToolHandler<'a>>,
     tool_depth: usize,
+}
+
+enum InputMark {
+    Legacy(usize),
+    Staged(usize),
+}
+
+impl InputMark {
+    fn withdraw(self, session: &mut Session) {
+        match self {
+            Self::Legacy(mark) => session.rollback_to(mark),
+            Self::Staged(mark) => session.discard_staged(mark),
+        }
+    }
 }
 
 /// Dispatches one tool call and returns its output as text.
@@ -78,7 +92,7 @@ impl<'a> Chat<'a> {
             // Starts from the engine's configured defaults, so anything set at
             // build time applies unless this turn overrides it.
             spec: engine.default_gen_spec(),
-            mark: session.len(),
+            mark: InputMark::Legacy(session.len()),
             engine,
             session,
             thinking: ThinkingMode::default(),
@@ -91,7 +105,7 @@ impl<'a> Chat<'a> {
     }
 
     pub(crate) fn mark_before_staging(mut self, mark: usize) -> Self {
-        self.mark = mark;
+        self.mark = InputMark::Staged(mark);
         self
     }
 
@@ -341,7 +355,7 @@ impl<'a> Chat<'a> {
 
         loop {
             let turn = Chat {
-                mark: session.len(),
+                mark: InputMark::Legacy(session.len()),
                 engine,
                 session,
                 spec: spec.clone(),
@@ -470,7 +484,7 @@ impl<'a> Chat<'a> {
                 engine.capabilities()
             })
         {
-            session.rollback_to(self.mark);
+            self.mark.withdraw(session);
             return Err(Error::Unsupported(media.into()));
         }
 
@@ -545,7 +559,7 @@ impl<'a> Chat<'a> {
             cancel,
         }) {
             if matches!(error, Error::Busy) {
-                session.rollback_to(self.mark);
+                self.mark.withdraw(session);
             }
             return Err(error);
         }

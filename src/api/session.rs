@@ -1075,6 +1075,24 @@ impl Session {
         self.set_active(ids, "rollback", false);
     }
 
+    /// Undo only the private pushes of a turn refused before it started.
+    /// Even a hidden tool result would make its still-open call invalid.
+    pub(crate) fn discard_staged(&mut self, mark: usize) {
+        let count = self.active.len() - mark;
+        if count == 0 {
+            return;
+        }
+        for id in self.active.drain(mark..) {
+            self.index.remove(&id);
+        }
+        self.records.truncate(self.records.len() - count);
+        self.events.truncate(self.events.len() - count);
+        self.projection.truncate(mark);
+        self.next_id -= count as u64;
+        self.revision -= count as u64;
+        self.fingerprint = self.compute_fingerprint();
+    }
+
     /// Record that the engine shed `n` messages this turn.
     pub(crate) fn note_shed(&mut self, n: usize) {
         self.shed = self.shed.saturating_add(n);

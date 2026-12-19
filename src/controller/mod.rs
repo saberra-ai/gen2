@@ -1213,17 +1213,18 @@ fn run_loop_with_engine(
 
     state.cache = cache;
     loop {
+        let now = Instant::now();
         let next = pending
             .iter()
             .enumerate()
-            .filter_map(|(i, job)| job.start_deadline().map(|deadline| (deadline, i)))
+            .filter_map(|(i, job)| job.wakeup(now).map(|deadline| (deadline, i)))
             .min();
         if let Some((deadline, index)) = next
             && Instant::now() >= deadline
-            && let Some(expired) = pending.remove(index)
+            && let Some(terminal) = pending.remove(index)
         {
             // RunTurn checks stop and expiry before acquiring a slot or touching the backend.
-            commands::dispatch_cmd(expired.dequeue(), &mut state);
+            commands::dispatch_cmd(terminal.dequeue(), &mut state);
         }
         let idle = state.tick_idle();
         let idle_wait = || {

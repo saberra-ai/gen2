@@ -137,6 +137,7 @@ impl SessionSlot<'_> {
 /// keeps the `&mut Session`: the async surface pulls events here, and writes
 /// the outcome to the session back on the caller's side.
 pub(crate) struct StreamCore {
+    pub(crate) deadline: Option<PendingInput>,
     pub(crate) recording: Option<Box<crate::planning::Recording>>,
     inner: TokenStream,
     pin: Option<super::runtime::ResidencyPin>,
@@ -167,8 +168,24 @@ struct StreamFailure {
     message: String,
 }
 
+pub(crate) struct PendingInput {
+    pub(crate) mark: usize,
+    pub(crate) clock: Arc<crate::planning::ControllerClock>,
+}
+
+impl PendingInput {
+    pub(crate) fn withdraw(&self, session: &mut SessionSlot<'_>) -> bool {
+        if self.clock.refused_start.get().is_none() {
+            return false;
+        }
+        session.get().discard_staged(self.mark);
+        true
+    }
+}
+
 /// What a finished stream leaves behind for the session.
 pub(crate) struct Settled {
+    pub(crate) deadline: Option<PendingInput>,
     pub(crate) pin: Option<super::runtime::ResidencyPin>,
     pub(crate) recording: Option<Box<crate::planning::Recording>>,
     #[cfg(feature = "validation")]
@@ -203,6 +220,7 @@ impl StreamCore {
             failed: None,
             response: None,
             cancel,
+            deadline: settled.deadline,
             recording: settled.recording,
             pin: settled.pin,
             close_after: settled.close_after,
@@ -223,6 +241,7 @@ impl StreamCore {
             model,
             cancel,
             Settled {
+                deadline: None,
                 pin: None,
                 recording,
                 #[cfg(feature = "validation")]
@@ -274,7 +293,7 @@ impl StreamCore {
                 Some(Err(e)) => {
                     self.done = true;
                     if let Some(mut recording) = self.recording.take() {
-                        recording.end(if matches!(e, Error::DeadlineExceeded) {
+                        recording.end(if recording.clock.refused_start.get().is_some() {
                             crate::planning::Outcome::Refused
                         } else {
                             crate::planning::Outcome::Failed
@@ -455,6 +474,9 @@ impl Iterator for EventStream<'_> {
 
 impl Drop for EventStream<'_> {
     fn drop(&mut self) {
+        if let Some(input) = &self.core.deadline {
+            input.withdraw(&mut self.session);
+        }
         // An ephemeral session is over with its stream, however it ended; the
         // engine must not keep bookkeeping for it.
         if let SessionSlot::Owned(session) = &self.session {

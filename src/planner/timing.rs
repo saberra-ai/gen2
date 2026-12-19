@@ -41,6 +41,7 @@ pub struct ControllerTiming {
 #[derive(Default, Debug)]
 #[doc(hidden)]
 pub struct ControllerClock {
+    pub(crate) refused_start: OnceLock<()>,
     pub(crate) resume: OnceLock<Box<super::ResumeRequest>>,
     pub(crate) dispatch: OnceLock<Instant>,
     pub(crate) queue_delay: OnceLock<u64>,

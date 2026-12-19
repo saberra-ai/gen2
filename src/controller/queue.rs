@@ -115,8 +115,9 @@ impl Envelope {
         )
     }
 
-    pub(super) fn start_deadline(&self) -> Option<Instant> {
+    pub(super) fn wakeup(&self, now: Instant) -> Option<Instant> {
         match &self.cmd {
+            ControllerCmd::RunTurn { receiver, .. } if receiver.strong_count() == 0 => Some(now),
             ControllerCmd::RunTurn { start_before, .. } => *start_before,
             _ => None,
         }
