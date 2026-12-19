@@ -2,7 +2,7 @@
 
 This is a development snapshot from the implementation branch based on `eddff569`. The [roadmap](embedded-inference-roadmap.md) defines release criteria. A working example or a passing fixture establishes only the behavior exercised. No Gen2 1.0 performance or platform claim is qualified yet.
 
-The [latest checks](#idle-release-and-load-outcomes) cover opt-in eviction and load reports. The [calibration checks](#verified-calibration-profiles) cover verified model selection. The [previous regression run](#regression-results-for-the-analysis-changes) covers execution analysis, load recovery and the mobile clients. The [five-minute Llama run](#five-minute-llama-run-at-5a86cbd0) is the longest instrumented cycle test recorded here.
+The [latest checks](#catalog-selection-across-hosts) cover the C, Swift, Java and Python catalog interfaces. [Recovery checks](#idle-release-and-load-outcomes) cover opt-in eviction and load reports. The [calibration checks](#verified-calibration-profiles) cover verified model selection. The [previous regression run](#regression-results-for-the-analysis-changes) covers execution analysis, load recovery and the mobile clients. The [five-minute Llama run](#five-minute-llama-run-at-5a86cbd0) is the longest instrumented cycle test recorded here.
 
 ## What works in the local checkout
 
@@ -15,7 +15,7 @@ The [latest checks](#idle-release-and-load-outcomes) cover opt-in eviction and l
 | M4 | Scoped snapshots, miss reasons, verified token prefixes, [revocable disk prewarming](#revocable-snapshot-preparation), and [persistent histories](../../tests/session_store.rs). CPU Qwen and Llama disk restores matched live text and prefix lengths. Both refused edited assistant histories. Two concurrent forks reused 512 input tokens in total and matched cold greedy output under aligned prefill. A [two-hour restart](#resuming-after-process-exit) recovered 600 history records on Qwen and exercised two native conversations. | Production host traces, longer gaps, device-specific copy costs and broader native parity. |
 | M5 | Pressure samples with expiry, idle eviction, active model pins, checked reservations and [opt-in recovery with idle releases](#idle-release-and-load-outcomes). Qwen embeddings and BGE reranking shared one ledger and released both charges. A live race forced one authorized smaller model. A separate Qwen run recovered from a 16,384-token refusal with a 2,048-token window covering the declared input and output. The defaults refused. On [two native snapshots](../../benches/results/embedded/README.md#native-snapshot-compression), LZ4 saved 1.12% and 1.51% but increased median paired time. The measured policy declined it. Exact restoration and a cold budget fallback both matched retained replies. | Check more storage profiles, additional fault categories, every allocation and cleanup path, and [72-hour qualification](../../benches/soak/README.md). Two smoke cycles returned to zero owned charges. |
 | M6 | Bounded [verified profiles](#verified-calibration-profiles), [sampled memory limits](#sampled-memory-limits), explicit import and export, separate cancellations and failures, and opt-in two-window comparisons with ranking tests. | The [held-out launch](../../benches/results/embedded/README.md#check-a-frozen-forecast) yielded 7.23% and 9.10% median absolute percentage error for repeated decode only. [Unseen 16-token previews](../../benches/results/embedded/README.md#forecast-unseen-text-previews) had 8.30% and 3.07% median completion error. On [naturally stopped sentences](../../benches/results/embedded/README.md#forecast-short-replies-that-end-naturally), median completion errors ranged from 7.01% to 12.47% over two launches per model. Measure longer tasks, energy and additional devices. The [DFlash2 catalog tests](../../tests/draft_selection.rs) use synthetic headers and historical cost inputs. The required 27B pair has not been measured here. |
-| M7 | [Rust example](../embedded-runtime.md), [offline bundle](../../examples/offline_bundle/README.md), [native package checks](../../tools/package/README.md) and [C ABI](../../bindings/gen2-ffi/README.md). [SwiftUI and Android apps](../../examples/embedded-mobile/) build for arm64 with the iOS 26.5 and Android 36 SDKs. The [Pio and Flock replay](../../tools/hosts/qualification.md#paired-local-sockets-at-0deebbd6) matched 20 replies in-process. Two paired socket runs passed on one Mac, including transport shutdown during generation. | Physical devices, cross-device and cross-process failure tests, public distribution and five [independent developer integrations](../../tools/package/README.md). |
+| M7 | [Rust example](../embedded-runtime.md), [offline bundle](../../examples/offline_bundle/README.md), [native package checks](../../tools/package/README.md), [C ABI](../../bindings/gen2-ffi/README.md) and [Python wheel](../../bindings/gen2-python/README.md). [SwiftUI and Android apps](../../examples/embedded-mobile/) build for arm64 with the iOS 26.5 and Android 36 SDKs. The [Pio and Flock replay](../../tools/hosts/qualification.md#paired-local-sockets-at-0deebbd6) matched 20 replies in-process. Two paired socket runs passed on one Mac, including transport shutdown during generation. | Physical devices, cross-device and cross-process failure tests, public distribution and five [independent developer integrations](../../tools/package/README.md). |
 
 ## Measurements and limits
 
@@ -81,10 +81,10 @@ The [mobile examples](../../examples/embedded-mobile/) share ABI v1. On macOS th
 
 | Device build | Target | Measured artifact |
 | --- | --- | --- |
-| SwiftUI | arm64, iOS 16 minimum, SDK 26.5 | 46,920,920-byte stripped executable linked to the static Gen2 library |
-| Android | arm64-v8a, API 28 minimum, SDK 36, NDK 29 | 47,405,589-byte unsigned APK with JNI, Gen2 and the shared C++ runtime |
+| SwiftUI | arm64, iOS 16 minimum, SDK 26.5 | 47,041,592-byte stripped executable linked to the static Gen2 library |
+| Android | arm64-v8a, API 28 minimum, SDK 36, NDK 29 | 47,504,429-byte unsigned APK with JNI, Gen2 and the shared C++ runtime |
 
-These builds include [load reports](../../bindings/gen2-ffi/README.md). The desktop and simulator Swift probes rejected a corrupt file and read the refusal without exposing its filename. The desktop JNI probe observed a severe pressure refusal. Both hosts read a successful load report on Qwen. The [artifact checker](../../examples/embedded-mobile/check_device.py) verified all 13 current ABI functions on the device and simulator builds.
+These builds at `4d993bf2` include [load reports](../../bindings/gen2-ffi/README.md). The desktop and simulator Swift probes rejected a corrupt file and read the refusal without exposing its filename. The desktop JNI probe observed a severe pressure refusal. Both hosts read a successful load report on Qwen. The [artifact checker](../../examples/embedded-mobile/check_device.py) verified all 14 current ABI functions on the device and simulator builds.
 
 Both use the Rust debug profile. These sizes exclude model weights. Host checks inspected the target architectures, linked libraries and ABI symbols. The APK also passed the alignment check. The Android activity has yet to run. No physical device result is available.
 
@@ -377,7 +377,7 @@ At the same revision the default library passed 1,350 tests, the combined featur
 
 The [load report checks](../../tests/selection.rs) cover failed selection, expiration before the first attempt and a file changed after preview, all with history disabled. JSON and display output omit raw errors and file paths. Unknown quantization labels no longer echo caller input. The follow-up run passed 1,468 library tests, 26 integration tests and 15 live checks. The native recovery report matched the load ID, attempts and admission measurements on the subsequent turn.
 
-The [C11 and C++17 consumers](../../bindings/gen2-ffi/tests/consumer.c) read load refusals and retried missing files with both the external-only and llama.cpp libraries. With Qwen they also tested severe pressure and stable successful reports across turns, including cancellation. The C ABI still uses one installed model per conversation and no automatic degradation.
+The [C11 and C++17 consumers](../../bindings/gen2-ffi/tests/consumer.c) read load refusals and retried missing files with both the external-only and llama.cpp libraries. With Qwen they also tested severe pressure and stable successful reports across turns, including cancellation. That revision used one installed file per conversation. [Catalog support](#catalog-selection-across-hosts) followed.
 
 ### Regression results for load reports
 
@@ -397,6 +397,26 @@ The runtime and tests matched `e408f48d` during the regression run. The bindings
 The combined build enabled snapshot compression, Tokio, validation, the external API and resource auditing. Strict Clippy passed with defaults, resource auditing, auditing plus compression and the four selected DFlash2 test targets. The six live Saluki and DFlash2 tests still need the paired models. Two offline consumers kept their lockfiles and reproduced their original Qwen replies. This run reused the existing package controls.
 
 The [instrumented Qwen smoke test](../../benches/soak/README.md) ran two cycles per configuration. Managed idle charges returned to zero after each cycle. All tracked owners balanced at teardown, and open descriptors and threads returned to their warmed counts. Teardown RSS remained 8,480 KiB above baseline with default loading and 8,080 KiB above baseline with history enabled. The latter verified six turn analyses and used a fixed 2,048-token context. The different context settings preclude comparing history overhead. The short runs leave long-term growth unresolved.
+
+## Catalog selection across hosts
+
+JSON previews at `4fd55fb8` include `selected`, the same ID used by Rust, or null on refusal. The first seven rows of the [load report regression table](#regression-results-for-load-reports) reproduced their previous counts, including ignored cases. Both historical lockfiles and Qwen replies matched. The separate DFlash2 configuration was outside this rerun.
+
+The [C ABI at `4d993bf2`](../../bindings/gen2-ffi/README.md#approve-a-local-catalog) accepts host-approved local files, optional digests and scores, and an ordered recovery policy. The [Python tests at `3055a4a2`](../../bindings/gen2-python/tests/test_gen2.py) used CPU placement, Qwen3 0.6B and Llama 3.2 3B, both Q4_K_M. The scores of 80 and 90 are test inputs. The budgets below are managed charges, not process RSS.
+
+| Budget | Requested context | Quality floor | Decision |
+| --- | ---: | ---: | --- |
+| 8,192 MiB | 2,048 | 80 | Preview chose Llama, estimated at 3,098 MiB |
+| 1,551 MiB | 2,048 | 80 | Preview chose Qwen at its estimated charge |
+| 1,551 MiB | 2,048 | 85 | Neither candidate met both constraints |
+| 1,551 MiB | 16,384 | 80 | Default load refused after one attempt |
+| 1,551 MiB | 16,384 | 80 | With 1,536 prompt and 512 output tokens reserved, the retry loaded Qwen at 2,048 and generated a reply |
+
+The last case rejected a 513-token start. The completed turn referenced the load ID from the successful retry. The tests derive the smaller budget from the local preview so it can change across platforms. The live catalog test exercised context reduction. Live CPU fallback and late switching to a smaller file through the ABI remain unverified.
+
+The Swift probe selected the available file over a higher-scoring missing one on macOS and in the simulator. The macOS JNI probe checked two missing candidates with insufficient or absent quality evidence. It used a separate single-file handle for generation. Both device builds passed [artifact inspection](#mobile-text-hosts).
+
+The [Python wheel](../../bindings/gen2-python/README.md) installed offline in an empty CPython 3.14 environment on macOS arm64. Five repeated runs each passed five tests, including cancellation of a task, early stream exit and a subsequent reply on the same conversation. The README example returned a Brazilian city. The wheel requires a separately built matching native library and local weights. C11 and C++17 passed with both library configurations. The installed wheel passed three tests against the external-only library with the two live tests skipped. It passed all five after rebuilding the default library. The Linux CI job uses the source tree and remains unverified.
 
 ## Verified calibration profiles
 
