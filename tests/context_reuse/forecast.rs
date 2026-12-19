@@ -34,7 +34,7 @@ fn context(hit: bool) -> GenerationContext {
     }
 }
 
-fn discard_spare(rt: &Runtime) {
+pub(super) fn discard_spare(rt: &Runtime) {
     for thermal in [Some(Thermal::Fair), None] {
         let start = Instant::now();
         loop {

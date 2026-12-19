@@ -269,3 +269,6 @@ fn preview_never_claims_a_spare_or_overrides_a_host_veto() {
 
 #[path = "context_reuse/forecast.rs"]
 mod forecast;
+
+#[path = "context_reuse/prepare.rs"]
+mod prepare;

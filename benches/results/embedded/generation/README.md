@@ -84,3 +84,62 @@ The [Qwen launches](predispatch/qwen-1.json) ([2](predispatch/qwen-2.json), [3](
 cargo test --locked --offline --test context_reuse -- \
   --exact forecast::replay_predispatch_forecasts --nocapture
 ```
+
+## Prepare the empty context before submission
+
+A host can [prepare a context](../../../../docs/embedded-runtime.md#prepare-an-empty-context-before-the-first-request) while the model is resident and an independent request is likely. On this Mac, finishing preparation before submission saved about 31 ms of the caller’s wait. Calling it synchronously at submission offered no consistent advantage.
+
+### First request in a fresh process
+
+Each process verified and loaded a model, then ran its first four-token request. One process in each comparison prepared an empty context before calling `stream()`. The other created the context on demand. These are medians in milliseconds across three processes per arm. The clocks exclude loading weights and building the request. A three-run median gives a first-use check only.
+
+| Model | Worker time | First text on demand | First text prepared | Complete on demand | Complete prepared | Worker plus complete |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3 0.6B | 29.6 | 50.4 | 18.9 | 60.9 | 30.3 | 58.8 |
+| Llama 3.2 3B | 29.4 | 113.4 | 80.2 | 146.7 | 114.9 | 144.3 |
+
+### Paired resident requests
+
+Each prepared process then measured 34 pairs, giving 102 comparisons per model. Both arms started without a spare. All 408 paired responses and 12 first requests matched the expected four words. Every prompt used one full cold KV batch with reasoning off and greedy decoding. The runtime had one session slot, a 4,096 MiB resident limit, 4,096 tokens of context, `FirstText` prefill and no built-in meta prompt. The test required a native create for each on-demand generation, a reuse for each prepared generation and a reset after every answer.
+
+Times below are milliseconds from calling `stream()`. First text ends at the first nonempty delta. Completion ends when `finish()` returns. The last column includes waiting for the controller snapshot confirming zero active sessions. We pooled the 102 measurements per arm and used nearest rank for p95. The request and its schedule preview were built before timing. The earlier [forecast experiment](#forecast-before-dispatch) included load commit in its clocks.
+
+| Model | Arm | First p50 | First p95 | Complete p50 | Complete p95 | Cleanup observed p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3 0.6B | On demand | 49.3 | 55.1 | 60.0 | 68.2 | 70.6 |
+| Qwen3 0.6B | Prepared | 18.3 | 21.6 | 28.7 | 35.3 | 37.8 |
+| Llama 3.2 3B | On demand | 101.9 | 115.5 | 133.4 | 153.1 | 156.2 |
+| Llama 3.2 3B | Prepared | 70.3 | 80.0 | 101.8 | 122.0 | 125.1 |
+
+Preparation finished before submission in this experiment. It reduced both the wait for first text and the wait for the complete answer in every pair. We required at least 10 ms of median paired savings on both clocks in every launch. The smallest launch median was 30.9 ms for first text and 30.9 ms for completion. All prepared requests produced text within 100 ms. All 102 prepared Qwen requests finished within that time. Only 4 of 102 prepared Llama requests did.
+
+For a caller that blocks on preparation, add the worker time to each prepared completion before comparing pairs. The median worker cost was 31.5 ms on Qwen and 32.1 ms on Llama. The median paired difference including that work was 0.02 ms faster on Qwen and 0.34 ms slower on Llama. Preparation shifts when Gen2 allocates the context. It still requires the full prompt and all four token selections. We measured neither wasted work from unused contexts in production nor energy savings.
+
+| Model | Round 1 captures | Round 2 captures | Round 3 captures |
+| --- | --- | --- | --- |
+| Qwen | [On demand](prepared/qwen-1-0.json), [prepared and pairs](prepared/qwen-1-1.json) | [On demand](prepared/qwen-2-0.json), [prepared and pairs](prepared/qwen-2-1.json) | [On demand](prepared/qwen-3-0.json), [prepared and pairs](prepared/qwen-3-1.json) |
+| Llama | [On demand](prepared/llama-1-0.json), [prepared and pairs](prepared/llama-1-1.json) | [On demand](prepared/llama-2-0.json), [prepared and pairs](prepared/llama-2-1.json) | [On demand](prepared/llama-3-0.json), [prepared and pairs](prepared/llama-3-1.json) |
+
+### Repeat the measurements
+
+The [test](../../../../tests/context_reuse/prepare.rs) used the [pinned models](../../../fixtures/embedded/models.json) on the same M4 Pro, macOS 26.3, Rust 1.98.0 and llama.cpp revision `8642541b255bfb5dc39cd351a178be09013a55d6`. All 29 layers ran on Metal. The release executable had SHA-256 `12d59506c8e51d259a371162db9e9f3266cca621dc1379f157d14ba3570b44e8`. A separate low-priority Qwen pilot shared this machine.
+
+Replay both sets of captures without loading weights. The replay checks the 10 ms threshold per launch and prints paired median differences and win counts, including the serial comparison. These summaries were added after the live captures.
+
+```sh
+cargo test --locked --offline --test context_reuse -- \
+  --exact prepare::replay_preparation --nocapture
+```
+
+For a new measurement, set `PIO_TEST_MODEL` and `GEN2_FIRST_TEXT_MODEL` as in the [forecast test](#replay). Use a new directory per model and round. Run with `GEN2_PREPARE_FIRST=0` for the first on-demand request only, and `1` for a prepared first request followed by the 34 pairs.
+
+```sh
+out=$(mktemp -d)
+for arm in 0 1; do
+  GEN2_PREPARE_FIRST=$arm GEN2_PREPARE_OUTPUT="$out/$arm.json" \
+    cargo test --release --locked --offline --test context_reuse -- \
+      --ignored --exact prepare::live_preparation --test-threads=1
+done
+```
+
+In rounds 1 and 3 we ran Qwen 0, Qwen 1, Llama 1, Llama 0. Round 2 reversed that order. Inside a launch we alternated which arm ran first, starting with on demand. Each pair used the same word. The 34 pairs cycled through apple, blue, green, red, white and black. Before each arm a brief fair thermal signal invalidated the previous spare. We withdrew the signal and waited for the controller to process it before timing. This models a missing spare. The test does not predict how often real workloads lose one.

@@ -65,6 +65,7 @@ fn check_ownership(cpu_only: bool) {
         let rt = Runtime::builder()
             .resident_memory_budget_mb(4096)
             .max_active_sessions(1)
+            .shared_gpu_permit(true)
             .execution_history(0)
             .include_meta(false)
             .prefill_policy(PrefillPolicy::FirstText)
@@ -116,6 +117,28 @@ fn check_ownership(cpu_only: bool) {
         };
         expect(GenerationContext::Created);
         let parked = u64::from(reuse);
+        if reuse {
+            let before = ownership::snapshot();
+            let permits = rt.gpu_permit_stats().unwrap();
+            assert!(waiting.prepare_context().unwrap());
+            assert!(!waiting.prepare_context().unwrap());
+            let ready = settled(&rt, 1, charge);
+            assert_eq!(ready.created, baseline.created + 1);
+            let after = ownership::snapshot();
+            let done = rt.gpu_permit_stats().unwrap();
+            assert_eq!(done.grants - permits.grants, u64::from(!cpu_only));
+            assert!(!done.busy && done.waiters == 0);
+            for key in ["llama_sessions", "llama_pullers", "streams", "llama_models"] {
+                assert_eq!(after.get(key), before.get(key), "{key}");
+            }
+            expect(GenerationContext::Reused);
+        } else {
+            assert!(matches!(
+                waiting.prepare_context(),
+                Err(gen2::Error::Unsupported(_))
+            ));
+            assert_eq!(settled(&rt, 0, charge), baseline);
+        }
         for word in ["apple", "blue", "green", "apple"] {
             check(word);
             settled(&rt, parked, charge);
@@ -133,6 +156,11 @@ fn check_ownership(cpu_only: bool) {
             baseline.created + created
         );
         assert!(sampled.explain_schedule().expected_context.is_none());
+        assert!(matches!(
+            sampled.prepare_context(),
+            Err(gen2::Error::Unsupported(_))
+        ));
+        expect(GenerationContext::Reused);
         let sampled = sampled.run().unwrap();
         assert!(!sampled.text().is_empty());
         assert_eq!(
@@ -157,6 +185,9 @@ fn check_ownership(cpu_only: bool) {
                 Event::TextDelta(_)
             ));
             expect(GenerationContext::Created);
+            if reuse {
+                assert!(matches!(waiting.prepare_context(), Err(gen2::Error::Busy)));
+            }
             if drain {
                 stream.canceller().cancel();
                 assert_eq!(
@@ -170,11 +201,38 @@ fn check_ownership(cpu_only: bool) {
             expect(GenerationContext::Created);
         }
 
+        if reuse && !cpu_only {
+            let before = settled(&rt, 0, charge);
+            std::thread::scope(|scope| {
+                let handle = scope.spawn(|| model.generate("discard").greedy().prepare_context());
+                let start = Instant::now();
+                while !rt.gpu_permit_stats().unwrap().busy {
+                    assert!(!handle.is_finished(), "missed native context allocation");
+                    assert!(start.elapsed() < Duration::from_secs(3));
+                    std::thread::yield_now();
+                }
+                publish(&rt, Some(Thermal::Fair), None);
+                publish(&rt, None, None);
+                assert!(matches!(handle.join().unwrap(), Err(gen2::Error::Busy)));
+            });
+            let after = settled(&rt, 0, charge);
+            assert_eq!(after.created, before.created + 1);
+            assert_eq!(after.released, before.released + 1);
+            expect(GenerationContext::Created);
+        }
+
         check("apple");
         settled(&rt, parked, charge);
         rt.evict(&model).unwrap();
         settled(&rt, 0, 0);
         expect(GenerationContext::Created);
+        if reuse {
+            assert!(matches!(
+                waiting.prepare_context(),
+                Err(gen2::Error::ModelNotLoaded)
+            ));
+            settled(&rt, 0, 0);
+        }
         check("blue");
         settled(&rt, parked, charge);
 
@@ -233,6 +291,10 @@ fn check_ownership(cpu_only: bool) {
             .run()
             .unwrap();
         assert_eq!(rt.stats().active_sessions, 1);
+        if reuse {
+            assert!(matches!(waiting.prepare_context(), Err(gen2::Error::Busy)));
+            assert_eq!(rt.stats().active_sessions, 1);
+        }
         let contexts = counts("llama_contexts");
         assert_eq!(contexts.created - contexts.released, 1);
         assert_eq!(contexts.created, before_strict + 1);
@@ -243,6 +305,9 @@ fn check_ownership(cpu_only: bool) {
         publish(&rt, None, Some(Pressure::Constrained));
         assert_eq!(rt.memory_snapshot().pressure, Pressure::Constrained);
         assert!(waiting.explain_schedule().expected_context.is_none());
+        if reuse {
+            assert!(matches!(waiting.prepare_context(), Err(gen2::Error::Busy)));
+        }
         assert_eq!(
             request("blue").explain_schedule().context_policy,
             preview(ContextPolicy::Host)

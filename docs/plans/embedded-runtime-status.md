@@ -711,6 +711,12 @@ The Swift probe selected the available file over a higher-scoring missing one on
 
 The [Python wheel](../../bindings/gen2-python/README.md) installed offline in an empty CPython 3.14 environment on macOS arm64. Five repeated runs each passed five tests, including cancellation of a task, early stream exit and a subsequent reply on the same conversation. The README example returned a Brazilian city. The wheel requires a separately built matching native library and local weights. C11 and C++17 passed with both library configurations. The installed wheel passed three tests against the external-only library with the two live tests skipped. It passed all five after rebuilding the default library. The Linux CI job uses the source tree and remains unverified.
 
+## Prepare an empty context for independent text
+
+An eligible [one-shot generation](../embedded-runtime.md#prepare-an-empty-context-before-the-first-request) can ask a resident controller to allocate the empty context before first use. The opt-in reuses the existing spare, scheduling policy and session limit. The [native tests](../../tests/context_reuse/prepare.rs) checked that the next compatible request could use a different input, a thermal veto invalidated preparation, shared prompts refused it and an evicted handle stayed unloaded.
+
+On [three launches per model plus six on-demand first-use controls](../../benches/results/embedded/generation/README.md#prepare-the-empty-context-before-submission), all 420 replies matched. Excluding preparation from the caller’s wait saved a median of 31.1 ms per paired completion for Qwen and 31.5 ms for Llama. Counting it left less than 0.4 ms of median paired difference on each model. Preparation is explicit and needs idle time. These four-token independent calls do not qualify the 2K retained-history target.
+
 ## Verified independent generations
 
 A [trial](../embedded-runtime.md#forecast-independent-generations) can issue a one-shot generation or a conversation turn. It keeps its original planning key and records the exact observation key after a write. The [CPU tests](../../tests/verified_calibration.rs) on Qwen and Llama covered a later unrelated conversation, missing history, preview without execution, cancellation and single use. No report was substituted for a missing request.

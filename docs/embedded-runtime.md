@@ -208,6 +208,28 @@ For repeated independent prompts, opt in with `Runtime::builder().reuse_one_shot
 
 This option defaults to off. The first call pays for construction. The controller synchronizes and clears KV buffers before handing the allocation to another call. This can delay the next request after the caller has received its answer. Clearing KV provides no guarantee of secure erasure of all native working memory. A host veto on prewarming, observed memory pressure, model eviction or an incompatible session can discard the spare. Strict, speculative, tool, grammar and sampled requests bypass reuse. A cancelled or disconnected request cannot donate a spare while the controller sees cancellation or fails terminal delivery.
 
+### Prepare an empty context before the first request
+
+Use `Generation::prepare_context()` when a short independent request is likely, the model is resident and the app has time to do work before submission. Enable `reuse_one_shot_contexts(true)` on the runtime. The call is synchronous. Run it on a worker during the idle window. The request builder remains usable.
+
+```rust
+fn prepare_generation_if_idle(reply: &gen2::model::Generation<'_>) -> gen2::Result<()> {
+    use gen2::Error;
+    match reply.prepare_context() {
+        Ok(_) | Err(Error::Busy | Error::ModelNotLoaded | Error::Unsupported(_)) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+```
+
+A result of `Ok(true)` means Gen2 created an empty native context. `Ok(false)` means a spare was already available. Either outcome leaves the spare available to the next compatible request on that model. The call never tokenizes input, starts a session, samples an answer or consumes a request ID. The real generation still processes the whole prompt with cold KV. For a known long input, consider [preparing the prefix](#prepare-a-known-prompt-before-a-request) instead.
+
+Only a request with `TryReuse` can prepare. The controller also checks for a compatible local model, conflicting shared prompts, a free session slot, other work, memory pressure and host permission. When the shared GPU permit is enabled, native allocation on GPU needs an immediate background grant. The controller never removes a live session to make space. A thermal veto during allocation discards the result. A native allocation already in progress can delay foreground work until it returns.
+
+On a shared M4 Pro, [204 paired four-token requests](../benches/results/embedded/generation/README.md#prepare-the-empty-context-before-submission) saved about 31 ms of median caller wait on each of two models when preparation had finished before submission. Counting the worker time removed that advantage. Skip preparation if the user is already waiting.
+
+After an idle period, call `explain_schedule()` again to see whether a spare is still available. Another request can take it. Eviction, cancellation of the consuming request and pressure can leave the next request needing a fresh allocation. Dropping the builder alone leaves the model’s empty spare available. To release the model and its spare explicitly, call `runtime.evict(&model)` when idle.
+
 ## Explain a completed turn
 
 Enable `execution_history(n)` with a positive capacity. Run the streaming example with `GEN2_EXPLAIN_ANALYZE=1` to print the analysis alongside the original report. Use `GEN2_EXPLAIN_ANALYZE=json` for a second JSON record. Save the turn ID before dispatch to investigate a refusal or a dropped stream.
