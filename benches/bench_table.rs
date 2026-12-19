@@ -300,10 +300,10 @@ fn render(rows: &[&ResultRow], invalid: usize) -> String {
         out.push_str("_No valid results yet. Run `benches/build-llama-bench.sh`, then `PIO_TEST_MODEL=… cargo bench --bench backend_parity`._\n");
     } else {
         out.push_str(
-            "| Model | Machine | tg128 gen2 (tok/s) | tg128 llama-bench (tok/s) | tg128 ratio | pp512 gen2 (tok/s) † | pp512 llama-bench (tok/s) | pp512 ratio † | TTFT (ms) | llama.cpp | Date |\n",
+            "| Model | Machine | tg128 gen2 (tok/s) | tg128 llama-bench (tok/s) | tg128 ratio | pp512 gen2 (tok/s) † | pp512 llama-bench (tok/s) | pp512 ratio † | TTFT (ms) | Gen2 | llama.cpp | Date |\n",
         );
         out.push_str(
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |\n",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |\n",
         );
         // The same machine label once per slug, so a renamed machine cannot
         // produce two spellings in one table.
@@ -315,7 +315,7 @@ fn render(rows: &[&ResultRow], invalid: usize) -> String {
             let tg_ratio = r.gen2_tg.0 / r.ref_tg.0.max(f64::MIN_POSITIVE);
             let pp_ratio = r.gen2_pp.0 / r.ref_pp.0.max(f64::MIN_POSITIVE);
             out.push_str(&format!(
-                "| {} {} | {} | {} | {} | {:.2} | {} | {} | {:.2} | {} | `{}` | {} |\n",
+                "| {} {} | {} | {} | {} | {:.2} | {} | {} | {:.2} | {} | `{}` | `{}` | {} |\n",
                 r.model_name,
                 r.quant,
                 labels[r.machine_slug.as_str()],
@@ -326,6 +326,7 @@ fn render(rows: &[&ResultRow], invalid: usize) -> String {
                 pm(r.ref_pp, 0),
                 pp_ratio,
                 pm(r.ttft_ms, 1),
+                r.gen2_short,
                 &r.llama_cpp_commit[..8.min(r.llama_cpp_commit.len())],
                 r.date,
             ));

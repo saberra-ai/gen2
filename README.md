@@ -559,13 +559,14 @@ assert_eq!(handle.placement(), Placement::Remote("workshop-mac"));
 gen2 against `llama-bench` built from the same llama.cpp commit the crate links, on the same file; the method, the result schema and how to add a machine are in [benches/results/README.md](benches/results/README.md).
 
 <!-- bench:begin -->
-| Model | Machine | tg128 gen2 (tok/s) | tg128 llama-bench (tok/s) | tg128 ratio | pp512 gen2 (tok/s) † | pp512 llama-bench (tok/s) | pp512 ratio † | TTFT (ms) | llama.cpp | Date |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| Llama-3.2-3B-Instruct Q4_K_M | Apple M4 Pro, 64 GB, macOS 26.3 (25D125) | 70.3 ± 3.5 | 76.5 ± 3.0 | 0.92 | 92 ± 3 | 953 ± 15 | 0.10 | 5597.8 ± 168.7 | `8642541b` | 2026-12-19 |
+| Model | Machine | tg128 gen2 (tok/s) | tg128 llama-bench (tok/s) | tg128 ratio | pp512 gen2 (tok/s) † | pp512 llama-bench (tok/s) | pp512 ratio † | TTFT (ms) | Gen2 | llama.cpp | Date |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| Llama-3.2-3B-Instruct Q4_K_M | Apple M4 Pro, 64 GB, macOS 26.3 (25D125) | 78.8 ± 2.7 | 80.5 ± 2.5 | 0.98 | 256 ± 12 | 776 ± 77 | 0.33 | 2008.7 ± 96.1 | `cc60489` | `8642541b` | 2026-12-19 |
+| Llama-3.2-3B-Instruct Q4_K_M | Apple M4 Pro, 64 GB, macOS 26.3 (25D125) | 70.3 ± 3.5 | 76.5 ± 3.0 | 0.92 | 92 ± 3 | 953 ± 15 | 0.10 | 5597.8 ± 168.7 | `ff0b875` | `8642541b` | 2026-12-19 |
 
 Median ± sample standard deviation over n=5 repetitions after one warmup, greedy, batch 1, both sides on the same GGUF and the same llama.cpp commit. Ratio is gen2 ÷ llama-bench. † pp512 through gen2 includes chat template + session setup, so it is reported, not targeted. TTFT is gen2's prefill-start-to-first-token; llama-bench has no equivalent. Raw samples, machine fingerprint and model hash: `benches/results/`.
 
-2 result files marked `valid: false` (throttled or noisy) are not shown.
+3 result files marked `valid: false` (throttled or noisy) are not shown.
 <!-- bench:end -->
 
 ## Backends
