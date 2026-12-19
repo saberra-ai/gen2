@@ -52,6 +52,12 @@ GEN2_LATENCY_OUTPUT="$out/history.jsonl" PIO_SCHEDULER_TRIALS=20 \
 python3 -B benches/responsiveness.py "$out"/*.jsonl
 ```
 
+## Host pressure
+
+The [host pressure matrix](host-pressure.jsonl) contains a separate functional probe in debug and release builds. Each build ran Qwen then Llama. Each model ran four pairs of new conversations and warm appends in normal, limited, limited, normal order. A final promotion case paused background work and brought it to the foreground. The checker verifies the order, token counts, overruns and observed clocks. It reports mean first visible time for each pair of observations. The promotion case stays separate. See [setup and results](../../../../docs/plans/embedded-runtime-status.md#host-pressure-and-live-priority) for the synthetic signal and test commands.
+
+## Verify the records
+
 To validate the archived files and recompute the statistics in microseconds from the repository root, run
 
 ```sh

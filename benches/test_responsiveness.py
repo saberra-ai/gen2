@@ -48,3 +48,30 @@ class ResponsivenessTests(unittest.TestCase):
         rows[-2]["report"]["kv_reuse"] = "Cold"
         with self.assertRaisesRegex(ValueError, "missing retained"):
             responsiveness.history(rows, 20)
+
+    def test_pressure_pairs_report_step_costs_and_separate_promotions(self):
+        metrics = responsiveness.pressure(records("host-pressure.jsonl"))
+        qwen = metrics["release"]["qwen"]
+        self.assertEqual(qwen["limited"]["steps"], 162)
+        self.assertEqual(qwen["limited"]["over_target_steps"], 0)
+        self.assertEqual(qwen["normal"]["over_target_steps"], 9)
+        self.assertEqual(qwen["promotion"]["paused_at"], 2)
+        self.assertEqual(metrics["debug"]["llama"]["limited"]["over_target_steps"], 155)
+
+    def test_pressure_rejects_incomplete_or_mixed_launches(self):
+        rows = records("host-pressure.jsonl")
+        for bad in [rows[:-1], rows[1:] + rows[:1], rows[:9] + rows[:9] + rows[18:]]:
+            with self.assertRaises(ValueError):
+                responsiveness.pressure(bad)
+
+    def test_pressure_requires_observed_limits_and_consistent_clocks(self):
+        for key, value in [("max_limited_tokens", 9), ("limited_steps", 0),
+                           ("over_target_steps", 200), ("max_step_us", 1)]:
+            rows = records("host-pressure.jsonl")
+            rows[2]["stats"][key] = value
+            with self.assertRaises(ValueError, msg=key):
+                responsiveness.pressure(rows)
+        rows = records("host-pressure.jsonl")
+        rows[-1]["paused_at"] += 1
+        with self.assertRaises(ValueError):
+            responsiveness.pressure(rows)

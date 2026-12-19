@@ -1,9 +1,10 @@
-"""Validate and summarize Gen2's cancellation and retained-history probes."""
+"""Validate and summarize Gen2's cancellation, retained-history and pressure probes."""
 import argparse
 import json
+from itertools import product
 from math import ceil
 from pathlib import Path
-from statistics import median_low
+from statistics import mean, median_low
 
 
 def require(ok, reason):
@@ -92,9 +93,65 @@ def history(rows, trials):
             for name, times in visible.items()}
 
 
+def pressure_steps(row, limited):
+    stats = row["stats"]
+    require(all(type(v) is int and v >= 0 for v in stats.values()), "invalid counter")
+    steps = stats["steps"]
+    require(steps == stats["adaptive_steps"] > 0 and stats["max_adaptive_tokens"] > 0,
+            "missing adaptive batches")
+    require(stats["limited_requests"] == stats["limited_steps"] == limited,
+            "unverified batch count")
+    maximum = stats["max_limited_tokens"]
+    require((0 < maximum <= 8 if limited else maximum == 0)
+            and maximum <= stats["max_adaptive_tokens"], "token ceiling")
+    if steps == limited:
+        require(maximum == stats["max_adaptive_tokens"], "unreported oversized batch")
+    overruns = stats["over_target_steps"]
+    require(0 < stats["max_step_us"] and overruns <= steps
+            and (overruns > 0) == (stats["max_step_us"] > 16_000), "overrun clock")
+
+
+def pressure(rows):
+    """Two build profiles, two models, four ordered conversation pairs and one promotion."""
+    require(len(rows) == 36, "incomplete pressure matrix")
+    order = [(limit, warm) for limit in (False, True, True, False) for warm in (False, True)]
+    result = {}
+    launches = product(("debug", "release"), ("qwen", "llama"))
+    for index, (build, model) in enumerate(launches):
+        group = rows[index * 9:(index + 1) * 9]
+        require(all(r["build"] == build and r["model"] == model for r in group),
+                "mixed builds or models")
+        for row, (limit, warm) in zip(group, order):
+            require(row.get("limited") is limit and row.get("warm") is warm, "prompt order")
+            require(positive(row["first_visible_us"]) and positive(row["elapsed_us"])
+                    and row["first_visible_us"] <= row["elapsed_us"], "visible clock")
+            pressure_steps(row, row["stats"]["steps"] if limit else 0)
+        promotion = group[-1]
+        paused = promotion["paused_at"]
+        steps = promotion["stats"]["steps"]
+        require(positive(paused) and paused < steps and "MTL" in promotion["offload"],
+                "missing paused Metal prompt")
+        pressure_steps(promotion, steps - paused)
+        metrics = {"promotion": promotion}
+        result.setdefault(build, {})[model] = metrics
+        for limit, label in [(False, "normal"), (True, "limited")]:
+            turns = [r for r in group[:-1] if r["limited"] == limit]
+            stats = [r["stats"] for r in turns]
+            metrics[label] = dict(
+                steps=sum(s["steps"] for s in stats),
+                over_target_steps=sum(s["over_target_steps"] for s in stats),
+                max_step_us=max(s["max_step_us"] for s in stats),
+                new_mean_us=mean(r["first_visible_us"] for r in turns if not r["warm"]),
+                append_mean_us=mean(r["first_visible_us"] for r in turns if r["warm"]),
+            )
+    return result
+
+
 def summarize(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     require(rows, "empty file")
+    if path.name == "host-pressure.jsonl":
+        return dict(file=path.name, metrics=pressure(rows))
     cancel = "phase" in rows[0]
     trials = len(rows) // (2 if cancel else 4) - 1
     require(trials >= 20, "need at least 20 measured trials")
