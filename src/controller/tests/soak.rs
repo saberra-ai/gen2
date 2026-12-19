@@ -711,3 +711,60 @@ fn expired_background_jobs_cannot_starve_a_foreground_decode() {
         );
     }
 }
+
+#[test]
+fn shared_gpu_serves_a_ready_primary_before_an_earlier_background_controller() {
+    use crate::{Priority, Runtime, Session};
+    use std::time::Instant;
+
+    fn wait_until(condition: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !condition() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    let rt = Runtime::builder().shared_gpu_permit(true).build().unwrap();
+    let model = |reply| {
+        let gate = Gate::new();
+        let script = Script::new().on_gpu().say([reply]);
+        script.block_next_prefill(gate.clone());
+        (rt.scripted_in(script, 0), gate)
+    };
+    let (holder, held) = model("holder");
+    let (background, background_started) = model("background");
+    let (primary, primary_started) = model("primary");
+
+    let owner = holder.generate("hold").stream().unwrap();
+    let acquired = held.wait_until_reached();
+    let mut session = Session::new();
+    let earlier = background
+        .turn(&mut session)
+        .user("index")
+        .priority(Priority::Background)
+        .stream()
+        .unwrap();
+    let queued_first = wait_until(|| rt.gpu_permit_stats().unwrap().waiters == 1);
+    let later = primary.generate("chat").stream().unwrap();
+    let both_queued = wait_until(|| rt.gpu_permit_stats().unwrap().waiters == 2);
+
+    held.open();
+    let started = wait_until(|| primary_started.is_reached() || background_started.is_reached());
+    let primary_first = primary_started.is_reached() && !background_started.is_reached();
+    primary_started.open();
+    background_started.open();
+
+    assert!(
+        acquired && queued_first && both_queued,
+        "failed to stage contention"
+    );
+    assert!(started, "neither waiting controller began prefill");
+    assert!(primary_first, "background prefill ran before ready primary");
+    assert_eq!(later.finish().unwrap().text(), "primary");
+    assert_eq!(earlier.finish().unwrap().text(), "background");
+    assert_eq!(owner.finish().unwrap().text(), "holder");
+}
