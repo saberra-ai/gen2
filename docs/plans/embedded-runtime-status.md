@@ -407,6 +407,8 @@ A clean checkout compiled all three staged packages during `cargo publish --dry-
 
 The SwiftUI arm64 device executable measured 46,637,848 bytes after stripping. The unsigned arm64 Android APK measured 47,323,509 bytes and passed alignment and ABI checks. Both builds used the same targets and SDKs as the [earlier builds](#mobile-text-hosts) and exclude the weights. The installed Swift app passed its offline Qwen smoke in a fresh iPhone 16 simulator on iOS 26.5. These runs do not exercise a physical phone.
 
+The [isolated Pio and Flock replay](../../tools/hosts/paired-f040bfb1.json) used the same clean Gen2 revision. Both protocol tests passed. All 20 replies matched the reconstructed path, including 16 retained turns, with 9,193 prompt tokens on each path. A revision gap caused reconstruction and a profile mismatch was denied. Two paired socket runs on one Mac produced identical receipts. They exercised foreground chat, dictation, permission revocation, cancellation after partial output, receiver loss and shutdown. These results apply to the [isolated host fixture](../../tools/hosts/README.md). Cross-device failures and production rollout are still open.
+
 ## Repeat the checks
 
 Start with the pinned submodule and approved local files. Use the smaller Qwen artifact for `PIO_TEST_MODEL` and the larger Llama artifact for `PIO_TEST_SECOND_MODEL`. For the utility ledger check, set `GEN2_TEST_EMBEDDER` to the Qwen3 Embedding 0.6B Q8_0 GGUF and `GEN2_TEST_RERANKER` to the BGE reranker v2 M3 Q4_K_M GGUF. Tests that need a real model are opt-in. Do not count an ignored test as a pass.
