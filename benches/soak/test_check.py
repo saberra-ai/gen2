@@ -48,6 +48,29 @@ class Qualification(unittest.TestCase):
         with self.assertRaises(ValueError):
             run(rows)
 
+    def test_pressure_cycles_require_trim_and_next_readmission(self):
+        rows = self.fixture()
+        rows[1].update(pressure_trims=1, cache_resumes=0, kv_before_trim=4096)
+        rows[2].update(pressure_trims=2, cache_resumes=1, kv_before_trim=8192)
+        self.assertEqual(run(rows)["pressure_trims"], 2)
+        self.assertEqual(run(rows)["cache_resumes"], 1)
+        for key, value in (("pressure_trims", 1), ("pressure_trims", 2.0),
+                           ("kv_before_trim", 0), ("kv_before_trim", True), ("kv_before_trim", 129 << 20),
+                           ("cache_resumes", 0), ("cache_resumes", True), ("cache_resumes", 2)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                run([*rows[:2], dict(rows[2], **{key: value}), rows[3]])
+        for field in ("pressure_trims", "cache_resumes", "kv_before_trim", "kv_bytes"):
+            first = rows[1].copy()
+            del first[field]
+            with self.subTest(missing=field), self.assertRaises(ValueError):
+                run([rows[0], first, *rows[2:]])
+        old = self.fixture()
+        self.assertEqual(run(old)["cache_resumes"], 0)
+        with self.assertRaises(ValueError):
+            run([*old[:2], *rows[2:]])
+        with self.assertRaises(ValueError):
+            run([*rows[:2], *old[2:]])
+
     def test_short_and_interrupted_runs_do_not_qualify(self):
         for audited in (False, True):
             rows = self.fixture(audited)

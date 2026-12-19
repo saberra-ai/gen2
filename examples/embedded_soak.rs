@@ -1,4 +1,11 @@
-use gen2::{Runtime, Session, event::Event, model::ThinkingMode, output::FinishReason};
+use gen2::{
+    Runtime, Session,
+    advanced::runtime::KvCachePolicy,
+    event::Event,
+    model::ThinkingMode,
+    output::FinishReason,
+    planning::{HostSignals, Pressure},
+};
 use serde_json::json;
 use std::{
     process::Command,
@@ -67,12 +74,30 @@ fn main() -> Result<()> {
     exercise(&path, run_id, seconds, false)
 }
 
+fn publish_pressure(runtime: &Runtime, level: Pressure) {
+    let start = Instant::now();
+    loop {
+        let mut sample = HostSignals::at(Instant::now());
+        sample.pressure = Some(level);
+        if runtime.update_host_signals(sample) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::yield_now();
+    }
+}
+
 fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Result<()> {
     let analyze = std::env::var("GEN2_SOAK_ANALYSIS").as_deref() == Ok("1");
-    let runtime = Runtime::builder()
+    let pressure = std::env::var("GEN2_SOAK_PRESSURE").as_deref() == Ok("1");
+    let cache_mb = if pressure { 128 } else { 0 };
+    let mut builder = Runtime::builder()
         .resident_memory_budget_mb(4096)
-        .execution_history(if analyze { 2 } else { 0 })
-        .build()?;
+        .execution_history(if analyze { 2 } else { 0 });
+    if pressure {
+        builder = builder.kv_cache(KvCachePolicy::memory("soak", cache_mb << 20));
+    }
+    let runtime = builder.build()?;
     let budget = runtime.memory_snapshot().budgets.inference_resident_mb;
     let charge = || -> Result<u64> {
         let ledger = runtime.inspect_local_admission(path)?.ledger;
@@ -81,7 +106,7 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
         assert!(total <= budget);
         Ok(total)
     };
-    assert_eq!(charge()?, 0);
+    assert_eq!(charge()?, cache_mb);
     let planned = || runtime.load_with(path).context(2048).load();
     let mut model = if analyze {
         planned()?
@@ -102,7 +127,14 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
         Ok((report.request_id, trace.id))
     };
     let start = Instant::now();
+    let mut pressure_trims = 0u64;
+    let mut cache_resumes = 0u64;
     for cycle in 1u64.. {
+        if pressure && cycle > 1 {
+            assert!(runtime.resume_kv_cache()?);
+            assert_eq!(charge()?, cache_mb);
+            cache_resumes += 1;
+        }
         if analyze && cycle > 1 {
             let next = planned()?;
             assert_eq!(model.id(), next.id());
@@ -110,7 +142,7 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
         }
         runtime.preload(&model)?;
         let resident = charge()?;
-        assert!(resident > 0);
+        assert!(resident > cache_mb);
         let work = runtime.reserve_working_memory(1)?;
         let peak = charge()?;
         assert_eq!(peak, resident + 1);
@@ -153,7 +185,7 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
         drop(work);
         assert_eq!(charge()?, resident);
         runtime.evict(&model)?;
-        assert_eq!(charge()?, 0);
+        assert_eq!(charge()?, cache_mb);
         runtime.preload(&model)?;
         assert_eq!(charge()?, resident);
         let restored = model
@@ -172,7 +204,26 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
             assert_eq!(runtime.execution_reports().len(), 2);
             analyzed += 3;
         }
-        runtime.evict(&model)?;
+        let kv_before_trim = if pressure {
+            let bytes = runtime.kv_cache_stats().memory_bytes;
+            assert!(bytes > 0, "no snapshot to trim");
+            publish_pressure(&runtime, Pressure::Severe);
+            assert_eq!(runtime.trim_idle()?, 1);
+            assert!(runtime.kv_cache_stats().suspended);
+            assert_eq!(charge()?, 0);
+            publish_pressure(&runtime, Pressure::Normal);
+            assert!(!runtime.resume_kv_cache()?);
+            let cooldown = Instant::now();
+            while runtime.host_state().cooling_down {
+                assert!(cooldown.elapsed() < Duration::from_secs(15));
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            pressure_trims += 1;
+            bytes
+        } else {
+            runtime.evict(&model)?;
+            0
+        };
         let probe = runtime.reserve_working_memory(1)?;
         assert!(runtime.reserve_working_memory(budget).is_err());
         assert_eq!(charge()?, 1);
@@ -194,6 +245,8 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
             "{}",
             json!({
                 "run_id":run_id, "owners":owners(), "kv_bytes":kv_bytes,
+                "pressure_trims":pressure_trims, "cache_resumes":cache_resumes,
+                "kv_before_trim":kv_before_trim,
                 "cycle":cycle, "elapsed_ms":elapsed.as_millis(), "cancelled":cycle,
                 "analyzed":analyzed, "recovered":cycle, "refused":cycle, "reloaded":cycle, "rss_kib":rss,
                 "peak_rss_kib":high, "descriptors":descriptors, "threads":threads,

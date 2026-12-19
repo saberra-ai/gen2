@@ -20,6 +20,22 @@ analyses per cycle and rejects a mid-run change of mode. Older logs count
 as zero analyses. Without the variable the probe keeps the original load
 path with diagnostics disabled. Compare memory only within the same mode.
 
+Set `GEN2_SOAK_PRESSURE=1` to keep a 128 MiB scoped cache inside the same
+4,096 MiB budget. Use a model that supports session snapshots. Each cycle
+verifies that a snapshot exists, publishes a synthetic severe memory reading,
+then trims the idle model and snapshots. It publishes a normal reading,
+checks that immediate readmission fails and waits for cooldown. The next
+cycle must reserve the cache again before reloading weights. This mode
+works with or without `GEN2_SOAK_ANALYSIS=1`.
+
+For a pressure run of N cycles the checker expects N trims and N − 1
+readmissions. The initial reservation happens at construction. Each idle
+sample records `kv_before_trim` in bytes, `kv_bytes` after trim and cumulative
+`pressure_trims` and `cache_resumes`. The checker rejects skipped cycles,
+empty trims and changes in mode. Older logs without pressure fields remain
+valid in the original mode. These samples exercise host signals on demand.
+They do not demonstrate how an OS delivers warnings or reclaims memory.
+
 The argument is the minimum active time in seconds. Zero runs two cycles.
 For a pilot use 86400 seconds and check the completed log with
 `python3 benches/soak/check.py --require-24h pilot.jsonl`. The pilot and

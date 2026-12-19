@@ -76,6 +76,19 @@ class Audit:
             raise ValueError("missing turn analysis")
         if cycle > 1 and bool(analyzed) != bool(self.last.get("analyzed", 0)):
             raise ValueError("analysis mode changed")
+        trims = row.get("pressure_trims", 0)
+        resumes = row.get("cache_resumes", None if trims else 0)
+        before = row.get("kv_before_trim", 0)
+        if type(trims) is not int or trims not in (0, cycle):
+            raise ValueError("missing pressure trim")
+        if type(resumes) is not int or resumes != max(trims - 1, 0):
+            raise ValueError("missing cache readmission")
+        if type(before) is not int or not 0 <= before <= 128 * 1024 * 1024 or bool(before) != bool(trims):
+            raise ValueError("invalid snapshot size before trim")
+        if trims and (type(row.get("kv_bytes")) is not int or row["kv_bytes"] != 0):
+            raise ValueError("retained snapshot after trim")
+        if cycle > 1 and bool(trims) != bool(self.last.get("pressure_trims", 0)):
+            raise ValueError("pressure mode changed")
         if not 0 < row["elapsed_ms"] - self.last["elapsed_ms"] <= MAX_GAP_MS:
             raise ValueError("missing or stalled activity")
         if any(row[k] for k in ("idle_mb", "active_sessions", "resident_models", "working_mb")):
@@ -126,6 +139,8 @@ class Audit:
             delta = teardown["rss_kib"] - self.baseline["rss_kib"]
         return dict(status=f"{required_hours}h_observed" if required_hours else "smoke",
                     analyzed=self.last.get("analyzed", 0), owners_checked=tracked, cycles=self.last["cycle"], elapsed_ms=self.last["elapsed_ms"],
+                    pressure_trims=self.last.get("pressure_trims", 0),
+                    cache_resumes=self.last.get("cache_resumes", 0),
                     peak_charge_mb=self.max_charge, peak_rss_kib=peak,
                     idle_min_rss_kib=self.idle_min, idle_max_rss_kib=self.idle_max,
                     teardown_rss_delta_kib=delta)
