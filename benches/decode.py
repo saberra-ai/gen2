@@ -103,7 +103,7 @@ def check_step(row, length, observed, paired):
     if not paired:
         require(counts == {"draft_n": 0, "draft_n_accepted": 0}, "unexpected speculation")
     if not observed:
-        require(row.keys().isdisjoint({"prefill", "native", "decode", "yields", "kv_reuse", "outcome", "longest_text_gap_us"}),
+        require(row.keys().isdisjoint({"one_shot", "prefill", "native", "decode", "yields", "kv_reuse", "outcome", "longest_text_gap_us"}),
                 "unexpected history")
         return
     require(row["kv_reuse"] == "Cold" and row["outcome"] == "Length"
@@ -127,6 +127,8 @@ def check_step(row, length, observed, paired):
                 and (steps > 8 or max(sizes) == prefill["max_adaptive_tokens"])
                 and (sum(sizes) == row["prompt_tokens"] if steps <= 8 else sum(sizes) < row["prompt_tokens"]),
                 "invalid prompt batch sizes")
+    if "one_shot" in row:
+        require(row["one_shot"] is True and "native" in row, "expected observed one-shot generation")
     if "native" in row:
         phases = row["native"]
         require(isinstance(phases, dict) and {"tokenization", "prefill", "sampling", "decode"} <= phases.keys(),
@@ -139,7 +141,8 @@ def check_step(row, length, observed, paired):
         require(phases["sampling"]["total_us"] + phases["decode"]["total_us"] <= work["total_us"],
                 "native clocks exceed pull time")
         if not paired:
-            require(phases["decode"]["calls"] == phases["sampling"]["calls"] == n,
+            advances = n - 1 if "one_shot" in row else n
+            require(phases["decode"]["calls"] == advances and phases["sampling"]["calls"] == n,
                     "unexpected ordinary native activity")
     if not paired:
         require("draft" not in work, "unexpected blocks")

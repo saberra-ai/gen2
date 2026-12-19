@@ -524,6 +524,7 @@ mod tests {
             deltas.push(event.unwrap());
         }
         let response = stream.finish().await.unwrap();
+        assert_eq!(model.runtime().stats().active_sessions, 0);
         assert_eq!(
             deltas,
             vec![

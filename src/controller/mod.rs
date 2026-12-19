@@ -1274,7 +1274,8 @@ fn refresh_active_turns(state: &mut ControllerState, _queued: bool) {
             output.full_at_tick_start =
                 chat.state.is_generating() && output.available.load(Ordering::Acquire) == 0;
             if output.full_at_tick_start && !chat.cancel.load(Ordering::Acquire) {
-                commands::expire_generation(id, chat, timeout, &state.metrics);
+                return commands::expire_generation(id, chat, timeout, &state.metrics)
+                    && chat.one_shot();
             }
         }
         false

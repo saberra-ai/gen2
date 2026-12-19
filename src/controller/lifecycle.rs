@@ -88,12 +88,12 @@ pub(super) fn terminate_runtime_owned(
     outcome: RuntimeOutcome,
     metrics: &metrics::ControllerMetrics,
 ) {
-    // An earlier failed send already counted this channel. A stop ordered
-    // from another channel can still have a live event receiver.
-    let terminal_event = if matches!(
-        chat.state,
-        ChatRunState::Completed(CompletionReason::ReceiverDropped)
-    ) {
+    let terminal_attempted = chat.one_shot() && chat.state.is_terminal();
+    let terminal_event = if terminal_attempted
+        || matches!(
+            chat.state,
+            ChatRunState::Completed(CompletionReason::ReceiverDropped)
+        ) {
         None
     } else if chat.state.is_capturing_microphone()
         && matches!(outcome, RuntimeOutcome::Failed(FailureReason::Timeout))

@@ -715,6 +715,12 @@ impl Session {
                 ));
             }
         }
+        let capped_text = gen_spec.max_tokens.is_some_and(|limit| limit > 0)
+            && gen_spec.output_mode == crate::generation::OutputMode::Text
+            && gen_spec.grammar.is_none()
+            && self.strict_request.is_none()
+            && (self.bundle.mtmd_ctx.is_none()
+                || media_parts(self.messages.read().iter()).next().is_none());
         if gen_spec.max_tokens.is_none() {
             gen_spec.max_tokens = self.settings.stopping.max_tokens;
         }
@@ -767,6 +773,7 @@ impl Session {
             self.hooks.clone(),
             self.bundle.clone(),
             state_slot,
+            capped_text,
             state,
             sampler,
             gen_spec,

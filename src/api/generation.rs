@@ -243,6 +243,7 @@ impl Staged {
     pub(crate) fn turn<'a>(self, model: &'a Model, session: &'a mut Session) -> Turn<'a> {
         model
             .turn(session)
+            .one_shot()
             .message(self.message)
             .options(self.options)
             .tool_choice(self.tool_choice)
@@ -281,7 +282,7 @@ mod tests {
     use super::*;
     use crate::api::output::FinishReason;
     use crate::api::runtime::Runtime;
-    use crate::test_support::{Script, Step};
+    use crate::test_support::{Gate, Script, Step};
 
     #[test]
     fn one_shot_runs_over_a_throwaway_session_and_produces_a_response() {
@@ -298,6 +299,49 @@ mod tests {
         assert_eq!(response.message_id(), None, "there is no session to name");
         assert_eq!(script.seen(), ["Be brief.", "hello"]);
         assert_eq!(script.specs_seen()[0].max_tokens, Some(8));
+    }
+
+    #[test]
+    fn generation_releases_its_chat_while_ordinary_turns_stay_resident() {
+        for capacity in [0, 4] {
+            let runtime = Runtime::builder()
+                .execution_history(capacity)
+                .build()
+                .unwrap();
+            let script = Script::new().say(["hi"]);
+            let model = runtime.scripted_in(script.clone(), 0);
+            let chats = || {
+                model
+                    .engine()
+                    .controller()
+                    .get_controller_runtime_snapshot()
+                    .unwrap()
+                    .chats
+                    .len()
+            };
+            model.generate("hello").run().unwrap();
+            assert_eq!(chats(), 0);
+            let batch = Gate::new();
+            batch.open();
+            script.block_next_prefill(batch);
+            model.generate("hello").stream().unwrap().finish().unwrap();
+            assert_eq!(chats(), 0);
+
+            let blocked = Gate::new();
+            script.block_next_prefill(blocked.clone());
+            let stream = model.generate("cancel").stream().unwrap();
+            assert!(blocked.wait_until_reached());
+            stream.canceller().cancel();
+            blocked.open();
+            assert_eq!(
+                *stream.finish().unwrap().finish_reason(),
+                FinishReason::Cancelled
+            );
+            assert_eq!(chats(), 0);
+            let mut session = Session::new();
+            model.turn(&mut session).user("hello").run().unwrap();
+            assert_eq!(chats(), 1);
+        }
     }
 
     #[test]

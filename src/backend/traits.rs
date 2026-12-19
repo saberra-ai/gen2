@@ -285,6 +285,10 @@ pub trait BackendSession: std::fmt::Debug {
 /// Not `Send` — llama puller holds raw FFI pointers; thread-confined to the
 /// controller's `run_loop`.
 pub trait TokenPullerDyn {
+    /// The caller will never reuse this context after the turn. Backends may
+    /// omit work needed only for a subsequent turn.
+    fn discard_after_turn(&mut self) {}
+
     fn next_event(&mut self) -> Option<Result<TokenEvent, ExecError>>;
 
     /// Advance once, accumulating completed draft blocks for an observed turn.

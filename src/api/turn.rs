@@ -253,6 +253,7 @@ pub struct Turn<'a> {
     request_schema: bool,
     raw_grammar: bool,
     schema_prepared: bool,
+    one_shot: bool,
     observation: Option<(
         crate::planning::RequestId,
         Arc<crate::planning::ControllerClock>,
@@ -278,6 +279,7 @@ impl<'a> Turn<'a> {
             request_schema: false,
             raw_grammar: false,
             schema_prepared: false,
+            one_shot: false,
             resume_costs: None,
             draft_policy: None,
             prefill_request: None,
@@ -287,6 +289,11 @@ impl<'a> Turn<'a> {
             start_before: None,
             cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(super) fn one_shot(mut self) -> Self {
+        self.one_shot = true;
+        self
     }
 
     /// Compare exact scoped restore with cold prefix prefill at dispatch.
@@ -424,6 +431,7 @@ impl<'a> Turn<'a> {
             };
         let mut plan = runtime.host_state().schedule();
         plan.residency_generation = residency_generation;
+        plan.one_shot = self.one_shot;
         plan.for_request(request, priority, eligible, self.options.max_tokens)
     }
 
@@ -845,6 +853,12 @@ impl<'a> Turn<'a> {
         let mut spec = self.generation_spec();
         let draft = self.plan_draft(&spec, schedule.host, microphone, residency.requires_restore);
         let mut clock = recording.as_ref().map(|r| r.clock.clone());
+        if schedule.one_shot && clock.is_none() {
+            let _ = clock
+                .get_or_insert_with(Arc::default)
+                .schedule
+                .set(schedule);
+        }
         let policy = schedule.prefill_request();
         if policy != crate::planning::PrefillRequest::default() {
             let _ = clock
@@ -1092,7 +1106,7 @@ impl<'a> Turn<'a> {
                 #[cfg(feature = "validation")]
                 schema_receipt,
                 max_tokens,
-                close_after: per_turn_prefix,
+                close_after: per_turn_prefix || self.one_shot,
             },
             staged,
         }))

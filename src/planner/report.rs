@@ -244,11 +244,15 @@ impl fmt::Display for ExecutionAnalysis {
                 plan.target_step_us,
                 plan.background_allowed
             )?;
+            if plan.one_shot {
+                writeln!(f, "One-shot generation   Release session after turn")?;
+            }
             if let Some(r) = plan.prefill_review {
                 writeln!(
                     f,
-                    "Prefill calibration {:?}   {} pairs   Retained {} of {} tokens   Longest {} µs   Budget {} µs",
+                    "Prefill calibration {:?}   Objective {:?}   {} pairs   Retained {} of {} tokens   Longest {} µs   Budget {} µs",
                     r.recommendation,
+                    r.objective,
                     r.pairs,
                     r.retained_tokens,
                     r.prompt_tokens,

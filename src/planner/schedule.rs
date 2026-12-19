@@ -87,6 +87,8 @@ pub enum PrefillFallback {
 #[non_exhaustive]
 pub struct SchedulePlan {
     pub host: HostState,
+    /// Release the session when this invocation finishes.
+    pub one_shot: bool,
     pub prewarm_allowed: bool,
     pub background_allowed: bool,
     /// Advisory for adaptive prompt batches. Fixed and aligned batches keep
@@ -116,6 +118,7 @@ impl HostState {
         let prewarm_allowed = background_allowed && self.thermal < Some(Thermal::Fair);
         SchedulePlan {
             host: self,
+            one_shot: false,
             prewarm_allowed,
             background_allowed,
             adaptive_prefill_limit: if prewarm_allowed {

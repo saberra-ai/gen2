@@ -959,9 +959,12 @@ fn attach_user_turn(
         chat.last_gen_spec = spec;
         chat.state = ChatRunState::CapturingMicrophone;
     } else {
-        let puller = chat
+        let mut puller = chat
             .session
             .pull_cancellable(spec.clone(), chat.cancel.clone())?;
+        if chat.one_shot() {
+            puller.0.discard_after_turn();
+        }
         attach_generating_puller(chat, puller, spec);
     }
     chat.last_used = Instant::now();
@@ -1776,7 +1779,9 @@ pub(super) fn expire_generation(
     );
     metrics.generation_timeouts.fetch_add(1, Ordering::Relaxed);
     chat.state = ChatRunState::Failed(FailureReason::Timeout);
-    chat.slot = None;
+    if !chat.one_shot() {
+        chat.slot = None;
+    }
     true
 }
 
@@ -1970,7 +1975,7 @@ pub(super) fn tick_active_chats(
                 continue;
             }
             if expire_generation(&id, chat, generation_timeout, metrics_ref) {
-                if chat.workload.is_system_task() {
+                if scheduler::should_cleanup(&chat.schedule_view()) {
                     to_remove.push(id.clone());
                 }
                 continue;
@@ -2143,40 +2148,92 @@ pub(super) fn tick_active_chats(
     foreground_completion
 }
 
+#[cfg(test)]
+fn scripted_foreground(
+    capacity: usize,
+    clock: Option<Arc<crate::planning::ControllerClock>>,
+) -> (ControllerState, std::sync::mpsc::Receiver<ControllerEvent>) {
+    let script = crate::test_support::Script::new().say([]);
+    let mut state =
+        ControllerState::with_engine((script.into_engine_factory())(), Default::default());
+    let (resp, loaded) = std::sync::mpsc::channel();
+    let _ = dispatch_cmd(
+        ControllerCmd::LoadModel {
+            model_path: "/scripted/model.gguf".into(),
+            settings: Default::default(),
+            mmproj_path: None,
+            api_key: None,
+            api_format: None,
+            api_model: None,
+            resp,
+        },
+        &mut state,
+    );
+    loaded.try_recv().unwrap().unwrap();
+    let (tx, events) = std::sync::mpsc::sync_channel(capacity);
+    let _ = handle_chat_command(
+        &mut state,
+        ControllerCmd::StartChat {
+            chat_id: "foreground".into(),
+            messages: vec![Message::user("hello")],
+            gen_spec: GenSpec::default(),
+            thinking: Default::default(),
+            model_id: None,
+            model_size_bytes: None,
+            tools: None,
+            tx,
+        },
+        Arc::default(),
+        None,
+        WorkloadKind::PrimaryChat,
+        clock,
+    );
+    (state, events)
+}
+
+#[test]
+fn one_shot_timeout_releases_the_chat_with_one_terminal_event() {
+    for blocked in [false, true] {
+        let mut plan = crate::planning::HostState::default().schedule();
+        plan.one_shot = true;
+        let clock = Arc::new(crate::planning::ControllerClock::default());
+        clock.schedule.set(plan).unwrap();
+        if blocked {
+            clock.output_slots.set(Arc::default()).unwrap();
+        }
+        let (mut state, events) = scripted_foreground(16, Some(clock));
+        let chat = state.chats.get_mut("foreground").unwrap();
+        let ChatRunState::Generating { gen_started, .. } = &mut chat.state else {
+            panic!("expected immediate generation");
+        };
+        *gen_started = Instant::now() - Duration::from_secs(1);
+        state.config.generation_timeout = Duration::ZERO;
+        if blocked {
+            super::refresh_active_turns(&mut state, false);
+        } else {
+            let queue = super::queue::Queue::new(Default::default());
+            tick_active_chats(&mut state, Duration::ZERO, plan, &queue);
+        }
+        assert!(state.chats.is_empty());
+        let terminal = events
+            .try_iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    ControllerEvent::Error { .. } | ControllerEvent::Stopped | ControllerEvent::Eos
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(terminal.as_slice(), [ControllerEvent::Error { code, .. }] if code == "timeout")
+        );
+    }
+}
+
 #[test]
 fn host_handoff_requires_delivery_of_the_foreground_reply() {
     for capacity in [0, 16] {
-        let script = crate::test_support::Script::new().say([]);
-        let mut state =
-            ControllerState::with_engine((script.into_engine_factory())(), Default::default());
-        let (resp, loaded) = std::sync::mpsc::channel();
-        let _ = dispatch_cmd(
-            ControllerCmd::LoadModel {
-                model_path: "/scripted/model.gguf".into(),
-                settings: Default::default(),
-                mmproj_path: None,
-                api_key: None,
-                api_format: None,
-                api_model: None,
-                resp,
-            },
-            &mut state,
-        );
-        loaded.try_recv().unwrap().unwrap();
-        let (tx, events) = std::sync::mpsc::sync_channel(capacity);
-        let _ = dispatch_cmd(
-            ControllerCmd::StartChat {
-                chat_id: "foreground".into(),
-                messages: vec![Message::user("hello")],
-                gen_spec: GenSpec::default(),
-                thinking: Default::default(),
-                model_id: None,
-                model_size_bytes: None,
-                tools: None,
-                tx,
-            },
-            &mut state,
-        );
+        let (mut state, events) = scripted_foreground(capacity, None);
         let plan = crate::planning::HostState::default().schedule();
         let queue = super::queue::Queue::new(Default::default());
         let completions = (0..3)

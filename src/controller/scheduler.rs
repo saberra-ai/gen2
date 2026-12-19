@@ -22,10 +22,16 @@ pub(super) struct ScheduleView {
 }
 
 impl super::ChatRuntime {
+    pub(super) fn one_shot(&self) -> bool {
+        self.slot
+            .as_ref()
+            .is_some_and(crate::planning::Slot::one_shot)
+    }
+
     /// Snapshot the scheduling-relevant fields.
     pub(super) fn schedule_view(&self) -> ScheduleView {
         ScheduleView {
-            ephemeral: self.workload.is_system_task(),
+            ephemeral: self.workload.is_system_task() || self.one_shot(),
             background: !matches!(self.workload, super::WorkloadKind::PrimaryChat)
                 && !self.cancel.load(std::sync::atomic::Ordering::Acquire),
             finished: self.state.is_terminal(),

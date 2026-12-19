@@ -130,6 +130,32 @@ pub(crate) enum Sampler {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FinalAdvance {
+    Required,
+    Optional,
+    Discard,
+}
+
+impl FinalAdvance {
+    fn skip_at_cap(self, produced: usize, cap: Option<usize>) -> bool {
+        self == Self::Discard && cap.and_then(|limit| limit.checked_sub(produced)) == Some(1)
+    }
+}
+
+#[test]
+fn only_discardable_last_token_skips_advance() {
+    use FinalAdvance::*;
+    assert!(!Required.skip_at_cap(0, Some(1)));
+    assert!(!Optional.skip_at_cap(0, Some(1)));
+    assert!(!Discard.skip_at_cap(0, None));
+    assert!(!Discard.skip_at_cap(0, Some(0)));
+    assert!(Discard.skip_at_cap(0, Some(1)));
+    assert!(!Discard.skip_at_cap(0, Some(2)));
+    assert!(Discard.skip_at_cap(1, Some(2)));
+    assert!(!Discard.skip_at_cap(2, Some(2)));
+}
+
 pub struct TokenPuller {
     session_id: u64,
     hooks: Arc<HookBus>,
@@ -146,6 +172,7 @@ pub struct TokenPuller {
     logits_i: i32,
     produced: usize,
     max_tokens: Option<usize>,
+    final_advance: FinalAdvance,
     reply_decoder: ReplyDecoder,
     request_context: Option<crate::types::RequestContext>,
     paused: Arc<AtomicBool>,
@@ -165,7 +192,7 @@ pub struct TokenPuller {
     filter: OutputFilter,
 
     // weak link to Session.state (Mutex<Option<DecodeState>>)
-    state_slot: Weak<Mutex<Option<DecodeState>>>,
+    restore_to: Weak<Mutex<Option<DecodeState>>>,
     #[cfg(feature = "resource-audit")]
     _owner: crate::advanced::ownership::Owner,
 }
@@ -225,7 +252,8 @@ impl TokenPuller {
             #[cfg(feature = "llama-dflash2")]
             dflash: DFlashDecode::default(),
             filter,
-            state_slot: Default::default(),
+            restore_to: Default::default(),
+            final_advance: FinalAdvance::Required,
         }
     }
 
@@ -614,6 +642,19 @@ impl TokenPuller {
         extra_end == Some(token) || self.bundle.model.is_eog_token(token)
     }
 
+    fn can_skip_advance(&self) -> bool {
+        self.final_advance
+            .skip_at_cap(self.produced, self.max_tokens)
+            && self.request_context.is_none()
+            && self.ctx_cell.as_ref().is_some_and(|cell| {
+                cell.with_dependent(|_, ctx| {
+                    matches!(ctx, super::session::DepCtx::Plain { .. })
+                        && self.cur_pos >= 0
+                        && (self.cur_pos as u32) < ctx.n_ctx()
+                })
+            })
+    }
+
     fn next_token(
         &mut self,
         _draft: Option<&mut Option<DraftStats>>,
@@ -655,9 +696,14 @@ impl TokenPuller {
         let measured = timing.map(|(slot, start)| (slot, start.elapsed().as_micros() as u64));
         let mut advance_us = None;
         if !self.is_text_end(token) {
-            let start = measured.as_ref().map(|_| std::time::Instant::now());
-            self.decode_single(token)?;
-            advance_us = start.map(|s| s.elapsed().as_micros() as u64);
+            if self.can_skip_advance() {
+                ExecError::check_cancelled(&self.cancel)?;
+                self.restore_to = Weak::new();
+            } else {
+                let start = measured.as_ref().map(|_| std::time::Instant::now());
+                self.decode_single(token)?;
+                advance_us = start.map(|s| s.elapsed().as_micros() as u64);
+            }
         }
         if let Some((slot, sample_us)) = measured {
             *slot = Some(FirstSample {
@@ -714,7 +760,8 @@ impl TokenPuller {
         session_id: u64,
         hooks: Arc<HookBus>,
         bundle: Arc<ModelBundle>,
-        state_slot: Weak<Mutex<Option<DecodeState>>>,
+        restore_to: Weak<Mutex<Option<DecodeState>>>,
+        capped_text: bool,
         state: DecodeState, // taken from Session
         sampler: Sampler,
         gen_spec: GenSpec,
@@ -754,7 +801,12 @@ impl TokenPuller {
             #[cfg(feature = "llama-dflash2")]
             dflash: DFlashDecode::default(),
             filter,
-            state_slot,
+            restore_to,
+            final_advance: if capped_text {
+                FinalAdvance::Optional
+            } else {
+                FinalAdvance::Required
+            },
         }
     }
 }
@@ -776,7 +828,7 @@ impl Drop for TokenPuller {
         {
             ctx_cell.with_dependent_mut(|_, ctx| ctx.discard_mtmd_audio());
         }
-        if let Some(slot) = self.state_slot.upgrade()
+        if let Some(slot) = self.restore_to.upgrade()
             && let (Some(ctx_cell), Some(_sampler)) = (self.ctx_cell.take(), self.sampler.take())
         {
             let mut g = slot.lock();
@@ -929,6 +981,12 @@ impl TokenPuller {
 // ─── Trait impls (Phase 2) ─────────────────────────────────────────────────
 
 impl crate::backend::traits::TokenPullerDyn for TokenPuller {
+    fn discard_after_turn(&mut self) {
+        if self.final_advance == FinalAdvance::Optional {
+            self.final_advance = FinalAdvance::Discard;
+        }
+    }
+
     fn next_event(&mut self) -> Option<Result<TokenEvent, ExecError>> {
         <Self as Iterator>::next(self)
     }

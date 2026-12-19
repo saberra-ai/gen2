@@ -18,6 +18,8 @@ fn main() -> gen2::Result<()> {
 }
 ```
 
+Use `model.generate(input)` for an independent answer. It owns a temporary conversation. The local controller releases that session at the end of the request, even with execution history disabled. The loaded model stays available. Use `model.turn(&mut session)` for follow-ups that should reuse earlier messages and cached state. A running generation still needs a session slot, so leave space for concurrent work.
+
 For repeated calls, keep the runtime and model. Try the [streaming example](../examples/embedded_runtime.rs) twice with the same private directory. The example prints its load decision and execution report on stderr. It writes the conversation in plaintext. Choose a directory accessible only to the current user.
 
 ```sh
@@ -198,7 +200,9 @@ The version 1 analysis joins a turn report with controller timing, scheduling wa
 
 After `controller.slot_released_us` is available, `analysis.decode` reports the number of backend calls during generation, their combined wall time and the durations of the first and longest calls. The field is absent when no call ran. A call can return buffered data, process multiple tokens, fail or report the end of the stream. Use completion token counts and delivery clocks for throughput. The call durations include host-side sampling and any native waits inside the call. They exclude time spent waiting for the scheduler and sending events to the caller. The first call can include the wait for outstanding prompt work. These measurements do not force a GPU synchronization.
 
-For ordinary llama.cpp text, `decode.first_sample` splits the first successful sampling step into two intervals. `sample_us` includes waiting for the prompt logits, applying any grammar and choosing a token. `advance_us` measures the native call that adds the chosen token to the context. An end token needs no advance. Both intervals are already part of `decode.total_us`. A filter can hold text or release multiple events, so use the caller's first text delta for visible latency.
+For ordinary llama.cpp text, `decode.first_sample` splits the first successful sampling step into two intervals. `sample_us` includes waiting for the prompt logits, applying any grammar and choosing a token. `advance_us` measures the native call that adds the chosen token to the context. An end token needs no advance. For a [capped one-shot reply](../benches/results/embedded/decode/README.md#one-shot-session-lifetime), the ordinary llama.cpp text path can also omit the final advance. If the cap is one, `advance_us` is absent. A turn on a reusable session still advances its context. Both intervals are already part of `decode.total_us`. A filter can hold text or release multiple events, so use the caller's first text delta for visible latency.
+
+Look for `analysis.schedule` with `one_shot` set to true. This identifies the session lifetime. To verify the optimization, compare native sampling and decode call counts on an ordinary length-limited text reply. The answer can arrive before final cleanup. Check `controller.slot_released_us` for the controller clock.
 
 For llama.cpp, `analysis.native` groups instrumented operations by `gen2::planning::NativePhase`. Each entry reports `calls`, `total_us` and `max_us`. The JSON and text formats use the same labels as the `gen2::llama::blocking` debug events. History works without a tracing subscriber. Empty maps are omitted from JSON. Read again after slot release for final counts when a stream ends early.
 

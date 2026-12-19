@@ -141,6 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
+            row["one_shot"] = json!(analysis.schedule.ok_or("missing schedule")?.one_shot);
             row["decode"] = json!(decode);
             row["native"] = json!(analysis.native);
             row["prefill"] = json!(analysis.prefill);

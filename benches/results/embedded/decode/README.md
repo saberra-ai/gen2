@@ -144,3 +144,37 @@ python3 -B benches/decode.py history.jsonl
 ```
 
 The archives include binary and model digests, native revision, offload and output digests. They omit paths and generated text. Adding `--draft "$GEN2_DFLASH2_DRAFT"` with its approved target compares ordinary and draft-loaded configurations in separate processes with history enabled on both. This tests the load choice. A per-turn choice on an already loaded pair needs a separate [resident comparison](../../../../tests/dflash2_public.rs). Replay rejects mismatched outputs, missing draft work, inconsistent counters and invalid clocks. Load times are separate from delivery and completion. Do not use this probe alone for energy, memory or quality qualification. The historical 27B pair was unavailable for these runs.
+
+## One-shot session lifetime
+
+Every process started a conversation on a resident model, ran 21 independent calls to `model.generate` and returned to the original conversation. The controller allowed two sessions. The previous implementation kept both slots occupied after each one-shot reply and evicted the original conversation in all 12 processes. The new implementation had one session left after each call and reused the conversation in all 12 processes.
+
+| Model | Prefix tokens reused in the new build | Median follow-up elapsed, previous → new |
+| --- | ---: | ---: |
+| [Qwen3 0.6B](qwen-one-shot.jsonl) | 34 | 60.5 → 17.7 ms |
+| [Llama 3.2 3B](llama-one-shot.jsonl) | 62 | 170.2 → 67.7 ms |
+
+Follow-up times use the execution report, with one follow-up per process. The table below covers the independent calls. Each row has 30 scored pairs from six alternating process pairs. We excluded two warmups per output length per process. Every reply matched the expected words exactly. Each length-limited one-shot call used one fewer native decode submission. The caller clock ends at return, the controller clock measures dispatch through slot release, and the last clock runs from before the call through a synchronous `runtime.stats()` request. The last column counts launches with a negative median paired change in caller time.
+
+| Model | Cap | Median caller (ms) | p95 caller (ms) | Median release (ms) | Median through stats (ms) | Faster launches |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3 0.6B | 1 | 51.8 → 49.5 | 54.7 → 52.8 | 51.8 → 51.0 | 51.8 → 51.0 | 6/6 |
+| Qwen3 0.6B | 4 | 62.8 → 59.9 | 66.0 → 65.3 | 62.8 → 61.4 | 62.8 → 61.4 | 5/6 |
+| Qwen3 0.6B | 16 | 106.1 → 103.7 | 110.9 → 116.2 | 106.0 → 105.2 | 106.1 → 105.2 | 5/6 |
+| Llama 3.2 3B | 1 | 103.1 → 99.7 | 108.1 → 103.9 | 103.0 → 101.3 | 103.1 → 101.3 | 5/6 |
+| Llama 3.2 3B | 4 | 134.9 → 131.9 | 141.5 → 137.2 | 134.9 → 133.4 | 134.9 → 133.5 | 6/6 |
+| Llama 3.2 3B | 16 | 261.5 → 256.5 | 278.8 → 268.5 | 261.5 → 257.9 | 261.5 → 257.9 | 4/6 |
+
+Median caller time fell in all six cases, but Qwen's 16-token p95 increased from 110.9 to 116.2 ms. In a [second Qwen comparison](qwen-one-shot-repeat.jsonl), that p95 moved from 111.1 to 110.4 ms. The repeat also showed that returning an answer sooner can leave more work for the controller. Median release rose from 62.3 to 62.5 ms at four tokens and from 105.4 to 105.9 ms at 16. At 16 tokens the paired median release time increased by 2.34 ms when the control launched first and decreased by 2.13 ms when the candidate launched first. The original conversation again survived every run and follow-up time fell from 59.1 to 18.1 ms at the median. These data support the session lifetime change. They do not establish a consistent reduction in cleanup time or tail latency.
+
+The [probe](../../../../tests/one_shot.rs) used the same checkout of the native engine, one shared M4 Pro on AC power, a 4,096 MiB managed budget, 4,096-token contexts, greedy sampling and reasoning off. We fixed the prompt at one FirstText batch, 38 tokens on Qwen and 61 on Llama. Each launch used one resident model. The two builds differ in both session cleanup and final token handling. The data measure their combined effect. A released controller slot in the previous build could still leave a cached conversation. The synchronous stats call checks the session count after the controller has handled completion.
+
+### Repeat the one-shot comparison
+
+Build [the same test](../../../../tests/one_shot.rs) in a checkout at `6eceb9de` and in the current tree. Copy the test file into the control's `tests` directory first. Keep the pinned native sources, feature set, release profile and hardware the same. For each build, save the executable path printed by the first command. The [runner](../../../one_shot.py) takes the old executable followed by the new one. Set `GEN2_FIRST_TEXT_MODEL` to `qwen3-0.6b` or `llama-3.2-3b-instruct` and `PIO_TEST_MODEL` to the corresponding [pinned GGUF](../../../fixtures/embedded/models.json). Supply a new result path for each run.
+
+```sh
+cargo test --release --locked --offline --test one_shot --no-run
+python3 -B benches/one_shot.py results.jsonl --run "$CONTROL" "$CANDIDATE"
+python3 -B benches/one_shot.py results.jsonl
+```

@@ -25,7 +25,8 @@ pub struct DecodeStats {
 pub struct FirstSample {
     /// Includes waiting for the final prompt logits, masking and selecting a token.
     pub sample_us: u64,
-    /// Submitting that token to advance the context. Absent for an end token.
+    /// Submitting that token to advance the context. Absent for an end token
+    /// or when a one-shot turn skips its final context advance.
     pub advance_us: Option<u64>,
 }
 

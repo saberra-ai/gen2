@@ -78,6 +78,7 @@ impl ControllerClock {
             && self.resume.get().is_none()
             && self.priority.get().is_none()
             && self.prefill_policy.get().is_none()
+            && !self.schedule.get().is_some_and(|plan| plan.one_shot)
         {
             return None;
         }
@@ -142,6 +143,10 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    pub(crate) fn one_shot(&self) -> bool {
+        self.clock.schedule.get().is_some_and(|plan| plan.one_shot)
+    }
+
     pub(crate) fn wait_for(&mut self, reason: Option<YieldReason>, now: impl FnOnce() -> Instant) {
         if self.waiting.map(|(why, _)| why) == reason {
             return;
