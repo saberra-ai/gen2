@@ -168,8 +168,6 @@ pub(super) fn build_load_request(
     req
 }
 
-/// Evict the least recently used runtime (smallest `last_used`).
-/// Delegates target selection to `scheduler::pick_eviction_target`.
 pub(super) fn evict_lru(chats: &mut HashMap<String, ChatRuntime>) -> Option<(String, ChatRuntime)> {
     let views = scheduler::views(chats);
     scheduler::pick_eviction_target(&views).and_then(|k| chats.remove_entry(&k))
@@ -236,6 +234,7 @@ pub(super) fn start_ephemeral(
                 }),
             );
             let mut runtime = ChatRuntime {
+                session_owner: None,
                 slot: None,
                 receiver: None,
                 output: None,

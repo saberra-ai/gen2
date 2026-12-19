@@ -99,6 +99,7 @@ pub(super) fn start(state: &mut ControllerState, cmd: ControllerCmd, request: Ar
         }
     };
     let mut runtime = ChatRuntime {
+        session_owner: None,
         receiver: Some(receiver),
         output: None,
         slot: Some(slot),

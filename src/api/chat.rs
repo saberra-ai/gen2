@@ -534,6 +534,10 @@ impl<'a> Chat<'a> {
             prefix
         });
         let clock = schedule.clock.unwrap_or_default();
+        if !clock.schedule.get().is_some_and(|plan| plan.one_shot) {
+            let owner = session.lifetime.get_or_insert_with(Arc::default);
+            let _ = clock.session_owner.set(Arc::downgrade(owner));
+        }
         let (tx, stream) = TokenStream::managed(engine.event_channel_capacity(), &clock);
         if let Err(error) = engine.send(ControllerCmd::RunTurn {
             priority: schedule.priority,

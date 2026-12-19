@@ -484,6 +484,7 @@ struct StoredRecord {
 #[derive(Debug)]
 pub struct Session {
     id: SessionId,
+    pub(crate) lifetime: Option<std::sync::Arc<()>>,
     events: Vec<SessionEvent>,
     // ── Derived from `events` ───────────────────────────────────────────
     /// Context-affecting events so far — every event but `MessageRecorded`.
@@ -552,6 +553,7 @@ impl Session {
             active: Vec::new(),
             projection: Vec::new(),
             next_id: 0,
+            lifetime: None,
             opened: false,
             shed: 0,
             tools_fingerprint: None,
@@ -994,6 +996,7 @@ impl Session {
             projection: Vec::new(),
             next_id: self.next_id,
             revision: self.revision,
+            lifetime: None,
             opened: false,
             shed: 0,
             tools_fingerprint: None,

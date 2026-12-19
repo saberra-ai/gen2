@@ -41,6 +41,7 @@ pub struct ControllerTiming {
 #[derive(Default, Debug)]
 #[doc(hidden)]
 pub struct ControllerClock {
+    pub(crate) session_owner: OnceLock<std::sync::Weak<()>>,
     pub(crate) output_slots: OnceLock<Arc<AtomicUsize>>,
     #[cfg(feature = "validation")]
     pub(crate) validation: OnceLock<Arc<super::ValidationTrace>>,

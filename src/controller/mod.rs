@@ -1185,6 +1185,7 @@ impl OutputWindow {
 
 /// One active session + outbound events + explicit run state.
 pub(super) struct ChatRuntime {
+    session_owner: Option<std::sync::Weak<()>>,
     receiver: Option<std::sync::Weak<std::sync::OnceLock<crate::kv::KvReuse>>>,
     output: Option<OutputWindow>,
     pub(super) slot: Option<crate::planning::Slot>,

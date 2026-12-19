@@ -16,6 +16,7 @@ pub(super) struct ScheduleView {
     pub background: bool,
     pub finished: bool,
     pub idle: bool,
+    pub discarded: bool,
     pub paused: bool,
     pub runnable: bool,
     pub last_used: Instant,
@@ -38,6 +39,10 @@ impl super::ChatRuntime {
             paused: self.state.is_paused(),
             runnable: self.state.is_runnable(),
             idle: self.state.is_terminal() || matches!(self.state, super::ChatRunState::Idle),
+            discarded: self
+                .session_owner
+                .as_ref()
+                .is_some_and(|owner| owner.strong_count() == 0),
             last_used: self.last_used,
         }
     }
@@ -52,13 +57,11 @@ pub(super) fn views(chats: &HashMap<String, super::ChatRuntime>) -> HashMap<Stri
         .collect()
 }
 
-/// Pick the eviction target: the chat with the oldest `last_used` timestamp.
-///
 pub(super) fn pick_eviction_target(views: &HashMap<String, ScheduleView>) -> Option<String> {
     views
         .iter()
         .filter(|(_, v)| v.idle)
-        .min_by_key(|(k, v)| (v.last_used, *k))
+        .min_by_key(|(k, v)| (!v.discarded, v.last_used, *k))
         .map(|(k, _)| k.clone())
 }
 
@@ -111,6 +114,7 @@ mod tests {
             background: ephemeral,
             finished,
             idle: finished,
+            discarded: false,
             paused,
             runnable,
             last_used: Instant::now() - Duration::from_millis(age_ms),

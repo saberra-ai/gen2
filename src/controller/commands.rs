@@ -1225,6 +1225,7 @@ fn handle_chat_command(
             if !admit_slot(state, clock.as_deref(), &tx) {
                 return ControlFlow::Continue;
             }
+            let session_owner = clock.as_ref().and_then(|c| c.session_owner.get()).cloned();
             let output = super::OutputWindow::for_turn(clock.as_deref());
             let slot = clock.and_then(|c| c.acquire());
             // Keepwarm: wake an idle-unloaded model, then a saved KV blob
@@ -1338,6 +1339,7 @@ fn handle_chat_command(
                         }),
                     );
                     let mut runtime = ChatRuntime {
+                        session_owner,
                         receiver,
                         output,
                         slot,
@@ -1440,6 +1442,7 @@ fn handle_chat_command(
                     );
                     return ControlFlow::Continue;
                 }
+                chat.session_owner = clock.as_ref().and_then(|c| c.session_owner.get()).cloned();
                 chat.output = super::OutputWindow::for_turn(clock.as_deref());
                 let slot = clock.and_then(|c| c.acquire());
                 chat.workload = workload;

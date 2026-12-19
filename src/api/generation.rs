@@ -648,6 +648,42 @@ mod tests {
     }
 
     #[test]
+    fn a_discarded_branch_yields_its_slot_before_an_older_live_parent() {
+        for history in [0, 8] {
+            let runtime = Runtime::builder()
+                .execution_history(history)
+                .max_active_sessions(2)
+                .build()
+                .unwrap();
+            let model = runtime.scripted_in(Script::new().say(["hi"]), 0);
+            let mut parent = Session::new();
+            model.turn(&mut parent).user("start").run().unwrap();
+            let mut left = parent.fork();
+            model.turn(&mut left).user("left").run().unwrap();
+            let mut right = parent.fork();
+            drop(left);
+            model.turn(&mut right).user("right").run().unwrap();
+            let resident = |session: &Session| {
+                model
+                    .engine()
+                    .controller()
+                    .get_controller_runtime_snapshot()
+                    .unwrap()
+                    .chats
+                    .iter()
+                    .any(|chat| chat.chat_id == session.id().as_str())
+            };
+            assert!(resident(&parent));
+            assert!(resident(&right));
+            let mut third = parent.fork();
+            model.turn(&mut third).user("third").run().unwrap();
+            assert!(!resident(&parent));
+            assert!(resident(&right));
+            assert!(resident(&third));
+        }
+    }
+
+    #[test]
     fn generation_releases_its_chat_while_ordinary_turns_stay_resident() {
         for capacity in [0, 4] {
             let runtime = Runtime::builder()
