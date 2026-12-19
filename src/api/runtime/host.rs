@@ -132,6 +132,15 @@ impl Signals {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn publish_host_sample(runtime: &super::Runtime, sample: HostSignals) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !runtime.update_host_signals(sample) {
+        assert!(Instant::now() < deadline, "host sample never accepted");
+        std::thread::yield_now();
+    }
+}
+
 impl super::RuntimeInner {
     pub(super) fn governor(&self) -> MemoryGovernor {
         self.config

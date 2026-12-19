@@ -1243,7 +1243,7 @@ mod tests {
     use super::*;
     use crate::api::event::Event;
     use crate::api::output::FinishReason;
-    use crate::api::runtime::Runtime;
+    use crate::api::runtime::{Runtime, host::publish_host_sample};
     use crate::api::tool_defs::ToolDefinition;
     use crate::test_support::{Gate, Script, Step};
 
@@ -1783,15 +1783,6 @@ mod tests {
         let waits = runtime.yield_stats(id).unwrap();
         assert!(waits.other_turn_us > 0);
         assert_eq!(waits.host_us + waits.gpu_permit_us, 0);
-    }
-
-    fn publish_host_sample(runtime: &Runtime, sample: crate::planning::HostSignals) {
-        use std::time::{Duration, Instant};
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !runtime.update_host_signals(sample) {
-            assert!(Instant::now() < deadline, "host sample never accepted");
-            std::thread::yield_now();
-        }
     }
 
     #[test]

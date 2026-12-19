@@ -1945,7 +1945,7 @@ mod tests {
             if pressure {
                 let mut signals = HostSignals::at(Instant::now());
                 signals.pressure = Some(Pressure::Constrained);
-                assert!(rt.update_host_signals(signals));
+                host::publish_host_sample(&rt, signals);
             }
             turn.run().unwrap();
             let decision = rt.draft_plan(id).unwrap();
@@ -2034,7 +2034,7 @@ mod tests {
         }
         let mut signals = HostSignals::at(Instant::now());
         signals.pressure = Some(Pressure::Constrained);
-        assert!(rt.update_host_signals(signals));
+        host::publish_host_sample(&rt, signals);
         gate.open();
         assert_eq!(held.finish().unwrap().text(), "held");
         assert_eq!(stream.finish().unwrap().text(), "ok");
@@ -2304,7 +2304,7 @@ mod tests {
         assert!(matches!(err, Error::DeadlineExceeded));
         let mut host = crate::planning::HostSignals::at(Instant::now());
         host.paused = true;
-        assert!(rt.update_host_signals(host));
+        host::publish_host_sample(&rt, host);
         assert!(matches!(
             model
                 .turn(&mut chat)
