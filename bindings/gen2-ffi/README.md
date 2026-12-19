@@ -22,6 +22,17 @@ after cooperative cancellation. A bounded queue holds up to 16
 events plus one pending read. Poll until completion or close to discard
 the queue and join the worker. Shutdown can wait for the backend.
 
+Call `gen2_v1_signals` with a complete host observation when lifecycle,
+memory pressure, thermal state or power mode changes. Refresh it within
+30 seconds while it remains current. Submit the latest state on resume.
+Use `gen2_v1_cancel` to interrupt an active foreground turn. A pause signal
+alone controls background admission.
+
+After draining the last event, read `gen2_v1_report` for that turn's
+execution report. It follows the same size query convention as
+`gen2_v1_explain` and remains available until another turn starts or the
+handle closes. The report excludes prompt and response text.
+
 The caller owns all output buffers. If allocation fails after a size
 query, retry the read later or close. Fallible registry reservation and
 worker creation report `GEN2_RESOURCE`. Rust allocator exhaustion and
@@ -29,7 +40,7 @@ native aborts remain process fatal.
 
 | ABI | Host | Backend | Coverage |
 | --- | --- | --- | --- |
-| 1 | macOS 26.3 arm64, C11 and C++17 | llama.cpp, Qwen3 0.6B Q4_K_M | Local text, planner JSON, cancellation, shutdown races |
+| 1 | macOS 26.3 arm64, C11 and C++17 | llama.cpp, Qwen3 0.6B Q4_K_M | Local text, planner JSON, severe pressure admission, cancellation, execution reports, shutdown races |
 
 The consumers use POSIX threads. Other platforms remain unverified.
 Version 1 accepts one installed model per handle. It omits catalog

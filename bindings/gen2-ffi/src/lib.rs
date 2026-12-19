@@ -3,7 +3,7 @@ use gen2::{
     Event, Model, Runtime, Session,
     event::Canceller,
     model::ThinkingMode,
-    planning::{Candidate, Request, Task},
+    planning::{Candidate, HostSignals, Pressure, Request, RequestId, Task, Thermal},
 };
 use std::{
     cell::RefCell,
@@ -112,12 +112,15 @@ impl Buffer {
 }
 
 struct Conversation {
+    runtime: Runtime,
+    latest: Option<RequestId>,
     request: Request,
     model: Option<Model>,
     session: Arc<Mutex<Session>>,
     active: Option<Worker>,
 }
 struct Worker {
+    request_id: Option<RequestId>,
     cancel: Canceller,
     events: Receiver<(i32, String)>,
     pending: Option<(i32, String)>,
@@ -140,7 +143,7 @@ impl Worker {
                     .user(prompt)
                     .reasoning(ThinkingMode::Off)
                     .max_tokens(tokens as usize);
-                if ready.send(turn.canceller()).is_err() {
+                if ready.send((turn.canceller(), turn.request_id())).is_err() {
                     return Ok(());
                 }
                 let mut stream = turn.stream().map_err(failure)?;
@@ -159,11 +162,12 @@ impl Worker {
                 Ok(())
             })
             .map_err(|e| (RESOURCE, e.to_string()))?;
-        let Ok(cancel) = setup.recv() else {
+        let Ok((cancel, request_id)) = setup.recv() else {
             let _ = thread.join();
             return Err(panic_error());
         };
         Ok(Self {
+            request_id,
             cancel,
             events,
             pending: None,
@@ -240,6 +244,7 @@ pub unsafe extern "C" fn gen2_v1_open(path: *const c_char, budget_mb: u64, conte
         let path = unsafe { text(path) }?;
         let runtime = Runtime::builder()
             .catalog([Candidate::local("installed", path)])
+            .execution_history(1)
             .resident_memory_budget_mb(budget_mb)
             .build()
             .map_err(failure)?;
@@ -250,6 +255,8 @@ pub unsafe extern "C" fn gen2_v1_open(path: *const c_char, budget_mb: u64, conte
             .context(context);
         let slot = Arc::new(Mutex::new(Some(Conversation {
             request,
+            runtime,
+            latest: None,
             model: None,
             session: Arc::new(Mutex::new(Session::new())),
             active: None,
@@ -294,6 +301,71 @@ pub extern "C" fn gen2_v1_load(id: u64) -> Reply {
     })
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HostSample {
+    memory: u32,
+    thermal: u32,
+    power_saving: u32,
+    foreground: u32,
+    paused: u32,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gen2_v1_signals(id: u64, sample: HostSample) -> Reply {
+    boundary(|| {
+        access(id, |c| {
+            let invalid = || (INVALID, "invalid host signal".to_owned());
+            if sample.power_saving > 1 || sample.foreground > 1 || sample.paused > 1 {
+                return Err(invalid());
+            }
+            let mut signals = HostSignals::at(std::time::Instant::now());
+            signals.pressure = match sample.memory {
+                0 => None,
+                1 => Some(Pressure::Normal),
+                2 => Some(Pressure::Constrained),
+                3 => Some(Pressure::Severe),
+                4 => Some(Pressure::Emergency),
+                _ => return Err(invalid()),
+            };
+            signals.thermal = match sample.thermal {
+                0 => None,
+                1 => Some(Thermal::Nominal),
+                2 => Some(Thermal::Fair),
+                3 => Some(Thermal::Serious),
+                4 => Some(Thermal::Critical),
+                _ => return Err(invalid()),
+            };
+            signals.power_saving = Some(sample.power_saving != 0);
+            signals.foreground = Some(sample.foreground != 0);
+            signals.paused = sample.paused != 0;
+            Ok(status(if c.runtime.update_host_signals(signals) {
+                OK
+            } else {
+                BUSY
+            }))
+        })
+    })
+}
+
+/// # Safety
+/// out must be writable for cap bytes or null for a size query.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_report(id: u64, out: *mut c_char, cap: usize) -> Reply {
+    boundary(|| {
+        access(id, |c| {
+            let buf = unsafe { Buffer::new(out, cap) }?;
+            if c.active.is_some() {
+                return Ok(status(PENDING));
+            }
+            let Some(report) = c.latest.and_then(|key| c.runtime.execution_report(key)) else {
+                return Ok(status(IDLE));
+            };
+            Ok(buf.write(OK, &serde_json::to_string(&*report).map_err(failure)?))
+        })
+    })
+}
+
 /// # Safety
 /// prompt must be null or a readable NUL-terminated string.
 #[unsafe(no_mangle)]
@@ -309,12 +381,14 @@ pub unsafe extern "C" fn gen2_v1_start(id: u64, prompt: *const c_char, tokens: u
             if tokens == 0 {
                 return Err((INVALID, "expected positive token limit".into()));
             }
-            c.active = Some(Worker::start(
+            let worker = Worker::start(
                 model.clone(),
                 c.session.clone(),
                 unsafe { text(prompt) }?,
                 tokens,
-            )?);
+            )?;
+            c.latest = worker.request_id;
+            c.active = Some(worker);
             Ok(status(OK))
         })
     })

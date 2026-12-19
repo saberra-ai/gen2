@@ -71,6 +71,12 @@ int main(int argc, char **argv) {
     assert(gen2_v1_open("\xff", 1, 1).code == GEN2_INVALID);
     uint64_t h = open_model("/nonexistent/absent.gguf");
     char buf[16384];
+    gen2_host_signals host = { GEN2_MEMORY_NORMAL, GEN2_THERMAL_NOMINAL, 0, 1, 0 };
+    assert(gen2_v1_report(h, NULL, 0).code == GEN2_IDLE);
+    host.paused = 2;
+    assert(gen2_v1_signals(h, host).code == GEN2_INVALID);
+    host.paused = 0;
+    assert(gen2_v1_signals(h, host).code == GEN2_OK);
     assert(gen2_v1_explain(h, NULL, 1).code == GEN2_INVALID);
     gen2_result r = gen2_v1_explain(h, NULL, 0);
     assert(r.code == GEN2_SHORT && r.value <= sizeof buf);
@@ -83,11 +89,22 @@ int main(int argc, char **argv) {
     assert(gen2_v1_start(h, "hello", 8).code == GEN2_IDLE);
     shutdown_race(h);
     if (argc == 2) {
+        uint64_t blocked = open_model(argv[1]);
+        host.memory = GEN2_MEMORY_SEVERE;
+        assert(gen2_v1_signals(blocked, host).code == GEN2_OK);
+        assert(gen2_v1_explain(blocked, buf, sizeof buf).code == GEN2_OK);
+        assert(strstr(buf, "MemoryPressure"));
+        assert(gen2_v1_load(blocked).code == GEN2_ERROR);
+        assert(gen2_v1_close(blocked).code == GEN2_OK);
+        host.memory = GEN2_MEMORY_NORMAL;
         uint64_t model = open_model(argv[1]);
         assert(model != h && gen2_v1_cancel(h).code == GEN2_STALE);
+        assert(gen2_v1_report(h, NULL, 0).code == GEN2_STALE);
+        assert(gen2_v1_signals(h, host).code == GEN2_STALE);
         assert(gen2_v1_load(model).code == GEN2_OK);
         for (int turn = 0; turn < 2; ++turn) {
             assert(gen2_v1_start(model, "Say hello", 16).code == GEN2_OK);
+            assert(gen2_v1_report(model, NULL, 0).code == GEN2_PENDING);
             assert(gen2_v1_start(model, "busy", 8).code == GEN2_BUSY);
             if (turn) assert(gen2_v1_cancel(model).code == GEN2_OK);
             int events = 0;
@@ -104,6 +121,12 @@ int main(int argc, char **argv) {
                 r = gen2_v1_poll(model, buf, retry.value);
                 if (r.code == GEN2_DONE) {
                     assert(strstr(buf, turn ? "cancelled" : "finish"));
+                    r = gen2_v1_report(model, NULL, 0);
+                    assert(r.code == GEN2_SHORT && r.value <= sizeof buf);
+                    assert(gen2_v1_report(model, buf, r.value).code == GEN2_OK);
+                    assert(strstr(buf, "request_id") && strstr(buf, "outcome"));
+                    assert(!strstr(buf, "Say hello"));
+                    if (turn) assert(strstr(buf, "Cancelled"));
                     break;
                 }
                 assert(r.code == GEN2_EVENT && strstr(buf, "text"));

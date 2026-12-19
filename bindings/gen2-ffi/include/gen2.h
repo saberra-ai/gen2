@@ -31,6 +31,20 @@ uint32_t gen2_abi_version(void);
 gen2_result gen2_v1_open(const char *gguf, uint64_t budget_mb, uint32_t context);
 gen2_result gen2_v1_explain(uint64_t handle, char *out, size_t cap);
 gen2_result gen2_v1_load(uint64_t handle);
+/* Submit a full current observation. Boolean fields accept 0 or 1.
+ * UNKNOWN clears the corresponding reading. A BUSY result means the
+ * observation was not applied. Retry with the current state. */
+enum { GEN2_MEMORY_UNKNOWN, GEN2_MEMORY_NORMAL, GEN2_MEMORY_CONSTRAINED,
+       GEN2_MEMORY_SEVERE, GEN2_MEMORY_EMERGENCY };
+enum { GEN2_THERMAL_UNKNOWN, GEN2_THERMAL_NOMINAL, GEN2_THERMAL_FAIR,
+       GEN2_THERMAL_SERIOUS, GEN2_THERMAL_CRITICAL };
+typedef struct {
+    uint32_t memory, thermal, power_saving, foreground, paused;
+} gen2_host_signals;
+gen2_result gen2_v1_signals(uint64_t handle, gen2_host_signals sample);
+/* Content-free JSON for the most recently started turn. PENDING until
+ * drained. IDLE if no report is available. Reads do not consume it. */
+gen2_result gen2_v1_report(uint64_t handle, char *out, size_t cap);
 /* Start returns after worker setup. Poll never waits for inference.
  * EVENT carries {"text":"..."}. DONE carries {"finish":"..."}.
  * Drain until DONE or negative failure before starting another turn.
