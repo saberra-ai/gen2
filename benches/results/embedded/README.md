@@ -213,6 +213,31 @@ GEN2_COMPRESSION_OUTPUT="$(mktemp -d)/compression.json" cargo test --release \
   -- --ignored --nocapture
 ```
 
+## Reopening a saved conversation
+
+The [CPU fixture](../../../src/kv/cache/qualification.rs) uses one saved history per model on the shared M4 Pro. Each trial restores the original file and opens a fresh runtime before timing the request. The three paths rotate order. Cold prefill skips the snapshot by policy. On-demand restore reads the file. Prepared restore reads first and removes the file before the turn. The fixture requires matching greedy text and verifies the actual reuse in every execution report. It allows four output tokens with reasoning disabled, 2,048 context tokens, one active session and a 128 MiB cache.
+
+The first three trials determine the median time to first visible text for cold and prepared turns and the median file read cost. Both turn timings include the same suffix work. The [planner](../../../src/planner/resume.rs) replays those costs offline with a known snapshot size. A fresh runtime would initially lack that observation. Zero lead time selected on-demand restore. Lead time equal to the median worker duration selected prewarming.
+
+Median time to first visible text in the three held-out trials, in milliseconds
+
+| Model | Reused tokens | Cold | On demand | Prewarmed, adjusted | Lead | Late workers |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Qwen3 0.6B](qwen-resume.json) | 508 | 1,206.9 | 123.7 | 96.6 | 28.5 | 0/3 |
+| [Llama 3.2 3B](llama-resume.json) | 534 | 7,195.0 | 212.8 | 184.1 | 27.9 | 0/3 |
+
+On-demand restore beat cold prefill in every held-out comparison. With advance notice, preparation beat both other paths in all six comparisons. These are medians on one repeated conversation per model. They cannot establish the 100 ms warm-session p95 target.
+
+The held-out trials repeat the same input. Each adjusted time adds any worker time beyond the frozen lead to the prepared turn's first-visible latency. This models a host waiting for its worker. It does not measure concurrent interference, abandoned work or new prompts. File contents were just written and may still be in the operating system cache. The separate runtime loads and the copy used to reset the fixture are excluded. Treat this as a routing check on one machine.
+
+Set `PIO_TEST_MODEL` to either [pinned GGUF](../../fixtures/embedded/models.json) and use a new output file for each run.
+
+```sh
+GEN2_RESUME_OUTPUT="$(mktemp -d)/resume.json" cargo test --release \
+  --locked --features snapshot-compression --lib native_resume_costs \
+  -- --ignored --nocapture
+```
+
 ## Quality fixture
 
 Each task has two ranking examples and one held-out example. Each cell gives correct ranking answers out of two, then correct held-out answers out of one. The [fixture](../../fixtures/quality/v1.jsonl) uses greedy decoding, a 2048-token context, 128 output tokens and reasoning disabled. Both models completed all nine cases after the validator accepted nullable numeric annotations. Exact JSON comparisons distinguish omitted keys from nulls.

@@ -1,0 +1,101 @@
+{
+  "offline_replay": true,
+  "file_removed_after_prepare": true,
+  "late_workers": 0,
+  "adjusted_holdout_us": [
+    97715,
+    96212,
+    96608
+  ],
+  "version": 1,
+  "artifact": "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
+  "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
+  "context": 2048,
+  "gpu_layers": 0,
+  "tokens_skipped": 508,
+  "replies_matched": true,
+  "calibration": [
+    {
+      "cold_us": 1354478,
+      "disk_us": 165209,
+      "prepared_us": 117100,
+      "read_us": 28873,
+      "worker_us": 28888
+    },
+    {
+      "cold_us": 1351675,
+      "disk_us": 124774,
+      "prepared_us": 95563,
+      "read_us": 26479,
+      "worker_us": 26492
+    },
+    {
+      "cold_us": 1203542,
+      "disk_us": 138554,
+      "prepared_us": 99548,
+      "read_us": 28486,
+      "worker_us": 28502
+    }
+  ],
+  "plans": [
+    {
+      "choice": "Exact",
+      "costs": {
+        "cold_prefill_us": 1351675,
+        "restore_us": 99548,
+        "prepare_us": 28486
+      },
+      "resident": false,
+      "snapshot_bytes": 58957302,
+      "peak_extra_bytes": 58957302,
+      "available_bytes": 134217728,
+      "reclaimable_limit_bytes": 134217728,
+      "skip_reason": null,
+      "prepare_us": 28486,
+      "exact_on_demand_us": 128034,
+      "lead_us": 0,
+      "prewarm_status": "Eligible"
+    },
+    {
+      "choice": "Prewarm",
+      "costs": {
+        "cold_prefill_us": 1351675,
+        "restore_us": 99548,
+        "prepare_us": 28486
+      },
+      "resident": false,
+      "snapshot_bytes": 58957302,
+      "peak_extra_bytes": 58957302,
+      "available_bytes": 134217728,
+      "reclaimable_limit_bytes": 134217728,
+      "skip_reason": null,
+      "prepare_us": 28486,
+      "exact_on_demand_us": 128034,
+      "lead_us": 28502,
+      "prewarm_status": "Eligible"
+    }
+  ],
+  "holdout": [
+    {
+      "cold_us": 1309992,
+      "disk_us": 124304,
+      "prepared_us": 97715,
+      "read_us": 27037,
+      "worker_us": 27048
+    },
+    {
+      "cold_us": 1206946,
+      "disk_us": 123637,
+      "prepared_us": 96212,
+      "read_us": 26569,
+      "worker_us": 26584
+    },
+    {
+      "cold_us": 1201672,
+      "disk_us": 123666,
+      "prepared_us": 96608,
+      "read_us": 26277,
+      "worker_us": 26288
+    }
+  ]
+}

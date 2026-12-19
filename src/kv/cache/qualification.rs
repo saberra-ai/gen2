@@ -7,7 +7,7 @@ use crate::{
 use serde::Serialize;
 use std::{fs, path::PathBuf};
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, serde::Deserialize)]
 struct Sample {
     cold_us: u64,
     disk_us: u64,
@@ -22,7 +22,7 @@ fn native_resume_costs() {
     let path = PathBuf::from(std::env::var_os("PIO_TEST_MODEL").unwrap());
     let output = std::env::var_os("GEN2_RESUME_OUTPUT").unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let budget = 128 * 1024 * 1024;
+    let budget = BUDGET;
     let open = || {
         let runtime = Runtime::builder()
             .max_active_sessions(1)
@@ -124,33 +124,7 @@ fn native_resume_costs() {
             worker_us,
         });
         if trial == 2 {
-            let median = |f: fn(&Sample) -> u64| {
-                let mut values = samples.iter().map(f).collect::<Vec<_>>();
-                values.sort_unstable();
-                values[1]
-            };
-            let costs = ResumeCosts {
-                cold_prefill_us: median(|s| s.cold_us),
-                restore_us: median(|s| s.prepared_us),
-                prepare_us: Some(median(|s| s.read_us)),
-            };
-            let snapshot = || crate::planning::Snapshot {
-                disk_enabled: true,
-                bytes: Some(original.len() as u64),
-                peak: Some(original.len() as u64),
-                reclaimable_limit_bytes: budget,
-                ..Default::default()
-            };
-            let now = snapshot().evaluate(costs, 0, budget, PrewarmStatus::Eligible);
-            let ahead = snapshot().evaluate(
-                costs,
-                median(|s| s.worker_us),
-                budget,
-                PrewarmStatus::Eligible,
-            );
-            assert_ne!(now.choice, ResumeChoice::Probe);
-            assert_ne!(ahead.choice, ResumeChoice::Probe);
-            decisions = Some([now, ahead]);
+            decisions = Some(project(&samples, original.len() as u64));
         }
     }
     let plans = decisions.unwrap();
@@ -169,4 +143,99 @@ fn native_resume_costs() {
         "calibration":samples[..3], "plans":plans, "holdout":samples[3..],
     });
     serde_json::to_writer_pretty(fs::File::create_new(output).unwrap(), &record).unwrap();
+}
+
+const BUDGET: u64 = 128 * 1024 * 1024;
+fn project(samples: &[Sample], bytes: u64) -> [crate::planning::ResumePlan; 2] {
+    assert_eq!(samples.len(), 3);
+    let budget = BUDGET;
+    let median = |f: fn(&Sample) -> u64| {
+        let mut values = samples.iter().map(f).collect::<Vec<_>>();
+        values.sort_unstable();
+        values[1]
+    };
+    let costs = ResumeCosts {
+        cold_prefill_us: median(|s| s.cold_us),
+        restore_us: median(|s| s.prepared_us),
+        prepare_us: Some(median(|s| s.read_us)),
+    };
+    let snapshot = || crate::planning::Snapshot {
+        disk_enabled: true,
+        bytes: Some(bytes),
+        peak: Some(bytes),
+        reclaimable_limit_bytes: budget,
+        ..Default::default()
+    };
+    let now = snapshot().evaluate(costs, 0, budget, PrewarmStatus::Eligible);
+    let ahead = snapshot().evaluate(
+        costs,
+        median(|s| s.worker_us),
+        budget,
+        PrewarmStatus::Eligible,
+    );
+    assert_ne!(now.choice, ResumeChoice::Probe);
+    assert_ne!(ahead.choice, ResumeChoice::Probe);
+    [now, ahead]
+}
+
+#[test]
+fn replay_snapshot_choices_with_worker_overruns() {
+    use serde_json::Value;
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../benches/fixtures/embedded/models.json"
+    ))
+    .unwrap();
+    for (model, raw, skipped, medians, wins) in [
+        (
+            "qwen3-0.6b",
+            include_str!("../../../benches/results/embedded/qwen-resume.json"),
+            508,
+            [1206946, 123666, 96608],
+            3,
+        ),
+        (
+            "llama-3.2-3b-instruct",
+            include_str!("../../../benches/results/embedded/llama-resume.json"),
+            534,
+            [7194990, 212798, 184057],
+            3,
+        ),
+    ] {
+        let run: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(run["artifact"], fixtures[model]["sha256"]);
+        assert_eq!(run["tokens_skipped"], skipped);
+        assert_eq!(run["file_removed_after_prepare"], true);
+        assert_eq!(run["replies_matched"], true);
+        let calibration: [Sample; 3] = serde_json::from_value(run["calibration"].clone()).unwrap();
+        let holdout: [Sample; 3] = serde_json::from_value(run["holdout"].clone()).unwrap();
+        let size = run["plans"][0]["snapshot_bytes"].as_u64().unwrap();
+        let plans = project(&calibration, size);
+        assert_eq!(serde_json::to_value(plans).unwrap(), run["plans"]);
+        let lead = plans[1].lead_us;
+        assert_eq!(
+            run["late_workers"],
+            holdout.iter().filter(|s| s.worker_us > lead).count()
+        );
+        let adjusted = holdout.map(|s| s.prepared_us + s.worker_us.saturating_sub(lead));
+        assert_eq!(run["adjusted_holdout_us"], serde_json::json!(adjusted));
+        let median = |mut times: [u64; 3]| {
+            times.sort_unstable();
+            times[1]
+        };
+        assert_eq!(
+            [
+                median(holdout.map(|s| s.cold_us)),
+                median(holdout.map(|s| s.disk_us)),
+                median(adjusted)
+            ],
+            medians
+        );
+        let score = holdout
+            .iter()
+            .zip(adjusted)
+            .filter(|(s, t)| *t < s.cold_us.min(s.disk_us))
+            .count();
+        assert_eq!(score, wins);
+        assert!(holdout.iter().all(|s| s.disk_us < s.cold_us));
+    }
 }
