@@ -500,3 +500,83 @@ fn native_cache_suspension_preserves_context_and_restores_after_readmission() {
     rt.disable_kv_cache();
     assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(0));
 }
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn host_pressure_during_generation_preserves_the_pin_and_restores_after_cooldown()
+-> gen2::Result<()> {
+    use gen2::{
+        Session,
+        event::Event,
+        model::ThinkingMode,
+        output::FinishReason,
+        planning::{HostSignals, Pressure},
+    };
+    use std::time::Instant;
+
+    fn publish(rt: &Runtime, level: Pressure) {
+        let start = Instant::now();
+        loop {
+            let mut next = HostSignals::at(Instant::now());
+            next.pressure = Some(level);
+            if rt.update_host_signals(next) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(1));
+            std::thread::yield_now();
+        }
+    }
+
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let rt = Runtime::builder()
+        .resident_memory_budget_mb(8192)
+        .max_active_sessions(1)
+        .kv_cache(KvCachePolicy::memory("pressure", 128 << 20))
+        .build()?;
+    let model = rt.load_with(path).gpu_layers(0).context(2048).load()?;
+    let charge = model.memory_plan().unwrap().total_mb;
+    let mut session = Session::new();
+    let mut stream = model
+        .turn(&mut session)
+        .user("Count from 1 to 500, one number per line.")
+        .reasoning(ThinkingMode::Off)
+        .greedy()
+        .max_tokens(400)
+        .stream()?;
+    assert!(matches!(stream.next().unwrap()?, Event::TextDelta(_)));
+    publish(&rt, Pressure::Severe);
+    assert_eq!(rt.trim_idle()?, 0);
+    assert!(rt.kv_cache_stats().suspended);
+    assert_eq!(rt.admission_ledger()?.total_mb, Some(charge));
+    assert!(rt.reserve_working_memory(1).is_err());
+    stream.canceller().cancel();
+    let partial = stream.finish()?;
+    assert_eq!(*partial.finish_reason(), FinishReason::Cancelled);
+    session.remove_message(partial.message_id().unwrap())?;
+    assert_eq!(rt.trim_idle()?, 1);
+    assert_eq!(rt.admission_ledger()?.total_mb, Some(0));
+    publish(&rt, Pressure::Normal);
+    assert!(!rt.resume_kv_cache()?);
+    assert!(rt.preload(&model).is_err());
+    let start = Instant::now();
+    while rt.host_state().cooling_down {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(rt.resume_kv_cache()?);
+    rt.preload(&model)?;
+    assert_eq!(rt.admission_ledger()?.total_mb, Some(charge + 128));
+    let reply = model
+        .turn(&mut session)
+        .user("Reply with hello.")
+        .reasoning(ThinkingMode::Off)
+        .greedy()
+        .max_tokens(16)
+        .run()?;
+    assert!(!reply.text().is_empty());
+    rt.evict(&model)?;
+    rt.disable_kv_cache();
+    assert_eq!(rt.admission_ledger()?.total_mb, Some(0));
+    Ok(())
+}
