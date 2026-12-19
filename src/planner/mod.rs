@@ -16,6 +16,12 @@ pub use calibration::{
 mod draft;
 pub(crate) use draft::DraftRequest;
 pub use draft::{DraftCosts, DraftPlan, DraftReason};
+#[cfg(feature = "validation")]
+mod validation;
+#[cfg(feature = "validation")]
+pub(crate) use validation::ValidationTrace;
+#[cfg(feature = "validation")]
+pub use validation::{ValidationKind, ValidationOutcome, ValidationReport};
 mod report;
 mod schedule;
 #[cfg(feature = "backend-llamacpp")]

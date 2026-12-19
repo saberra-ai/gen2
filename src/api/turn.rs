@@ -479,6 +479,11 @@ impl<'a> Turn<'a> {
         self
     }
 
+    #[cfg(feature = "validation")]
+    pub(super) fn validation_clock(&self) -> Option<&crate::planning::ControllerClock> {
+        self.observation.as_ref().map(|(_, clock)| clock.as_ref())
+    }
+
     pub(super) fn tool_contract(&self) -> (&ToolSet, &ToolChoice) {
         (
             self.tools_override.as_ref().unwrap_or(self.session.tools()),

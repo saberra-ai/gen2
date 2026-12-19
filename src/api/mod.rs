@@ -68,7 +68,7 @@ pub use session::Session;
 pub use tool_defs::{ToolDefinition, ToolSet};
 pub use turn::{GenerationOptions, MicrophoneTurn, ToolChoice, Turn};
 #[cfg(feature = "validation")]
-pub use validated::{Validated, ValidationError, ValidationFailure};
+pub use validated::{PreparedTurn, Validated, ValidatedStream, ValidationError, ValidationFailure};
 pub use voice::VoiceInput;
 
 // ── The previous facade (`crate::legacy`) ───────────────────────────────────

@@ -223,7 +223,7 @@ pub use api::{
     Response, Result, Runtime, Session, ToolChoice, ToolDefinition, ToolSet, Turn, VoiceInput,
 };
 #[cfg(feature = "validation")]
-pub use api::{Validated, ValidationError, ValidationFailure};
+pub use api::{PreparedTurn, Validated, ValidatedStream, ValidationError, ValidationFailure};
 /// The conversation the model is given: the role-based wire message the
 /// backends render (api_spec.md §9's `enum Message` is not yet this type).
 pub use types::message::Message;

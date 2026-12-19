@@ -2302,3 +2302,64 @@ fn native_tool_plans_skip_the_lfm2_list_format() {
         RequestSupport::Unsupported(CapabilityError::Missing(Caps::NATIVE_TOOLS))
     );
 }
+
+#[cfg(all(
+    feature = "validation",
+    feature = "tokio",
+    feature = "backend-llamacpp"
+))]
+#[tokio::test]
+#[ignore = "requires local Qwen3 tool model via PIO_TEST_MODEL"]
+async fn prepared_tool_stream_checks_the_actual_call_before_host_use() {
+    use futures::StreamExt;
+    use gen2::{
+        Event, Runtime, Session, ToolSet, model::ThinkingMode, planning::ValidationOutcome,
+    };
+    let rt = Runtime::builder().execution_history(2).build().unwrap();
+    let model = rt
+        .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
+        .context(2048)
+        .gpu_layers(0)
+        .load()
+        .unwrap();
+    let mut session = Session::new()
+        .with_system("You have a weather tool. Use it for weather questions.")
+        .with_tools(ToolSet::new().with(weather_definition()));
+    let turn = model
+        .turn(&mut session)
+        .user("What is the weather in Paris? Use the get_weather tool.")
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(256)
+        .greedy();
+    let id = turn.request_id().unwrap();
+    let mut stream = turn.prepare_tools().unwrap().stream_async().await.unwrap();
+    let mut proposals = vec![];
+    while let Some(event) = stream.next().await {
+        match event.unwrap() {
+            Event::ToolCallEnd { call } => proposals.push(call),
+            Event::Finished(_) => panic!("unvalidated success"),
+            _ => {}
+        }
+    }
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(
+        rt.explain_analyze(id).unwrap().validation.unwrap().outcome,
+        ValidationOutcome::Pending
+    );
+    let result = stream.finish().await.unwrap();
+    assert_eq!(result.value(), &proposals);
+    let call = &result.value()[0];
+    assert_eq!(call.name(), "get_weather");
+    assert!(
+        call.arguments()["city"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("paris")
+    );
+    assert_eq!(
+        rt.explain_analyze(id).unwrap().validation.unwrap().outcome,
+        ValidationOutcome::Accepted
+    );
+    assert_eq!(session.messages().len(), 2);
+}

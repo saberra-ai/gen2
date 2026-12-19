@@ -20,7 +20,9 @@ fn provider(content: &str) -> (mockito::ServerGuard, gen2::Model) {
         .with_body(format!("data: {event}\n\ndata: [DONE]\n\n"))
         .expect_at_least(0)
         .create();
-    let model = Runtime::new()
+    let model = Runtime::builder()
+        .execution_history(4)
+        .build()
         .unwrap()
         .openai()
         .base_url(format!("{}/v1", server.url()))
@@ -82,4 +84,137 @@ fn strict_request_on_unqualified_model_does_not_fall_back_to_a_prompt() {
     let err = response.validate_request(&schema).unwrap_err();
     assert_eq!(err.reason(), Some(ValidationFailure::Context));
     assert_eq!(err.response().unwrap().text(), r#""valid""#);
+}
+
+#[test]
+fn prepared_tools_withhold_terminal_success_and_keep_the_effective_contract() {
+    use gen2::planning::{ValidationKind, ValidationOutcome};
+    let (_server, model) = provider("provisional data");
+    let mut session = Session::new();
+    let turn = model
+        .turn(&mut session)
+        .user("private request")
+        .tools_override(ToolSet::new().with(ToolDefinition::new("private_tool")))
+        .tool_choice(ToolChoice::named("private_tool"));
+    let id = turn.request_id().unwrap();
+    let prepared = turn.prepare_tools().unwrap();
+    let mut stream = prepared.stream().unwrap();
+    let mut text = String::new();
+    for event in stream.by_ref() {
+        match event.unwrap() {
+            gen2::Event::TextDelta(delta) => text.push_str(&delta),
+            gen2::Event::Finished(_) => panic!("unchecked terminal event"),
+            _ => {}
+        }
+    }
+    assert_eq!(text, "provisional data");
+    let runtime = model.runtime();
+    assert_eq!(
+        runtime
+            .explain_analyze(id)
+            .unwrap()
+            .validation
+            .unwrap()
+            .outcome,
+        ValidationOutcome::Pending
+    );
+    let error = stream.finish().unwrap_err();
+    assert_eq!(error.reason(), Some(ValidationFailure::MissingCall));
+    assert_eq!(error.response().unwrap().text(), text);
+    assert_eq!(session.messages().len(), 2);
+    let analysis = runtime.explain_analyze(id).unwrap();
+    let report = analysis.validation.unwrap();
+    assert_eq!(report.kind, ValidationKind::Tools);
+    assert_eq!(
+        report.outcome,
+        ValidationOutcome::Rejected(ValidationFailure::MissingCall)
+    );
+    assert!(report.check_us.is_some());
+    assert_eq!(analysis.report.outcome, gen2::planning::Outcome::Stop);
+    let data = serde_json::to_string(&analysis).unwrap();
+    assert!(!data.contains("private") && !data.contains(&text));
+    assert!(analysis.to_string().contains("MissingCall"));
+}
+
+#[test]
+fn draining_provisional_events_without_finish_does_not_count_as_validation() {
+    use gen2::planning::ValidationOutcome;
+    let (_server, model) = provider("partial");
+    let mut session = Session::new();
+    let turn = model.turn(&mut session).user("hi");
+    let id = turn.request_id().unwrap();
+    let mut stream = turn.prepare_tools().unwrap().stream().unwrap();
+    for event in stream.by_ref() {
+        event.unwrap();
+    }
+    drop(stream);
+    let checked = model
+        .runtime()
+        .explain_analyze(id)
+        .unwrap()
+        .validation
+        .unwrap();
+    assert_eq!(checked.outcome, ValidationOutcome::Skipped);
+    assert_eq!(checked.check_us, None);
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn async_prepared_stream_drains_and_validates_once() {
+    use futures::StreamExt;
+    let (_server, model) = tokio::task::spawn_blocking(|| provider("ordinary"))
+        .await
+        .unwrap();
+    let mut session = Session::new();
+    let turn = model.turn(&mut session).user("hi");
+    let id = turn.request_id().unwrap();
+    let mut stream = turn.prepare_tools().unwrap().stream_async().await.unwrap();
+    assert!(matches!(
+        stream.next().await.unwrap().unwrap(),
+        gen2::Event::TextDelta(_)
+    ));
+    let result = stream.finish().await.unwrap();
+    assert!(result.value().is_empty());
+    assert_eq!(result.response().text(), "ordinary");
+    assert_eq!(session.messages().len(), 2);
+    assert_eq!(
+        model
+            .runtime()
+            .explain_analyze(id)
+            .unwrap()
+            .validation
+            .unwrap()
+            .outcome,
+        gen2::planning::ValidationOutcome::Accepted
+    );
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn prepared_async_cancellation_rejects_the_partial_and_leaves_fresh_input_unstaged() {
+    use gen2::planning::{Measurement, ValidationOutcome};
+    let (_server, model) = tokio::task::spawn_blocking(|| provider("ordinary"))
+        .await
+        .unwrap();
+    let mut session = Session::new();
+    let turn = model.turn(&mut session).user("not dispatched");
+    let id = turn.request_id().unwrap();
+    let prepared = turn.prepare_tools().unwrap();
+    prepared.canceller().cancel();
+    let error = prepared.run_async().await.unwrap_err();
+    assert_eq!(
+        error.response().unwrap().finish_reason,
+        FinishReason::Cancelled
+    );
+    assert_eq!(error.reason(), Some(ValidationFailure::Incomplete));
+    assert!(session.messages().is_empty());
+    let analysis = model.runtime().explain_analyze(id).unwrap();
+    assert_eq!(
+        analysis.validation.unwrap().outcome,
+        ValidationOutcome::Rejected(ValidationFailure::Incomplete)
+    );
+    assert_eq!(
+        Measurement::validated_json(&analysis, true, 0, 0, None),
+        None
+    );
 }

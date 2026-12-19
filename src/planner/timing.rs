@@ -41,6 +41,8 @@ pub struct ControllerTiming {
 #[derive(Default, Debug)]
 #[doc(hidden)]
 pub struct ControllerClock {
+    #[cfg(feature = "validation")]
+    pub(crate) validation: OnceLock<Arc<super::ValidationTrace>>,
     pub(crate) yields: OnceLock<YieldStats>,
     pub(crate) priority: OnceLock<super::PriorityHandle>,
     pub(crate) refused_start: OnceLock<()>,

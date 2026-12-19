@@ -1,5 +1,8 @@
 //! Opt-in completion checks. Generation still settles the caller's session
 //! exactly once. A rejected response retains its message ID, usage and stats.
+mod stream;
+pub use stream::{PreparedTurn, ValidatedStream};
+
 use super::output::{FinishReason, OutputPart, ToolCall};
 use super::{Error, RequestSchema, Response, ToolChoice, ToolSet, Turn};
 use schemars::JsonSchema;
@@ -13,11 +16,15 @@ pub(super) struct SchemaReceipt {
     output_tokens: Option<usize>,
 }
 
+fn schema_digest(schema: &Value) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(schema.to_string().as_bytes()).into()
+}
+
 impl SchemaReceipt {
     pub(super) fn new(schema: &Value, output_tokens: Option<usize>) -> Self {
-        use sha2::{Digest, Sha256};
         Self {
-            digest: Sha256::digest(schema.to_string().as_bytes()).into(),
+            digest: schema_digest(schema),
             output_tokens,
         }
     }
@@ -64,7 +71,7 @@ impl<T> Validated<T> {
 }
 
 /// Why the terminal response failed a validation check.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub enum ValidationFailure {
     /// Cancellation, length limit, other incomplete finish or wrong output channel.
@@ -265,8 +272,7 @@ impl Turn<'_> {
     pub fn validated_json<T: JsonSchema + DeserializeOwned>(
         self,
     ) -> Result<Validated<T>, ValidationError> {
-        let schema = RequestSchema::<T>::new().map_err(|_| ValidationError::UnsupportedSchema)?;
-        self.validated_request(&schema)
+        self.prepare_json()?.run()
     }
 
     /// Validate the exact request schema before dispatch and again against
@@ -278,18 +284,14 @@ impl Turn<'_> {
         self,
         schema: &RequestSchema<T>,
     ) -> Result<Validated<T>, ValidationError> {
-        let validator = compile(schema.as_json())?;
-        let response = self.request_schema(schema)?.full_context().run()?;
-        validate_json(response, schema.as_json(), &validator)
+        self.prepare_request(schema)?.run()
     }
 
     /// Preflight the effective tool choice and argument schemas, then check
     /// every assembled call. Auto and None can return an empty list for a
     /// completed text answer. The caller owns authorization and execution.
     pub fn validated_tools(self) -> Result<Validated<Vec<ToolCall>>, ValidationError> {
-        let (tools, choice) = self.tool_contract();
-        let contract = ToolContract::new(tools, choice)?;
-        contract.validate(self.run()?)
+        self.prepare_tools()?.run()
     }
 }
 
@@ -304,7 +306,7 @@ impl Response {
         let Ok(validator) = compile(schema.as_json()) else {
             return Err(rejected(self, ValidationFailure::UnsupportedContract));
         };
-        validate_json(self, schema.as_json(), &validator)
+        validate_json(self, schema_digest(schema.as_json()), &validator)
     }
 
     /// Validate the assembled proposals from a completed stream against
@@ -324,7 +326,7 @@ impl Response {
 
 fn validate_json<T: DeserializeOwned>(
     response: Response,
-    schema: &Value,
+    digest: [u8; 32],
     validator: &jsonschema::Validator,
 ) -> Result<Validated<T>, ValidationError> {
     if response.finish_reason != FinishReason::Stop
@@ -352,7 +354,12 @@ fn validate_json<T: DeserializeOwned>(
         .stats
         .request_context()
         .map(|ctx| ctx.output_tokens as usize);
-    if response.schema_receipt.as_ref() != Some(&SchemaReceipt::new(schema, output_tokens)) {
+    if response.schema_receipt.as_ref()
+        != Some(&SchemaReceipt {
+            digest,
+            output_tokens,
+        })
+    {
         return Err(rejected(response, ValidationFailure::SchemaMismatch));
     }
     let text = response.text();
@@ -506,7 +513,7 @@ mod tests {
         let validator = compile(&integer).unwrap();
         let err = validate_json::<u8>(
             reply("256", FinishReason::Stop, &integer),
-            &integer,
+            schema_digest(&integer),
             &validator,
         )
         .unwrap_err();
@@ -649,6 +656,57 @@ mod tests {
             .validated_tools()
             .unwrap();
         assert_eq!(proposals.value().len(), 2);
+    }
+
+    #[test]
+    fn failed_prepared_generation_cannot_validate_or_reinsert_an_evicted_report() {
+        use crate::planning::{Outcome, ValidationOutcome};
+        let rt = Runtime::builder().execution_history(1).build().unwrap();
+        let model = rt.scripted_in(
+            Script::new().program([
+                Step::tool_call("read", r#"{"id":"café"}"#),
+                Step::FailWith(|| crate::engine::ExecError::Coded {
+                    code: "strict_grammar_mask_failed".into(),
+                    message: "not part of the report".into(),
+                }),
+            ]),
+            512,
+        );
+        let mut chat = Session::new();
+        let turn = model.turn(&mut chat).user("read").tools_override(tools());
+        let id = turn.request_id().unwrap();
+        let error = turn
+            .prepare_tools()
+            .unwrap()
+            .stream()
+            .unwrap()
+            .finish()
+            .unwrap_err();
+        assert!(matches!(error, ValidationError::Generation(_)));
+        let analysis = rt.explain_analyze(id).unwrap();
+        assert_eq!(analysis.report.outcome, Outcome::Failed);
+        assert_eq!(
+            analysis.validation.unwrap().outcome,
+            ValidationOutcome::Skipped
+        );
+        assert!(!analysis.to_string().contains("not part of the report"));
+
+        let other = rt.scripted_in(Script::new().say(["hello"]), 512);
+        let mut a = Session::new();
+        let mut b = Session::new();
+        let turn = other.turn(&mut a).user("first");
+        let first = turn.request_id().unwrap();
+        let mut pending = turn.prepare_tools().unwrap().stream().unwrap();
+        for event in pending.by_ref() {
+            event.unwrap();
+        }
+        let next = other.turn(&mut b).user("second").run().unwrap();
+        let last = next.execution_report().unwrap().request_id;
+        assert!(rt.explain_analyze(first).is_none());
+        pending.finish().unwrap();
+        assert!(rt.explain_analyze(first).is_none());
+        assert!(rt.explain_analyze(last).unwrap().validation.is_none());
+        assert_eq!(rt.execution_reports().len(), 1);
     }
 
     #[test]

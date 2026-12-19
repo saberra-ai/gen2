@@ -62,6 +62,47 @@ pub enum Measurement {
 }
 
 impl Measurement {
+    /// For strict JSON with one token per text delivery. Supply task acceptance
+    /// separately from structural validity. Setup excludes schema preparation
+    /// and any work already timed in the turn.
+    #[cfg(feature = "validation")]
+    pub fn validated_json(
+        analysis: &super::ExecutionAnalysis,
+        accepted: bool,
+        setup_us: u64,
+        peak_bytes: u64,
+        energy_microjoules: Option<u64>,
+    ) -> Option<Self> {
+        use super::{ValidationKind, ValidationOutcome};
+        let validation = analysis.validation?;
+        if validation.kind != ValidationKind::Json {
+            return None;
+        }
+        match analysis.report.outcome {
+            Outcome::Cancelled | Outcome::Dropped => return Some(Self::Cancelled),
+            Outcome::Stop => {}
+            _ => return Some(Self::Failed),
+        }
+        match validation.outcome {
+            ValidationOutcome::Pending | ValidationOutcome::Skipped => return None,
+            ValidationOutcome::Rejected(_) => return Some(Self::Failed),
+            ValidationOutcome::Accepted if !accepted => return Some(Self::Failed),
+            ValidationOutcome::Accepted => {}
+        }
+        let mut sample = Self::visible_text(
+            &analysis.report,
+            accepted,
+            setup_us.checked_add(validation.prepare_us)?,
+            peak_bytes,
+            energy_microjoules,
+        )?;
+        if let Self::Success(cost) = &mut sample {
+            cost.validation_us = validation.check_us?;
+            cost.duration()?;
+        }
+        Some(sample)
+    }
+
     /// Only for ordinary visible text with one token per delivery. Supplying
     /// task success is required even when the backend reports a normal stop.
     pub fn visible_text(

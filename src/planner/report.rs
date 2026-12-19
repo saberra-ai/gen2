@@ -120,6 +120,9 @@ pub struct LoadCommit {
 pub struct ExecutionAnalysis {
     pub version: u8,
     pub report: ExecutionReport,
+    #[cfg(feature = "validation")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validation: Option<super::ValidationReport>,
     /// A recognized error category, without backend messages or arbitrary codes.
     pub failure_code: Option<&'static str>,
     /// Only handles obtained through the load planner have a parent trace.
@@ -196,6 +199,18 @@ impl fmt::Display for ExecutionAnalysis {
         writeln!(f, "{}", self.report)?;
         if let Some(code) = self.failure_code {
             writeln!(f, "Failure {code}")?;
+        }
+        #[cfg(feature = "validation")]
+        if let Some(check) = self.validation {
+            write!(
+                f,
+                "Validation {:?}   {:?}   Prepare {} µs",
+                check.kind, check.outcome, check.prepare_us
+            )?;
+            if let Some(us) = check.check_us {
+                write!(f, "   Check {us} µs")?;
+            }
+            writeln!(f)?;
         }
         if let Some(load) = &self.load {
             format_load(f, load.id, &load.attempts, &load.commits)?;
@@ -314,6 +329,8 @@ impl History {
         Some(ExecutionAnalysis {
             version: 1,
             report: (*report).clone(),
+            #[cfg(feature = "validation")]
+            validation: clock.validation.get().map(|v| v.snapshot()),
             failure_code,
             load: load.as_deref().cloned(),
             controller: clock.snapshot(),

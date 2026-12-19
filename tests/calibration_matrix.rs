@@ -424,21 +424,46 @@ fn validate_copy_against_the_same_ten_choices() {
         for (kind, schema) in [("string", &free), ("ten choices", &choices)] {
             let mut validated = 0;
             let mut accepted = 0;
+            let mut sampled = 0;
+            let mut failed = 0;
             for expected in UNSEEN {
                 let mut session = Session::new();
-                let result=model.turn(&mut session)
+                let turn = model
+                    .turn(&mut session)
                     .user(format!("Copy only the text between brackets. [{expected}] Return a JSON object with the field value."))
-                    .reasoning(ThinkingMode::Off).greedy().max_tokens(64)
-                    .validated_request(schema);
-                if let Ok(answer) = result {
-                    validated += 1;
-                    accepted += usize::from(answer.check(|a| a.value == expected).is_ok());
+                    .reasoning(ThinkingMode::Off)
+                    .greedy()
+                    .max_tokens(64);
+                let request = turn.request_id().unwrap();
+                let result = turn.validated_request(schema);
+                validated += usize::from(result.is_ok());
+                let exact = result
+                    .and_then(|answer| answer.check(|a| a.value == expected))
+                    .is_ok();
+                accepted += usize::from(exact);
+                let analysis = rt.explain_analyze(request).unwrap();
+                match Measurement::validated_json(&analysis, exact, 0, 0, None) {
+                    Some(Measurement::Success(cost)) => {
+                        assert!(exact);
+                        let check = analysis.validation.unwrap();
+                        assert_eq!(cost.setup_us, check.prepare_us);
+                        assert_eq!(Some(cost.validation_us), check.check_us);
+                        sampled += 1;
+                    }
+                    Some(Measurement::Failed) => {
+                        assert!(!exact);
+                        failed += 1;
+                    }
+                    None if exact => {}
+                    other => panic!("unexpected measurement: {other:?}"),
                 }
             }
             println!(
-                "{id} {kind}: validated={validated}, accepted={accepted} / {}",
+                "{id} {kind}: validated={validated}, accepted={accepted}, sampled={sampled}, failed={failed} / {}",
                 UNSEEN.len()
             );
+            assert_eq!(failed, UNSEEN.len() - accepted);
+            assert!(sampled > 0);
             assert_eq!(validated, UNSEEN.len());
             if kind == "ten choices" {
                 assert_eq!(accepted, UNSEEN.len());
