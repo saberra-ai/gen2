@@ -70,6 +70,11 @@ actor Engine {
         }
     }
 
+    func loadReport() throws -> String? {
+        guard handle != 0 else { return nil }
+        return try read(gen2_v1_load_report).1
+    }
+
     func analysis() throws -> String? {
         guard handle != 0 else { return nil }
         let (status, json) = try read(gen2_v1_explain_analyze)
@@ -93,7 +98,11 @@ actor Engine {
                 let plan = try read(gen2_v1_explain).1
                 await emit("", plan)
                 try Task.checkCancellation()
-                try check(gen2_v1_load(handle))
+                let loaded = gen2_v1_load(handle)
+                if loaded.code == GEN2_ERROR, let report = try? loadReport() {
+                    throw HostError(report)
+                }
+                try check(loaded)
             }
             try Task.checkCancellation()
             try check(gen2_v1_start(handle, prompt, 128))

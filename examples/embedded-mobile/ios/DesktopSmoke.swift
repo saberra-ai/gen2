@@ -9,6 +9,16 @@ func smoke(_ engine: Engine) async throws {
     } catch let error as HostError {
         guard error.message == "Embedded NUL" else { throw error }
     }
+    let invalid = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".gguf")
+    try Data("invalid".utf8).write(to: invalid)
+    defer { try? FileManager.default.removeItem(at: invalid) }
+    do {
+        _ = try await Engine(model: invalid).reply("test") { _, _ in }
+        throw HostError("accepted corrupt weights")
+    } catch let error as HostError {
+        guard error.message.contains("\"failure_code\":\""),
+              !error.message.contains(invalid.lastPathComponent) else { throw error }
+    }
     var reply = ""
     var explained = false
     let report = try await engine.reply("Say hello") { text, plan in
@@ -18,6 +28,8 @@ func smoke(_ engine: Engine) async throws {
     guard explained && !reply.isEmpty && report.contains("outcome") else {
         throw HostError("Missing plan, reply or report")
     }
+    guard let load = try await engine.loadReport(), load.contains("\"failure_code\":null"),
+          load.contains("\"commits\":[{") else { throw HostError("Invalid load report") }
     guard let analysis = try await engine.analysis(), analysis.contains(report),
           analysis.contains("\"commits\":[{"), !analysis.contains("Say hello") else {
         throw HostError("Invalid execution analysis")

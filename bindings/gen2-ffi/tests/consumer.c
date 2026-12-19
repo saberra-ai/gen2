@@ -75,6 +75,8 @@ int main(int argc, char **argv) {
     assert(gen2_v1_report(h, NULL, 0).code == GEN2_IDLE);
     assert(gen2_v1_explain_analyze(h, NULL, 0).code == GEN2_IDLE);
     assert(gen2_v1_explain_analyze(h, NULL, 1).code == GEN2_INVALID);
+    assert(gen2_v1_load_report(h, NULL, 0).code == GEN2_IDLE);
+    assert(gen2_v1_load_report(h, NULL, 1).code == GEN2_INVALID);
     host.paused = 2;
     assert(gen2_v1_signals(h, host).code == GEN2_INVALID);
     host.paused = 0;
@@ -88,8 +90,18 @@ int main(int argc, char **argv) {
     assert(strstr(buf, "\"candidates\"") && strstr(buf, "installed"));
     assert(gen2_v1_load(h).code == GEN2_ERROR);
     assert(gen2_v1_error(buf, sizeof buf).code == GEN2_OK && *buf);
+    r = gen2_v1_load_report(h, NULL, 0);
+    assert(r.code == GEN2_SHORT && r.value > 1 && r.value <= sizeof buf);
+    buf[0] = '!';
+    assert(gen2_v1_load_report(h, buf, r.value - 1).code == GEN2_SHORT && buf[0] == '!');
+    assert(gen2_v1_load_report(h, buf, r.value).code == GEN2_OK);
+    assert(strstr(buf, "\"version\":1") && strstr(buf, "\"id\":1,"));
+    assert(strstr(buf, "\"failure_code\":\"") && !strstr(buf, "absent.gguf"));
+    assert(gen2_v1_load(h).code == GEN2_ERROR);
+    assert(gen2_v1_load_report(h, buf, sizeof buf).code == GEN2_OK && strstr(buf, "\"id\":2,"));
     assert(gen2_v1_start(h, "hello", 8).code == GEN2_IDLE);
     shutdown_race(h);
+    assert(gen2_v1_load_report(h, NULL, 0).code == GEN2_STALE);
     if (argc == 2) {
         uint64_t blocked = open_model(argv[1]);
         host.memory = GEN2_MEMORY_SEVERE;
@@ -97,6 +109,8 @@ int main(int argc, char **argv) {
         assert(gen2_v1_explain(blocked, buf, sizeof buf).code == GEN2_OK);
         assert(strstr(buf, "MemoryPressure"));
         assert(gen2_v1_load(blocked).code == GEN2_ERROR);
+        assert(gen2_v1_load_report(blocked, buf, sizeof buf).code == GEN2_OK);
+        assert(strstr(buf, "MemoryPressure") && strstr(buf, "\"status\":\"Denied\""));
         assert(gen2_v1_close(blocked).code == GEN2_OK);
         host.memory = GEN2_MEMORY_NORMAL;
         uint64_t model = open_model(argv[1]);
@@ -105,9 +119,16 @@ int main(int argc, char **argv) {
         assert(gen2_v1_explain_analyze(h, NULL, 0).code == GEN2_STALE);
         assert(gen2_v1_signals(h, host).code == GEN2_STALE);
         assert(gen2_v1_load(model).code == GEN2_OK);
+        char load[16384];
+        assert(gen2_v1_load_report(model, load, sizeof load).code == GEN2_OK);
+        assert(strstr(load, "\"failure_code\":null") && strstr(load, "\"commits\":[{"));
+        assert(!strstr(load, argv[1]));
+        assert(gen2_v1_load(model).code == GEN2_OK);
         char previous_id[64] = {0};
         for (int turn = 0; turn < 2; ++turn) {
             assert(gen2_v1_start(model, "Say hello", 16).code == GEN2_OK);
+            assert(gen2_v1_load_report(model, buf, sizeof buf).code == GEN2_OK);
+            assert(!strcmp(load, buf));
             assert(gen2_v1_report(model, NULL, 0).code == GEN2_PENDING);
             assert(gen2_v1_explain_analyze(model, NULL, 0).code == GEN2_PENDING);
             assert(gen2_v1_start(model, "busy", 8).code == GEN2_BUSY);

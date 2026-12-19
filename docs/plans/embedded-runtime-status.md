@@ -81,8 +81,10 @@ The [mobile examples](../../examples/embedded-mobile/) share ABI v1. On macOS th
 
 | Device build | Target | Measured artifact |
 | --- | --- | --- |
-| SwiftUI | arm64, iOS 16 minimum, SDK 26.5 | 46,391,216-byte stripped executable linked to the static Gen2 library |
-| Android | arm64-v8a, API 28 minimum, SDK 36, NDK 29 | 47,192,437-byte unsigned APK with JNI, Gen2 and the shared C++ runtime |
+| SwiftUI | arm64, iOS 16 minimum, SDK 26.5 | 46,920,920-byte stripped executable linked to the static Gen2 library |
+| Android | arm64-v8a, API 28 minimum, SDK 36, NDK 29 | 47,405,589-byte unsigned APK with JNI, Gen2 and the shared C++ runtime |
+
+These builds include [load reports](../../bindings/gen2-ffi/README.md). The desktop and simulator Swift probes rejected a corrupt file and read the refusal without exposing its filename. The desktop JNI probe observed a severe pressure refusal. Both hosts read a successful load report on Qwen. The [artifact checker](../../examples/embedded-mobile/check_device.py) verified all 13 current ABI functions on the device and simulator builds.
 
 Both use the Rust debug profile. These sizes exclude model weights. Host checks inspected the target architectures, linked libraries and ABI symbols. The APK also passed the alignment check. The Android activity has yet to run. No physical device result is available.
 
@@ -374,6 +376,8 @@ A [busy image job](../../src/image/tests.rs) survived an attempted text admissio
 At the same revision the default library passed 1,350 tests, the combined feature build passed 1,534 and the external-only build passed 1,573. The run also passed 78 documentation tests, 45 interface checks, 59 external KV tests, 36 live tests and three all-target lint builds. Two historical consumer locks still resolved offline.
 
 The [load report checks](../../tests/selection.rs) cover failed selection, expiration before the first attempt and a file changed after preview, all with history disabled. JSON and display output omit raw errors and file paths. Unknown quantization labels no longer echo caller input. The follow-up run passed 1,468 library tests, 26 integration tests and 15 live checks. The native recovery report matched the load ID, attempts and admission measurements on the subsequent turn.
+
+The [C11 and C++17 consumers](../../bindings/gen2-ffi/tests/consumer.c) read load refusals and retried missing files with both the external-only and llama.cpp libraries. With Qwen they also tested severe pressure and stable successful reports across turns, including cancellation. The C ABI still uses one installed model per conversation and no automatic degradation.
 
 ## Verified calibration profiles
 

@@ -62,7 +62,7 @@ extern "C" JNIEXPORT void JNICALL HOST(signals)(JNIEnv *env, jclass, jlong id,
 
 extern "C" JNIEXPORT jbyteArray JNICALL HOST(receive)(JNIEnv *env, jclass, jlong id, jint op) {
     constexpr decltype(&gen2_v1_report) readers[] = {
-        gen2_v1_explain, gen2_v1_poll, gen2_v1_report, gen2_v1_explain_analyze
+        gen2_v1_explain, gen2_v1_poll, gen2_v1_report, gen2_v1_explain_analyze, gen2_v1_load_report
     };
     if (op < 0 || static_cast<size_t>(op) >= std::size(readers)) {
         fail(env, "Invalid operation");

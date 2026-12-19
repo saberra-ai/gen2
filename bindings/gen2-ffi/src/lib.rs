@@ -115,6 +115,7 @@ struct Conversation {
     runtime: Runtime,
     latest: Option<RequestId>,
     pending_analysis: Option<String>,
+    load_report: Option<String>,
     request: Request,
     model: Option<Model>,
     session: Arc<Mutex<Session>>,
@@ -259,6 +260,7 @@ pub unsafe extern "C" fn gen2_v1_open(path: *const c_char, budget_mb: u64, conte
             runtime,
             latest: None,
             pending_analysis: None,
+            load_report: None,
             model: None,
             session: Arc::new(Mutex::new(Session::new())),
             active: None,
@@ -296,9 +298,26 @@ pub extern "C" fn gen2_v1_load(id: u64) -> Reply {
     boundary(|| {
         access(id, |c| {
             if c.model.is_none() {
-                c.model = Some(c.request.load().map_err(failure)?)
+                let report = c.request.load_with_policy(&Default::default());
+                c.load_report = Some(serde_json::to_string(&report).map_err(failure)?);
+                c.model = Some(report.result.map_err(failure)?);
             }
             Ok(status(OK))
+        })
+    })
+}
+
+/// # Safety
+/// out must be writable for cap bytes or null for a size query.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_load_report(id: u64, out: *mut c_char, cap: usize) -> Reply {
+    boundary(|| {
+        access(id, |c| {
+            let buf = unsafe { Buffer::new(out, cap) }?;
+            Ok(match &c.load_report {
+                Some(json) => buf.write(OK, json),
+                None => status(IDLE),
+            })
         })
     })
 }

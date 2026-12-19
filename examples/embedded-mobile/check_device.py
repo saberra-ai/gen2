@@ -9,7 +9,8 @@ import tempfile
 import zipfile
 
 ABI = {"gen2_abi_version", *("gen2_v1_" + key for key in
-       ("open", "load", "start", "poll", "cancel", "close", "signals", "report", "explain"))}
+       ("open", "load", "load_report", "start", "poll", "cancel", "close",
+        "signals", "report", "explain", "explain_analyze", "error"))}
 
 
 def run(*args):

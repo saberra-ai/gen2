@@ -79,7 +79,11 @@ public final class TextActivity extends Activity {
                 observe(0);
                 String plan = Native.read(handle, Native.PLAN);
                 runOnUiThread(() -> details.setText(plan));
-                Native.load(handle);
+                try { Native.load(handle); }
+                catch (IllegalStateException e) {
+                    release(Native.read(handle, Native.LOAD_REPORT));
+                    return;
+                }
             }
             if (!visible) { release("Interrupted"); return; }
             Native.start(handle, prompt.getBytes(StandardCharsets.UTF_8));

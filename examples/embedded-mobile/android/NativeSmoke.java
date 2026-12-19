@@ -4,11 +4,26 @@ import java.nio.charset.StandardCharsets;
 
 final class NativeSmoke {
     public static void main(String[] args) throws Exception {
+        long blocked = Native.open(args[0].getBytes(StandardCharsets.UTF_8));
+        try {
+            Native.signals(blocked, 3, 1, false, true);
+            Native.load(blocked);
+            throw new AssertionError("loaded under pressure");
+        } catch (IllegalStateException expected) {
+            String refusal = Native.read(blocked, Native.LOAD_REPORT);
+            if (!refusal.contains("MemoryPressure") || refusal.contains(args[0]))
+                throw new AssertionError("Invalid refusal");
+        } finally {
+            Native.close(blocked);
+        }
         long id = Native.open(args[0].getBytes(StandardCharsets.UTF_8));
         try {
             Native.signals(id, 1, 1, false, true);
             if (!Native.read(id, Native.PLAN).contains("candidates")) throw new AssertionError();
             Native.load(id);
+            String load = Native.read(id, Native.LOAD_REPORT);
+            if (!load.contains("\"commits\":[{") || !load.contains("\"failure_code\":null") || load.contains(args[0]))
+                throw new AssertionError("Invalid load report");
             try {
                 Native.start(id, new byte[] {65, 0, 66});
                 throw new AssertionError("truncated a prompt");

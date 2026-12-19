@@ -6,6 +6,11 @@ budget, 2,048 tokens of context and at most 128 new tokens. Install one
 approved text GGUF as `model.gguf`. The examples never download a model.
 
 The app displays the plan while loading and the execution report on completion.
+If loading fails, the app shows the planner's load report before releasing
+the conversation. After a successful load, read that report with
+`try await engine.loadReport()` in Swift or `Native.read(id, Native.LOAD_REPORT)`
+in Java while the conversation is still open.
+
 For the full execution analysis after a reply, call `try await engine.analysis()`
 in Swift or `Native.read(id, Native.ANALYSIS)` in Java before the next turn.
 Use the library built with the matching header. The smoke tests compare

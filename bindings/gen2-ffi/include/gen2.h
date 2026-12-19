@@ -31,6 +31,9 @@ uint32_t gen2_abi_version(void);
 gen2_result gen2_v1_open(const char *gguf, uint64_t budget_mb, uint32_t context);
 gen2_result gen2_v1_explain(uint64_t handle, char *out, size_t cap);
 gen2_result gen2_v1_load(uint64_t handle);
+/* Latest load attempt as JSON, including failures. IDLE before load.
+ * A retry replaces it. Loading an already loaded model preserves it. */
+gen2_result gen2_v1_load_report(uint64_t handle, char *out, size_t cap);
 /* Submit a full current observation. Boolean fields accept 0 or 1.
  * UNKNOWN clears a reading. Elevated memory pressure can remain in
  * effect for five seconds during recovery. A BUSY result means the
