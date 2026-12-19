@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn planned_restore_retries_only_typed_capacity_failure() {
-        for allocation in [false, true] {
+        for (allocation, cancel) in [(false, false), (true, false), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
             let path = hybrid_header(dir.path());
             let rt = Runtime::builder()
@@ -423,14 +423,19 @@ mod tests {
             rt.evict(&original).unwrap();
             let small = rt.load_with(&path).context(2048).plan().unwrap();
             let fallback = scripted_model(&rt, &small, Script::new());
+            let flag = Arc::new(AtomicBool::new(false));
+            let policy =
+                DegradationPolicy::new([Degradation::ReduceContext]).cancel_when(flag.clone());
             let script = script.failing_load(move || {
+                if cancel {
+                    flag.store(true, Ordering::Release);
+                }
                 if allocation {
                     ExecError::OutOfMemory("buffer".into())
                 } else {
                     ExecError::InvalidModelFile("out of memory".into())
                 }
             });
-            let policy = DegradationPolicy::new([Degradation::ReduceContext]);
             let report = request.load_with_policy(&policy);
             assert_eq!(script.count("reload_model"), 1);
             assert_eq!(rt.residency().resident(), vec![fallback.id()]);
@@ -438,7 +443,11 @@ mod tests {
                 rt.admission_ledger().unwrap().total_mb,
                 Some(small.binding().charge)
             );
-            if allocation {
+            if cancel {
+                assert!(matches!(report.result, Err(Error::LoadCancelled)));
+                assert_eq!(report.attempts.len(), 1);
+                assert_eq!(report.attempts[0].status, LoadStatus::Cancelled);
+            } else if allocation {
                 assert_eq!(report.attempts[0].status, LoadStatus::AllocationFailed);
                 assert_eq!(report.attempts.len(), 2);
                 assert_eq!(report.attempts[1].action, Some(Degradation::ReduceContext));

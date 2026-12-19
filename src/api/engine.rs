@@ -255,13 +255,7 @@ impl Engine {
         // Only after a successful load: a failed swap leaves the old model in
         // place, and invalidating sessions against a model still loaded would
         // cost a re-prefill for nothing.
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // Per-session message counts describe a conversation the new model has
-        // never seen.
-        if let Ok(mut m) = self.sent_through.lock() {
-            m.clear();
-        }
+        self.invalidate_sessions();
         Ok(outcome)
     }
 
@@ -297,11 +291,7 @@ impl Engine {
         let (resp, rx) = channel();
         self.send(ControllerCmd::UnloadModel { resp })?;
         rx.recv().map_err(|_| Error::ControllerGone)?;
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Ok(mut m) = self.sent_through.lock() {
-            m.clear();
-        }
+        self.invalidate_sessions();
         Ok(())
     }
 
@@ -315,12 +305,24 @@ impl Engine {
         rx.recv()
             .map_err(|_| Error::ControllerGone)?
             .map_err(Error::Load)?;
+        self.invalidate_sessions();
+        Ok(())
+    }
+
+    pub(super) fn reload_planned_model(&self) -> Result<()> {
+        let (resp, rx) = channel();
+        self.send(ControllerCmd::ReloadPlannedModel { resp })?;
+        rx.recv().map_err(|_| Error::ControllerGone)??;
+        self.invalidate_sessions();
+        Ok(())
+    }
+
+    fn invalidate_sessions(&self) {
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut m) = self.sent_through.lock() {
             m.clear();
         }
-        Ok(())
     }
 
     /// How many times the chat model has been swapped.

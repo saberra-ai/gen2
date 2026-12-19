@@ -72,13 +72,30 @@ fn load_fallback_rungs(settings: &crate::engine::Settings, has_mmproj: bool) -> 
     rungs
 }
 
-struct LoadAttemptError {
-    capacity: bool,
-    message: String,
-    /// Fatal errors abort the ladder: retrying a corrupt file, unsupported
-    /// architecture, or a host-level admission denial with a safer config
-    /// cannot succeed and just burns a full model load.
-    fatal: bool,
+#[derive(Debug)]
+enum LoadAttemptError {
+    Plan(crate::Error),
+    Denied { requested_mb: u64, message: String },
+    Backend(ExecError),
+}
+
+impl LoadAttemptError {
+    fn into_planned(self) -> crate::Error {
+        match self {
+            Self::Plan(error) => error,
+            Self::Denied { requested_mb, .. } => crate::Error::ResourceLimit { requested_mb },
+            Self::Backend(ExecError::OutOfMemory(_)) => crate::Error::BackendCapacity,
+            Self::Backend(error) => crate::Error::Load(format!("{error:?}")),
+        }
+    }
+
+    fn legacy_message(self) -> String {
+        match self {
+            Self::Denied { message, .. } | Self::Plan(crate::Error::Load(message)) => message,
+            Self::Plan(error) => error.to_string(),
+            Self::Backend(error) => error.to_string(),
+        }
+    }
 }
 
 fn load_error_is_fatal(e: &crate::engine::ExecError) -> bool {
@@ -107,19 +124,9 @@ fn attempt_load(
     api_key: Option<String>,
     api_format: Option<String>,
     api_model: Option<String>,
+    planned: bool,
     loaded_file_bytes: &mut Option<u64>,
 ) -> Result<(), LoadAttemptError> {
-    let fatal_str = |message: String| LoadAttemptError {
-        message,
-        capacity: false,
-        fatal: true,
-    };
-    let from_exec = |e: crate::engine::ExecError| LoadAttemptError {
-        message: format!("{e:?}"),
-        capacity: matches!(e, crate::engine::ExecError::OutOfMemory(_)),
-        fatal: load_error_is_fatal(&e),
-    };
-
     let mut settings = settings;
     if state.residency_policy.llm_swap_requires_unload && state.residency.llm.is_some() {
         state.engine.unload_model();
@@ -132,14 +139,23 @@ fn attempt_load(
             .inference_resident_mb
             .saturating_sub(state.residency.total_estimated_mb()),
     );
-    let memory_plan = crate::residency_policy::plan_gguf(
-        &model_path,
-        mmproj_path.as_deref(),
-        &settings,
-        state.config.max_active_chats,
-        budget,
-    )
-    .map_err(fatal_str)?;
+    let concurrent = state.config.max_active_chats;
+    let memory_plan = if planned {
+        Some(
+            crate::residency_policy::plan_approved_gguf(&model_path, &settings, concurrent, budget)
+                .map_err(LoadAttemptError::Plan)?,
+        )
+    } else {
+        crate::residency_policy::plan_gguf(
+            &model_path,
+            mmproj_path.as_deref(),
+            &settings,
+            concurrent,
+            budget,
+        )
+        .map_err(crate::Error::Load)
+        .map_err(LoadAttemptError::Plan)?
+    };
     if let Some(plan) = &memory_plan {
         settings.system.ctx_size = Some(plan.context_tokens);
     }
@@ -164,14 +180,17 @@ fn attempt_load(
         .residency
         .can_admit(RuntimeKind::Llm, estimated_mb, &governor)
     {
-        return Err(fatal_str(format!(
-            "llm admission denied by residency policy: model_mb={estimated_mb}, inference_budget_mb={}, process_mb={}, process_soft_limit_mb={}, available_mb={}, pressure={:?}",
-            governor.budgets().inference_resident_mb,
-            governor.snapshot().estimated_process_mb,
-            governor.budgets().process_soft_limit_mb,
-            governor.snapshot().available_memory_mb,
-            governor.pressure(),
-        )));
+        return Err(LoadAttemptError::Denied {
+            requested_mb: estimated_mb,
+            message: format!(
+                "llm admission denied by residency policy: model_mb={estimated_mb}, inference_budget_mb={}, process_mb={}, process_soft_limit_mb={}, available_mb={}, pressure={:?}",
+                governor.budgets().inference_resident_mb,
+                governor.snapshot().estimated_process_mb,
+                governor.budgets().process_soft_limit_mb,
+                governor.snapshot().available_memory_mb,
+                governor.pressure(),
+            ),
+        });
     }
     // Lazily-created backends (external-api, or a no-eager-init
     // build) have no backend to accept settings before the first
@@ -182,14 +201,17 @@ fn attempt_load(
     let deferred_settings = match state.engine.upload_settings(settings.clone()) {
         Ok(()) => None,
         Err(crate::engine::ExecError::ModelNotLoaded) => Some(settings),
-        Err(e) => return Err(from_exec(e)),
+        Err(e) => return Err(LoadAttemptError::Backend(e)),
     };
     state
         .engine
         .load_model_with(load_req, &state.config.plugins)
-        .map_err(from_exec)?;
+        .map_err(LoadAttemptError::Backend)?;
     if let Some(settings) = deferred_settings {
-        state.engine.upload_settings(settings).map_err(from_exec)?;
+        state
+            .engine
+            .upload_settings(settings)
+            .map_err(LoadAttemptError::Backend)?;
     }
     let admitted = state.residency.admit(
         ResidentRuntime::new(
@@ -202,9 +224,10 @@ fn attempt_load(
     );
     if !admitted {
         state.engine.unload_model();
-        return Err(fatal_str(
-            "llm residency registration denied after load".into(),
-        ));
+        return Err(LoadAttemptError::Denied {
+            requested_mb: estimated_mb,
+            message: "llm residency registration denied after load".into(),
+        });
     }
     Ok(())
 }
@@ -359,19 +382,25 @@ fn maybe_wake_llm(state: &mut ControllerState) {
 
 /// Re-admit an unloaded model before allocating its weights. Keep the saved
 /// identity on refusal so the caller can retry after memory becomes available.
-fn reload_with_admission(state: &mut ControllerState) -> Result<(), String> {
+fn reload_with_admission(state: &mut ControllerState) -> Result<(), LoadAttemptError> {
     let governor = state.config.memory_governor();
     let pending = state.idle_unloaded_llm.clone();
     if let Some((_, mb)) = &pending
         && !state.residency.can_admit(RuntimeKind::Llm, *mb, &governor)
     {
-        return Err("llm reload admission denied by residency policy".into());
+        return Err(LoadAttemptError::Denied {
+            requested_mb: *mb,
+            message: "llm reload admission denied by residency policy".into(),
+        });
     }
     state.request_caps = None;
     state.cache_model = pending
         .as_ref()
         .and_then(|(path, _)| state.cache.model_key(std::path::Path::new(path)));
-    state.engine.reload_model().map_err(|e| e.to_string())?;
+    state
+        .engine
+        .reload_model()
+        .map_err(LoadAttemptError::Backend)?;
     if let Some((name, mb)) = pending {
         let now = chrono::Utc::now().timestamp();
         if !state.residency.admit(
@@ -379,7 +408,10 @@ fn reload_with_admission(state: &mut ControllerState) -> Result<(), String> {
             &governor,
         ) {
             state.engine.unload_model();
-            return Err("llm reload residency registration denied".into());
+            return Err(LoadAttemptError::Denied {
+                requested_mb: mb,
+                message: "llm reload residency registration denied".into(),
+            });
         }
         state.loaded_model_file_bytes =
             ControllerState::model_file_bytes_of(std::path::Path::new(&name));
@@ -445,11 +477,18 @@ mod memory_admission_tests {
         );
         let identity = ("/synthetic/saved.gguf".into(), 256);
         state.idle_unloaded_llm = Some(identity.clone());
-        assert!(
-            reload_with_admission(&mut state)
-                .unwrap_err()
-                .contains("admission denied")
+        let (resp, rx) = std::sync::mpsc::channel();
+        let _ = dispatch_cmd(ControllerCmd::ReloadModel { resp }, &mut state);
+        assert_eq!(
+            rx.recv().unwrap().unwrap_err(),
+            "llm reload admission denied by residency policy"
         );
+        let (resp, rx) = std::sync::mpsc::channel();
+        let _ = dispatch_cmd(ControllerCmd::ReloadPlannedModel { resp }, &mut state);
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Err(crate::Error::ResourceLimit { requested_mb: 256 })
+        ));
         assert_eq!(script.count("reload_model"), 0);
         assert_eq!(state.idle_unloaded_llm, Some(identity));
         assert!(state.residency.llm.is_none());
@@ -482,15 +521,9 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
             state.cache_model = state.cache.model_key(&model_path);
             let mut bytes = None;
             let result = attempt_load(
-                state, model_path, None, settings, None, None, None, &mut bytes,
+                state, model_path, None, settings, None, None, None, true, &mut bytes,
             )
-            .map_err(|failure| {
-                if failure.capacity {
-                    crate::Error::BackendCapacity
-                } else {
-                    crate::Error::Load(failure.message)
-                }
-            });
+            .map_err(LoadAttemptError::into_planned);
             if result.is_ok() {
                 finish_model_load(state, bytes);
             }
@@ -543,6 +576,7 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
                     api_key.clone(),
                     api_format.clone(),
                     api_model.clone(),
+                    false,
                     &mut loaded_file_bytes,
                 );
                 match attempt {
@@ -568,7 +602,13 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
                         r = Ok(());
                         break;
                     }
-                    Err(LoadAttemptError { message, fatal, .. }) => {
+                    Err(failure) => {
+                        let (message, fatal) = match failure {
+                            LoadAttemptError::Backend(error) => {
+                                (format!("{error:?}"), load_error_is_fatal(&error))
+                            }
+                            other => (other.legacy_message(), true),
+                        };
                         rung_history.push(format!("{}: {}", rung.label, message));
                         tracing::warn!(
                             target: "gen2::load_ladder",
@@ -747,7 +787,12 @@ fn handle_status_command(state: &mut ControllerState, cmd: ControllerCmd) -> Con
             ControlFlow::Continue
         }
         ControllerCmd::ReloadModel { resp } => {
-            let result = reload_with_admission(state);
+            let result = reload_with_admission(state).map_err(LoadAttemptError::legacy_message);
+            let _ = resp.send(result);
+            ControlFlow::Continue
+        }
+        ControllerCmd::ReloadPlannedModel { resp } => {
+            let result = reload_with_admission(state).map_err(LoadAttemptError::into_planned);
             let _ = resp.send(result);
             ControlFlow::Continue
         }
@@ -1502,6 +1547,7 @@ pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> C
         | ControllerCmd::GetCapabilities { .. }
         | ControllerCmd::UnloadModel { .. }
         | ControllerCmd::ReloadModel { .. }
+        | ControllerCmd::ReloadPlannedModel { .. }
         | ControllerCmd::GetActiveBackendName { .. }
         | ControllerCmd::IsEmbedderLoaded { .. }
         | ControllerCmd::GetUtilityStatus { .. }

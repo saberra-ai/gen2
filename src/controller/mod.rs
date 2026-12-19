@@ -296,6 +296,8 @@ pub enum ControllerCmd {
     UnloadModel { resp: Sender<()> },
     /// Re-read the current model from disk.
     ReloadModel { resp: Sender<Result<(), String>> },
+    /// Restore the last configuration and return typed admission and allocation failures.
+    ReloadPlannedModel { resp: Sender<crate::Result<()>> },
     /// Which backend is currently active in the controller's engine (the facade
     /// `active_backend_name()` — e.g. `"llamacpp"`, `"mlx"`, or a plugin's
     /// name). Proves routing end-to-end: after `LoadModel` a caller can assert
@@ -1395,6 +1397,7 @@ fn run_loop_with_engine(
                         | ControllerCmd::LoadModel { .. }
                         | ControllerCmd::UnloadModel { .. }
                         | ControllerCmd::ReloadModel { .. }
+                        | ControllerCmd::ReloadPlannedModel { .. }
                 );
                 if changing_model {
                     ready.store(false, Release);

@@ -177,6 +177,23 @@ pub(crate) fn inspect_gguf_plan(
     plan_gguf_inner(path, None, settings, concurrent, budget_mb, true)
 }
 
+pub(crate) fn plan_approved_gguf(
+    path: &std::path::Path,
+    settings: &crate::engine::Settings,
+    concurrent: usize,
+    budget_mb: u64,
+) -> crate::Result<ModelMemoryPlan> {
+    let plan = inspect_gguf_plan(path, settings, concurrent, budget_mb)
+        .map_err(crate::Error::Load)?
+        .ok_or_else(|| crate::Error::Load("cannot read approved model header".into()))?;
+    if plan.total_mb > budget_mb {
+        return Err(crate::Error::ResourceLimit {
+            requested_mb: plan.total_mb,
+        });
+    }
+    Ok(plan)
+}
+
 fn plan_gguf_inner(
     path: &std::path::Path,
     projector: Option<&std::path::Path>,
@@ -439,6 +456,28 @@ mod tests {
     }
 
     #[test]
+    fn approved_model_keeps_its_context_at_the_admission_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::test_support::local_gguf::hybrid_header(dir.path());
+        let mut settings = crate::engine::Settings::default();
+        settings.system.ctx_size = Some(8192);
+        let plan = plan_approved_gguf(&path, &settings, 1, u64::MAX).unwrap();
+        let budget = plan.total_mb;
+        let exact = plan_approved_gguf(&path, &settings, 1, budget).unwrap();
+        assert_eq!(exact.context_tokens, 8192);
+        assert_eq!(exact.total_mb, budget);
+        assert!(matches!(
+            plan_approved_gguf(&path, &settings, 1, budget - 1),
+            Err(crate::Error::ResourceLimit { requested_mb }) if requested_mb == budget
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            plan_approved_gguf(&path, &settings, 1, budget),
+            Err(crate::Error::Load(_))
+        ));
+    }
+
+    #[test]
     fn invalid_explicit_geometry_cannot_select_weights_only_fallback() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("bad-width.gguf");
@@ -457,6 +496,10 @@ mod tests {
                 .unwrap_err()
                 .contains("must be positive")
         );
+        assert!(matches!(
+            plan_approved_gguf(&path, &Default::default(), 1, 0),
+            Err(crate::Error::Load(_))
+        ));
     }
 
     #[test]

@@ -1061,14 +1061,21 @@ impl Runtime {
         let governor = self.inner.governor();
         let ledger = self.admission_ledger()?;
         let budget = ledger.available_mb(&governor);
-        let memory_plan = crate::residency_policy::plan_gguf(
-            path,
-            mmproj.as_deref(),
-            &settings,
-            self.inner.config.max_active_chats,
-            budget,
-        )
-        .map_err(Error::Load)?;
+        let concurrent = self.inner.config.max_active_chats;
+        let memory_plan = if binding.is_some() {
+            Some(crate::residency_policy::plan_approved_gguf(
+                path, &settings, concurrent, budget,
+            )?)
+        } else {
+            crate::residency_policy::plan_gguf(
+                path,
+                mmproj.as_deref(),
+                &settings,
+                concurrent,
+                budget,
+            )
+            .map_err(Error::Load)?
+        };
         let estimated_mb = memory_plan.as_ref().map_or(weight_mb, |p| p.total_mb);
         if let Some(plan) = &memory_plan {
             settings.system.ctx_size = Some(plan.context_tokens);
@@ -1369,7 +1376,11 @@ impl Runtime {
             self.make_room(loaded.estimated_mb, Some(id));
         }
         self.require_admission(loaded.estimated_mb)?;
-        let reload = loaded.engine.reload_model();
+        let reload = if plan.is_some() {
+            loaded.engine.reload_planned_model()
+        } else {
+            loaded.engine.reload_model()
+        };
         let cancelled = plan.map_or(Ok(()), planning::LoadPlan::check_cancelled);
         if reload.is_err() {
             return cancelled.and(reload);
