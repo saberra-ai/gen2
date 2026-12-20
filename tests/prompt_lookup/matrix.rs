@@ -13,10 +13,28 @@ const ORDERS: [[usize; 3]; 6] = [
     [2, 1, 0],
 ];
 
+fn task(case: &str) -> (String, String) {
+    const SENTENCE: &str = "The old bridge crosses the river north of the market. At noon we left.";
+    match case {
+        "copy" => (
+            format!("Copy the passage exactly. Return only the passage.\n{SENTENCE}"),
+            SENTENCE.to_owned(),
+        ),
+        "edit" => (
+            format!(
+                "Copy the passage below, replacing north with south. Return only the edited passage.\n{SENTENCE}"
+            ),
+            SENTENCE.replace("north", "south"),
+        ),
+        word => (repeat(word, CAP), vec![word; CAP].join(" ")),
+    }
+}
+
 fn measure(model: &Model, meter: &Meter, word: &str, arm: usize) -> (RequestId, u64, Value) {
     let width = [None, Some(LookupWidth::Two), Some(LookupWidth::Four)][arm];
+    let (input, expected) = task(word);
     let request = model
-        .generate(repeat(word, CAP))
+        .generate(input)
         .greedy()
         .reasoning(ThinkingMode::Off)
         .max_tokens(CAP);
@@ -35,7 +53,7 @@ fn measure(model: &Model, meter: &Meter, word: &str, arm: usize) -> (RequestId, 
     let reading = window.finish();
     assert_eq!(stats.active_sessions, 0);
     assert!(stats.estimated_resident_mb <= 4096);
-    assert_eq!(reply.text(), vec![word; CAP].join(" "));
+    assert_eq!(reply.text(), expected);
     let report = reply.execution_report().unwrap();
     let id = report.request_id;
     let analysis = runtime.explain_analyze(id).unwrap();
@@ -68,6 +86,16 @@ fn measure(model: &Model, meter: &Meter, word: &str, arm: usize) -> (RequestId, 
 #[test]
 #[ignore = "requires a pinned Metal GGUF and a fresh GEN2_LOOKUP_OUTPUT"]
 fn compare_lookup_widths() {
+    compare(false);
+}
+
+#[test]
+#[ignore = "requires a pinned Metal GGUF and a fresh GEN2_LOOKUP_OUTPUT"]
+fn lookup_transfer() {
+    compare(true);
+}
+
+fn compare(transfer: bool) {
     let mut file = File::create_new(env::var_os("GEN2_LOOKUP_OUTPUT").unwrap()).unwrap();
     let meter = Meter::open();
     let (model, capture) = pinned(1);
@@ -77,7 +105,12 @@ fn compare_lookup_widths() {
         .unwrap();
     let first = Duration::from_millis(100);
     let block = Duration::from_millis(20);
-    writeln!(file,"{}",json!({"model":capture.model,"sha256":capture.sha256,"device":capture.device,"native":capture.native,"offset":offset,"cap":CAP,"first":first,"block":block})).unwrap();
+    assert!(offset < ORDERS.len());
+    let meta = json!({
+        "model":capture.model, "sha256":capture.sha256, "device":capture.device,
+        "native":capture.native, "offset":offset, "cap":CAP, "first":first, "block":block
+    });
+    writeln!(file, "{meta}").unwrap();
     model
         .generate("warm")
         .greedy()
@@ -87,8 +120,17 @@ fn compare_lookup_widths() {
     for arm in 0..3 {
         measure(&model, &meter, "yellow", arm);
     }
-    let mut frozen = None;
-    for word in ["apple", "blue"] {
+    let (cases, mut frozen) = if transfer {
+        let choice = match capture.model.as_str() {
+            "qwen3-0.6b" => Some(LookupWidth::Four),
+            "llama-3.2-3b-instruct" => None,
+            _ => panic!("no frozen choice"),
+        };
+        (["copy", "edit"], choice)
+    } else {
+        (["apple", "blue"], None)
+    };
+    for word in cases {
         let mut trials = LookupCalibration::new(&model, CAP as u32).unwrap();
         for i in 0..60 {
             let order = ORDERS[(i + offset) % ORDERS.len()];
@@ -125,7 +167,9 @@ fn compare_lookup_widths() {
             json!({"word":word,"review":review, "frozen":frozen})
         )
         .unwrap();
-        frozen = review.preferred;
+        if !transfer {
+            frozen = review.preferred;
+        }
     }
 }
 
