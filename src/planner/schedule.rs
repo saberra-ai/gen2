@@ -412,6 +412,18 @@ impl PrefillWindows {
 }
 
 impl SchedulePlan {
+    /// Synthetic prefill size for optional GPU preparation, before native limits.
+    /// Returns `None` when the schedule disallows context reuse.
+    pub fn preparation_tokens(&self) -> Option<usize> {
+        if self.context_policy != Some(ContextPolicy::TryReuse) {
+            return None;
+        }
+        Some(match (self.prefill_policy, self.adaptive_prefill_limit) {
+            (PrefillPolicy::FirstText, None) => self.first_text_batch,
+            (_, limit) => limit.map_or(PROBE_TOKENS, |n| n.get().min(PROBE_TOKENS)),
+        })
+    }
+
     pub(crate) fn final_background_window(&self) -> Option<Instant> {
         self.next_deferral.filter(|_| {
             self.background_window_us

@@ -906,6 +906,8 @@ An eligible [one-shot generation](../embedded-runtime.md#prepare-an-empty-contex
 
 On [three launches per model plus six on-demand first-use controls](../../benches/results/embedded/generation/README.md#prepare-the-empty-context-before-submission), all 420 replies matched. Excluding preparation from the caller’s wait saved a median of 31.1 ms per paired completion for Qwen and 31.5 ms for Llama. Counting it left less than 0.4 ms of median paired difference on each model. Preparation is explicit and needs idle time. These four-token independent calls do not qualify the 2K retained-history target.
 
+The [GPU warmup comparison](../../benches/results/embedded/generation/warm/README.md) measured a separate first request after a synthetic prefill and decode. When input is unknown, prefer empty preparation. Additional GPU work reduced Llama's median wait by about 8 ms in both series, within the variation of the second series. Qwen's difference stayed below 1 ms. Both paths use the same spare. The [ownership test](../../tests/context_ownership.rs) verified one allocation, repeated calls, CPU rejection of synthetic work and disposal after a transient thermal warning on both models.
+
 ## Complete replies across text deliveries
 
 A [reply trial](../embedded-runtime.md#measure-replies-with-merged-text-or-reasoning) records elapsed time when several tokens produce one visible event or reasoning precedes visible text. Live appends and complete messages use their verified retained boundaries. The planner will not infer a token rate from these timings. Matched Metal prefill trials can also compare elapsed times across merged text events. Their reasoning exclusion still applies.

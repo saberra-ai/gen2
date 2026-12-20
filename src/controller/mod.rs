@@ -247,6 +247,7 @@ pub enum ControllerCmd {
     #[non_exhaustive]
     PrepareContext {
         generation: u64,
+        warmup_tokens: Option<usize>,
         resp: Sender<crate::Result<bool>>,
     },
     /// Bind the exact assistant record to the completed native invocation.

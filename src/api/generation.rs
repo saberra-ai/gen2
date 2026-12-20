@@ -282,9 +282,27 @@ impl<'m> Generation<'m> {
     /// a full controller return [crate::Error::Busy]. An evicted model returns
     /// [crate::Error::ModelNotLoaded].
     pub fn prepare_context(&self) -> crate::Result<bool> {
+        self.prepare_native(false)
+    }
+
+    /// Prepare a spare GPU context with one synthetic prefill and one decode.
+    ///
+    /// Run on an idle worker before the first independent request. This blocks
+    /// until the native work finishes. It never reads the prompt or samples
+    /// an answer. The next request still processes its entire prompt.
+    ///
+    /// Has the same eligibility and errors as [Self::prepare_context] and
+    /// requires GPU offload. Returns false if the spare already completed
+    /// this preparation. An interrupted preparation discards the context.
+    pub fn prepare_inference(&self) -> crate::Result<bool> {
+        self.prepare_native(true)
+    }
+
+    fn prepare_native(&self, compute: bool) -> crate::Result<bool> {
         let unsupported = || crate::Error::Unsupported("one-shot context preparation".into());
         #[cfg(not(feature = "backend-llamacpp"))]
         {
+            let _ = compute;
             Err(unsupported())
         }
         #[cfg(feature = "backend-llamacpp")]
@@ -310,9 +328,14 @@ impl<'m> Generation<'m> {
             {
                 return Err(crate::Error::Busy);
             }
-            loaded
-                .engine
-                .prepare_context(generation.ok_or_else(unsupported)?)
+            loaded.engine.prepare_context(
+                generation.ok_or_else(unsupported)?,
+                if compute {
+                    plan.preparation_tokens()
+                } else {
+                    None
+                },
+            )
         }
     }
 

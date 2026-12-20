@@ -82,6 +82,12 @@ pub(super) struct SpareSlot(Option<crate::backend::llama::SpareContext>);
 
 #[cfg(feature = "backend-llamacpp")]
 impl SpareSlot {
+    pub(super) fn prepared(&self, tokens: Option<usize>) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|spare| tokens.is_none() || spare.warmed == tokens)
+    }
+
     pub(super) fn occupied(&self) -> bool {
         self.0.is_some()
     }

@@ -402,6 +402,16 @@ On a shared M4 Pro, [204 paired four-token requests](../benches/results/embedded
 
 After an idle period, call `explain_schedule()` again to see whether a spare is still available. Another request can take it. Eviction, cancellation of the consuming request and pressure can leave the next request needing a fresh allocation. Dropping the builder alone leaves the model’s empty spare available. To release the model and its spare explicitly, call `runtime.evict(&model)` when idle.
 
+### Warm up GPU inference before an independent request
+
+If a resident GPU model is about to handle its first independent request, an idle worker can call `reply.prepare_inference()` in place of `reply.prepare_context()`. Treat compute warmup as experimental. Start with empty preparation and [compare both options on your device](../benches/results/embedded/generation/warm/README.md). Skip warmup when the user is already waiting. When the exact input is available on a live conversation, [prepare the complete message](#prepare-a-complete-message) with the user's permission.
+
+This uses the same opt-in, spare and error handling as empty preparation. CPU-only execution returns `Unsupported`. Inspect `reply.explain_schedule().preparation_tokens()` for the requested synthetic batch size. The planner normally selects 8 tokens for responsive prefill, up to 4 for interruptible prefill and up to 64 for first text. Native batch and context limits can reduce the count.
+
+The worker submits a batch of token zero and a single decode. It synchronizes, clears KV and verifies the context is empty. It processes no user text and creates no request, answer or execution report. The call returns `Ok(true)` after preparation or `Ok(false)` if the spare already completed the same size of warmup. An existing empty spare can be warmed in place.
+
+The controller checks for competing work and host restrictions before prefill, between native calls and before returning the spare. It can discard a partial result. A running GPU call can still delay other work. A generation consumes the spare and clears its warmup marker on return. Avoid repeating warmup on every request.
+
 ## Explain a completed turn
 
 Enable `execution_history(n)` with a positive capacity. Run the streaming example with `GEN2_EXPLAIN_ANALYZE=1` to print the analysis alongside the original report. Use `GEN2_EXPLAIN_ANALYZE=json` for a second JSON record. Save the turn ID before dispatch to investigate a refusal or a dropped stream.

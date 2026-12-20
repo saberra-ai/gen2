@@ -425,6 +425,8 @@ Allow a host to opt into [reusing a cleared native context](../../benches/result
 
 An eligible request can [prepare an empty context](../embedded-runtime.md#prepare-an-empty-context-before-the-first-request) on an idle resident model. Use the same spare slot, session allowance and planner permission. Leave active work undisturbed. Verify permission before and after native allocation, including a warning withdrawn while the call is running. [Report worker time and caller time separately](../../benches/results/embedded/generation/README.md#prepare-the-empty-context-before-submission). Include the worker cost when the application waits for it.
 
+For GPU inference, let the planner bound an optional [synthetic prefill and decode](../embedded-runtime.md#warm-up-gpu-inference-before-an-independent-request) on that same allocation. Check for competing work between calls. Clear and verify KV before reuse. Compare fresh processes with no preparation, allocation only and compute preparation. Check that the real request submits the full prompt and produces the only execution report.
+
 ### 4.2 Make forks and reconstructed sessions cheaper
 
 Use two distinct reuse rules.

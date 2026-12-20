@@ -563,7 +563,11 @@ impl Engine {
     }
 
     #[cfg(feature = "backend-llamacpp")]
-    pub(crate) fn prepare_context(&self, generation: u64) -> Result<bool> {
+    pub(crate) fn prepare_context(
+        &self,
+        generation: u64,
+        warmup_tokens: Option<usize>,
+    ) -> Result<bool> {
         if self
             .join
             .as_ref()
@@ -572,7 +576,11 @@ impl Engine {
             return Err(Error::Busy);
         }
         let (resp, rx) = channel();
-        self.send(ControllerCmd::PrepareContext { generation, resp })?;
+        self.send(ControllerCmd::PrepareContext {
+            generation,
+            warmup_tokens,
+            resp,
+        })?;
         rx.recv().map_err(|_| Error::ControllerGone)?
     }
 

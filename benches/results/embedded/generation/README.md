@@ -89,6 +89,8 @@ cargo test --locked --offline --test context_reuse -- \
 
 A host can [prepare a context](../../../../docs/embedded-runtime.md#prepare-an-empty-context-before-the-first-request) while the model is resident and an independent request is likely. On this Mac, finishing preparation before submission saved about 31 ms of the caller’s wait. Calling it synchronously at submission offered no consistent advantage.
 
+The [GPU warmup comparison](warm/README.md) adds a third path that exercises prefill and decode on the empty allocation. It reports the extra idle work and the real request separately.
+
 ### First request in a fresh process
 
 Each process verified and loaded a model, then ran its first four-token request. One process in each comparison prepared an empty context before calling `stream()`. The other created the context on demand. These are medians in milliseconds across three processes per arm. The clocks exclude loading weights and building the request. A three-run median gives a first-use check only.

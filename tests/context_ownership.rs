@@ -122,11 +122,32 @@ fn check_ownership(cpu_only: bool) {
             let permits = rt.gpu_permit_stats().unwrap();
             assert!(waiting.prepare_context().unwrap());
             assert!(!waiting.prepare_context().unwrap());
+            if cpu_only {
+                assert!(matches!(
+                    waiting.prepare_inference(),
+                    Err(gen2::Error::Unsupported(_))
+                ));
+            } else {
+                assert!(waiting.prepare_inference().unwrap());
+                assert!(!waiting.prepare_context().unwrap());
+                assert!(!waiting.prepare_inference().unwrap());
+                let short = request("green").prefill_policy(PrefillPolicy::Interruptible);
+                assert_eq!(short.explain_schedule().preparation_tokens(), Some(4));
+                assert!(short.prepare_inference().unwrap());
+                assert!(!short.prepare_inference().unwrap());
+                assert_eq!(
+                    request("red")
+                        .prefill_policy(PrefillPolicy::Responsive)
+                        .explain_schedule()
+                        .preparation_tokens(),
+                    Some(8)
+                );
+            }
             let ready = settled(&rt, 1, charge);
             assert_eq!(ready.created, baseline.created + 1);
             let after = ownership::snapshot();
             let done = rt.gpu_permit_stats().unwrap();
-            assert_eq!(done.grants - permits.grants, u64::from(!cpu_only));
+            assert_eq!(done.grants - permits.grants, 3 * u64::from(!cpu_only));
             assert!(!done.busy && done.waiters == 0);
             for key in ["llama_sessions", "llama_pullers", "streams", "llama_models"] {
                 assert_eq!(after.get(key), before.get(key), "{key}");
@@ -135,6 +156,11 @@ fn check_ownership(cpu_only: bool) {
         } else {
             assert!(matches!(
                 waiting.prepare_context(),
+                Err(gen2::Error::Unsupported(_))
+            ));
+            assert_eq!(waiting.explain_schedule().preparation_tokens(), None);
+            assert!(matches!(
+                waiting.prepare_inference(),
                 Err(gen2::Error::Unsupported(_))
             ));
             assert_eq!(settled(&rt, 0, charge), baseline);
@@ -158,6 +184,10 @@ fn check_ownership(cpu_only: bool) {
         assert!(sampled.explain_schedule().expected_context.is_none());
         assert!(matches!(
             sampled.prepare_context(),
+            Err(gen2::Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            sampled.prepare_inference(),
             Err(gen2::Error::Unsupported(_))
         ));
         expect(GenerationContext::Reused);
@@ -202,23 +232,35 @@ fn check_ownership(cpu_only: bool) {
         }
 
         if reuse && !cpu_only {
-            let before = settled(&rt, 0, charge);
-            std::thread::scope(|scope| {
-                let handle = scope.spawn(|| model.generate("discard").greedy().prepare_context());
-                let start = Instant::now();
-                while !rt.gpu_permit_stats().unwrap().busy {
-                    assert!(!handle.is_finished(), "missed native context allocation");
-                    assert!(start.elapsed() < Duration::from_secs(3));
-                    std::thread::yield_now();
+            for compute in [false, true] {
+                let before = settled(&rt, 0, charge);
+                if compute {
+                    assert!(waiting.prepare_context().unwrap());
                 }
-                publish(&rt, Some(Thermal::Fair), None);
-                publish(&rt, None, None);
-                assert!(matches!(handle.join().unwrap(), Err(gen2::Error::Busy)));
-            });
-            let after = settled(&rt, 0, charge);
-            assert_eq!(after.created, before.created + 1);
-            assert_eq!(after.released, before.released + 1);
-            expect(GenerationContext::Created);
+                std::thread::scope(|scope| {
+                    let handle = scope.spawn(|| {
+                        let request = model.generate("discard").greedy();
+                        if compute {
+                            request.prepare_inference()
+                        } else {
+                            request.prepare_context()
+                        }
+                    });
+                    let start = Instant::now();
+                    while !rt.gpu_permit_stats().unwrap().busy {
+                        assert!(!handle.is_finished(), "missed GPU preparation");
+                        assert!(start.elapsed() < Duration::from_secs(3));
+                        std::thread::yield_now();
+                    }
+                    publish(&rt, Some(Thermal::Fair), None);
+                    publish(&rt, None, None);
+                    assert!(matches!(handle.join().unwrap(), Err(gen2::Error::Busy)));
+                });
+                let after = settled(&rt, 0, charge);
+                assert_eq!(after.created, before.created + 1);
+                assert_eq!(after.released, before.released + 1);
+                expect(GenerationContext::Created);
+            }
         }
 
         check("apple");
@@ -307,6 +349,10 @@ fn check_ownership(cpu_only: bool) {
         assert!(waiting.explain_schedule().expected_context.is_none());
         if reuse {
             assert!(matches!(waiting.prepare_context(), Err(gen2::Error::Busy)));
+            assert!(matches!(
+                waiting.prepare_inference(),
+                Err(gen2::Error::Busy)
+            ));
         }
         assert_eq!(
             request("blue").explain_schedule().context_policy,

@@ -295,7 +295,10 @@ impl From<&LlamaContextParams> for ContextShape {
 
 #[doc(hidden)]
 #[allow(unnameable_types)]
-pub struct SpareContext(SessionCtxCell);
+pub struct SpareContext {
+    cell: SessionCtxCell,
+    pub(crate) warmed: Option<usize>,
+}
 
 impl SpareContext {
     pub(super) fn prepare(
@@ -305,7 +308,7 @@ impl SpareContext {
     ) -> Result<Self, ExecError> {
         let ctx_size = context_size(&bundle, settings);
         let (cell, _) = SessionCtxCell::allocate(bundle, backend, settings, ctx_size, None)?;
-        Ok(Self(cell))
+        Ok(Self { cell, warmed: None })
     }
 
     pub(super) fn reset(mut cell: SessionCtxCell) -> Option<Self> {
@@ -319,7 +322,51 @@ impl SpareContext {
             #[cfg(feature = "llama-dflash2")]
             DepCtx::DFlash2(_) => false,
         });
-        empty.then_some(Self(cell))
+        empty.then_some(Self { cell, warmed: None })
+    }
+
+    pub(crate) fn warmup(
+        mut self,
+        requested: usize,
+        mut allowed: impl FnMut() -> bool,
+    ) -> crate::Result<Self> {
+        self.cell
+            .with_dependent_mut(|owner, ctx| -> crate::Result<()> {
+                let n = requested.min(
+                    ctx.n_batch()
+                        .min(ctx.n_ubatch())
+                        .min(ctx.n_ctx().saturating_sub(1)) as usize,
+                );
+                if n == 0 || owner.model.n_vocab() <= 0 {
+                    return Err(crate::Error::Unsupported(
+                        "synthetic inference batch".into(),
+                    ));
+                }
+                let token = LlamaToken(0);
+                let mut batch = LlamaBatch::new(n, 1);
+                batch
+                    .add_sequence(&vec![token; n], 0, false)
+                    .map_err(|e| ExecError::Other(e.into()))?;
+                let cancel = AtomicBool::new(false);
+                if !allowed() {
+                    return Err(crate::Error::Busy);
+                }
+                ctx.decode(&mut batch, &cancel, NativePhase::Prefill)?;
+                ctx.synchronize();
+                if !allowed() {
+                    return Err(crate::Error::Busy);
+                }
+                batch.clear();
+                batch
+                    .add(token, n as i32, &[0], true)
+                    .map_err(|e| ExecError::Other(e.into()))?;
+                ctx.decode(&mut batch, &cancel, NativePhase::Decode)?;
+                Ok(())
+            })?;
+        let mut spare = Self::reset(self.cell)
+            .ok_or_else(|| ExecError::KvCorrupt("GPU warmup left a nonempty context".into()))?;
+        spare.warmed = Some(requested);
+        Ok(spare)
     }
 
     fn acquire(
@@ -327,13 +374,13 @@ impl SpareContext {
         bundle: &Arc<ModelBundle>,
         params: &LlamaContextParams,
     ) -> Option<SessionCtxCell> {
-        if !Arc::ptr_eq(self.0.borrow_owner(), bundle)
-            || !matches!(self.0.borrow_dependent(), DepCtx::Plain { shape, .. } if *shape == ContextShape::from(params))
+        if !Arc::ptr_eq(self.cell.borrow_owner(), bundle)
+            || !matches!(self.cell.borrow_dependent(), DepCtx::Plain { shape, .. } if *shape == ContextShape::from(params))
         {
             return None;
         }
         super::timed(NativePhase::ContextReuse, || {
-            (self.0.borrow_dependent().kv_cache_seq_pos_max(0) == -1).then_some(self.0)
+            (self.cell.borrow_dependent().kv_cache_seq_pos_max(0) == -1).then_some(self.cell)
         })
     }
 }

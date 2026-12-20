@@ -33,11 +33,27 @@ struct Sample {
     create_us: Option<u64>,
     reuse_us: Option<u64>,
     reset_us: u64,
+    #[serde(default)]
+    prefill_us: Option<u64>,
+    #[serde(default)]
+    decode_us: Option<u64>,
+    #[serde(default)]
+    sampling_us: Option<u64>,
+    #[serde(default)]
+    prefill_wait_us: Option<u64>,
     prompt_tokens: u32,
     output_sha256: String,
 }
 
-fn measure(model: &Model, word: &str, prepare: bool) -> Sample {
+#[derive(Clone, Copy)]
+enum Preparation {
+    None,
+    Empty,
+    Compute,
+}
+
+fn measure(model: &Model, word: &str, mode: Preparation) -> Sample {
+    let prepare = !matches!(mode, Preparation::None);
     let rt = model.runtime();
     let request = |word| {
         model
@@ -52,9 +68,17 @@ fn measure(model: &Model, word: &str, prepare: bool) -> Sample {
     assert_eq!(initial.expected_context, Some(GenerationContext::Created));
     let prepare_us = prepare.then(|| {
         let start = Instant::now();
-        assert!(generation.prepare_context().unwrap());
+        assert!(match mode {
+            Preparation::Empty => generation.prepare_context().unwrap(),
+            Preparation::Compute => generation.prepare_inference().unwrap(),
+            Preparation::None => unreachable!(),
+        });
         start.elapsed().as_micros() as u64
     });
+    if matches!(mode, Preparation::Compute) {
+        assert!(rt.execution_reports().is_empty());
+        assert_eq!(initial.preparation_tokens(), Some(64));
+    }
     let preview = generation.explain_schedule();
     let expected = if prepare {
         GenerationContext::Reused
@@ -84,6 +108,10 @@ fn measure(model: &Model, word: &str, prepare: bool) -> Sample {
     assert!(a.controller.slot_released_us.is_some());
     let prompt_tokens = report.prompt_tokens.unwrap();
     assert_eq!(a.prefill.unwrap().batch_tokens(), &[prompt_tokens as usize]);
+    assert_eq!(
+        a.native[&NativePhase::Prefill].submitted_tokens,
+        Some(u64::from(prompt_tokens))
+    );
     assert_eq!(a.native[&NativePhase::Sampling].calls, 4);
     assert_eq!(a.native[&NativePhase::Decode].calls, 3);
     Sample {
@@ -95,6 +123,10 @@ fn measure(model: &Model, word: &str, prepare: bool) -> Sample {
         create_us: phase_us(&a.native, NativePhase::ContextCreate, !prepare),
         reuse_us: phase_us(&a.native, NativePhase::ContextReuse, prepare),
         reset_us: phase_us(&a.native, NativePhase::ContextReset, true).unwrap(),
+        prefill_us: Some(a.native[&NativePhase::Prefill].total_us),
+        prefill_wait_us: a.native.get(&NativePhase::PrefillWait).map(|t| t.total_us),
+        sampling_us: Some(a.native[&NativePhase::Sampling].total_us),
+        decode_us: Some(a.native[&NativePhase::Decode].total_us),
         output_sha256: hex::encode(Sha256::digest(response.text().as_bytes())),
     }
 }
@@ -133,22 +165,32 @@ fn live_preparation() {
         .unwrap();
     let offload = loaded.info().offload.unwrap();
     assert!(offload.layers > 0 && offload.backend.as_deref() == Some("MTL"));
-    let prepare_first = match env::var("GEN2_PREPARE_FIRST").unwrap().as_str() {
-        "1" => true,
-        "0" => false,
-        _ => panic!("set GEN2_PREPARE_FIRST to 0 or 1"),
+    let choice = env::var("GEN2_PREPARE_FIRST").unwrap();
+    let prepare_first = match choice.as_str() {
+        "1" | "empty" => Preparation::Empty,
+        "0" => Preparation::None,
+        "compute" => Preparation::Compute,
+        _ => panic!("set GEN2_PREPARE_FIRST to 0, 1, empty or compute"),
     };
     let initial = measure(&loaded, "apple", prepare_first);
     assert_eq!(rt.execution_reports().len(), 1);
     let mut pairs = Vec::new();
-    if prepare_first {
+    if choice == "1" {
         for i in 0..PAIRS {
             let pair = [i % 2 == 1, i % 2 == 0].map(|prepare| {
                 discard_spare(&rt);
                 for _ in 0..2 {
                     assert_eq!(rt.stats().active_sessions, 0);
                 }
-                measure(&loaded, WORDS[i % WORDS.len()], prepare)
+                measure(
+                    &loaded,
+                    WORDS[i % WORDS.len()],
+                    if prepare {
+                        Preparation::Empty
+                    } else {
+                        Preparation::None
+                    },
+                )
             });
             pairs.push(pair);
         }
@@ -197,6 +239,10 @@ fn unused_context_yields_to_veto_and_eviction() {
         if sharing {
             assert!(matches!(
                 pending.prepare_context(),
+                Err(Error::Unsupported(_))
+            ));
+            assert!(matches!(
+                pending.prepare_inference(),
                 Err(Error::Unsupported(_))
             ));
             assert!(rt.execution_reports().is_empty());

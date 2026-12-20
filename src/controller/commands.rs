@@ -826,7 +826,11 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
 }
 
 #[cfg(feature = "backend-llamacpp")]
-fn prepare_context(state: &mut ControllerState, generation: u64) -> crate::Result<bool> {
+fn prepare_context(
+    state: &mut ControllerState,
+    generation: u64,
+    warmup_tokens: Option<usize>,
+) -> crate::Result<bool> {
     use crate::Error;
 
     let unsupported = || Error::Unsupported("one-shot context preparation".into());
@@ -854,6 +858,11 @@ fn prepare_context(state: &mut ControllerState, generation: u64) -> crate::Resul
         return Err(Error::Busy);
     }
 
+    let on_gpu = state.engine.gpu_offload().is_some_and(|gpu| gpu.on_gpu());
+    if warmup_tokens.is_some() && !on_gpu {
+        return Err(Error::Unsupported("GPU inference preparation".into()));
+    }
+    let device = queue.policy.gpu.as_ref().filter(|_| on_gpu);
     let settings = engine.settings_version();
     let mut allowed = || {
         state.pressure_allows_spare =
@@ -864,6 +873,7 @@ fn prepare_context(state: &mut ControllerState, generation: u64) -> crate::Resul
             && engine.settings_version() == settings
             && state.model.sole_pin()
             && !queue.has_jobs()
+            && (warmup_tokens.is_none() || device.is_none_or(|gpu| gpu.stats().waiters == 0))
     };
     if !allowed() {
         if !state.pressure_allows_spare {
@@ -871,21 +881,20 @@ fn prepare_context(state: &mut ControllerState, generation: u64) -> crate::Resul
         }
         return Err(Error::Busy);
     }
-    if state.spare_context.occupied() {
-        if state.model.spare_generation() == Some(generation) {
-            return Ok(false);
-        }
+    if state.model.spare_generation() != Some(generation) {
         drop(state.spare_context.take(&state.model));
+    } else if state.spare_context.prepared(warmup_tokens) {
+        return Ok(false);
     }
 
-    let _permit = queue
-        .policy
-        .gpu
-        .as_ref()
-        .filter(|_| state.engine.gpu_offload().is_some_and(|gpu| gpu.on_gpu()))
-        .map(|device| device.try_prepare_context())
-        .transpose()?;
-    let spare = engine.prepare_context()?;
+    let _permit = device.map(|gpu| gpu.try_prepare_context()).transpose()?;
+    let mut spare = match state.spare_context.take(&state.model) {
+        Some((_, spare)) => spare,
+        None => engine.prepare_context()?,
+    };
+    if let Some(tokens) = warmup_tokens {
+        spare = spare.warmup(tokens, &mut allowed)?;
+    }
     if !allowed() || !state.spare_context.retain(&state.model, generation, spare) {
         return Err(Error::Busy);
     }
@@ -1804,8 +1813,12 @@ pub(super) fn dispatch_immediate(
         | ControllerCmd::LoadEmbedder { .. }
         | ControllerCmd::LoadReranker { .. } => handle_model_command(state, cmd),
         #[cfg(feature = "backend-llamacpp")]
-        ControllerCmd::PrepareContext { generation, resp } => {
-            let _ = resp.send(prepare_context(state, generation));
+        ControllerCmd::PrepareContext {
+            generation,
+            warmup_tokens,
+            resp,
+        } => {
+            let _ = resp.send(prepare_context(state, generation, warmup_tokens));
             ControlFlow::Continue
         }
         #[cfg(feature = "backend-llamacpp")]
