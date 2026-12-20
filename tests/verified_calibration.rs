@@ -1401,3 +1401,50 @@ fn verified_comparison_matches_residency_independently_and_detects_changes() {
         Recommendation::Incompatible
     );
 }
+
+#[test]
+fn calibrated_speed_cannot_bypass_window_approval() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let (a, left) = artifact(first.path(), 4096);
+    let (b, right) = artifact(second.path(), 8192);
+    let rt = Runtime::builder()
+        .catalog([
+            Candidate::verified_local("a", a, left)
+                .unwrap()
+                .quality_by_context(Task::Assistant, [(2048, 90), (4096, 90)])
+                .unwrap(),
+            Candidate::verified_local("b", b, right)
+                .unwrap()
+                .quality_by_context(Task::Assistant, [(2048, 90), (4096, 79)])
+                .unwrap(),
+        ])
+        .build()
+        .unwrap();
+    let request = || {
+        rt.auto()
+            .task(Task::Assistant)
+            .min_quality(80)
+            .expected_output_tokens(8)
+    };
+    let mut table = Calibration::new(4);
+    train_pair(&mut table, &request());
+    for (minimum, expected) in [(2048, "b"), (2049, "a")] {
+        let explanation = request()
+            .context_at_least(minimum)
+            .calibrate_verified_pair(&table, SCOPE, "a", "b")
+            .unwrap()
+            .explain()
+            .unwrap();
+        assert_eq!(explanation.selected(), Some(expected));
+        assert_eq!(explanation.calibration.unwrap().applied, expected == "b");
+        let challenger = &explanation.candidates[1];
+        if minimum > 2048 {
+            assert_eq!(challenger.quality, Some(79));
+            assert_eq!(
+                challenger.reasons,
+                [gen2::planning::Reason::BelowQualityFloor]
+            );
+        }
+    }
+}

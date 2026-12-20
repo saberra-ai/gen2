@@ -8,7 +8,7 @@ use super::{
 use crate::model::RequestCapabilities as Caps;
 use crate::planning::{
     Alternative, Backend, CalibrationEvidence, Costs, Decision, DetailedExplanation, Explanation,
-    KvType, LoadSnapshot, Power, Reason, Requirements, Speculation, Task,
+    KvType, LoadSnapshot, Power, Reason, Requirements, Speculation, Task, TaskQuality,
 };
 use crate::residency_policy::ModelMemoryPlan;
 pub use calibration::{CalibrationScope, CalibrationTrial, TrialOutcome, TrialSkip};
@@ -91,7 +91,7 @@ pub struct Candidate {
     draft: Option<DraftArtifact>,
     gpu_layers: Option<u32>,
     kv_type: Option<KvType>,
-    scores: BTreeMap<Task, u8>,
+    scores: BTreeMap<Task, TaskQuality>,
     cold_costs: Option<Costs>,
     resident_costs: Option<Costs>,
 }
@@ -161,11 +161,44 @@ impl Candidate {
         self
     }
 
-    /// Host qualification score for this task on a scale of 0 to 100.
+    /// Host score from 0 to 100 for this task across all supported windows.
+    /// Replaces the previous score or table for this task.
     pub fn quality(mut self, task: Task, score: u8) -> Self {
-        self.scores.insert(task, score);
+        self.scores.insert(task, TaskQuality::All(score));
         self
     }
+
+    /// Approve exact context windows for a task, replacing its previous scores.
+    /// Supply 1–16 pairs of (configured window in tokens, host score from 0 to 100).
+    /// With no fixed size the planner ranks approved windows at or above the requested minimum.
+    /// An unlisted window is ineligible for this task even without a score floor.
+    pub fn quality_by_context(
+        mut self,
+        task: Task,
+        scores: impl IntoIterator<Item = (u32, u8)>,
+    ) -> Result<Self> {
+        let mut windows = BTreeMap::new();
+        for (context, score) in scores {
+            if windows.len() == 16 {
+                return Err(Error::InvalidRequest(
+                    "expected at most 16 context scores per task".into(),
+                ));
+            }
+            if context == 0 || score > 100 || windows.insert(context, score).is_some() {
+                return Err(Error::InvalidRequest(
+                    "expected distinct positive context windows and scores from 0 to 100".into(),
+                ));
+            }
+        }
+        if windows.is_empty() {
+            return Err(Error::InvalidRequest(
+                "expected at least one context score".into(),
+            ));
+        }
+        self.scores.insert(task, TaskQuality::ByContext(windows));
+        Ok(self)
+    }
+
     /// Approve a specific target and draft pair. Register a separate ordinary
     /// candidate to make both configurations available for scoring.
     pub fn dflash2(mut self, path: impl AsRef<Path>, width: usize) -> Self {
@@ -405,7 +438,11 @@ fn collect_catalog(candidates: impl IntoIterator<Item = Candidate>) -> Arc<Vec<C
     for group in entries.chunk_by_mut(|a, b| a.path.as_os_str() == b.path.as_os_str()) {
         let shared = group.len() > 1;
         for candidate in group {
-            candidate.shared_path = shared;
+            candidate.shared_path = shared
+                || candidate
+                    .scores
+                    .values()
+                    .any(|s| matches!(s, TaskQuality::ByContext(w) if w.len() > 1));
         }
     }
     entries.sort_unstable_by(|a, b| a.id.cmp(&b.id));
@@ -804,7 +841,9 @@ impl Request {
                         .id
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                    || c.scores.values().any(|s| *s > 100)
+                    || c.scores
+                        .values()
+                        .any(|s| matches!(s, TaskQuality::All(101..)))
             })
         {
             return Err(Error::InvalidRequest(
@@ -839,10 +878,11 @@ impl Request {
                 _ => None,
             });
         for candidate in catalog {
+            let evidence = req.task.and_then(|task| candidate.scores.get(&task));
             let mut a = Alternative {
                 id: candidate.id.clone(),
                 verified_sha256: candidate.digest.map(hex::encode),
-                quality: req.task.and_then(|t| candidate.scores.get(&t).copied()),
+                quality: None,
                 costs: candidate.cold_costs,
                 validation: Duration::ZERO,
                 quantization: None,
@@ -868,6 +908,9 @@ impl Request {
                 a.reasons.push(Reason::KvType);
             }
             if !a.reasons.is_empty() {
+                if let Some(TaskQuality::All(score)) = evidence {
+                    a.quality = Some(*score);
+                }
                 candidates.push(a);
                 continue;
             }
@@ -875,18 +918,37 @@ impl Request {
                 let old = prior.candidates.iter().find(|v| v.id == a.id)?;
                 Some(old.admission.as_ref()?.snapshot.memory.context_tokens)
             });
-            match self.prepare(candidate, &mut a, &ledger, &governor, context, &mut files) {
-                Ok(selection) => {
-                    selections.insert(a.id.clone(), selection);
-                }
-                Err(reason) => a.reasons.push(reason),
-            }
-            a.evaluate(req);
-            if let Some((action, _)) = reclaim
-                && let Some(selection) = selections.get(&a.id)
+            let mut inspect = |mut alt: Alternative, size| {
+                let selection =
+                    match self.prepare(candidate, &mut alt, &ledger, &governor, size, &mut files) {
+                        Ok(selected) => Some(selected),
+                        Err(reason) => {
+                            alt.reasons.push(reason);
+                            None
+                        }
+                    };
+                alt.evaluate(req, evidence);
+                (alt, selection)
+            };
+            let mut best = None;
+            if let Some(TaskQuality::ByContext(scores)) = evidence
+                && req.context.is_none()
+                && inner.settings.system.ctx_size.is_none()
+                && reclaim.is_none()
+                && req.context_at_least != Some(0)
             {
-                self.runtime
-                    .project_reclaim(action, &mut a, &selection.binding)?;
+                best = scores
+                    .range(req.context_at_least.unwrap_or(1)..)
+                    .map(|(&size, _)| inspect(a.clone(), Some(size)))
+                    .min_by(|(left, _), (right, _)| left.compare_windows(right, req));
+            }
+            let (mut a, selection) = best.unwrap_or_else(|| inspect(a, context));
+            if let Some(selection) = selection {
+                if let Some((action, _)) = reclaim {
+                    self.runtime
+                        .project_reclaim(action, &mut a, &selection.binding)?;
+                }
+                selections.insert(a.id.clone(), selection);
             }
             candidates.push(a);
         }

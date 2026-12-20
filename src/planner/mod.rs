@@ -75,6 +75,7 @@ pub use report::{
     ExecutionAnalysis, ExecutionReport, LoadCommit, LoadId, LoadTrace, Outcome, RequestId, TurnPlan,
 };
 pub(crate) use report::{History, Recording};
+pub(crate) use selection::TaskQuality;
 pub use selection::{
     Alternative, Backend, ContextReservation, Costs, DetailedExplanation, Explanation, KvType,
     Power, Preference, Requirements, Speculation, Task,
@@ -100,6 +101,8 @@ pub enum Reason {
     UnsupportedBackend,
     MissingEvidence,
     BelowQualityFloor,
+    /// The host supplied a window-specific scorecard without this context.
+    UnqualifiedContext,
     Quantization,
     Context,
     IncompatibleDraft,

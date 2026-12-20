@@ -1,6 +1,6 @@
 use super::{Decision, LoadPreview, Reason};
 use serde::Serialize;
-use std::{cmp::Reverse, fmt, time::Duration};
+use std::{cmp::Reverse, collections::BTreeMap, fmt, time::Duration};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 #[non_exhaustive]
@@ -8,6 +8,12 @@ pub enum Task {
     Assistant,
     Extraction,
     Tools,
+}
+
+#[derive(Clone)]
+pub(crate) enum TaskQuality {
+    All(u8),
+    ByContext(BTreeMap<u32, u8>),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -185,14 +191,33 @@ impl Alternative {
         self.costs?.completion(tokens, self.validation)
     }
 
-    pub(crate) fn evaluate(&mut self, req: &Requirements) {
-        if let Some(floor) = req.min_quality {
-            match self.quality {
-                None => self.reasons.push(Reason::MissingEvidence),
-                Some(score) if score < floor => self.reasons.push(Reason::BelowQualityFloor),
-                _ => {}
+    fn qualify(&mut self, req: &Requirements, evidence: Option<&TaskQuality>) {
+        let context = self
+            .admission
+            .as_ref()
+            .map(|p| p.snapshot.memory.context_tokens)
+            .or(req.context);
+        self.quality = match evidence {
+            Some(TaskQuality::All(score)) => Some(*score),
+            Some(TaskQuality::ByContext(scores)) => context.and_then(|n| scores.get(&n).copied()),
+            None => None,
+        };
+        match (self.quality, req.min_quality) {
+            (None, _)
+                if matches!(evidence, Some(TaskQuality::ByContext(_))) && context.is_some() =>
+            {
+                self.reasons.push(Reason::UnqualifiedContext);
             }
+            (None, Some(_)) => self.reasons.push(Reason::MissingEvidence),
+            (Some(score), Some(floor)) if score < floor => {
+                self.reasons.push(Reason::BelowQualityFloor)
+            }
+            _ => {}
         }
+    }
+
+    pub(crate) fn evaluate(&mut self, req: &Requirements, evidence: Option<&TaskQuality>) {
+        self.qualify(req, evidence);
         if req.backend.is_some_and(|b| b != Backend::LlamaCpp) {
             self.reasons.push(Reason::UnsupportedBackend);
         }
@@ -211,6 +236,17 @@ impl Alternative {
                 self.reasons.push(Reason::Context);
             }
         }
+    }
+
+    pub(crate) fn compare_windows(&self, other: &Self, req: &Requirements) -> std::cmp::Ordering {
+        let eligibility = |a: &Self| match a.reasons.as_slice() {
+            [] => 0,
+            [Reason::MemoryLimit] => 1,
+            _ => 2,
+        };
+        eligibility(self)
+            .cmp(&eligibility(other))
+            .then_with(|| self.rank(req, None).cmp(&other.rank(req, None)))
     }
 
     fn rank(&self, req: &Requirements, review: Option<&super::CalibrationReview>) -> Rank<'_> {
@@ -357,6 +393,9 @@ impl fmt::Display for Explanation {
                 "{}  llama.cpp  {:?}  {:?}  {:?}",
                 a.id, a.quantization, a.speculation, a.reasons
             )?;
+            if let Some(score) = a.quality {
+                writeln!(f, "Quality  {score}/100")?;
+            }
             if let Some(layers) = a.gpu_layers {
                 writeln!(f, "GPU layers  {layers}")?;
             }
