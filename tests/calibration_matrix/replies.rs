@@ -625,13 +625,49 @@ fn withdraw_context(rt: &Runtime) {
 #[test]
 #[ignore = "needs both pinned GGUFs, GEN2_REPLY_MODEL and a new GEN2_ALLOCATION_FILE"]
 fn forecast_independent_replies() {
-    run_forecast(false);
+    run_forecast(ForecastWorkload::Independent);
 }
 
 #[test]
 #[ignore = "needs both pinned GGUFs, GEN2_REPLY_MODEL and a new GEN2_ALLOCATION_FILE"]
 fn forecast_by_input_size() {
-    run_forecast(true);
+    run_forecast(ForecastWorkload::AnimalCopies);
+}
+
+#[test]
+#[ignore = "needs both pinned GGUFs, GEN2_REPLY_MODEL and a new GEN2_ALLOCATION_FILE"]
+fn forecast_titles() {
+    run_forecast(ForecastWorkload::Titles);
+}
+
+enum ForecastWorkload {
+    Independent,
+    AnimalCopies,
+    Titles,
+}
+
+fn title_prompt(round: usize) -> String {
+    if round == 0 {
+        return "Write a short title for a story about a lonely owl.".into();
+    }
+    let j = (round - 1) / 2;
+    let (adjective, noun) = if j < 30 {
+        (
+            ["lost", "brave", "sleepy", "golden", "silent"][j % 5],
+            ["fox", "sailor", "dragon", "clock", "garden", "robot"][j / 5],
+        )
+    } else {
+        (
+            ["shy", "clever", "tiny"][j % 3],
+            ["whale", "baker", "bird", "pirate", "wizard"][(j - 30) / 3],
+        )
+    };
+    let suffix = if round.is_multiple_of(2) {
+        " The story takes place in a small town by the sea."
+    } else {
+        ""
+    };
+    format!("Write a short title for a story about a {adjective} {noun}.{suffix}")
 }
 
 fn animal_sentence(round: usize) -> String {
@@ -658,7 +694,8 @@ fn animal_sentence(round: usize) -> String {
     }
 }
 
-fn run_forecast(sized: bool) {
+fn run_forecast(workload: ForecastWorkload) {
+    use ForecastWorkload::{AnimalCopies, Independent, Titles};
     use gen2::planning::{
         ForecastMiss,
         GenerationContext::{Created, Reused},
@@ -687,11 +724,12 @@ fn run_forecast(sized: bool) {
     } else {
         assert_eq!(offload.layers, 0);
     }
+    let sized = matches!(workload, AnimalCopies | Titles);
     let scope = CalibrationScope {
-        workload: if sized {
-            "animal sentence copies, greedy, reasoning off, v1"
-        } else {
-            "independent sentence copies, greedy, reasoning off, v1"
+        workload: match workload {
+            Independent => "independent sentence copies, greedy, reasoning off, v1",
+            AnimalCopies => "animal sentence copies, greedy, reasoning off, v1",
+            Titles => "short story titles, greedy, reasoning off, v1",
         },
         device: if metal {
             "local macOS arm64 Metal, full offload"
@@ -718,14 +756,18 @@ fn run_forecast(sized: bool) {
     let mut freeze = None;
     let training = if sized { 60 } else { 30 };
     for round in 0usize..=training + 30 {
-        let expected = if sized {
-            animal_sentence(round)
-        } else if round <= training {
-            sentence(round, ["red", "blue", "green"][round % 3])
-        } else {
-            library(round).1
+        let expected = match workload {
+            Independent if round <= training => {
+                Some(sentence(round, ["red", "blue", "green"][round % 3]))
+            }
+            Independent => Some(library(round).1),
+            AnimalCopies => Some(animal_sentence(round)),
+            Titles => None,
         };
-        let prompt = format!("Repeat exactly this sentence and nothing else: {expected}");
+        let prompt = match &expected {
+            Some(copy) => format!("Repeat exactly this sentence and nothing else: {copy}"),
+            None => title_prompt(round),
+        };
         let mut order = [Created, Reused];
         if (round / 2 + index).is_multiple_of(2) {
             order.reverse();
@@ -754,7 +796,13 @@ fn run_forecast(sized: bool) {
             let forecast_ns = clock.elapsed().as_nanos() as u64;
             let reply = turn.run().unwrap();
             let report = reply.execution_report().unwrap();
-            let correct = report.outcome == Outcome::Stop && reply.text().trim() == expected;
+            let text = reply.text();
+            let trimmed = text.trim();
+            let correct = report.outcome == Outcome::Stop
+                && match expected.as_deref() {
+                    Some(copy) => trimmed == copy,
+                    None => !trimmed.is_empty() && !trimmed.contains(['\r', '\n']),
+                };
             let reading = window.finish();
             all_correct &= correct;
             peaks.sample(&rt).unwrap();
@@ -796,6 +844,11 @@ fn run_forecast(sized: bool) {
                 row["input_bucket"] = json!(prompt.len().div_ceil(16));
             } else {
                 assert!(forecast.size_estimate.is_none());
+            }
+            if matches!(workload, Titles) {
+                row["prompt"] = json!(prompt);
+                row["text"] = json!(text);
+                row["outcome"] = json!(report.outcome);
             }
             writeln!(file, "{row}").unwrap();
         }
@@ -845,6 +898,82 @@ fn run_forecast(sized: bool) {
     if metal || sized {
         meta["offload"] = json!(offload);
     }
+    if matches!(workload, Titles) {
+        meta["workload"] = json!("titles-v1");
+    }
     writeln!(file, "{meta}").unwrap();
-    assert!(all_correct);
+    if !matches!(workload, Titles) {
+        assert!(all_correct);
+    }
+}
+
+#[test]
+#[ignore = "needs both pinned GGUFs, Metal and a new GEN2_ALLOCATION_FILE"]
+fn title_reuse_control() {
+    use gen2::{
+        advanced::runtime::KvReuse,
+        planning::{
+            GenerationContext::{Created, Reused},
+            NativePhase,
+        },
+    };
+
+    let mut file = File::create_new(env::var_os("GEN2_ALLOCATION_FILE").unwrap()).unwrap();
+    let (rt, [llama, _]) = super::runtime_for_matrix(IDS, super::FILES, true);
+    let model = catalog_request(&rt)
+        .gpu_layers(29)
+        .candidates([llama.quality(Task::Assistant, 90).kv_type(KvType::F16)])
+        .load()
+        .unwrap();
+    let offload = model.info().offload.unwrap();
+    assert_eq!(offload.backend.as_deref(), Some("MTL"));
+    assert_eq!((offload.layers, offload.total), (29, 29));
+
+    let observe = |round, expected| {
+        let prompt = title_prompt(round);
+        let reply = model
+            .generate(prompt.clone())
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(CAP)
+            .run()
+            .unwrap();
+        let report = reply.execution_report().unwrap();
+        let analysis = rt.explain_analyze(report.request_id).unwrap();
+        let context = analysis.generation_context().unwrap();
+        let native = &analysis.native;
+        let prefill = &native[&NativePhase::Prefill];
+        let prompt_tokens = report.prompt_tokens.unwrap();
+        assert_eq!(context, expected);
+        assert_eq!(report.kv_reuse, Some(KvReuse::Cold));
+        assert_eq!(report.outcome, Outcome::Stop);
+        assert!(!reply.text().trim().is_empty());
+        assert_eq!(prefill.submitted_tokens, Some(u64::from(prompt_tokens)));
+        json!({
+            "round": round, "prompt": prompt, "prompt_tokens": prompt_tokens,
+            "text": reply.text(), "tokens": report.completion_tokens.unwrap(),
+            "outcome": report.outcome, "context": context, "kv": report.kv_reuse,
+            "create": native.get(&NativePhase::ContextCreate),
+            "reuse": native.get(&NativePhase::ContextReuse), "prefill": prefill,
+        })
+    };
+
+    for group in 0..12 {
+        let mut order = [(79, Created), (79, Reused), (81, Created), (81, Reused)];
+        order.rotate_left(group % 4);
+        for (predecessor, intended) in order {
+            withdraw_context(&rt);
+            let prior = observe(predecessor, Created);
+            if intended == Created {
+                withdraw_context(&rt);
+            }
+            let target = observe(80, intended);
+            let row = json!({
+                "group": group, "predecessor": predecessor, "intended": intended,
+                "prior": prior, "target": target, "model": IDS[0], "file": super::FILES[0].1,
+                "native": env!("GEN2_LLAMA_REVISION"), "offload": offload, "cap": CAP,
+            });
+            writeln!(file, "{row}").unwrap();
+        }
+    }
 }

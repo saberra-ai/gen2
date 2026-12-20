@@ -27,6 +27,10 @@ The [input-size trial](../../benches/results/embedded/energy/replies/independent
 
 Qwen on Metal with a cleared context finished 24 of 30 calls in under 100 ms. Llama finished none. On 27 Llama turns the time after first text alone reached 100 ms. The two input size ranges predicted the exact answer lengths for this copy task. Check prediction accuracy and actual delivery times separately on other tasks.
 
+On [open-ended title writing](../../benches/results/embedded/energy/replies/independent/titles/README.md), the ordinary and adjusted forecasts both met the error target on four of eight profiles. The adjustment improved three profiles, worsened two and left three unchanged. Qwen on Metal with a cleared context returned 27 of 30 single-line answers within 100 ms. Llama returned none within that time. All 240 held-out calls passed the format check. This does not measure relevance or originality.
+
+One greedy Llama Metal title changed across allocation paths. In three follow-up launches, the same two answers occurred on both fresh and cleared contexts after full prompt processing. The [control](../../benches/results/embedded/energy/replies/independent/titles/README.md#can-the-same-prompt-give-different-answers) confirms variation between fresh allocations after the same prompt. Its cause remains open.
+
 ## Checked one-shot inference
 
 [Independent checked replies](../embedded-runtime.md#check-an-independent-json-answer) can reuse a cleared allocation with the existing runtime opt-in. The [two-model comparison](../../benches/results/embedded/grammar/context/README.md) verified the full prompt on every request and matched all 408 measured pairs. Qwen label p95 fell from 85.45 to 26.83 ms. Llama label p95 remained above 100 ms. This fixture measures constrained copying. The release target for a retained 2K history uses a different workload.
