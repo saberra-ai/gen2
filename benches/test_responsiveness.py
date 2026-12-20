@@ -407,6 +407,42 @@ class ResponsivenessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing usage"):
             responsiveness.first_text(rows)
 
+    def test_cpu_cancellations_use_matched_offsets_on_both_models(self):
+        misses = {"base": 0, "abort": 0}
+        schedule = None
+        for model in ("llama", "qwen"):
+            for n, arm in enumerate(("base", "abort", "abort", "base"), start=1):
+                rows = records(f"cpu/{arm}-{model}-{n}.jsonl")
+                result = responsiveness.cancellation(rows, 30)
+                arrivals = [(r["after"], r["offset_us"]) for r in rows]
+                if schedule is None:
+                    schedule = arrivals
+                self.assertEqual(arrivals, schedule)
+                for row in rows:
+                    self.assertIn("layers: 0,", row["offload"])
+                    self.assertEqual(row["policy"], "Responsive")
+                    if row["trial"] and row["release_us"] >= 20000:
+                        misses[arm] += 1
+                if arm == "abort":
+                    for phase in ("prefill", "decode"):
+                        self.assertLess(result[phase]["release_p95_us"], 20000)
+        self.assertEqual(misses, {"base": 25, "abort": 0})
+
+    def test_cpu_polling_compares_complete_pairs_and_matching_predictions(self):
+        for model in ("llama", "qwen"):
+            rows = records(f"cpu/cost-{model}.jsonl")
+            result = responsiveness.cpu_polling(rows)
+            self.assertGreater(result["decode_us"]["ordinary"], 0)
+            with self.assertRaisesRegex(ValueError, "30 pairs"):
+                responsiveness.cpu_polling(rows[:-2])
+            rows[2]["poll"] = rows[3]["poll"]
+            with self.assertRaisesRegex(ValueError, "reordered"):
+                responsiveness.cpu_polling(rows)
+            rows[2]["poll"] = not rows[3]["poll"]
+            rows[-1]["output"][0] += 1
+            with self.assertRaisesRegex(ValueError, "greedy output"):
+                responsiveness.cpu_polling(rows)
+
     def test_cancel_requires_policy_and_observed_metal_work(self):
         rows = records("qwen-cancel-first-text.jsonl")
         responsiveness.cancellation(rows, 30)

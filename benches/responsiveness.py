@@ -83,6 +83,28 @@ def cancellation(rows, trials):
     return result
 
 
+def cpu_polling(rows):
+    require(len(rows) == 62, "expected one warmup and 30 pairs")
+    for trial in range(31):
+        a, b = rows[trial * 2:trial * 2 + 2]
+        for index, row in enumerate((a, b)):
+            require(row["trial"] == trial and row["poll"] is bool((trial + index) % 2),
+                    "missing or reordered CPU calls")
+            require(row["prompt"] == rows[0]["prompt"] and positive(row["prompt"])
+                    and positive(row["prefill_us"]) and positive(row["decode_us"]), "invalid CPU work")
+            require(len(row["output"]) == 9 and all(type(t) is int and t >= 0 for t in row["output"]),
+                    "invalid greedy sequence")
+        require(a["output"] == b["output"], "polling changed greedy output")
+    result = {}
+    for key in ("prefill_us", "decode_us"):
+        ordinary = [r[key] for r in rows[2:] if not r["poll"]]
+        polling = [r[key] for r in rows[2:] if r["poll"]]
+        changes = [100 * (b / a - 1) for a, b in zip(ordinary, polling)]
+        result[key] = dict(ordinary=median(ordinary), polling=median(polling),
+                           paired_pct=median(changes), min_pct=min(changes), max_pct=max(changes))
+    return result
+
+
 def history(rows, trials):
     require(len(rows) == 4 * (trials + 1), "expected complete groups including warmup")
     visible = {key: [] for key in ("retained", "rebuilt", "contended")}
@@ -1191,6 +1213,8 @@ def digit_completion(rows):
 def summarize(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     require(rows, "empty file")
+    if "poll" in rows[0]:
+        return dict(file=path.name, trials=30, metrics=cpu_polling(rows))
     if "boundary" in rows[0] and "stop" in rows[0]:
         return dict(file=path.name, metrics=retained_stops(rows))
     if "meta" in rows[0] and "expected" in rows[0]:

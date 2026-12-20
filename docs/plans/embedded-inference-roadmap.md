@@ -353,6 +353,8 @@ Thread a request-scoped stop signal through `src/api/turn.rs`, `src/api/chat.rs`
 
 Invalidate partially mutated KV state on interruption. Leave caller history consistent with existing pre-dispatch, partial-reply, and stream-drop semantics. Rebuild from acknowledged history on the next turn. Keep strict requests cancellable without exposing a resumable partial strict session. Report [time blocked in weight loading, tokenization, grammar setup and individual native calls](../embedded-runtime.md#explain-a-completed-turn) separately. Compare [native operations](../../tests/native_phases.rs) with controller time and the caller’s delivery clock. The [grammar contention test](../../benches/results/embedded/grammar/README.md#cancellation-during-vocabulary-preparation) checks slot release while the worker still holds the vocabulary lock and reuse by a waiting request after withdrawal.
 
+For [CPU graph cancellation](../../benches/results/embedded/latency/cpu/README.md), verify native abort inside a decode call, callback removal on both return paths and exact recovery on the next turn after a repeated stop. Compare caller and release times against boundary checks on the same offsets. Recheck uninterrupted costs separately.
+
 On retained sessions, signal after the backend publishes the reuse boundary. Compare [ordinary and interruptible batches](../../benches/results/embedded/latency/stops/README.md) on the 2,048-token history fixture. Count stops before any new submission separately. Report the cost to first text and completion on matched uninterrupted turns. Retain the default until both responsiveness and delivery meet their targets.
 
 ### 3.2 Let the controller yield between batches

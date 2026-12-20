@@ -4,6 +4,8 @@ These are exploratory release builds on a shared M4 Pro with 64 GB, macOS 26.3, 
 
 ## Cancellation
 
+For zero GPU layers see the [CPU graph cancellation comparison](cpu/README.md). These Metal runs use a separate path.
+
 We ran four launches per model in order A, B, B, A. We reversed model order for launches 3 and 4. A used the runtime at `8e8d346f` with the new probe. B included the prefix correction at `6a79ca75` and the Metal changes in `9c3740d0`. Both used the same timing instrumentation. The tests ran fresh sessions without persistence. Files ending in 1 and 4 are A. Files ending in 2 and 3 are B.
 
 Each launch ran 30 prefill and 30 decode cancellations after a warmup in each phase, with one active slot and a 2,048-token context. Seed 7462 selects a boundary from 1 to 6 completed prefill steps or nonempty text deltas and then a delay from 0 to 15,999 µs. The records include actual waits. This samples early cancellation within each phase. It does not sample arrivals uniformly over an entire turn.
