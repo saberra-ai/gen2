@@ -465,6 +465,12 @@ fn main() {
     if identified {
         println!("cargo:gen2_revision={revision}");
     }
+    println!("cargo:rerun-if-env-changed=GEN2_PRECOMPILE_METAL");
+    let precompile_metal = match env::var("GEN2_PRECOMPILE_METAL").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(env::VarError::NotPresent) => false,
+        _ => panic!("GEN2_PRECOMPILE_METAL must be 0 or 1"),
+    };
     println!("cargo:rerun-if-env-changed=GEN2_LLAMA_PREBUILT");
     println!("cargo:rerun-if-env-changed=GEN2_LLAMA_EXPORT");
     if let Some(directory) = prebuilt {
@@ -875,8 +881,15 @@ fn main() {
         if build_shared_libs { "ON" } else { "OFF" },
     );
 
+    if precompile_metal && !matches!(target_os, TargetOs::Apple(AppleVariant::MacOS)) {
+        panic!("GEN2_PRECOMPILE_METAL requires a macOS target");
+    }
     if matches!(target_os, TargetOs::Apple(_)) {
         config.define("GGML_BLAS", "OFF");
+        config.define(
+            "GEN2_PRECOMPILE_METAL",
+            if precompile_metal { "ON" } else { "OFF" },
+        );
         println!("cargo:rerun-if-changed=apple.cmake");
         println!("cargo:rerun-if-changed=macos-vocab.h");
         config.define(

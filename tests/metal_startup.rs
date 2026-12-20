@@ -1,24 +1,30 @@
 #![cfg(all(feature = "backend-llamacpp", target_os = "macos"))]
 
 use gen2::{Runtime, planning::Candidate};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use tracing::{Subscriber, field::Field};
 use tracing_subscriber::{Layer, layer::SubscriberExt};
 
 #[derive(Clone, Default)]
-struct Compilations(Arc<AtomicUsize>);
+struct Libraries(Arc<Mutex<Vec<&'static str>>>);
 
-impl<S: Subscriber> Layer<S> for Compilations {
+impl<S: Subscriber> Layer<S> for Libraries {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
         if event.metadata().target() == "llama-cpp-2" {
             event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
-                if field.name() == "message"
-                    && format!("{value:?}").contains("using embedded metal library")
-                {
-                    self.0.fetch_add(1, Ordering::Relaxed);
+                if field.name() != "message" {
+                    return;
+                }
+                let message = format!("{value:?}");
+                if message.contains("using embedded metal library") {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push(if message.contains("(precompiled)") {
+                            "precompiled"
+                        } else {
+                            "source"
+                        });
                 }
             });
         }
@@ -27,10 +33,10 @@ impl<S: Subscriber> Layer<S> for Compilations {
 
 #[test]
 #[ignore = "requires the pinned Qwen GGUF, embedded Metal, CMake 3.19+ and a fresh process"]
-fn only_the_first_metal_load_compiles_the_library() {
+fn only_the_first_metal_turn_initializes_the_library() {
     assert_eq!(option_env!("GEN2_LAZY_METAL"), Some("1"));
     assert_eq!(option_env!("GEN2_MAPPED_VOCAB"), Some("1"));
-    let hits = Compilations::default();
+    let hits = Libraries::default();
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(hits.clone()))
         .unwrap();
     let models: serde_json::Value =
@@ -66,6 +72,9 @@ fn only_the_first_metal_load_compiles_the_library() {
             .run()
             .unwrap();
         assert!(!reply.text().is_empty());
-        assert_eq!(hits.0.load(Ordering::Relaxed), count);
+        assert_eq!(hits.0.lock().unwrap().len(), count);
+    }
+    if let Ok(expected) = std::env::var("GEN2_TEST_METAL_LIBRARY") {
+        assert_eq!(hits.0.lock().unwrap()[0], expected);
     }
 }

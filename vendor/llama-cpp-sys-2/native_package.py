@@ -62,7 +62,8 @@ def identity():
     return dict(schema=1, target=target, deployment=deployment, native=COMMIT,
                 wrapper_sha256=hashlib.sha256(json.dumps(wrappers).encode()).hexdigest(),
                 compiler=command("xcrun", "clang++", "--version").splitlines()[0],
-                abi="libc++", features=features, metal="embedded")
+                abi="libc++", features=features, metal="embedded",
+                precompiled_metal=os.getenv("GEN2_PRECOMPILE_METAL") == "1")
 
 
 def export(out, dest, metadata):
@@ -73,7 +74,8 @@ def export(out, dest, metadata):
     check(revision and COMMIT.startswith(revision[1]), "stale CMake output")
     lines = (out / "build/CMakeCache.txt").read_text().splitlines()
     cache = {re.sub(r"^([A-Z0-9_]+):[A-Z]+=", r"\1=", line) for line in lines}
-    for flag in ["GEN2_MAPPED_VOCAB=ON", "GEN2_LAZY_METAL=ON", "GGML_METAL_EMBED_LIBRARY=ON", "GGML_METAL=ON",
+    precompile = "ON" if metadata["precompiled_metal"] else "OFF"
+    for flag in [f"GEN2_PRECOMPILE_METAL={precompile}", "GEN2_MAPPED_VOCAB=ON", "GEN2_LAZY_METAL=ON", "GGML_METAL_EMBED_LIBRARY=ON", "GGML_METAL=ON",
                  "GGML_NATIVE=OFF", "GGML_OPENMP_ENABLED=OFF",
                  "CMAKE_OSX_DEPLOYMENT_TARGET=" + metadata["deployment"],
                  "CMAKE_CXX_COMPILER=/usr/bin/c++", "CMAKE_BUILD_TYPE=Release"]:

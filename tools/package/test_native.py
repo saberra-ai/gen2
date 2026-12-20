@@ -25,7 +25,8 @@ if __name__ == "__main__":
         shutil.copytree(source, package)
         manifest = package / "manifest.json"
         original = json.loads(manifest.read_text())
-        for key in ("target", "deployment", "native", "wrapper_sha256", "compiler", "abi", "features"):
+        for key in ("target", "deployment", "native", "wrapper_sha256", "compiler", "abi", "features",
+                    "metal", "precompiled_metal"):
             manifest.write_text(json.dumps({**original, key: None}))
             reject(host, package, f"{key} mismatch")
         manifest.write_text(json.dumps(original))

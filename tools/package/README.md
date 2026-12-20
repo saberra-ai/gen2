@@ -76,10 +76,25 @@ print(source["reply"])
 PY
 ```
 
+### Optional Metal precompilation
+
+To ship a [precompiled Metal library](../../benches/results/embedded/hosts/metal/README.md),
+set `GEN2_PRECOMPILE_METAL=1` for both the source build and package
+consumers. Keep the setting consistent even when a consumer uses the
+prebuilt archive. The archive records the choice. With the default build
+you can omit the variable. The optional build needs Xcode's Metal
+compiler and linker on the build host. Check them with
+`xcrun -sdk macosx metal --version` and `xcrun -sdk macosx --find metallib`.
+
+Set `GEN2_TEST_METAL_LIBRARY=precompiled` for the tests below on a
+compatible Mac. Repeat with `GGML_METAL_BF16_DISABLE=1` and
+`GEN2_TEST_METAL_LIBRARY=source` to exercise fallback. Omit the test
+variable to check initialization without requiring a particular path.
+
 Check the generated Metal source on a Mac with a real Metal device. From
 the repository root, after the source build above, run the following with
 the same deployment target. The test creates and frees an unused device,
-simulates a compiler failure, then races 16 callers through the initial
+simulates failure of both paths, checks source fallback, then races 16 callers through the initial
 load and the retry path. They must share one library.
 
 ```sh

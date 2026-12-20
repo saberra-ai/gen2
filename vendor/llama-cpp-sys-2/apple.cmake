@@ -1,6 +1,9 @@
 unset(GEN2_LAZY_METAL CACHE)
 unset(GEN2_MAPPED_VOCAB CACHE)
 if(CMAKE_VERSION VERSION_LESS 3.19)
+    if(GEN2_PRECOMPILE_METAL)
+        message(FATAL_ERROR "Precompiling Metal requires CMake 3.19 or newer")
+    endif()
     message(WARNING "CMake 3.19+ enables deferred Metal and macOS vocabulary mappings. Using upstream sources.")
     return()
 endif()
@@ -39,6 +42,47 @@ function(gen2_derive target filename output edit)
     set_property(TARGET ${target} PROPERTY SOURCES "${sources}")
 endfunction()
 
+function(gen2_precompile_metal)
+    get_target_property(dir ggml-metal SOURCE_DIR)
+    get_directory_property(kernels DIRECTORY "${dir}" DEFINITION METALLIB_KERNEL_SOURCES)
+    if(NOT kernels)
+        message(FATAL_ERROR "Missing ggml-metal kernel list")
+    endif()
+    set(out "${CMAKE_CURRENT_BINARY_DIR}/gen2-metal")
+    file(MAKE_DIRECTORY "${out}")
+    file(GLOB headers CONFIGURE_DEPENDS "${dir}/kernels/*.h" "${dir}/kernels/*_common.metal")
+    set(objects "")
+    foreach(kernel IN LISTS kernels)
+        get_filename_component(name "${kernel}" NAME_WE)
+        set(obj "${out}/${name}.air")
+        add_custom_command(OUTPUT "${obj}"
+            COMMAND xcrun -sdk macosx metal -O3 -std=metal3.1 -mtargetos=macosx14.0
+                    -DGGML_METAL_HAS_BF16=1 -I "${dir}" -I "${dir}/.."
+                    -c "${dir}/${kernel}" -o "${obj}"
+            DEPENDS "${dir}/${kernel}" ${headers} "${dir}/../ggml-common.h" "${dir}/ggml-metal-impl.h"
+            VERBATIM)
+        list(APPEND objects "${obj}")
+    endforeach()
+    set(lib "${out}/gen2.metallib")
+    add_custom_command(OUTPUT "${lib}"
+        COMMAND xcrun -sdk macosx metallib ${objects} -o "${lib}"
+        DEPENDS ${objects} VERBATIM)
+    add_custom_target(gen2-metallib DEPENDS "${lib}")
+    add_dependencies(ggml-metal gen2-metallib)
+    set(asm "${out}/gen2-metallib.s")
+    file(CONFIGURE OUTPUT "${asm}" CONTENT [=[
+.section __TEXT,__gen2_metal,regular
+.p2align 4
+.globl _gen2_metallib_start
+_gen2_metallib_start:
+.incbin "@lib@"
+.globl _gen2_metallib_end
+_gen2_metallib_end:
+]=] @ONLY)
+    set_source_files_properties("${asm}" TARGET_DIRECTORY ggml-metal PROPERTIES OBJECT_DEPENDS "${lib}")
+    target_sources(ggml-metal PRIVATE "${asm}")
+endfunction()
+
 macro(gen2_edit_metal)
     gen2_replace("    ggml_metal_library_t library;" "    _Atomic(ggml_metal_library_t) library;")
     gen2_replace([=[    ggml_metal_device_t dev = calloc(1, sizeof(struct ggml_metal_device));
@@ -73,6 +117,27 @@ macro(gen2_edit_metal)
 
 ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     return ggml_metal_device_get_library(dev);]=])
+    if(GEN2_PRECOMPILE_METAL)
+        gen2_replace([=[    // shared MTLCompileOptions preprocessor macros (matches the build-time defines)]=] [=[
+    if (@available(macOS 14.0, *)) {
+        if (ggml_metal_device_get_props(dev)->has_bfloat && !ggml_metal_device_get_props(dev)->has_tensor) {
+            extern const char gen2_metallib_start[], gen2_metallib_end[];
+            dispatch_data_t data = dispatch_data_create(gen2_metallib_start,
+                    gen2_metallib_end - gen2_metallib_start, NULL, ^{});
+            NSError * error = nil;
+            res->objs[0] = [device newLibraryWithData:data error:&error];
+            dispatch_release(data);
+            if (res->objs[0]) {
+                res->single_library = true;
+                GGML_LOG_INFO("%s: using embedded metal library (precompiled)\n", __func__);
+                return res;
+            }
+            GGML_LOG_WARN("%s: precompiled Metal unavailable, compiling source: %s\n",
+                          __func__, [[error description] UTF8String]);
+        }
+    }
+]=])
+    endif()
 endmacro()
 
 macro(gen2_edit_gguf)
@@ -99,6 +164,12 @@ function(gen2_apple)
         set(GEN2_MAPPED_VOCAB ON CACHE INTERNAL "Map large vocabulary tables")
     endif()
     # Non-embedded metallibs can change tensor capabilities during discovery.
+    if(GEN2_PRECOMPILE_METAL)
+        if(NOT TARGET ggml-metal OR NOT GGML_METAL_EMBED_LIBRARY OR NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+            message(FATAL_ERROR "Precompiled Metal requires an embedded macOS Metal build")
+        endif()
+        gen2_precompile_metal()
+    endif()
     if(TARGET ggml-metal AND GGML_METAL_EMBED_LIBRARY)
         gen2_derive(ggml-metal ggml-metal-device.m gen2-metal-device.m gen2_edit_metal)
         set(GEN2_LAZY_METAL ON CACHE INTERNAL "Compile Metal on first use")

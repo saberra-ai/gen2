@@ -585,6 +585,8 @@ Create a clean external Rust consumer for the default build, minimal local text,
 
 Build an optional precompiled native package for Apple silicon first. Include matching generated bindings, native libraries, required resources, licenses, checksums, and a manifest keyed by target, deployment version, native commit, wrapper revision, compiler ABI, and features. Accept an explicit local artifact directory. Verify identity and fail clearly on a mismatched explicit package. Preserve the existing source build. Test source and prebuilt outputs on the same fixtures before expanding the matrix.
 
+For [optional Metal precompilation](../../benches/results/embedded/hosts/metal/README.md), verify that the compiled library exposes the same kernels as the embedded sources. Keep CPU-only turns free of library initialization. Test device eligibility, a rejected binary, concurrent initialization and a package setting mismatch. Measure fresh shader inputs separately from new host processes with an existing driver cache. Include the binary size change and first-use outliers.
+
 Check that [host catalogs](../../bindings/gen2-ffi/README.md#rank-models-by-response-time) select the same model as Rust for first-text and completion targets. Compare the frozen preview with the load commit and the executed turn, including a retry at a smaller window.
 
 For [per-turn lookup](../../bindings/gen2-ffi/README.md#copy-or-edit-text-on-one-turn), verify ordinary streaming against an older v1 library, rejection on a build without lookup, the scheduled decision, and completed verification blocks. Compare exact output, first text and completion through an installed client.
