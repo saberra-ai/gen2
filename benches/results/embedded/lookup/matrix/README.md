@@ -36,6 +36,33 @@ Each group used all three arms. Each 30-group window repeated all six run orders
 
 For each width, the same cost must improve by at least 10% in **both** windows and the other cost may regress by at most 5% per window. The costs are nearest-rank completion p95 and total process energy over 30 successes, rounded per request to microjoules. Each window also needs accepted proposals and first text p95 at or below 100 ms. Among eligible widths choose the lowest worst-window completion p95, then the smaller width on a tie. If neither qualifies, keep ordinary decoding. Changing one word tests a new input within this template. It supplies no evidence for a different task family.
 
+## Do the same choices hold for a sentence?
+
+Before running these probes we fixed the choice from the two repetition runs for each pin. The [transfer test](../../../../../tests/prompt_lookup/matrix.rs) used that same choice for both tasks, even if the copy review preferred a different setting. Each task still ran every arm in balanced order, so the comparison measures the frozen choice and both alternatives. No profile was applied automatically.
+
+The copy task requested the following passage exactly. The edit task requested the same text with “north” changed to “south”.
+
+> The old bridge crosses the river north of the market. At noon we left.
+
+Each completion column shows p95 in milliseconds across 60 complete replies per arm. The block column shows the largest completed verification time across the 60 replies at each width. The last two columns compare the prior choice with the recommendation computed independently on that task.
+
+| Model and launch | Task | Ordinary | Two | Four | Longest block, two / four (ms) | Frozen | New review |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| [Qwen 1](qwen-transfer.jsonl) | Copy | 86.866 | 55.169 | 47.733 | 8.630 / 10.073 | Four | Four |
+| [Qwen 1](qwen-transfer.jsonl) | Edit | 89.682 | 66.402 | 60.362 | 8.991 / 10.767 | Four | Four |
+| [Qwen 2](qwen-confirm.jsonl) | Copy | 89.591 | 57.937 | 45.021 | 8.769 / 8.370 | Four | Four |
+| [Qwen 2](qwen-confirm.jsonl) | Edit | 90.686 | 67.771 | 57.403 | 7.683 / 8.133 | Four | Four |
+| [Llama 1](llama-transfer.jsonl) | Copy | 290.561 | 196.562 | 152.956 | 28.110 / 24.812 | Ordinary | Ordinary |
+| [Llama 1](llama-transfer.jsonl) | Edit | 314.708 | 259.737 | 214.448 | 27.604 / 26.804 | Ordinary | Ordinary |
+| [Llama 2](llama-confirm.jsonl) | Copy | 299.115 | 201.322 | 165.788 | 24.406 / 25.382 | Ordinary | Ordinary |
+| [Llama 2](llama-confirm.jsonl) | Edit | 307.551 | 244.509 | 203.090 | 25.520 / 25.148 | Ordinary | Ordinary |
+
+All 1,440 additional replies matched the full sentence or requested edit exactly. Both independent reviews on each task agreed with the earlier choice. With four proposals Qwen completed the copy in 45–48 ms and the edit in 57–61 ms at p95. On Llama every width had a completed block above the limit. Both four-proposal edit reviews also missed the first-text target, at 111 and 102 ms p95. The planner reports the first failed gate. Other failures can still be visible in the evidence.
+
+Each row covers 60 groups of three checks. The test requires exact text, a length stop and 16 output tokens. It also checks native token submissions and the 4,096 MiB managed estimate limit. The copy used the same prompt batch sizes as the repetition workload. The edit used 44 prompt tokens on Qwen and 67 on Llama. That difference matters because the profile checks batch shape. This experiment applied the prior choice manually and evaluated each new task in a separate profile.
+
+All four transfer runs used the release test at `8dd7179c`, executable SHA-256 `710800f06a7b85e8ee5820057704279560e39571db9d36ad4d0f46312be8f3e2`. Order offset 1 ran Qwen then Llama. Offset 4 ran Llama then Qwen. The first Qwen process started during the tail of the documentation tests. Timings reflect a shared machine. Use the command below with `matrix::lookup_transfer`, the matching order offset and a fresh file to repeat these cases.
+
 ## Replay and reproduce
 
 The [independent replay](../../../../lookup.py) checks identities, order, clocks, work counters, energy, the two 30-group comparisons, the frozen recommendation and both reviews. The live test checks answer equality before writing the numeric records. The files omit generated text, so replay cannot regrade answers.

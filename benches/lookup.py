@@ -54,7 +54,7 @@ def compare(control, rows, width):
                               maximum_regression_percent=5, windows=windows))
 
 
-def check_row(row, expected_id, batches):
+def check_row(row, expected_id, batches, case):
     arm, work, reading = row["arm"], row["draft"], row["reading"]
     require(row["id"] == expected_id, "request order")
     require(row["batches"] == batches, "prefill shape")
@@ -66,7 +66,11 @@ def check_row(row, expected_id, batches):
     require(positive(reading["energy_nj"]) and reading["energy_nj"] >= 500, "energy reading")
     require(0 < reading["footprint_bytes"] <= reading["lifetime_peak_bytes"], "memory reading")
     counts = (row["decodes"], work["accepted"], work["verified"], work["blocks"])
-    require(counts == [(15, 0, 0, 0), (7, 8, 12, 6), (5, 11, 11, 4)][arm], "lookup work")
+    expected = {
+        "copy": [(15, 0, 0, 0), (6, 10, 10, 5), (4, 12, 12, 3)],
+        "edit": [(15, 0, 0, 0), (8, 8, 9, 5), (6, 10, 10, 3)],
+    }.get(case, [(15, 0, 0, 0), (7, 8, 12, 6), (5, 11, 11, 4)])
+    require(counts == expected[arm], "lookup work")
     require(work["proposed"] == work["verified"] and "lookup" not in work, "fixed trial")
     total = work["proposal_us"] + work["verification_us"]
     require(0 <= work["max_block_us"] <= total <= row["completion_us"]
@@ -83,9 +87,11 @@ def replay(lines):
             and meta["block"] == dict(secs=0, nanos=BLOCK_US * 1000)
             and meta["cap"] == 16, "workload settings")
     result = {}
-    frozen = None
+    transfer = lines[1].get("word") == "copy"
+    frozen = "Four" if transfer and meta["model"] == "qwen3-0.6b" else None
+    cases = ("copy", "edit") if transfer else ("apple", "blue")
     expected_id = 4
-    for word, start in (("apple", 1), ("blue", 62)):
+    for word, start in zip(cases, (1, 62)):
         arms = [[], [], []]
         batches = lines[start]["rows"][0]["batches"]
         require(batches and all(map(positive, batches)), "empty prompt")
@@ -94,7 +100,7 @@ def replay(lines):
             require([r["arm"] for r in group["rows"]] == ORDERS[(meta["offset"] + i) % 6],
                     "arm order")
             for row in group["rows"]:
-                check_row(row, expected_id, batches)
+                check_row(row, expected_id, batches, word)
                 arms[row["arm"]].append(row)
                 expected_id += 1
         comparisons = [compare(arms[0], arms[i], WIDTHS[i]) for i in (1, 2)]
@@ -111,7 +117,8 @@ def replay(lines):
                             arms=[dict(**cost(rows), longest_gap_p95_us=p95(
                                 [r["longest_gap_us"] for r in rows]), longest_block_us=max(
                                 r["draft"]["max_block_us"] for r in rows)) for rows in arms])
-        frozen = preferred
+        if not transfer:
+            frozen = preferred
     return result
 
 

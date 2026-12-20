@@ -15,12 +15,27 @@ def read(name):
 class TestLookup(unittest.TestCase):
     def test_recorded_reviews_match_both_windows(self):
         for label, model in (("qwen", "qwen3-0.6b"), ("llama", "llama-3.2-3b-instruct")):
+            choices = set()
             for series, offset in (("capture", 0), ("repeat", 3)):
                 with self.subTest(model=model, series=series):
                     rows = read(f"{label}-{series}.jsonl")
                     self.assertEqual((rows[0]["model"], rows[0]["offset"]), (model, offset))
                     result = lookup.replay(rows)
                     self.assertEqual(result["blue"]["frozen"], result["apple"]["preferred"])
+                    choices.add(result["apple"]["preferred"])
+            for series, offset in (("transfer", 1), ("confirm", 4)):
+                with self.subTest(model=model, series=series):
+                    rows = read(f"{label}-{series}.jsonl")
+                    self.assertEqual((rows[0]["model"], rows[0]["offset"]), (model, offset))
+                    result = lookup.replay(rows)
+                    for case in ("copy", "edit"):
+                        self.assertEqual({result[case]["frozen"]}, choices)
+
+    def test_transfer_does_not_refit_the_prior_choice_on_the_copy(self):
+        lines = read("llama-transfer.jsonl")
+        lines[122]["frozen"] = "Two"
+        with self.assertRaisesRegex(ValueError, "freeze"):
+            lookup.replay(lines)
 
     def test_invalid_trials_do_not_replay(self):
         lines = read("qwen-capture.jsonl")
