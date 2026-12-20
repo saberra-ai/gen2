@@ -25,7 +25,7 @@ use crate::backend::common::grammar::GrammarVocab;
 use crate::engine::{Capabilities, ExecError, HookBus, HookEvent, Settings};
 use crate::generation::{GenSpec, TokenEvent};
 use crate::kv::{
-    KvLoadReport, KvLoadSpec, KvMeta, KvMiss, KvReuse, KvSaveSpec, KvSnapshot, build_blob,
+    KvLoadReport, KvLoadSpec, KvMeta, KvMiss, KvReuse, KvSaveSpec, KvSnapshot, capture_blob,
     parse_blob, read_from_path, write_to_path,
 };
 use crate::planning::NativePhase;
@@ -1163,22 +1163,9 @@ impl Session {
         if sz == 0 {
             return Err(ExecError::Other(anyhow::anyhow!("no state available")));
         }
-        let mut buf = Vec::new();
         let capacity = sz
             .checked_add(SAMPLED_DIGEST_BYTES)
             .ok_or_else(|| ExecError::KvIncompatible("snapshot size overflow".into()))?;
-        buf.try_reserve_exact(capacity)
-            .map_err(|e| ExecError::Other(e.into()))?;
-        buf.resize(sz, 0);
-        // SAFETY: the writable slice has the length returned by get_state_size().
-        // copy_state_data writes at most `sz` bytes and returns the actual count.
-        let written = state
-            .ctx_cell
-            .with_dependent(|_, ctx| unsafe { ctx.copy_state_data(buf.as_mut_ptr()) });
-        if written == 0 {
-            return Err(ExecError::Other(anyhow::anyhow!("failed to copy state")));
-        }
-        buf.truncate(written);
         let pos_max = state
             .ctx_cell
             .with_dependent(|_, ctx| ctx.kv_cache_seq_pos_max(0));
@@ -1203,24 +1190,26 @@ impl Session {
         }
         meta.transcript_sha256 =
             transcript_sha256(&self.messages.read(), reply, scope, &prefilled)?;
-        buf.extend_from_slice(&sampled_digest(&meta, &state.generated));
-        let blob = build_blob(meta.clone(), &buf).map_err(ExecError::Other)?;
-
-        match dst {
-            KvSaveSpec::InMemory => Ok(KvSnapshot {
-                tokens_covered,
-                bytes: blob.clone(),
-                meta,
-            }),
-            KvSaveSpec::ToPath(path) => {
-                write_to_path(&path, &blob).map_err(|e| ExecError::Io(e.to_string()))?;
-                Ok(KvSnapshot {
-                    tokens_covered,
-                    bytes: blob,
-                    meta,
-                })
-            }
+        let digest = sampled_digest(&meta, &state.generated);
+        drop(prefilled);
+        let blob = capture_blob(meta.clone(), capacity, |buf| {
+            let written = state
+                .ctx_cell
+                .with_dependent(|_, ctx| ctx.copy_state_into(&mut buf[..sz]));
+            anyhow::ensure!(written > 0 && written <= sz, "failed to copy state");
+            let end = written + SAMPLED_DIGEST_BYTES;
+            buf[written..end].copy_from_slice(&digest);
+            Ok(end)
+        })
+        .map_err(ExecError::Other)?;
+        if let KvSaveSpec::ToPath(path) = dst {
+            write_to_path(&path, &blob).map_err(|e| ExecError::Io(e.to_string()))?;
         }
+        Ok(KvSnapshot {
+            tokens_covered,
+            bytes: blob,
+            meta,
+        })
     }
 
     pub fn load_cache(&self, src: KvLoadSpec) -> Result<KvLoadReport, ExecError> {

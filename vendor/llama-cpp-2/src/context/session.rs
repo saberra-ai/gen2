@@ -454,6 +454,22 @@ impl LlamaContext<'_> {
         unsafe { llama_cpp_sys_2::llama_get_state_size(self.context.as_ptr()) }
     }
 
+    /// Write into a bounded destination. The native writer returns zero on failure.
+    #[must_use]
+    pub fn copy_state_into(&self, dest: &mut [u8]) -> usize {
+        if dest.is_empty() {
+            return 0;
+        }
+        // SAFETY: the exclusive slice remains valid for the synchronous bounded write.
+        unsafe {
+            llama_cpp_sys_2::llama_state_get_data(
+                self.context.as_ptr(),
+                dest.as_mut_ptr(),
+                dest.len(),
+            )
+        }
+    }
+
     /// Copies the state to the specified destination address.
     ///
     /// Returns the number of bytes copied

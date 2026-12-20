@@ -545,9 +545,7 @@ impl Cache {
         if state.reading == Some(key) {
             self.interrupt_prewarm();
         }
-        let peak = (size as u64)
-            .saturating_mul(2)
-            .saturating_add(codec::FRAME_LIMIT as u64);
+        let peak = codec::capture_peak(size);
         if !state.make_room(peak, &policy) {
             state.miss(KvMiss::Budget);
             return;
@@ -568,6 +566,10 @@ impl Cache {
         if size > peak {
             state.miss(KvMiss::Budget);
             return;
+        }
+        if let Some(i) = state.entries.iter().position(|e| e.0 == key) {
+            let old = state.entries.remove(i).unwrap();
+            state.stats.memory_bytes -= old.2.len() as u64;
         }
         if let Some((root, limit)) = &policy.disk {
             let stored = bytes.as_ref();
@@ -623,10 +625,6 @@ impl Cache {
                 state.forget(key);
                 state.miss(KvMiss::Budget);
             }
-        }
-        if let Some(i) = state.entries.iter().position(|e| e.0 == key) {
-            let old = state.entries.remove(i).unwrap();
-            state.stats.memory_bytes -= old.2.len() as u64;
         }
         state.stats.memory_bytes += size;
         state.stats.bytes_saved = state.stats.bytes_saved.saturating_add(size);
@@ -1092,6 +1090,33 @@ mod tests {
         assert_eq!(cache.stats().last_miss, Some(KvMiss::Expired));
         cache.clear().unwrap();
         prompt.capture(key, 16, slow, |_| panic!("cleared"));
+        assert_eq!(cache.stats().memory_bytes, 0);
+    }
+
+    #[cfg(all(unix, feature = "backend-llamacpp"))]
+    #[test]
+    fn one_large_snapshot_fits_at_payload_plus_frame_limit() {
+        let size = 4 << 20;
+        let limit = (size + codec::FRAME_LIMIT) as u64;
+        let model = [5; 32];
+        let cache = Cache::new(Some(KvCachePolicy::memory("room", limit - 1))).unwrap();
+        cache.save(model, "chat", 0, size, |_| panic!("unbudgeted capture"));
+        assert_eq!(cache.stats().last_miss, Some(KvMiss::Budget));
+        let cache = Cache::new(Some(KvCachePolicy::memory("room", limit))).unwrap();
+        let expected = snapshot_with_size(size);
+        let (header, payload) = codec::parse_blob(&expected).unwrap();
+        cache.save(model, "chat", 0, size, |_| {
+            Some(
+                codec::capture_blob(header.meta, size, |dest| {
+                    dest.copy_from_slice(payload);
+                    Ok(size)
+                })
+                .unwrap(),
+            )
+        });
+        assert_eq!(cache.stats().memory_bytes, expected.len() as u64);
+        assert!(read(&cache, "chat").unwrap() == expected.as_ref());
+        cache.suspend();
         assert_eq!(cache.stats().memory_bytes, 0);
     }
 

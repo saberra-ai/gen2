@@ -36,10 +36,7 @@ impl Capture {
                 return;
             }
             let size = ctx.get_state_size();
-            let write = |buf: &mut [u8]| {
-                // SAFETY: the same locked context supplied the buffer size.
-                unsafe { ctx.copy_state_data(buf.as_mut_ptr()) }
-            };
+            let write = |buf: &mut [u8]| ctx.copy_state_into(buf);
             if let Some(request) = self.request {
                 self.cache
                     .prepare(&request, self.key, self.boundary, size, self.elapsed, write);

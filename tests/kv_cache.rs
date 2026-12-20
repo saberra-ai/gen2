@@ -664,3 +664,67 @@ fn restored_history_respects_the_flash_attention_layout() {
         }
     }
 }
+
+#[cfg(all(unix, feature = "backend-llamacpp"))]
+#[test]
+#[ignore = "requires a local PIO_TEST_MODEL with a multi-megabyte snapshot"]
+fn restore_large_snapshot_without_room_for_a_second_payload() {
+    use gen2::{Session, advanced::runtime::KvReuse, model::ThinkingMode};
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let run = |budget, evict| {
+        let rt = Runtime::builder()
+            .max_active_sessions(1)
+            .execution_history(4)
+            .kv_cache(KvCachePolicy::memory("direct", budget))
+            .build()
+            .unwrap();
+        let model = rt
+            .load_with(&path)
+            .context(2048)
+            .gpu_layers(0)
+            .load()
+            .unwrap();
+        let respond = |chat: &mut Session, query: &str| {
+            model
+                .turn(chat)
+                .user(query)
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(16)
+                .run()
+                .unwrap()
+        };
+        let mut chat = Session::new();
+        let first = respond(&mut chat, "The code word is river. Say OK.");
+        let stats = rt.kv_cache_stats();
+        assert_eq!(stats.saves, 1);
+        assert!(stats.memory_bytes <= budget);
+        if evict {
+            let saved = serde_json::to_vec(&chat).unwrap();
+            rt.evict(&model).unwrap();
+            rt.preload(&model).unwrap();
+            chat = serde_json::from_slice(&saved).unwrap();
+        }
+        let second = respond(&mut chat, "What is the code word?");
+        let reuse = second.execution_report().unwrap().kv_reuse;
+        let tokens = match (evict, reuse) {
+            (true, Some(KvReuse::ExactRestore(n))) | (false, Some(KvReuse::WarmAppend(n))) => n,
+            _ => panic!("unexpected context {reuse:?}"),
+        };
+        assert!(tokens > 0);
+        assert!(!first.text().is_empty() && !second.text().is_empty());
+        rt.evict(&model).unwrap();
+        rt.disable_kv_cache();
+        assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(0));
+        eprintln!(
+            "limit={budget} stored={} reuse={reuse:?}",
+            stats.memory_bytes
+        );
+        (stats.memory_bytes, (first.text(), second.text(), tokens))
+    };
+    let (bytes, reference) = run(128 * MIB, false);
+    let budget = bytes + (64 << 10);
+    assert!(bytes >= MIB && budget < 2 * (bytes - (64 << 10)));
+    let (_, restored) = run(budget, true);
+    assert_eq!(restored, reference);
+}

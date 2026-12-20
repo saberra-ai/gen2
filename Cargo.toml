@@ -121,6 +121,9 @@ specta = { version = "=2.0.0-rc.24", features = ["derive", "serde_json", "chrono
 # every multimodal path, not just MLX.
 image = "0.25.10"
 
+[target.'cfg(unix)'.dependencies]
+memmap2 = { version = "0.9.11", optional = true }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
@@ -255,7 +258,7 @@ agent = []
 # Independent completion and tool validation, with local references only.
 validation = ["dep:jsonschema"]
 
-backend-llamacpp = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2"]
+backend-llamacpp = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2", "dep:memmap2"]
 # Experimental direct logit scan for unmodified greedy text sampling.
 llama-direct-greedy = ["backend-llamacpp"]
 llama-prompt-lookup = ["backend-llamacpp"]

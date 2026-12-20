@@ -2768,6 +2768,7 @@ dependencies = [
  "llguidance",
  "log",
  "lz4_flex 0.13.1",
+ "memmap2",
  "minijinja 3.0.0",
  "minijinja-contrib 3.0.0",
  "mistralrs",

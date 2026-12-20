@@ -53,24 +53,72 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 /// covers the metadata that decides whether those state bytes may be
 /// restored at all. A header-only digest cannot live inside the header.
 pub fn build_blob(meta: KvMeta, payload: &[u8]) -> anyhow::Result<Bytes> {
+    let header = frame(meta, payload)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(
+        header
+            .len()
+            .checked_add(payload.len())
+            .context("KV size overflow")?,
+    )?;
+    out.extend_from_slice(&header);
+    out.extend_from_slice(payload);
+    Ok(Bytes::from(out))
+}
+
+fn frame(meta: KvMeta, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
     let header = KvHeader {
         version: FORMAT_VERSION,
         meta,
         payload_sha256: sha256(payload),
     };
-    let header_json = serde_json::to_vec(&header)?;
-    anyhow::ensure!(
-        header_json.len() <= FRAME_LIMIT - HEADER_START,
-        "KV header too large"
-    );
-    let header_digest = sha256(&header_json);
-    let mut out = Vec::with_capacity(HEADER_START + header_json.len() + payload.len());
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&(header_json.len() as u32).to_le_bytes());
-    out.extend_from_slice(&header_digest);
-    out.extend_from_slice(&header_json);
-    out.extend_from_slice(payload);
-    Ok(Bytes::from(out))
+    let mut out = vec![0; HEADER_START];
+    serde_json::to_writer(&mut out, &header)?;
+    anyhow::ensure!(out.len() <= FRAME_LIMIT, "KV header too large");
+    let (prefix, json) = out.split_at_mut(HEADER_START);
+    let (magic, rest) = prefix.split_at_mut(MAGIC.len());
+    magic.copy_from_slice(MAGIC);
+    rest[..4].copy_from_slice(&(json.len() as u32).to_le_bytes());
+    rest[4..].copy_from_slice(&sha256(json));
+    Ok(out)
+}
+
+pub(crate) fn capture_peak(size: usize) -> u64 {
+    let payload = size as u64;
+    let copies = if mapped(size) { 1 } else { 2 };
+    payload
+        .saturating_mul(copies)
+        .saturating_add(FRAME_LIMIT as u64)
+}
+
+fn mapped(size: usize) -> bool {
+    cfg!(all(unix, feature = "backend-llamacpp")) && size >= 1 << 20
+}
+
+#[cfg(feature = "backend-llamacpp")]
+pub(crate) fn capture_blob(
+    meta: KvMeta,
+    capacity: usize,
+    write: impl FnOnce(&mut [u8]) -> anyhow::Result<usize>,
+) -> anyhow::Result<Bytes> {
+    #[cfg(unix)]
+    if mapped(capacity) {
+        let len = FRAME_LIMIT
+            .checked_add(capacity)
+            .context("KV size overflow")?;
+        let mut map = memmap2::MmapMut::map_anon(len)?;
+        let payload = &mut map[FRAME_LIMIT..];
+        let written = write(payload)?;
+        let header = frame(meta, payload.get(..written).context("KV write overflow")?)?;
+        let start = FRAME_LIMIT - header.len();
+        map[start..FRAME_LIMIT].copy_from_slice(&header);
+        return Ok(Bytes::from_owner(map).slice(start..FRAME_LIMIT + written));
+    }
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(capacity)?;
+    payload.resize(capacity, 0);
+    let written = write(&mut payload)?;
+    build_blob(meta, payload.get(..written).context("KV write overflow")?)
 }
 
 pub fn parse_blob(bytes: &[u8]) -> anyhow::Result<(KvHeader, &[u8])> {
@@ -156,6 +204,55 @@ mod tests {
     use super::*;
     use proptest::prelude::prop;
     use tempfile::NamedTempFile;
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn captured_bytes_match_existing_frames_with_short_and_full_writes() {
+        for capacity in [256, (1 << 20) - 1, 1 << 20, (1 << 20) + 5] {
+            for len in [capacity - 7, capacity] {
+                let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+                let meta = meta_fixture();
+                let expected = blob_with_header(
+                    &KvHeader {
+                        version: FORMAT_VERSION,
+                        meta: meta.clone(),
+                        payload_sha256: sha256(&payload),
+                    },
+                    &payload,
+                );
+                let blob = capture_blob(meta, capacity, |dest| {
+                    assert_eq!(dest.len(), capacity);
+                    dest[..len].copy_from_slice(&payload);
+                    Ok(len)
+                })
+                .unwrap();
+                assert_eq!(blob.len(), expected.len());
+                assert!(blob.as_ref() == expected);
+                let retained = blob.clone();
+                drop(blob);
+                assert!(parse_blob(&retained).unwrap().1 == payload);
+            }
+        }
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn failed_capture_never_exposes_partial_bytes() {
+        for size in [123, 1 << 20] {
+            assert!(capture_blob(meta_fixture(), size, |_| Ok(size + 1)).is_err());
+            assert!(
+                capture_blob(meta_fixture(), size, |buf| {
+                    buf[0] = 1;
+                    anyhow::bail!("interrupted")
+                })
+                .is_err()
+            );
+            let mut meta = meta_fixture();
+            meta.model_uuid = "a".repeat(FRAME_LIMIT);
+            assert!(capture_blob(meta, size, |_| Ok(size)).is_err());
+        }
+        assert!(capture_blob(meta_fixture(), usize::MAX, |_| panic!("overflow")).is_err());
+    }
 
     #[test]
     fn roundtrip_blob() {

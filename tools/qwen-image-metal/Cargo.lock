@@ -2148,6 +2148,7 @@ dependencies = [
  "libc",
  "llguidance",
  "log",
+ "memmap2",
  "minijinja 3.0.1",
  "minijinja-contrib 3.0.1",
  "mistralrs",
