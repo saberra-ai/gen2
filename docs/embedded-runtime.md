@@ -1862,7 +1862,9 @@ let decision = planned.explain()?;
 
 `calibration_key` uses the EXPLAIN snapshot. Gen2 includes the native revision, target and draft digests, draft width, placement, KV and batch settings, concurrency, context, residency, expected length, power mode and runtime sampling defaults. Catalog aliases with identical bytes and settings can share evidence. A replacement file under the same ID gets a different profile. An unverified file, missing task or length, empty scope label or conflicting host power signal returns an error.
 
-Version 3 of the verified workload fingerprint includes the runtime prefill policy and the effective built-in prompt setting. Older archives remain readable. Recollect verified samples because the previous keys could combine different batch policies. Keep the environment fixed during planning and execution.
+Verified profiles distinguish builds with `llama-grammar-lookahead` and `llama-direct-greedy`. Gen2 includes both flags in the environment used to compare candidates and in the variant checked by the loaded model. The planner makes this distinction even when a particular turn uses neither shortcut. The workload still includes the runtime prefill policy and effective built-in prompt setting.
+
+**Recollect verified timings after upgrading.** Older tables remain readable, but their keys cannot identify the decoder. A fresh verified request will miss those entries. An eligible one-shot forecast on a verified model reports `VariantMismatch` for an old key with the same context size. Raw table lookups by the original key still work. This change leaves KV snapshots alone.
 
 The host supplies non-sensitive labels for information outside the plan. Update them for changes to the OS, driver, application and runtime builds, system prompt version, cache regime, workload, per-turn overrides and validation. Use a fresh request for each observation. Check the actual load commit and turn before recording a sample. If admission races with eviction or another load, discard a sample whose residency differs from the preview. Count setup once for the invocation that incurred it. Later turns on the same handle share its load trace.
 

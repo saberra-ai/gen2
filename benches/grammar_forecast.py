@@ -24,7 +24,7 @@ def observations(path, lookahead):
         require(0 < row["first_us"] <= row["turn_us"], "invalid clock")
     train = sorted(row["turn_us"] for row in lines[4:34])
     require(forecast == dict(forecast_us=train[14], p95_us=train[28]), "forecast changed")
-    return header, forecast["forecast_us"], [row["turn_us"] for row in lines[34:]]
+    return header, forecast["forecast_us"], lines[34:]
 
 
 def replay(default, preview):
@@ -32,11 +32,17 @@ def replay(default, preview):
     right, b, accelerated = observations(preview, True)
     require(dict(left, lookahead=True) == right, "different model, native revision or device")
 
-    def score(times, own, foreign):
+    def score(rows, own, foreign):
+        times = [row["turn_us"] for row in rows]
+        first = [row["first_us"] for row in rows]
+        rest = [row["turn_us"] - row["first_us"] for row in rows]
+
         def error(prediction):
             return round(median(100 * abs(t - prediction) / t for t in times), 3)
 
         return dict(checks=len(times), forecast_us=own, actual_us=median(times),
+                    first_us=median(first), remaining_us=median(rest),
+                    under_100_ms=sum(t < 100_000 for t in times),
                     error_pct=error(own), other_build_error_pct=error(foreign))
 
     return dict(device=left["offload"], native=left["native"],

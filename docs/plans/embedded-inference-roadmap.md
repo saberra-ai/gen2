@@ -524,6 +524,8 @@ Count [first-text and completion hits on the same turn](../embedded-runtime.md#c
 
 Separate verified workloads by the runtime prefill default. For per-request overrides, bind execution costs and [one-shot forecasts](../embedded-runtime.md#forecast-independent-generations) to the dispatch policy. Test that a third unmeasured policy cannot borrow either forecast.
 
+Check [decoder builds](../../benches/results/embedded/grammar/terminal/lookahead/forecast/README.md) on the same verified model and host. Hold the prompt family and output length fixed. Freeze a forecast in each build, then import its table into the other. Reject both automatic reuse and a stale key supplied directly to a verified model. Score each build on a held-out answer.
+
 Check [verified variant isolation](../../benches/results/embedded/generation/variants/README.md) after importing a full calibration table. Vary KV precision on the same weights, then change the weights while holding KV precision fixed. Require a matching loaded variant and context for one-shot, retained and prepared forecasts. A mismatch must allow ordinary execution without a prediction.
 
 Cover both orders of admission. A verified catalog load can reuse the configuration that a direct file load already opened. Check the old and new handles after a resident hit and after a restore. Preserve the original schedule snapshot. [Explain missing forecasts](../embedded-runtime.md#forecast-independent-generations) without publishing fingerprints or changing ordinary execution.

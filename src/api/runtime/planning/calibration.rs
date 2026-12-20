@@ -21,6 +21,11 @@ fn fingerprint(data: impl serde::Serialize) -> Result<[u8; 32]> {
     Ok(Sha256::digest(bytes).into())
 }
 
+const DECODER_FEATURES: (bool, bool) = (
+    cfg!(feature = "llama-grammar-lookahead"),
+    cfg!(feature = "llama-direct-greedy"),
+);
+
 fn variant(
     system: &crate::engine::SystemSettings,
     target: [u8; 32],
@@ -28,7 +33,8 @@ fn variant(
     concurrent: usize,
 ) -> Result<[u8; 32]> {
     fingerprint((
-        system.llama_identity("gen2.gguf.variant.v1"),
+        system.llama_identity("gen2.gguf.variant.v2"),
+        DECODER_FEATURES,
         target,
         draft,
         system,
@@ -129,15 +135,10 @@ impl Request {
         settings.system.dflash2 = None;
         Ok(CalibrationKey {
             environment: fingerprint((
-                match (
-                    option_env!("GEN2_LAZY_METAL"),
-                    option_env!("GEN2_MAPPED_VOCAB"),
-                ) {
-                    (Some(_), Some(_)) => "gen2.llama.environment.v3.lazy-metal.mapped-vocab",
-                    (None, Some(_)) => "gen2.llama.environment.v3.mapped-vocab",
-                    (Some(_), None) => "gen2.llama.environment.v2.lazy-metal",
-                    (None, None) => "gen2.llama.environment.v1",
-                },
+                "gen2.llama.environment.v4",
+                option_env!("GEN2_LAZY_METAL").is_some(),
+                option_env!("GEN2_MAPPED_VOCAB").is_some(),
+                DECODER_FEATURES,
                 scope.device,
                 std::env::consts::OS,
                 std::env::consts::ARCH,

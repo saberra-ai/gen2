@@ -1834,6 +1834,7 @@ fn checked_identifier_profile() {
     .unwrap();
     let rt = Runtime::builder()
         .execution_history(8)
+        .reuse_one_shot_contexts(true)
         .include_meta(false)
         .catalog([candidate])
         .build()
@@ -1852,7 +1853,7 @@ fn checked_identifier_profile() {
     let key = request().calibration_key(scope, "qwen").unwrap();
     assert!(key.warm);
     if dir.join("table").exists() {
-        let plan = model.generate("test").explain_schedule();
+        let plan = model.generate("test").greedy().explain_schedule();
         let table = Calibration::import(&fs::read(dir.join("table")).unwrap(), 2).unwrap();
         let saved: CalibrationKey =
             serde_json::from_slice(&fs::read(dir.join("key")).unwrap()).unwrap();
