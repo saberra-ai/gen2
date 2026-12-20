@@ -178,6 +178,7 @@ pub struct TokenPuller {
     produced: usize,
     max_tokens: Option<usize>,
     final_advance: FinalAdvance,
+    grammar_eos_pending: bool,
     reply_decoder: ReplyDecoder,
     request_context: Option<crate::types::RequestContext>,
     paused: Arc<AtomicBool>,
@@ -248,6 +249,7 @@ impl TokenPuller {
             max_tokens: gen_spec.max_tokens,
             reply_decoder,
             request_context: None,
+            grammar_eos_pending: false,
             paused,
             cancel: stopped.clone(),
             stopped,
@@ -687,17 +689,44 @@ impl TokenPuller {
         self.restore_to = Weak::new();
     }
 
+    fn plain_context_has_room(&self) -> bool {
+        self.ctx_cell.as_ref().is_some_and(|cell| {
+            cell.with_dependent(|_, ctx| {
+                matches!(ctx, super::session::DepCtx::Plain { .. })
+                    && self.cur_pos >= 0
+                    && (self.cur_pos as u32) < ctx.n_ctx()
+            })
+        })
+    }
+
     fn can_skip_advance(&self) -> bool {
         self.final_advance
             .skip_at_cap(self.produced, self.max_tokens)
             && self.request_context.is_none()
-            && self.ctx_cell.as_ref().is_some_and(|cell| {
-                cell.with_dependent(|_, ctx| {
-                    matches!(ctx, super::session::DepCtx::Plain { .. })
-                        && self.cur_pos >= 0
-                        && (self.cur_pos as u32) < ctx.n_ctx()
-                })
-            })
+            && self.plain_context_has_room()
+    }
+
+    fn can_skip_final_grammar_advance(&mut self) -> bool {
+        let Some(budget) = &self.request_context else {
+            return false;
+        };
+        let Some(Sampler::Grammar {
+            compact: true,
+            grammar,
+            ..
+        }) = &mut self.sampler
+        else {
+            return false;
+        };
+        if !grammar.requires_eos() {
+            return false;
+        }
+        let model = &self.bundle.model;
+        let eos = model.token_eos();
+        (0..model.n_vocab()).contains(&eos.0)
+            && model.is_eog_token(eos)
+            && (self.cur_pos as u32) < budget.capacity_tokens
+            && self.plain_context_has_room()
     }
 
     fn next_token(
@@ -741,8 +770,10 @@ impl TokenPuller {
         let measured = timing.map(|(slot, start)| (slot, start.elapsed().as_micros() as u64));
         let mut advance_us = None;
         if !self.is_text_end(token) {
-            if self.can_skip_advance() {
+            let grammar_eos = self.can_skip_final_grammar_advance();
+            if grammar_eos || self.can_skip_advance() {
                 ExecError::check_cancelled(&self.cancel)?;
+                self.grammar_eos_pending = grammar_eos;
                 self.disable_session_restore();
             } else {
                 let start = measured.as_ref().map(|_| std::time::Instant::now());
@@ -852,6 +883,7 @@ impl TokenPuller {
             max_tokens: gen_spec.max_tokens,
             reply_decoder,
             request_context: None,
+            grammar_eos_pending: false,
             paused,
             cancel: stopped.clone(),
             stopped,
@@ -966,6 +998,11 @@ impl TokenPuller {
                     limit,
                     "termination: max_tokens"
                 );
+                self.finish_reply(TokenEvent::Eos);
+                continue;
+            }
+
+            if self.grammar_eos_pending {
                 self.finish_reply(TokenEvent::Eos);
                 continue;
             }

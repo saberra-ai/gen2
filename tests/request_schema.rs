@@ -556,3 +556,119 @@ fn interrupted_checked_stream_never_promotes_a_partial_answer() {
         .unwrap();
     assert_eq!(result.value(), "fresh");
 }
+
+#[cfg(feature = "backend-llamacpp")]
+fn released_analysis(
+    runtime: &gen2::Runtime,
+    id: gen2::planning::RequestId,
+) -> gen2::planning::ExecutionAnalysis {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    while runtime
+        .controller_timing(id)
+        .unwrap()
+        .slot_released_us
+        .is_none()
+    {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::yield_now();
+    }
+    runtime.explain_analyze(id).unwrap()
+}
+
+#[cfg(all(feature = "backend-llamacpp", feature = "validation"))]
+#[test]
+#[ignore = "requires a pinned Qwen or Llama PIO_TEST_MODEL"]
+fn forced_json_end_preserves_the_limit_and_only_skips_greedy_work() {
+    use gen2::{
+        Runtime, Session, ValidationFailure, model::ThinkingMode, output::FinishReason,
+        planning::NativePhase,
+    };
+    let runtime = Runtime::builder().execution_history(4).build().unwrap();
+    let model = runtime
+        .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
+        .gpu_layers(0)
+        .context(2048)
+        .load()
+        .unwrap();
+    let schema = RequestSchema::<String>::new()
+        .unwrap()
+        .string_enum_at("", ["green"])
+        .unwrap();
+    let mut tokens = 0;
+    for (temperature, at_limit) in [(0.0, false), (0.0, true), (0.7, false)] {
+        let mut session = Session::new();
+        let turn = model
+            .turn(&mut session)
+            .user("Return green as a JSON string.")
+            .reasoning(ThinkingMode::Off)
+            .temperature(temperature)
+            .max_tokens(if at_limit { tokens } else { 32 });
+        let id = turn.request_id().unwrap();
+        let result = turn
+            .prepare_request(&schema)
+            .unwrap()
+            .stream()
+            .unwrap()
+            .finish();
+        if at_limit {
+            let error = result.unwrap_err();
+            assert_eq!(error.reason(), Some(ValidationFailure::Incomplete));
+            let reply = error.response().unwrap();
+            assert_eq!(reply.text(), r#""green""#);
+            assert_eq!(*reply.finish_reason(), FinishReason::Length);
+        } else {
+            let (answer, reply) = result.unwrap().into_parts();
+            assert_eq!(answer, "green");
+            assert_eq!(reply.finish_reason, FinishReason::Stop);
+            tokens = reply.execution_report().unwrap().completion_tokens.unwrap() as usize;
+            assert!(tokens > 1);
+        }
+        let analysis = released_analysis(&runtime, id);
+        let advances = tokens - usize::from(temperature == 0.0);
+        assert_eq!(
+            analysis.native[&NativePhase::Decode].calls as usize,
+            advances
+        );
+        assert_eq!(
+            analysis.native[&NativePhase::Sampling].calls as usize,
+            advances + 1
+        );
+    }
+}
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires a pinned Qwen or Llama PIO_TEST_MODEL"]
+fn one_token_grammar_finishes_from_prompt_logits() {
+    use gen2::{
+        Runtime, Session, advanced::generation::GrammarSpec, model::ThinkingMode,
+        output::FinishReason, planning::NativePhase,
+    };
+    let runtime = Runtime::builder().execution_history(1).build().unwrap();
+    let model = runtime
+        .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
+        .gpu_layers(0)
+        .context(2048)
+        .load()
+        .unwrap();
+    let reply = model
+        .turn(&mut Session::new())
+        .user("Answer with one digit.")
+        .grammar(GrammarSpec::Regex("[0-9]".into()))
+        .unwrap()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(2)
+        .greedy()
+        .run()
+        .unwrap();
+    assert_eq!(reply.text().len(), 1);
+    assert!(reply.text().as_bytes()[0].is_ascii_digit());
+    assert_eq!(*reply.finish_reason(), FinishReason::Stop);
+    let report = reply.execution_report().unwrap();
+    assert_eq!(report.completion_tokens, Some(1));
+    let analysis = released_analysis(&runtime, report.request_id);
+    assert_eq!(analysis.native[&NativePhase::Sampling].calls, 1);
+    assert!(!analysis.native.contains_key(&NativePhase::Decode));
+    assert_eq!(analysis.decode.unwrap().pulls, 2);
+}

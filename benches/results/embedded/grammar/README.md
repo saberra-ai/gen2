@@ -2,6 +2,8 @@
 
 On a shared M4 Pro, the final build returned a checked inventory identifier in a median **96.8 ms on Qwen3 0.6B** and **232.9 ms on Llama 3.2 3B**, down from 103.8 and 238.3 ms. Qwen's p95 was 100.4 ms. All 408 measured pairs matched byte for byte. Every answer parsed as the expected JSON string, passed schema validation and finished with a natural stop. These results cover small, fixed sets of choices. Open-ended text and arbitrary JSON schemas need their own measurements.
 
+A [later comparison](terminal/README.md) measures how much of the remaining decode time Gen2 can save once the grammar permits only the end token.
+
 ## What changed
 
 The dense control at `38ba220e` copied the logit row, masked disallowed tokens and built a native candidate entry for every token. In the [new path](../../../../src/backend/llama/puller/grammar.rs), the matcher still computes one mask per step. For temperature zero with compatible penalties, a matching row width and at most one eighth of the vocabulary allowed, Gen2 enumerates the allowed token IDs in order. It retains token zero as a masked initial candidate if necessary to reproduce the native greedy scan on ties or invalid scores. The native sampler still applies penalties and architecture bias, then accepts the selected token once.

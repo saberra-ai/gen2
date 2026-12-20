@@ -314,6 +314,8 @@ With execution history enabled, `runtime.explain_analyze(id)` shows the generati
 
 For repeated classification, keep the model loaded and pass the allowed labels for each request. By default the first constrained turn builds a parser factory for the loaded vocabulary. Later turns reuse the factory and get fresh parsers, even when their allowed labels differ. Eviction drops the model’s reference. A schema can prevent a value outside the list, but a valid choice can still be wrong. The [checked label benchmark](../benches/results/embedded/latency/README.md#checked-labels) checks both the returned value and the time until the caller can use it.
 
+Strict greedy text requests on llama.cpp can skip the last model pass when the grammar accepts the answer and allows no continuation. The next pull still checks cancellation and the output limit. Leave room for a normal stop and call `finish()` to validate the answer. In [paired label and identifier tests](../benches/results/embedded/grammar/terminal/README.md), every eligible answer used one fewer native decode call. The gain comes at the end of the reply.
+
 ### Limit the fields in a structured reply
 
 If the application accepts exactly one field, include that constraint in the type used to build the schema. By default, a derived schema can permit additional fields. A successful typed decode can then hide work spent generating fields the application discards.

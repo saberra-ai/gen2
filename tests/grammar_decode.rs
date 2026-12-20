@@ -4,7 +4,7 @@ use gen2::{
     RequestSchema, Runtime, Session,
     model::ThinkingMode,
     output::FinishReason,
-    planning::{Candidate, Outcome, Task, ValidationKind, ValidationOutcome},
+    planning::{Candidate, NativePhase, Outcome, Task, ValidationKind, ValidationOutcome},
 };
 use serde_json::{Value, json};
 use std::{
@@ -116,12 +116,15 @@ fn checked_greedy_decode() {
                 serde_json::from_str::<String>(&reply.text()).unwrap()
             );
             assert!(choices.contains(&selected.as_str()));
+            let decode = analysis.native[&NativePhase::Decode];
             let record = json!({
                 "trial":trial,"long":long,"answer":reply.text(),"correct":selected==expected,
                 "prompt":report.prompt_tokens,"tokens":report.completion_tokens,
                 "stop":report.outcome,"validated":validation.outcome,
                 "elapsed_us":elapsed,"first_us":report.first_visible_us,
                 "decode":analysis.decode.unwrap(),
+                "samples":analysis.native[&NativePhase::Sampling].calls,
+                "advances":decode.calls,"submitted":decode.submitted_tokens,
             });
             writeln!(file, "{record}").unwrap();
         }

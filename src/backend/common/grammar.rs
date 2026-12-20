@@ -370,6 +370,12 @@ impl GrammarMatcher {
         self.matcher.is_accepting().unwrap_or(false)
     }
 
+    #[cfg(any(test, feature = "backend-llamacpp"))]
+    pub(crate) fn requires_eos(&mut self) -> bool {
+        self.matcher.stop_reason() == llguidance::api::StopReason::NoExtension
+            && self.is_accepting()
+    }
+
     /// True when the matcher has permanently stopped (error or grammar
     /// fully consumed) — no further `observe` is useful.
     pub fn is_stopped(&self) -> bool {
@@ -780,6 +786,31 @@ mod tests {
             matcher.is_accepting(),
             "the grammar is satisfied and the caller may stop"
         );
+    }
+
+    #[test]
+    fn only_a_non_extendable_match_requires_eos() {
+        let vocab = byte_vocab();
+        let mut matcher =
+            GrammarMatcher::from_vocab(&vocab, GrammarSpec::Regex("ab?".into())).unwrap();
+        matcher.observe(token('a') as u32).unwrap();
+        assert!(matcher.is_accepting());
+        assert!(!matcher.requires_eos());
+        matcher.observe(token('b') as u32).unwrap();
+        assert!(matcher.requires_eos());
+        let mut logits = vec![0.0; vocab.words.len()];
+        matcher.apply_mask(&mut logits).unwrap();
+        assert!(logits[vocab.eos as usize].is_finite());
+        assert_eq!(logits.iter().filter(|x| x.is_finite()).count(), 1);
+    }
+
+    #[test]
+    fn a_failed_match_does_not_require_eos() {
+        let mut matcher =
+            GrammarMatcher::from_vocab(&byte_vocab(), GrammarSpec::Regex("a".into())).unwrap();
+        assert!(matcher.observe(token('b') as u32).is_err());
+        assert!(matcher.is_stopped());
+        assert!(!matcher.requires_eos());
     }
 
     #[test]
