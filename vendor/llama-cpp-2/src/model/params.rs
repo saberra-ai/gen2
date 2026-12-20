@@ -712,12 +712,12 @@ mod tests {
             Ok(LlamaSplitMode::Tensor)
         );
         assert_eq!(
-            u32::from(LlamaSplitMode::Tensor),
-            llama_cpp_sys_2::LLAMA_SPLIT_MODE_TENSOR as u32
+            i64::from(u32::from(LlamaSplitMode::Tensor)),
+            i64::from(llama_cpp_sys_2::LLAMA_SPLIT_MODE_TENSOR)
         );
         assert_eq!(
-            i32::from(LlamaSplitMode::Tensor),
-            llama_cpp_sys_2::LLAMA_SPLIT_MODE_TENSOR as i32
+            i64::from(i32::from(LlamaSplitMode::Tensor)),
+            i64::from(llama_cpp_sys_2::LLAMA_SPLIT_MODE_TENSOR)
         );
     }
 

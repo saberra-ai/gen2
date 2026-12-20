@@ -340,7 +340,7 @@ mod tests {
     fn cont_disabled_log() {
         let logger = create_logger(tracing::Level::INFO);
         let mut log_state = Box::new(State::new(Module::LlamaCpp, LogOptions::default()));
-        let log_ptr = log_state.as_mut() as *mut State as *mut std::os::raw::c_void;
+        let log_ptr = std::ptr::from_mut(log_state.as_mut()).cast();
 
         logs_to_trace(
             llama_cpp_sys_2::GGML_LOG_LEVEL_DEBUG,
@@ -376,7 +376,7 @@ mod tests {
     fn cont_enabled_log() {
         let logger = create_logger(tracing::Level::INFO);
         let mut log_state = Box::new(State::new(Module::LlamaCpp, LogOptions::default()));
-        let log_ptr = log_state.as_mut() as *mut State as *mut std::os::raw::c_void;
+        let log_ptr = std::ptr::from_mut(log_state.as_mut()).cast();
 
         logs_to_trace(
             llama_cpp_sys_2::GGML_LOG_LEVEL_INFO,
