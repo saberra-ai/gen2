@@ -8,6 +8,19 @@ use std::sync::{
 };
 use std::time::Duration;
 
+/// GPU work serialized within one runtime. A grant covers one native step.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum GpuPermitScope {
+    /// Allow independent execution.
+    #[default]
+    Off,
+    /// Coordinate GPU generation controllers.
+    Generation,
+    /// Also schedule managed GPU embedding batches and reranking documents.
+    GenerationAndRetrieval,
+}
+
 /// A last-value update for exactly one invocation. Clones address the same
 /// turn. Keeping a handle alive retains no model, session or controller.
 #[derive(Clone, Debug)]

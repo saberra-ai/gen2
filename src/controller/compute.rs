@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 const HOST_HANDOFF: Duration = Duration::from_micros(64);
 
 #[derive(Default, Debug)]
-pub(super) struct Device(Mutex<State>);
+pub(crate) struct Device(Mutex<State>);
 
 #[derive(Default, Debug)]
 struct State {
@@ -20,11 +20,24 @@ struct State {
 struct Waiter {
     thread: Thread,
     priority: Priority,
+    retrieval: bool,
     since: Instant,
     resume_at: Option<Instant>,
 }
 
 impl Device {
+    #[cfg(any(feature = "backend-llamacpp", test))]
+    pub(crate) fn acquire_utility(self: &Arc<Self>) -> Permit {
+        let mut client = Client::new(self.clone());
+        client.retrieval = true;
+        loop {
+            if let Some(permit) = client.try_acquire(Priority::Background) {
+                return permit;
+            }
+            thread::park_timeout(client.wait_timeout(BACKGROUND_AGE));
+        }
+    }
+
     #[cfg(feature = "backend-llamacpp")]
     pub(super) fn try_prepare_context(self: &Arc<Self>) -> crate::Result<Permit> {
         Client::new(self.clone())
@@ -65,6 +78,7 @@ pub(super) struct Client {
     device: Arc<Device>,
     thread: Thread,
     waiting: bool,
+    retrieval: bool,
     retry_at: Option<Instant>,
 }
 
@@ -74,6 +88,7 @@ impl Client {
             device,
             thread: thread::current(),
             waiting: false,
+            retrieval: false,
             retry_at: None,
         }
     }
@@ -96,6 +111,7 @@ impl Client {
                 state.waiters.push_back(Waiter {
                     thread: self.thread.clone(),
                     priority,
+                    retrieval: self.retrieval,
                     since: started,
                     resume_at: None,
                 });
@@ -114,7 +130,7 @@ impl Client {
                 self.waiting = true;
                 self.retry_at = Some(deadline);
                 drop(state);
-                tracing::debug!(target: "gen2::scheduler", remaining_us = deadline.duration_since(started).as_micros() as u64, "background waiting for host after foreground EOS");
+                tracing::debug!(target: "gen2::scheduler", remaining_us = deadline.duration_since(started).as_micros() as u64, "waiting for foreground handoff");
                 return None;
             }
             let waiter = state.waiters.remove(index).unwrap();
@@ -124,6 +140,7 @@ impl Client {
         let stats = &mut state.stats;
         stats.busy = true;
         stats.grants += 1;
+        stats.retrieval_grants += u64::from(self.retrieval);
         let wait_us = waited_since.map_or(0, |since| {
             let delay = started.duration_since(since).as_micros() as u64;
             stats.contended_grants += 1;
@@ -136,6 +153,7 @@ impl Client {
             device: self.device.clone(),
             wait_us,
             started,
+            foreground: priority == Priority::Foreground,
             foreground_completion: None,
         })
     }
@@ -176,17 +194,24 @@ impl Drop for Client {
     }
 }
 
-pub(super) struct Permit {
+pub(crate) struct Permit {
     device: Arc<Device>,
     wait_us: u64,
     started: Instant,
+    foreground: bool,
     pub foreground_completion: Option<Instant>,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut state = self.device.0.lock().unwrap();
-        let duration_us = self.started.elapsed().as_micros() as u64;
+        let now = Instant::now();
+        let duration_us = now.duration_since(self.started).as_micros() as u64;
+        if self.foreground && self.foreground_completion.is_none() {
+            for waiter in state.waiters.iter_mut().filter(|w| w.retrieval) {
+                waiter.resume_at = Some((now + HOST_HANDOFF).min(waiter.since + BACKGROUND_AGE));
+            }
+        }
         if let Some(completion) = self.foreground_completion {
             for waiter in &mut state.waiters {
                 if waiter.priority == Priority::Background {
@@ -269,6 +294,48 @@ mod tests {
     fn client_with_distinct_thread_id(device: &Arc<Device>) -> Client {
         let device = device.clone();
         thread::spawn(move || Client::new(device)).join().unwrap()
+    }
+
+    #[test]
+    fn a_foreground_continuation_can_pass_waiting_retrieval_until_it_ages() {
+        let device = Arc::new(Device::default());
+        let mut owner = Client::new(device.clone());
+        let mut worker = client_with_distinct_thread_id(&device);
+        worker.retrieval = true;
+        let start = Instant::now();
+        let active = owner.acquire_at(Foreground, || start).unwrap();
+        assert!(worker.acquire_at(Background, || start).is_none());
+        drop(active);
+        assert!(worker.acquire_at(Background, || start).is_none());
+        assert!(worker.retry_at.unwrap() <= start + BACKGROUND_AGE);
+        drop(owner.acquire_at(Foreground, || start).unwrap());
+        let limit = start + BACKGROUND_AGE;
+        assert!(owner.acquire_at(Foreground, || limit).is_none());
+        drop(worker.acquire_at(Background, || limit).unwrap());
+        drop(owner.acquire_at(Foreground, || limit).unwrap());
+        assert_eq!(device.stats().retrieval_grants, 1);
+        assert_eq!(device.stats().waiters, 0);
+    }
+
+    #[test]
+    fn a_dedicated_worker_parks_away_from_the_controller_and_releases_the_device() {
+        let device = Arc::new(Device::default());
+        let mut controller = Client::new(device.clone());
+        let active = controller.try_acquire(Foreground).unwrap();
+        let worker = device.clone();
+        let waiting = thread::spawn(move || drop(worker.acquire_utility()));
+        let start = Instant::now();
+        while device.stats().waiters == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+        assert_eq!(device.stats().retrieval_grants, 0);
+        drop(active);
+        waiting.join().unwrap();
+        let stats = device.stats();
+        assert_eq!((stats.retrieval_grants, stats.contended_grants), (1, 1));
+        assert!(!stats.busy && stats.waiters == 0);
+        assert!(controller.try_acquire(Foreground).is_some());
     }
 
     #[test]

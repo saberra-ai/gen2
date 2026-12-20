@@ -33,11 +33,12 @@ pub(crate) type EmbedderFactory =
 
 /// The real factory: llama.cpp, via the existing loader.
 #[cfg(feature = "backend-llamacpp")]
-pub(crate) fn default_factory() -> EmbedderFactory {
-    Box::new(|req| {
+pub(crate) fn default_factory(device: Option<super::Device>) -> EmbedderFactory {
+    Box::new(move |req| {
         let backend = crate::backend::llama::engine::get_backend().map_err(|e| format!("{e:?}"))?;
-        let embedder = crate::backend::llama::loader::build_embedder(&backend, req)
+        let mut embedder = crate::backend::llama::loader::build_embedder(&backend, req)
             .map_err(|e| format!("{e:?}"))?;
+        embedder.set_compute_device(device.clone());
         Ok(Box::new(LlamaEmbeddingRuntime {
             name: file_label(req),
             inner: embedder,
@@ -51,7 +52,7 @@ pub(crate) fn default_factory() -> EmbedderFactory {
 /// advertise embedding support through `as_embeddings()` and then answer
 /// `Unimplemented`, so a caller found out at the call site rather than at load.
 #[cfg(not(feature = "backend-llamacpp"))]
-pub(crate) fn default_factory() -> EmbedderFactory {
+pub(crate) fn default_factory(_: Option<super::Device>) -> EmbedderFactory {
     Box::new(|_req| {
         Err("this build has no embedding runtime; enable `backend-llamacpp`".to_string())
     })

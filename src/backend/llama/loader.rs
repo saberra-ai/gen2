@@ -230,7 +230,11 @@ pub(crate) fn build_bundle(
 /// `llama_supports_gpu_offload()`; a negative `n_gpu_layers` means all). The
 /// public C API exposes no per-tensor placement, so this mirrors the same
 /// inputs the loader used rather than parsing its log.
-fn gpu_offload(backend: &LlamaBackend, model: &LlamaModel, n_gpu_layers: i32) -> GpuOffload {
+pub(crate) fn gpu_offload(
+    backend: &LlamaBackend,
+    model: &LlamaModel,
+    n_gpu_layers: i32,
+) -> GpuOffload {
     let total = model.n_layer().saturating_add(1);
     let requested = u32::try_from(n_gpu_layers).unwrap_or(total);
     let gpu = if backend.supports_gpu_offload() {

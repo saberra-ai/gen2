@@ -1,4 +1,5 @@
 use super::{ControllerCmd, Message, ToolSpec};
+use crate::planning::GpuPermitScope;
 use crate::types::message::{FunctionDefinition, MessageBody, MessageChunk, MessageContent};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -10,6 +11,7 @@ pub(crate) struct Scheduling {
     max_bytes: usize,
     pub(crate) prefill_policy: crate::planning::PrefillPolicy,
     pub(crate) signals: Arc<crate::api::runtime::host::Signals>,
+    pub(crate) scope: GpuPermitScope,
     pub(super) gpu: Option<Arc<super::compute::Device>>,
 }
 
@@ -21,12 +23,22 @@ impl Default for Scheduling {
             max_bytes: 64 * 1024 * 1024,
             prefill_policy: Default::default(),
             signals: Arc::default(),
+            scope: GpuPermitScope::Off,
             gpu: None,
         }
     }
 }
 
 impl Scheduling {
+    pub(crate) fn take_utility_worker(&mut self) -> Option<crate::utilities::UtilityWorker> {
+        if self.scope != GpuPermitScope::GenerationAndRetrieval {
+            return None;
+        }
+        self.gpu
+            .take()
+            .map(crate::utilities::UtilityWorker::spawn_on)
+    }
+
     pub(crate) fn gpu_permit_stats(&self) -> Option<crate::planning::GpuPermitStats> {
         self.gpu.as_ref().map(|device| device.stats())
     }
@@ -37,8 +49,17 @@ impl Scheduling {
         self
     }
 
-    pub(crate) fn with_shared_gpu_permit(mut self, enabled: bool) -> Self {
-        self.gpu = enabled.then(Arc::default);
+    pub(crate) fn with_shared_gpu_permit(self, enabled: bool) -> Self {
+        self.with_gpu_permit_scope(if enabled {
+            GpuPermitScope::Generation
+        } else {
+            GpuPermitScope::Off
+        })
+    }
+
+    pub(crate) fn with_gpu_permit_scope(mut self, scope: GpuPermitScope) -> Self {
+        self.scope = scope;
+        self.gpu = (scope != GpuPermitScope::Off).then(Arc::default);
         self
     }
 }

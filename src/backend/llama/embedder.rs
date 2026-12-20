@@ -160,6 +160,7 @@ fn batch_shape(
 pub struct LlamaEmbedder {
     backend: Arc<LlamaBackend>,
     model: LlamaModel,
+    device: Option<Arc<crate::controller::ComputeDevice>>,
     kind: EmbedderKind,
 }
 
@@ -188,6 +189,7 @@ impl LlamaEmbedder {
         Ok(LlamaEmbedder {
             backend,
             model,
+            device: None,
             kind,
         })
     }
@@ -195,6 +197,20 @@ impl LlamaEmbedder {
     /// The family this embedder was loaded as.
     pub fn kind(&self) -> EmbedderKind {
         self.kind
+    }
+
+    pub(crate) fn set_compute_device(
+        &mut self,
+        device: Option<Arc<crate::controller::ComputeDevice>>,
+    ) {
+        self.device = device.filter(|_| {
+            super::loader::gpu_offload(
+                &self.backend,
+                &self.model,
+                LlamaModelParams::default().n_gpu_layers(),
+            )
+            .on_gpu()
+        });
     }
 
     pub(crate) fn output_width(&self) -> usize {
@@ -326,7 +342,14 @@ impl LlamaEmbedder {
                 batch.add_sequence(tokens, slot as i32, false)?;
             }
             let mut out = Vec::with_capacity(group.len());
-            batch_decode(ctx, batch, group.len() as i32, &mut out, normalize)?;
+            batch_decode(
+                ctx,
+                batch,
+                group.len() as i32,
+                &mut out,
+                normalize,
+                self.device.as_ref(),
+            )?;
             Ok(out)
         })();
 
@@ -341,7 +364,7 @@ impl LlamaEmbedder {
                     batch.clear();
                     batch.add_sequence(tokens, 0, false)?;
                     let mut single = Vec::with_capacity(1);
-                    batch_decode(ctx, batch, 1, &mut single, normalize)?;
+                    batch_decode(ctx, batch, 1, &mut single, normalize, self.device.as_ref())?;
                     one_at_a_time.push(single.into_iter().next().unwrap_or_default());
                 }
                 one_at_a_time
@@ -378,7 +401,9 @@ fn batch_decode(
     s_batch: i32,
     output: &mut Vec<Vec<f32>>,
     normalise: bool,
+    device: Option<&Arc<crate::controller::ComputeDevice>>,
 ) -> Result<()> {
+    let _permit = device.map(|device| device.acquire_utility());
     ctx.clear_kv_cache();
     ctx.decode(batch).with_context(|| "llama_decode() failed")?;
 

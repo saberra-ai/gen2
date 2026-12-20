@@ -76,14 +76,19 @@ pub(crate) fn rank(scores: Vec<f32>, documents: usize) -> Result<Vec<RerankResul
 
 /// The real factory: llama.cpp with rank pooling.
 #[cfg(feature = "backend-llamacpp")]
-pub(crate) fn default_factory() -> RerankerFactory {
-    Box::new(|path| {
+pub(crate) fn default_factory(device: Option<super::Device>) -> RerankerFactory {
+    Box::new(move |path| {
         let backend = crate::backend::llama::engine::get_backend().map_err(|e| format!("{e:?}"))?;
         crate::engine::validate_model_file(path).map_err(|e| format!("{e:?}"))?;
         let params = llama_cpp_2::model::params::LlamaModelParams::default();
         let model = llama_cpp_2::model::LlamaModel::load_from_file(&backend, path, &params)
             .map_err(|e| format!("could not load the reranking model: {e}"))?;
+        let device = device.clone().filter(|_| {
+            crate::backend::llama::loader::gpu_offload(&backend, &model, params.n_gpu_layers())
+                .on_gpu()
+        });
         Ok(Box::new(LlamaReranker {
+            device,
             name: path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -95,7 +100,7 @@ pub(crate) fn default_factory() -> RerankerFactory {
 }
 
 #[cfg(not(feature = "backend-llamacpp"))]
-pub(crate) fn default_factory() -> RerankerFactory {
+pub(crate) fn default_factory(_: Option<super::Device>) -> RerankerFactory {
     Box::new(|_path| {
         Err("this build has no reranking runtime; enable `backend-llamacpp`".to_string())
     })
@@ -104,6 +109,7 @@ pub(crate) fn default_factory() -> RerankerFactory {
 #[cfg(feature = "backend-llamacpp")]
 struct LlamaReranker {
     name: String,
+    device: Option<super::Device>,
     backend: std::sync::Arc<llama_cpp_2::llama_backend::LlamaBackend>,
     model: llama_cpp_2::model::LlamaModel,
 }
@@ -186,6 +192,7 @@ impl RerankerRuntime for LlamaReranker {
             batch
                 .add_sequence(&tokens, 0, false)
                 .map_err(|e| format!("could not build the reranking batch: {e}"))?;
+            let _permit = self.device.as_ref().map(|device| device.acquire_utility());
             ctx.clear_kv_cache_seq(Some(0), None, None)
                 .map_err(|e| format!("could not clear the reranking cache: {e}"))?;
             ctx.decode(&mut batch)

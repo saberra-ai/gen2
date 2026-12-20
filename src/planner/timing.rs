@@ -16,6 +16,8 @@ pub struct GpuPermitStats {
     pub waiters: usize,
     pub peak_waiters: usize,
     pub grants: u64,
+    /// Grants used for managed embedding batches and ranking documents.
+    pub retrieval_grants: u64,
     pub contended_grants: u64,
     /// Sum of waits that ended in a grant.
     pub wait_us: u64,

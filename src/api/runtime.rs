@@ -529,6 +529,11 @@ impl Runtime {
         self.inner.scheduler.gpu_permit_stats()
     }
 
+    /// Which operations participate in this runtime's GPU permit.
+    pub fn gpu_permit_scope(&self) -> crate::planning::GpuPermitScope {
+        self.inner.scheduler.scope
+    }
+
     /// Counters for completed prefill paths across this runtime's controllers.
     pub fn kv_cache_stats(&self) -> crate::kv::KvCacheStats {
         self.inner.kv_cache.stats()
@@ -1808,9 +1813,15 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Opt into one GPU compute grant shared between this runtime's controllers.
+    /// Share a GPU permit among generation controllers only. False disables it.
     pub fn shared_gpu_permit(mut self, enabled: bool) -> Self {
         self.scheduler = self.scheduler.with_shared_gpu_permit(enabled);
+        self
+    }
+
+    /// Select participating GPU work. Replaces any earlier shared permit setting.
+    pub fn gpu_permit_scope(mut self, scope: crate::planning::GpuPermitScope) -> Self {
+        self.scheduler = self.scheduler.with_gpu_permit_scope(scope);
         self
     }
 

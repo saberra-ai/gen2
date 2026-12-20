@@ -1,6 +1,7 @@
 //! Gen2 inference controller (session runtimes, dispatch, delivery).
 mod commands;
 mod compute;
+pub(crate) use compute::Device as ComputeDevice;
 #[cfg(feature = "backend-llamacpp")]
 mod prompt;
 mod queue;
@@ -1060,15 +1061,13 @@ pub(crate) fn start_controller_joinable(
     config: ControllerConfig,
     cache: crate::kv::Cache,
 ) -> (ControllerHandle, thread::JoinHandle<()>) {
-    start_controller_joinable_with_scheduling(config, Scheduling::default(), cache)
-}
-
-pub(crate) fn start_controller_joinable_with_scheduling(
-    config: ControllerConfig,
-    scheduling: Scheduling,
-    cache: crate::kv::Cache,
-) -> (ControllerHandle, thread::JoinHandle<()>) {
-    spawn_controller(config, scheduling, crate::backend::Engine::new, None, cache)
+    spawn_controller(
+        config,
+        Scheduling::default(),
+        crate::backend::Engine::new,
+        None,
+        cache,
+    )
 }
 
 pub(crate) fn spawn_controller(

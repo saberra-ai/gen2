@@ -58,9 +58,15 @@ pub(crate) struct Factories {
 
 impl Default for Factories {
     fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl Factories {
+    fn new(device: Option<super::Device>) -> Self {
         Self {
-            embedder: super::embedding::default_factory(),
-            reranker: super::rerank::default_factory(),
+            embedder: super::embedding::default_factory(device.clone()),
+            reranker: super::rerank::default_factory(device),
         }
     }
 }
@@ -83,6 +89,10 @@ impl std::fmt::Debug for UtilityWorker {
 }
 
 impl UtilityWorker {
+    pub(crate) fn spawn_on(device: super::Device) -> Self {
+        Self::spawn_with_factories(Factories::new(Some(device)))
+    }
+
     /// Start a worker over the real runtimes.
     pub(crate) fn spawn() -> Self {
         Self::spawn_with_factories(Factories::default())

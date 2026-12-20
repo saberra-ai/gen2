@@ -8,8 +8,7 @@ use std::thread::JoinHandle;
 
 use crate::backend::common::grammar::GrammarSpec;
 use crate::controller::{
-    ControllerCmd, ControllerConfig, ControllerHandle, Scheduling,
-    start_controller_joinable_with_scheduling,
+    ControllerCmd, ControllerConfig, ControllerHandle, Scheduling, spawn_controller,
 };
 use crate::engine::{Capabilities, LoadOutcome, Settings};
 use crate::generation::GenSpec;
@@ -972,8 +971,18 @@ impl EngineBuilder {
             settings.system.ctx_size = Some(fit.context);
         }
 
-        let (handle, join) =
-            start_controller_joinable_with_scheduling(config, self.scheduling, self.kv_cache);
+        let utilities = if self.model_path.is_none() {
+            self.scheduling.take_utility_worker()
+        } else {
+            None
+        };
+        let (handle, join) = spawn_controller(
+            config,
+            self.scheduling,
+            crate::backend::Engine::new,
+            utilities,
+            self.kv_cache,
+        );
         let engine = Engine {
             handle,
             join: Some(join),

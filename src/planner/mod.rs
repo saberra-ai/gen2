@@ -65,7 +65,9 @@ pub use lookup_calibration::{
     LookupCalibration, LookupComparison, LookupDecision, LookupDelivery, LookupFallback,
     LookupLimits, LookupReview, LookupSelection,
 };
-pub use schedule::{ContextPolicy, PrefillPolicy, PrefillStats, PriorityHandle, SchedulePlan};
+pub use schedule::{
+    ContextPolicy, GpuPermitScope, PrefillPolicy, PrefillStats, PriorityHandle, SchedulePlan,
+};
 pub(crate) use schedule::{FIRST_TEXT_BATCH, PrefillRequest};
 #[cfg(feature = "backend-llamacpp")]
 pub(crate) use schedule::{PREFILL_TARGET_US, PROBE_TOKENS};
