@@ -2,6 +2,8 @@
 
 An application can use [one idle conversation](../../../../../docs/embedded-runtime.md#prepare-input-on-a-live-conversation) to process part of an authorized user draft before submission. The caller still sends the complete message. This moved work earlier on both models. Waiting until submission to start preparation made the caller wait longer.
 
+See the [102-trial confirmation](series/README.md) for first text, completion and a held-out check of worker lead time on the corrected continuation path.
+
 ## First visible text and completion
 
 Each row covers 20 requests after a warmup. All times are **milliseconds**. First text and completion start at submission, before constructing the turn. The worker column includes hint creation, eligibility preview and waiting for preparation. Serial first text adds each request's worker, withdrawal and first-text times before taking p95. Median change compares first text with the ordinary request in the same trial.

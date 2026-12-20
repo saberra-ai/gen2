@@ -341,7 +341,7 @@ For a [live text session](../embedded-runtime.md#prepare-input-on-a-live-convers
 
 In the [20-trial Metal comparison](../../benches/results/embedded/latency/resident/README.md), first visible text p95 fell from 26.8 to 15.0 ms on Qwen and 100.6 to 26.5 ms on Llama when the prediction was ready and matched. The same answer with an edited prediction took 20.8 and 63.3 ms respectively. Starting preparation at submission raised serial first-text p95 to 58.4 and 151.2 ms. Interrupted workers released the slot in 6.7 and 19.96 ms p95. One Llama interruption took 20.17 ms.
 
-These figures describe a single shared M4 Pro launch per model per workload. The synthetic one-word reply tests input reuse. Check varied output lengths, actual lead time, abandoned work and host contention before enabling automatic preparation.
+A [three-launch repeat](../../benches/results/embedded/latency/resident/series/README.md) after the continuation fix scored 102 paired trials per model. With a matching draft ready, first text p95 fell from 31.6 to 16.8 ms on Qwen and 126.0 to 29.4 ms on Llama. Completion p95 fell from 37.5 to 21.6 ms and 142.2 to 45.8 ms respectively. Including the worker raised first-text p95 to 67.6 and 172.3 ms. The synthetic one-word reply tests input reuse on a shared M4 Pro. Check varied output lengths, actual lead time, abandoned work and host contention before enabling automatic preparation.
 
 ## Preparing known history
 

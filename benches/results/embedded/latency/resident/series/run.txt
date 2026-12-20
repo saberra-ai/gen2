@@ -1,0 +1,51 @@
+271ef3d1 runtime with 31c4a0aa replay, checked artifacts
+9edbea7b7ae750224a1424e0748ebdcc3a85ffff5563a79f067ee39e69f6010a  .audit/warm-confirm-271ef3d1/warm_history
+start 1 qwen Sun Dec 20 02:11:37 UTC 2026
+vm.loadavg: { 7.53 6.27 8.17 }
+Now drawing from 'AC Power'
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 162.60s
+finish 1 qwen Sun Dec 20 02:14:20 UTC 2026
+start 1 llama Sun Dec 20 02:14:20 UTC 2026
+vm.loadavg: { 4.17 5.81 7.68 }
+Now drawing from 'AC Power'
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 716.13s
+finish 1 llama Sun Dec 20 02:26:16 UTC 2026
+start 2 llama Sun Dec 20 02:26:16 UTC 2026
+vm.loadavg: { 3.17 4.52 5.55 }
+Now drawing from 'AC Power'
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 713.39s
+finish 2 llama Sun Dec 20 02:38:10 UTC 2026
+start 2 qwen Sun Dec 20 02:38:10 UTC 2026
+vm.loadavg: { 1.09 2.44 3.98 }
+Now drawing from 'AC Power'
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 149.52s
+finish 2 qwen Sun Dec 20 02:40:39 UTC 2026
+start 3 qwen Sun Dec 20 02:40:39 UTC 2026
+vm.loadavg: { 0.77 1.88 3.51 }
+Now drawing from 'AC Power'
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 152.00s
+finish 3 qwen Sun Dec 20 02:43:11 UTC 2026
+start 3 llama Sun Dec 20 02:43:11 UTC 2026
+vm.loadavg: { 5.04 2.68 3.53 }
+Now drawing from 'AC Power'
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 745.22s
+finish 3 llama Sun Dec 20 02:55:36 UTC 2026
+Sun Dec 20 02:55:37 UTC 2026
