@@ -30,6 +30,46 @@ class Qualification(unittest.TestCase):
                 checkpoint(2, audited=audited, final=True)]
         return [checkpoint(0)] + rows if audited else rows
 
+    def region_fixture(self):
+        rows = self.fixture()
+        for index in (0, 1, 3):
+            rows[index]["empty_regions"] = dict(page_bytes=16384, large_pages=10 - index, small_pages=3)
+        return rows
+
+    def test_empty_regions_are_separate_from_rss(self):
+        rows = self.region_fixture()
+        result = run(rows, require_regions=True)
+        self.assertEqual(result["region_samples"], 3)
+        self.assertEqual(result["empty_region_delta_kib"], -48)
+        self.assertEqual(result["teardown_rss_delta_kib"], run(rows)["teardown_rss_delta_kib"])
+
+    def test_region_sample_must_be_consistent(self):
+        for index in (0, 1, 3):
+            rows = self.region_fixture()
+            del rows[index]["empty_regions"]
+            with self.assertRaisesRegex(ValueError, "region sample"):
+                run(rows, require_regions=True)
+        rows = self.region_fixture()
+        rows[2]["empty_regions"] = rows[1]["empty_regions"]
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            run(rows, require_regions=True)
+        for key, value in (("large_pages", -1), ("small_pages", True), ("page_bytes", 4096)):
+            rows = self.region_fixture()
+            rows[-1]["empty_regions"][key] = value
+            with self.assertRaisesRegex(ValueError, "region"):
+                run(rows, require_regions=True)
+
+    def test_region_sample_required_at_next_quarter_hour(self):
+        base, first, second, end = self.region_fixture()
+        rows = [base, first, second, checkpoint(3), checkpoint(4), checkpoint(4, final=True)]
+        rows[-1]["empty_regions"] = end["empty_regions"]
+        for i in range(1, 5):
+            rows[i]["elapsed_ms"] = i * 225_000
+        with self.assertRaisesRegex(ValueError, "region sample"):
+            run(rows, require_regions=True)
+        rows[4]["empty_regions"] = first["empty_regions"]
+        self.assertEqual(run(rows, require_regions=True)["region_samples"], 4)
+
     def one_shot_fixture(self, reuse=False):
         rows = self.fixture()
         for i in (1, 2):

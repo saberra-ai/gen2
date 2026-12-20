@@ -447,6 +447,8 @@ Pin active work until native cleanup acknowledges release. Distinguish a schedul
 
 Extend the runtime race tests and `tests/diarization_mixed_native.rs`. Inject pressure between preview and load, during prefill, while speech finalizes, and during eviction. Simulate failed cleanup, stale readings, rapid power changes, and an app entering the background. Verify a balanced ledger, bounded retries, recovery, and no unrequested foreground eviction.
 
+For [continuation snapshots](../embedded-runtime.md#budget-for-saving-a-conversation), test the capture budget at the byte boundary, include compression staging, and require exact restoration after eviction. In pressure runs, compare resident memory with tracked native owners. On macOS, [sample empty allocator regions](../../benches/soak/README.md#trace-allocator-regions-on-macos) from warmup through teardown to investigate rising idle RSS without changing the growth check.
+
 ### 5.3 Plan graceful degradation before execution
 
 Define an ordered `DegradationPolicy` with allowed actions, floors, attempt limit, and deadline. The default keeps explicit choices fixed. A host can permit trimming idle caches, skipping prewarm, disabling speculation, using a smaller context within a declared range, reducing offload, or choosing a smaller approved model. Compare the cost of changing residency with staying on the current configuration. Use [separate estimates for resident hits and loads](../embedded-runtime.md#price-a-load-separately-from-a-resident-hit) and include setup in each cold observation. Repeat the [mixed-residency checks](../../benches/results/embedded/energy/mixed/README.md) when changing how idle weights are managed.

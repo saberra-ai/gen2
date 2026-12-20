@@ -1000,6 +1000,19 @@ Run preparation on a worker. Pass the remaining lead time when the worker starts
 
 The preview reserves nothing. `prepare_if_faster` rechecks the decision and returns `None` when it skips work. A report describes the actual attempt. The controller rechecks a turn with `resume_costs` under the cache lock when rebuilding. A foreground restore can reclaim idle entries. If the known read peak still exceeds the limit, the turn skips the read. Ties favor cold prefill. Omit `resume_costs` to keep the existing restore behavior. Live appends and verified shared prompts remain independent. Enable execution history to inspect the dispatch decision with `Runtime::resume_plan`.
 
+### Budget for saving a conversation
+
+The llama.cpp backend asks for the native state size and adds 32 bytes for the sampled token digest. Let that sum be `n`. For automatic continuation snapshots the cache checks the following temporary byte requirement before it asks the backend to copy anything.
+
+| Payload | Capture budget |
+| --- | ---: |
+| Unix, at least 1 MiB | `n + 65_536` |
+| Smaller payloads and other platforms | `2 × n + 65_536` |
+
+The 64 KiB allowance bounds the frame header. For large Unix captures, the native writer fills a private anonymous mapping directly. Gen2 places the header immediately before the written bytes. The last owner releases the mapping. An allocation failure skips the automatic save. The heap path holds the native payload and a framed copy.
+
+After capture the cache counts the serialized length. `memory_bytes` describes cached data and staged reads. It excludes page rounding and unused virtual address space. The runtime still reserves the full configured cache capacity. [Compression](#compress-cold-snapshots) has a separate scratch check after a successful replacement releases the previous entry. The file format, restore checks and prompt hint budgets are unchanged.
+
 ### Compress cold snapshots
 
 Enable the optional `snapshot-compression` feature and use `KvCachePolicy::with_disk(...).with_compression(costs)`. Supply `gen2::advanced::runtime::KvCompression` from measurements on the target device. Use combined encode and decode time in microseconds per uncompressed MiB, combined read and write time in the same units and the estimated percentage of bytes saved. Gen2 skips encoding unless the expected I/O savings exceed the codec time. It also checks the actual compressed length before writing.

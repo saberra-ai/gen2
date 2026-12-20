@@ -50,6 +50,42 @@ fn host() -> Result<(u64, u64, usize, usize)> {
     Ok((rss, peak, descriptors, threads))
 }
 
+fn record(mut row: serde_json::Value, sample_regions: bool) -> Result<()> {
+    if sample_regions {
+        let output = Command::new("/usr/bin/vmmap")
+            .args(["-summary", "-pages"])
+            .arg(std::process::id().to_string())
+            .output()?;
+        if !output.status.success() {
+            return Err("vmmap failed".into());
+        }
+        let table = std::str::from_utf8(&output.stdout)?;
+        let page = |label: &str| -> Result<u64> {
+            let line = table.lines().find_map(|s| s.strip_prefix(label));
+            let Some(fields) = line else { return Ok(0) };
+            Ok(fields
+                .split_whitespace()
+                .nth(1)
+                .ok_or("missing resident pages")?
+                .parse()?)
+        };
+        if !table.lines().any(|s| s.starts_with("REGION TYPE"))
+            || !table.lines().any(|s| s.starts_with("MALLOC_"))
+        {
+            return Err("missing allocator region summary".into());
+        }
+        let size = Command::new("/usr/bin/pagesize").output()?;
+        let bytes: u64 = std::str::from_utf8(&size.stdout)?.trim().parse()?;
+        row["empty_regions"] = json!({
+            "page_bytes": bytes,
+            "large_pages": page("MALLOC_LARGE (empty)")?,
+            "small_pages": page("MALLOC_SMALL (empty)")?,
+        });
+    }
+    println!("{row}");
+    Ok(())
+}
+
 fn owners() -> serde_json::Value {
     #[cfg(feature = "resource-audit")]
     {
@@ -190,6 +226,11 @@ fn main() -> Result<()> {
         .nth(1)
         .unwrap_or_else(|| "0".into())
         .parse()?;
+    if std::env::var("GEN2_SOAK_REGIONS").as_deref() == Ok("1")
+        && !cfg!(all(target_os = "macos", feature = "resource-audit"))
+    {
+        return Err("GEN2_SOAK_REGIONS requires macOS and resource-audit".into());
+    }
     let path = std::env::var("PIO_TEST_MODEL")?;
     let run_id = uuid::Uuid::new_v4();
     if cfg!(feature = "resource-audit") {
@@ -266,6 +307,8 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
         Ok((report.request_id, trace.id))
     };
     let start = Instant::now();
+    let regions = std::env::var("GEN2_SOAK_REGIONS").as_deref() == Ok("1");
+    let mut sampled_window = None;
     let mut pressure_trims = 0u64;
     let mut cache_resumes = 0u64;
     for cycle in 1u64.. {
@@ -398,8 +441,10 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
         }
         let (rss, high, descriptors, threads) = host()?;
         let elapsed = start.elapsed();
-        println!(
-            "{}",
+        let window = elapsed.as_secs() / 900;
+        let sample = regions && sampled_window != Some(window);
+        sampled_window = Some(window);
+        record(
             json!({
                 "run_id":run_id, "owners":owners(), "kv_bytes":kv_bytes,
                 "pressure_trims":pressure_trims, "cache_resumes":cache_resumes,
@@ -410,8 +455,9 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
                 "idle_mb":idle, "active_sessions":stats.active_sessions,
                 "resident_models":stats.resident_models, "working_mb":stats.working_memory_reserved_mb,
                 "peak_charge_mb":peak, "budget_mb":budget
-            })
-        );
+            }),
+            sample,
+        )?;
         if cycle >= 2 && elapsed >= Duration::from_secs(seconds) {
             break;
         }
@@ -422,10 +468,10 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
     std::thread::sleep(Duration::from_secs(5));
     let (rss, high, descriptors, threads) = host()?;
     let phase = if warmup { "baseline" } else { "teardown" };
-    println!(
-        "{}",
+    record(
         json!({"run_id":run_id, "owners":owners(), (phase):true, "rss_kib":rss, "peak_rss_kib":high,
-                          "descriptors":descriptors, "threads":threads})
-    );
+                          "descriptors":descriptors, "threads":threads}),
+        regions,
+    )?;
     Ok(())
 }

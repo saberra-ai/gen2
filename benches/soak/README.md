@@ -89,6 +89,18 @@ GEN2_SOAK_CONTEXT_REUSE=1 GEN2_SOAK_ANALYSIS=1 GEN2_SOAK_PRESSURE=1 \
 
 The probe requires the planner to authorize each attempt. With analysis enabled it compares the dispatch schedule with the preview and checks the native operation counts and terminal outcome. The log records the owner snapshots. The checker rejects a missing or unexpected creation, a leaked allocation, a missing checkpoint or a mode change. `context_reuse_checks` counts complete sequences and `one_shot_checks` counts individual requests. Omit `GEN2_SOAK_ANALYSIS` to exercise the same ownership rules without recording history.
 
+## Trace allocator regions on macOS
+
+To investigate an idle RSS increase, set `GEN2_SOAK_REGIONS=1` on an instrumented run. The example samples after the warmed baseline, at the first idle checkpoint in each 15-minute window and at teardown. It calls `/usr/bin/vmmap -summary -pages` after reading RSS and stores only the page size and resident page counts for `MALLOC_LARGE (empty)` and `MALLOC_SMALL (empty)`. An absent size class contributes zero pages. A failed command or missing allocator summary stops the run.
+
+```sh
+GEN2_SOAK_ANALYSIS=1 GEN2_SOAK_PRESSURE=1 GEN2_SOAK_CONTEXT_REUSE=1 GEN2_SOAK_REGIONS=1 \
+  cargo run --locked --release --example embedded_soak --features resource-audit -- 0 > regions.jsonl &&
+  python3 -B benches/soak/check.py --require-regions --require-context-reuse regions.jsonl
+```
+
+`--require-regions` checks the cadence and a consistent page size. It reports `region_samples` and the change from baseline to teardown in `empty_region_delta_kib`. Sampling can perturb timing and allocation behavior. Keep the raw RSS checks in place. Do not subtract these pages from RSS or treat them alone as proof of a leak.
+
 ## Duration and release checks
 
 The argument is the minimum active time in seconds. Zero runs two cycles.

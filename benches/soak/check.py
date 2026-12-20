@@ -213,11 +213,43 @@ class Audit:
                     teardown_rss_delta_kib=delta)
 
 
-def check(lines, require_72h, *, require_24h=False, require_one_shot=False, require_context_reuse=False):
+class RegionSamples:
+    def __init__(self):
+        self.page_bytes = None
+        self.window = None
+        self.count = 0
+        self.first = self.last = None
+
+    def observe(self, row, boundary):
+        sample = row.get("empty_regions")
+        if not boundary:
+            window = row["elapsed_ms"] // (HOUR_MS // 4)
+            if self.window == window:
+                if sample is not None:
+                    raise ValueError("duplicate region sample")
+                return
+            self.window = window
+        fields = {"page_bytes", "large_pages", "small_pages"}
+        if (not isinstance(sample, dict) or set(sample) != fields or
+                any(type(n) is not int or n < 0 for n in sample.values())):
+            raise ValueError("missing or invalid region sample")
+        size = sample["page_bytes"]
+        if size < 1024 or size & (size - 1) or self.page_bytes not in (None, size):
+            raise ValueError("invalid or inconsistent region page size")
+        self.page_bytes = size
+        self.last = (sample["large_pages"] + sample["small_pages"]) * (size // 1024)
+        if not self.count:
+            self.first = self.last
+        self.count += 1
+
+
+def check(lines, require_72h, *, require_24h=False, require_one_shot=False,
+          require_context_reuse=False, require_regions=False):
     if require_72h and require_24h:
         raise ValueError("choose a single qualification duration")
     required_hours = 72 if require_72h else 24 if require_24h else 0
     audit = Audit()
+    regions = RegionSamples() if require_regions else None
     end = None
     for line in lines:
         if end is not None:
@@ -245,7 +277,15 @@ def check(lines, require_72h, *, require_24h=False, require_one_shot=False, requ
             audit.accept(row)
             if require_context_reuse and "repeated" not in (row.get("one_shot") or {}):
                 raise ValueError("missing required context reuse checks")
-    return audit.finish(end, required_hours)
+        if regions is not None:
+            regions.observe(row, baseline or teardown)
+    result = audit.finish(end, required_hours)
+    if regions is not None:
+        if audit.baseline is None:
+            raise ValueError("region comparison requires a warmed baseline")
+        result.update(region_samples=regions.count,
+                      empty_region_delta_kib=regions.last - regions.first)
+    return result
 
 
 if __name__ == "__main__":
@@ -256,10 +296,12 @@ if __name__ == "__main__":
     duration.add_argument("--require-72h", action="store_true")
     parser.add_argument("--require-one-shot", action="store_true")
     parser.add_argument("--require-context-reuse", action="store_true")
+    parser.add_argument("--require-regions", action="store_true")
     args = parser.parse_args()
     try:
         print(json.dumps(check(args.log, args.require_72h, require_24h=args.require_24h,
                                require_one_shot=args.require_one_shot,
-                               require_context_reuse=args.require_context_reuse)))
+                               require_context_reuse=args.require_context_reuse,
+                               require_regions=args.require_regions)))
     except ValueError as error:
         parser.error(str(error))
