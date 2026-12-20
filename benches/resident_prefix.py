@@ -140,12 +140,16 @@ def check_profile(rows, model):
 
 
 def check_device(profile, model):
+    check_metal(profile, model)
+    require(profile["attention"] == "auto", "expected automatic attention")
+
+
+def check_metal(profile, model):
     offload = profile["offload"]
     require(profile["model"] == model and profile["sha256"] == PINS[model]["sha256"]
             and profile["native"] == NATIVE and profile["debug"] is False
             and offload["backend"] == "MTL" and offload["device"] == "Apple M4 Pro" and offload["layers"] == 29
-            and offload["layers"] == offload["total"]
-            and profile["attention"] == "auto", "expected pinned release Metal workload")
+            and offload["layers"] == offload["total"], "expected pinned release Metal workload")
 
 
 def interruptions(rows, model, trials=20):

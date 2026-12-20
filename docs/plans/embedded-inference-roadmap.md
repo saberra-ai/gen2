@@ -490,6 +490,10 @@ Separate verified workloads by the runtime prefill default. For per-request over
 
 Check [verified variant isolation](../../benches/results/embedded/generation/variants/README.md) after importing a full calibration table. Vary KV precision on the same weights, then change the weights while holding KV precision fixed. Require a matching loaded variant and context for one-shot, retained and prepared forecasts. A mismatch must allow ordinary execution without a prediction.
 
+Cover both orders of admission. A verified catalog load can reuse the configuration that a direct file load already opened. Check the old and new handles after a resident hit and after a restore. Preserve the original schedule snapshot. [Explain missing forecasts](../embedded-runtime.md#forecast-independent-generations) without publishing fingerprints or changing ordinary execution.
+
+Compare [F16 and Q8 cache allocations](../../benches/results/embedded/latency/resident/cache/README.md) on ordinary live appends. Confirm the planner reservation against both native buffers, verify the retained boundary and score a fresh process using only earlier launches. Require measured energy and independent task qualification before promoting a configuration.
+
 When the host can predict an exact one-shot input, measure [background generation through checked completion](../../benches/results/embedded/generation/lead-time/README.md). Keep work before submission separate from the caller's wait. Compare exact matches, edits, abandoned requests and ordinary generation. Require the same approved model, settings, input and application state before returning a prepared answer. Account for discarded work, contention and energy before automating this choice.
 
 For [independent generations](../embedded-runtime.md#forecast-independent-generations), separate native context creation and cleared allocation reuse from both conversation history and model residency. Bind each observation to the exact issued request. Preserve the base key for conversations and require native evidence before recording successful allocation costs.

@@ -54,6 +54,12 @@ GEN2_FIRST_TEXT_MODEL=qwen3-0.6b cargo test --release --offline --locked \
   --features validation --test catalog_variants -- --ignored --nocapture --test-threads=1
 ```
 
+### Cache precision on retained conversations
+
+The [paired warm-cache experiment](../../benches/results/embedded/latency/resident/cache/README.md) checked all 408 measured answers across six processes. Q8 reduced a 4,096-token native cache from 448 to 238 MiB. First visible text p95 on Qwen was 43.1 ms with F16 and 40.6 ms with Q8. Llama took 136.2 and 142.6 ms respectively. The paired median favored F16 on both. These shared-host runs used ordinary unprepared turns. All three earlier CPU pilots were still running. Without energy samples or a broader quality score the planner keeps its existing policy.
+
+The [verified reload test](../../tests/verified_calibration.rs) reproduced a mismatch after a direct file load. A later verified request reused the model without attaching its calibration fingerprint. The same model then accepted another cache format's cost profile. At `864f38d5`, successful verified admission binds the shared model on a resident hit or restore. Earlier snapshots remain frozen. The test checked live Qwen inference on CPU with synthetic costs. The [schedule explanation](../embedded-runtime.md#forecast-independent-generations) distinguishes verification, context, residency, power and sample limits. If the host disables flash attention, a Q8 load now also reports `Q8RequiresFlashAttention`.
+
 ## Measured foreground prompt batches
 
 The [per-turn API](../embedded-runtime.md#choose-a-batch-size-from-measured-turns) compares responsive and larger Metal batches on one resident model and workload. Explicit evaluation uses the existing two-window latency and energy check. A 20 ms step budget selected larger batches on Qwen and kept responsive sizing on Llama in the [repeat](../../benches/results/embedded/latency/README.md#measured-prefill). Both prefill and draft evidence expire on weight reload. Pressure, contention or an unexpected prompt shape can still stop larger batches at a boundary.

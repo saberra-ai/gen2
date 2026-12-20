@@ -524,3 +524,95 @@ fn gains_on_different_metrics_do_not_qualify_the_pair() {
         Err(Recommendation::Unreliable)
     );
 }
+
+#[test]
+fn warm_cache_forecasts_keep_two_windows_per_precision_without_promoting() {
+    #[derive(serde::Deserialize)]
+    struct Turn {
+        trial: u32,
+        case: String,
+        correct: bool,
+        report: Timing,
+    }
+    #[derive(serde::Deserialize)]
+    struct Timing {
+        queue_delay_us: u64,
+        first_visible_us: u64,
+        elapsed_us: u64,
+        completion_tokens: u32,
+    }
+
+    let keys = [1, 2].map(|id| CalibrationKey {
+        output_tokens: 1,
+        ..key(id)
+    });
+    for (model, predictions) in [
+        (
+            "qwen",
+            [
+                [27_926, 39_934, 32_139, 49_310],
+                [29_137, 39_374, 33_106, 46_369],
+            ],
+        ),
+        (
+            "llama",
+            [
+                [101_976, 134_155, 115_973, 152_336],
+                [104_272, 142_618, 118_864, 165_287],
+            ],
+        ),
+    ] {
+        let mut table = Calibration::new(2);
+        for launch in 1..=2 {
+            let path =
+                format!("benches/results/embedded/latency/resident/cache/{model}{launch}.jsonl");
+            for line in std::fs::read_to_string(path).unwrap().lines() {
+                let turn: Turn = serde_json::from_str(line).unwrap();
+                if turn.trial == 0 {
+                    continue;
+                }
+                let key = match turn.case.as_str() {
+                    "f16" => keys[0],
+                    "q8_0" => keys[1],
+                    _ => panic!("unexpected cache format"),
+                };
+                let timing = turn.report;
+                assert!(turn.correct);
+                assert_eq!(timing.completion_tokens, 1);
+                table
+                    .record(
+                        key,
+                        Measurement::Success(CostSample {
+                            setup_us: 0,
+                            queue_us: timing.queue_delay_us,
+                            first_visible_us: timing.first_visible_us - timing.queue_delay_us,
+                            remaining_decode_us: timing.elapsed_us - timing.first_visible_us,
+                            decode_intervals: 0,
+                            validation_us: 0,
+                            peak_bytes: 0,
+                            energy_microjoules: None,
+                        }),
+                    )
+                    .unwrap();
+            }
+        }
+        for (key, expected) in keys.into_iter().zip(predictions) {
+            let cost = table.turn_forecast(key).unwrap();
+            assert_eq!(cost.successes, 60);
+            assert_eq!(
+                [
+                    cost.first_visible_p50,
+                    cost.first_visible_p95,
+                    cost.completion_p50,
+                    cost.completion_p95
+                ]
+                .map(|t| t.as_micros()),
+                expected
+            );
+        }
+        assert_eq!(
+            table.compare(keys[0], keys[1]),
+            Recommendation::UnmeasuredEnergy
+        );
+    }
+}

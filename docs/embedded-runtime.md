@@ -113,7 +113,9 @@ Pass the array to `Runtime::builder().catalog(...)` once at startup. Each regist
 
 Zero GPU layers selects CPU. A positive count pins the exact offload. A CPU-only hardware profile excludes positive counts. The profile reflects compiled backend support, so load still verifies the actual device and layer count. A request pin filters conflicting declarations before scoring. Undeclared settings inherit the request or runtime defaults. The planner keeps separate residency and calibration identities for different configurations. Budget for both if you keep both loaded.
 
-Q8 changes the target's key and value cache. The planner rounds context up to the native 256-token allocation and charges Q8 on recognized, block-aligned Llama, Qwen2 and Qwen3 layouts. On these dense architectures, a known key or value head width that is not divisible by 32 excludes Q8. Unqualified layouts retain the F16 estimate pending native checks. Draft memory is separate. Explicitly disabling flash attention excludes Q8 because native quantized values require it. The default lets llama.cpp choose attention automatically.
+Q8 changes the target's key and value cache. The planner rounds context up to the native 256-token allocation and charges Q8 on recognized, block-aligned Llama, Qwen2 and Qwen3 layouts. On these dense architectures, a known key or value head width that is not divisible by 32 excludes Q8. Unqualified layouts retain the F16 estimate pending native checks. Draft memory is separate. Explicitly disabling flash attention excludes Q8 because native quantized values require it. The default lets llama.cpp choose attention automatically. When the host disables it, EXPLAIN reports both `InvalidSettings` and `Q8RequiresFlashAttention`. A catalog with an eligible F16 entry can still serve the request. An explicit Q8 request stays pinned.
+
+The [warm cache comparison](../benches/results/embedded/latency/resident/cache/README.md) checks the native allocation alongside first text and completion. Use task scores for the exact configuration before choosing a smaller cache.
 
 ### Limit task scores to tested context windows
 
@@ -1522,6 +1524,8 @@ The host still supplies a verified key for a comparable workload. An ineligible 
 
 Use the key for the model that will answer. With a verified ordinary load, the schedule checks the artifact and execution settings, including KV precision and context size. A fully trained profile for a different variant returns `None`. This leaves the request runnable. The host still supplies the device, workload, length and residency information. For loads without a verified fingerprint the host must also ensure variant compatibility. A direct table lookup has no loaded model to check.
 
+If a direct load already owns the weights, a successful verified load of the same configuration attaches the fingerprint to that shared model. This also works when the model needs restoring. Take a new schedule preview after the verified load. Earlier previews keep their original evidence.
+
 Two requests can both have resident weights and cold KV, yet only one pays to create a native context. A verified generation records which path it took. The [paired forecast experiment](../benches/results/embedded/generation/README.md) shows how pooling the paths affected short-response estimates.
 
 ```rust
@@ -1556,6 +1560,22 @@ Handle `Pending` and `Skipped` as [above](#record-a-verified-trial). Always deri
 For one-shot trials use ordinary visible text. `analysis.generation_context()` reports `Created`, `Reused` or `Unobserved` for an independent request. It returns `None` on a conversation or absent schedule. Use the final analysis after controller release. A successful cost needs an unambiguous native operation and cold KV. Ambiguous failures or cancellations can be counted separately under `Unobserved`. Grammar and validation measurements need the conversation path.
 
 Enable `Runtime::builder().reuse_one_shot_contexts(true)` to preview allocation for eligible greedy text requests. When `context_policy` is `TryReuse`, `expected_context` reports `Reused` if the controller has published a cleared context for the current generation. Otherwise it reports `Created`. Other policies leave the field empty. Pass the matching trial’s base key to `generation_forecast`. The method returns `None` if the indicated profile lacks evidence. It never substitutes timing from the other path.
+
+To diagnose a missing estimate, call `explain_generation_forecast` with the same table and base key. The returned snapshot has a text display and a versioned JSON representation. It omits the fingerprints. Reading it does not start a request or update the table.
+
+```rust
+use gen2::planning::{Calibration, CalibrationKey, ForecastMiss, SchedulePlan};
+
+fn inspect(plan: &SchedulePlan, costs: &Calibration, key: CalibrationKey) {
+    let detail = plan.explain_generation_forecast(costs, key);
+    println!("{detail}");
+    if let Err(ForecastMiss::InsufficientEvidence { successes, required }) = detail.outcome {
+        println!("{successes} of {required} matching successes");
+    }
+}
+```
+
+`verified_load` says whether the schedule carries the loaded model's fingerprint. `VariantMismatch` can mean the key describes a different model, offload or KV precision. `ContextMismatch` concerns the configured window. `ResidencyMismatch` means a cold key cannot describe reuse of a cleared allocation. `PowerMismatch` means the host reported a different power mode. `NoContextPlan` and `PromptLookup` identify schedules outside this comparison. The request can run in all of these cases.
 
 A preview reserves nothing. Another caller can take the spare and a host signal can revoke it. Dispatch samples availability again. Compare the dispatched schedule in `explain_analyze` with `generation_context()` after release. The trial trains on the observed operation. Keep both estimates for decisions where a miss is costly. The runtime does not promote a placement from a predicted hit. Keep the same device, model, workload and effective sampling and batching settings when comparing these estimates.
 
