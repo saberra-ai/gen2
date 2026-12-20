@@ -103,6 +103,23 @@ GEN2_SOAK_ANALYSIS=1 GEN2_SOAK_PRESSURE=1 GEN2_SOAK_CONTEXT_REUSE=1 GEN2_SOAK_RE
 
 `--require-regions` checks the cadence and a consistent page size. It reports `region_samples` and the change from baseline to teardown in `empty_region_delta_kib`. Sampling can perturb timing and allocation behavior. Keep the raw RSS checks in place. Do not subtract these pages from RSS or treat them alone as proof of a leak.
 
+## Compare live heap and RSS at a known placement
+
+Set `GEN2_SOAK_GPU_LAYERS=0` to pin model weights to the CPU or provide an exact GPU layer count for the selected model. This requires planned loading and `resource-audit`. The probe checks the loader report at both preloads in every cycle, including warmup. The checker rejects missing placement under `--require-gpu-layers N`. Leave the variable unset for automatic placement. Disabling Gen2’s default features alone does not establish placement.
+
+On macOS, `GEN2_SOAK_HEAP=1` adds the process-wide block count, bytes in use and bytes allocated across malloc zones. Each sample uses `malloc_zone_statistics` after the RSS reading and before any region scan. The statistics include the checkpoint being serialized. Compare like checkpoints in the same process. These measurements exclude some native mappings and device allocations. The allocator can reserve more memory than the application uses.
+
+```sh
+cargo build --release --locked --example embedded_soak --features resource-audit
+GEN2_SOAK_HEAP=1 GEN2_SOAK_REGIONS=1 GEN2_SOAK_GPU_LAYERS=0 \
+  GEN2_SOAK_ANALYSIS=1 GEN2_SOAK_PRESSURE=1 GEN2_SOAK_CONTEXT_REUSE=1 \
+  target/release/examples/embedded_soak 120 > cpu.jsonl &&
+  python3 -B benches/soak/check.py --require-context-reuse --require-regions \
+    --require-heap --require-gpu-layers 0 cpu.jsonl
+```
+
+With heap sampling enabled the checker requires the same fields throughout, including the warmed baseline and teardown. It reports the idle range of live bytes and signed changes in live bytes and blocks at teardown. `--require-heap` rejects logs without samples. Rising hourly minima for either live measure fail the run independently of RSS. Reserved capacity alone does not trigger this check. A failure warrants investigation. See the [recorded growth and placement checks](../results/embedded/soak/heap/README.md).
+
 ## Duration and release checks
 
 The argument is the minimum active time in seconds. Zero runs two cycles.

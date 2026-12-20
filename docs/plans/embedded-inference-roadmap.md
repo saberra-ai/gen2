@@ -455,7 +455,7 @@ Pin active work until native cleanup acknowledges release. Distinguish a schedul
 
 Extend the runtime race tests and `tests/diarization_mixed_native.rs`. Inject pressure between preview and load, during prefill, while speech finalizes, and during eviction. Simulate failed cleanup, stale readings, rapid power changes, and an app entering the background. Verify a balanced ledger, bounded retries, recovery, and no unrequested foreground eviction.
 
-For [continuation snapshots](../embedded-runtime.md#budget-for-saving-a-conversation), test the capture budget at the byte boundary, include compression staging, and require exact restoration after eviction. In pressure runs, compare resident memory with tracked native owners. On macOS, [sample empty allocator regions](../../benches/soak/README.md#trace-allocator-regions-on-macos) from warmup through teardown to investigate rising idle RSS without changing the growth check.
+For [continuation snapshots](../embedded-runtime.md#budget-for-saving-a-conversation), test the capture budget at the byte boundary, include compression staging, and require exact restoration after eviction. In pressure runs, compare resident memory with tracked native owners. On macOS, [sample empty allocator regions](../../benches/soak/README.md#trace-allocator-regions-on-macos) from warmup through teardown to investigate rising idle RSS without changing the growth check. [Pin the GPU layer count and track live heap bytes and blocks](../../benches/soak/README.md#compare-live-heap-and-rss-at-a-known-placement) to catch leaks even when process RSS stays flat.
 
 ### 5.3 Plan graceful degradation before execution
 

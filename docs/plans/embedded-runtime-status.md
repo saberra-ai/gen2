@@ -543,7 +543,11 @@ During cooldown after cycle 2,230, macOS `leaks --noContent` reported zero leake
 
 On both CPU fixtures, [the restore test](../../tests/kv_cache.rs) recovered the exact saved prefix and matched the live greedy reply. Qwen restored 58 tokens with a 7,407,823-byte cache budget and Llama restored 78 with 9,013,638 bytes. Both budgets were smaller than two copies of the payload.
 
-In [three Qwen comparisons](../../benches/results/embedded/soak/capture/README.md), the maximum idle RSS after two pressure trims fell by 44–49 MiB. The [new diagnostic](../../benches/soak/README.md#trace-allocator-regions-on-macos) sampled resident empty allocator pages from warmup to teardown in a separate short run. The 24-hour pilot at `9b1dba66` started on December 20 at 08:03 UTC on a shared host. The four-hour growth check still applies. The 24-hour pilot and 72-hour release check remain open.
+In [three Qwen comparisons](../../benches/results/embedded/soak/capture/README.md), the maximum idle RSS after two pressure trims fell by 44–49 MiB. The [new diagnostic](../../benches/soak/README.md#trace-allocator-regions-on-macos) sampled resident empty allocator pages from warmup to teardown in a separate short run. The 24-hour pilot at `9b1dba66` started on December 20 at 08:03 UTC on a shared host. The [first four hours](../../benches/results/embedded/soak/heap/README.md) failed the growth check at cycle 2,191. All three pilots now have a recorded RSS failure. None recorded the GPU layer count.
+
+### Live allocations under pressure
+
+The old token leak added seven 16-byte allocations per cycle while RSS stayed flat across six cooldown samples. Two later builds held their allocation counts steady in six samples each. The [soak checker](../../benches/soak/README.md#compare-live-heap-and-rss-at-a-known-placement) now checks hourly minima for live allocation counts and bytes whenever heap data is available. It continues to check raw RSS. The [explicit CPU and Metal probes](../../benches/results/embedded/soak/heap/README.md#explicit-placement) exercised the two placements separately. They are short diagnostics on a shared host. A 24-hour CPU pilot using the source of `abf0ca9e` started on December 20 at 12:11 UTC with heap and region sampling. Both duration gates remain open.
 
 ## Temporary requests before eviction
 
