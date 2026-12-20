@@ -506,6 +506,13 @@ fn lookup_cancellation_records_completed_blocks() {
     assert_eq!(rt.execution_reports()[0].outcome, Outcome::Cancelled);
     assert!(analysis.decode.unwrap().draft.unwrap().accepted > 0);
     assert!(analysis.controller.slot_released_us.is_some());
+    let unfinished = analysis.unfinished_lookup_proposals().unwrap();
+    assert!(unfinished <= 4);
+    let native = analysis.native[&NativePhase::Decode];
+    assert_eq!(
+        native.submitted_tokens,
+        Some(native.calls + analysis.decode.unwrap().draft.unwrap().verified + unfinished)
+    );
     assert_eq!(
         model
             .generate(repeat("blue", 16))

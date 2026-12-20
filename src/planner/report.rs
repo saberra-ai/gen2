@@ -445,6 +445,10 @@ impl fmt::Display for ExecutionAnalysis {
                 }
             }
         }
+        #[cfg(feature = "llama-prompt-lookup")]
+        if let Some(count @ 1..) = self.unfinished_lookup_proposals() {
+            writeln!(f, "Lookup proposals in unfinished block {count}")?;
+        }
         if let Some(y) = self.yields {
             writeln!(
                 f,
@@ -770,6 +774,87 @@ mod tests {
         assert_eq!(delivery.clocks.visible.get(), Some(&20));
         assert_eq!(delivery.clocks.max_gap.load(Ordering::Relaxed), 27);
         assert_eq!(delivery.clocks.text_events.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    #[cfg(feature = "llama-prompt-lookup")]
+    fn lookup_submissions_distinguish_an_unfinished_block_from_rejected_tokens() {
+        use crate::planning::{
+            DecodeStats, DraftStats, LookupWidth, NativePhase, NativeTiming, PromptLookupPolicy,
+        };
+        let runtime = Runtime::builder().execution_history(1).build().unwrap();
+        let model = runtime.scripted_in(Script::new().say(["reply"]), 0);
+        let reply = model.turn(&mut Session::new()).user("copy").run().unwrap();
+        let mut a = runtime
+            .explain_analyze(reply.execution_report().unwrap().request_id)
+            .unwrap();
+        a.controller.slot_released_us = Some(100);
+        a.decode = Some(DecodeStats {
+            draft: Some(DraftStats {
+                blocks: 1,
+                proposed: 4,
+                verified: 4,
+                accepted: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        a.native.insert(
+            NativePhase::Draft,
+            NativeTiming {
+                calls: 2,
+                ..Default::default()
+            },
+        );
+        a.native.insert(
+            NativePhase::Decode,
+            NativeTiming {
+                calls: 3,
+                submitted_tokens: Some(7),
+                ..Default::default()
+            },
+        );
+        assert_eq!(a.unfinished_lookup_proposals(), None);
+        a.schedule.as_mut().unwrap().prompt_lookup = Some(PromptLookupPolicy::TryLookup);
+        assert_eq!(a.unfinished_lookup_proposals(), Some(0));
+        a.native
+            .get_mut(&NativePhase::Decode)
+            .unwrap()
+            .submitted_tokens = Some(11);
+        assert_eq!(a.unfinished_lookup_proposals(), None);
+        a.report.outcome = Outcome::Cancelled;
+        assert_eq!(a.unfinished_lookup_proposals(), Some(4));
+        assert!(
+            a.to_string()
+                .contains("Lookup proposals in unfinished block 4")
+        );
+        for change in [
+            |a: &mut ExecutionAnalysis| a.controller.slot_released_us = None,
+            |a: &mut ExecutionAnalysis| {
+                a.schedule.as_mut().unwrap().lookup_trial = Some(LookupWidth::Two)
+            },
+            |a: &mut ExecutionAnalysis| {
+                a.native
+                    .get_mut(&NativePhase::Decode)
+                    .unwrap()
+                    .submitted_tokens = Some(6)
+            },
+            |a: &mut ExecutionAnalysis| a.native.get_mut(&NativePhase::Draft).unwrap().calls = 1,
+            |a: &mut ExecutionAnalysis| {
+                a.native
+                    .insert(NativePhase::DraftInjection, NativeTiming::default());
+            },
+        ] {
+            let mut changed = a.clone();
+            change(&mut changed);
+            assert_eq!(changed.unfinished_lookup_proposals(), None);
+        }
+        a.decode.as_mut().unwrap().draft = None;
+        a.native
+            .get_mut(&NativePhase::Decode)
+            .unwrap()
+            .submitted_tokens = Some(7);
+        assert_eq!(a.unfinished_lookup_proposals(), Some(4));
     }
 
     #[test]

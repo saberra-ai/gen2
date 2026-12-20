@@ -51,6 +51,49 @@ pub struct DraftStats {
     pub lookup: Option<LookupFeedback>,
 }
 
+#[cfg(feature = "llama-prompt-lookup")]
+impl super::ExecutionAnalysis {
+    /// Prompt lookup proposals submitted in a block that never completed.
+    /// Each native decode submits one anchor plus any proposals. Completed
+    /// blocks account for every submitted proposal, including rejected ones.
+    /// Returns `None` before slot release or without matching native evidence.
+    pub fn unfinished_lookup_proposals(&self) -> Option<u64> {
+        use super::{NativePhase, Outcome, PromptLookupPolicy};
+        self.controller.slot_released_us?;
+        let plan = self.schedule?;
+        if plan.prompt_lookup != Some(PromptLookupPolicy::TryLookup)
+            || self.native.contains_key(&NativePhase::DraftInjection)
+        {
+            return None;
+        }
+        let attempts = self.native.get(&NativePhase::Draft)?.calls;
+        let decode = self.native.get(&NativePhase::Decode)?;
+        let completed = self.decode?.draft.unwrap_or_default();
+        let submitted = decode.submitted_tokens?.checked_sub(decode.calls)?;
+        let remaining = submitted.checked_sub(completed.verified)?;
+        let blocks = completed.blocks.checked_add(u64::from(remaining > 0))?;
+        if attempts < blocks || decode.calls < blocks {
+            return None;
+        }
+        if remaining == 0 {
+            return Some(0);
+        }
+        if !matches!(
+            self.report.outcome,
+            Outcome::Cancelled | Outcome::Dropped | Outcome::Failed
+        ) {
+            return None;
+        }
+        let limit = self
+            .prefill
+            .and_then(|p| p.lookup_width)
+            .or(plan.lookup_trial)
+            .unwrap_or(super::LookupWidth::Four)
+            .proposals() as u64;
+        (remaining <= limit).then_some(remaining)
+    }
+}
+
 /// State after the last completed block of a time-limited prompt lookup.
 #[cfg(feature = "llama-prompt-lookup")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

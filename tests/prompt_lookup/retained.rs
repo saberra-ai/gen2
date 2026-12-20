@@ -177,6 +177,23 @@ fn sample(
         assert_eq!(report.completion_tokens, Some(CAP as u32));
     }
     let decodes = analysis.native[&NativePhase::Decode].calls;
+    let unfinished = analysis.unfinished_lookup_proposals();
+    if let Some(width) = WIDTHS[arm] {
+        let count = unfinished.unwrap();
+        assert!(count == 0 || cancelled && count == width.proposals() as u64);
+        assert_eq!(
+            analysis.native[&NativePhase::Decode].submitted_tokens,
+            Some(decodes + draft.verified + count)
+        );
+        assert_eq!(
+            analysis
+                .to_string()
+                .contains("Lookup proposals in unfinished block"),
+            count > 0
+        );
+    } else {
+        assert_eq!(unfinished, None);
+    }
     if !cancelled {
         assert_eq!(decodes + draft.accepted, CAP as u64);
     }
@@ -213,6 +230,9 @@ fn message_group() {
         let result = profile.record_trials(ids, true, None);
         if mode == Preparation::Message {
             result.unwrap();
+            let stops = [0, 1, 2].map(|arm| sample(&model, &meter, arm, Some((5, 0)), mode));
+            let cancelled = stops.each_ref().map(|e| e.0);
+            profile.record_cancellations(cancelled, true).unwrap();
         } else {
             assert!(result.is_err());
         }
