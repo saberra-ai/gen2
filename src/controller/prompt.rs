@@ -79,7 +79,7 @@ pub(super) fn start(state: &mut ControllerState, cmd: ControllerCmd, request: Ar
     if finished(&request, true) {
         return;
     }
-    if (!request.resident
+    if (request.resident_policy.is_none()
         && (state.chats.len() >= state.max_active_chats() || state.chats.contains_key(&chat_id)))
         || state.chats.values().any(|chat| chat.state.is_in_flight())
     {
@@ -90,7 +90,7 @@ pub(super) fn start(state: &mut ControllerState, cmd: ControllerCmd, request: Ar
         request.finish(PromptStatus::Ineligible);
         return;
     }
-    if request.resident {
+    if request.resident_policy.is_some() {
         let Some(chat) = state.chats.get_mut(&chat_id) else {
             request.finish(PromptStatus::Ineligible);
             return;

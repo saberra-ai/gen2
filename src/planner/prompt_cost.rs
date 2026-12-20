@@ -41,7 +41,11 @@ pub struct PromptPlan {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PromptExecution {
     Checkpoint([u8; 32]),
-    Resident { identity: [u8; 32], rewind: usize },
+    Resident {
+        identity: [u8; 32],
+        rewind: usize,
+        policy: super::PrefillPolicy,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -277,6 +281,7 @@ mod tests {
         let execution = PromptExecution::Resident {
             identity: [1; 32],
             rewind: 7,
+            policy: crate::planning::PrefillPolicy::Responsive,
         };
         let resident = Shape {
             execution,
@@ -306,10 +311,23 @@ mod tests {
         let retry = history.plan(resident, now, ttl, ttl, 0);
         assert_eq!(retry.status, Eligible);
         assert_eq!(retry.incomplete, 0);
+        let interruptible = Shape {
+            execution: PromptExecution::Resident {
+                identity: [1; 32],
+                rewind: 7,
+                policy: crate::planning::PrefillPolicy::Interruptible,
+            },
+            ..resident
+        };
+        assert_eq!(
+            history.plan(interruptible, now, ttl, ttl, 0).observations,
+            0
+        );
         let changed = Shape {
             execution: PromptExecution::Resident {
                 identity: [1; 32],
                 rewind: 0,
+                policy: crate::planning::PrefillPolicy::Responsive,
             },
             ..resident
         };

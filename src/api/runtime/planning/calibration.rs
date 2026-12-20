@@ -21,6 +21,32 @@ fn fingerprint(data: impl serde::Serialize) -> Result<[u8; 32]> {
     Ok(Sha256::digest(bytes).into())
 }
 
+fn variant(
+    system: &crate::engine::SystemSettings,
+    target: [u8; 32],
+    draft: Option<([u8; 32], usize)>,
+    concurrent: usize,
+) -> Result<[u8; 32]> {
+    fingerprint((
+        system.llama_identity("gen2.gguf.variant.v1"),
+        target,
+        draft,
+        system,
+        concurrent,
+    ))
+}
+
+#[cfg(feature = "backend-llamacpp")]
+impl super::LoadPlan {
+    pub(in crate::api::runtime) fn retained_variant(&self, concurrent: usize) -> Option<[u8; 32]> {
+        let system = &self.selected.settings.system;
+        if system.dflash2.is_some() {
+            return None;
+        }
+        variant(system, self.selected.verified_target?, None, concurrent).ok()
+    }
+}
+
 impl Request {
     /// Fingerprint a verified variant in the same snapshot used by EXPLAIN.
     /// Use the expected visible length, independent of the generation limit.
@@ -108,13 +134,7 @@ impl Request {
                 settings.stopping,
                 crate::session_rt::prompt::include_meta(settings.prompt.include_meta),
             ))?,
-            variant: fingerprint((
-                settings.system.llama_identity("gen2.gguf.variant.v1"),
-                target,
-                draft,
-                &settings.system,
-                memory.concurrent_sessions,
-            ))?,
+            variant: variant(&settings.system, target, draft, memory.concurrent_sessions)?,
             context_tokens: memory.context_tokens,
             output_tokens,
             warm: a.resident,

@@ -293,10 +293,10 @@ impl Slot {
         window: impl FnOnce() -> Option<(usize, usize)>,
     ) -> super::SchedulePlan {
         #[cfg(feature = "backend-llamacpp")]
-        if self.prompt().is_some_and(|r| r.resident) {
+        if let Some(policy) = self.prompt().and_then(|r| r.resident_policy) {
             let mut background = plan;
             background.adaptive_prefill_limit = std::num::NonZeroUsize::new(super::PROBE_TOKENS);
-            return background;
+            return background.for_prefill(policy, crate::Priority::Background);
         }
         self.prefill
             .at_boundary(plan, self.prefill_policy(), quiet, window)

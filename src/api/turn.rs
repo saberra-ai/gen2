@@ -710,6 +710,36 @@ impl<'a> Turn<'a> {
         table.turn_forecast(base.retained_key(Some(input)))
     }
 
+    /// Preview a submitted message from its completed resident hint and
+    /// a verified workload key. No token counts or previous report are needed.
+    /// A later edit, withdrawal or eviction can change reuse at dispatch.
+    #[cfg(feature = "backend-llamacpp")]
+    pub fn prepared_message_forecast(
+        &self,
+        table: &crate::planning::Calibration,
+        base: crate::planning::CalibrationKey,
+        hint: &crate::planning::PromptHint,
+    ) -> Option<crate::planning::ReplyForecast> {
+        let (plan, schedule) = self.retained_scope(base)?;
+        self.model.loaded().retained_variant?;
+        let prompt_tokens = hint.message_tokens(self.model, self.session, &self.staged)?;
+        let context = self.model.loaded().memory_plan.as_ref()?.context_tokens;
+        let reserve =
+            crate::session_rt::prompt::generation_reserve(context as usize, plan.max_tokens);
+        if context != base.context_tokens
+            || prompt_tokens as usize > (context as usize).saturating_sub(reserve)
+        {
+            return None;
+        }
+        let input = crate::planning::RetainedInput {
+            prompt_tokens,
+            retained_tokens: prompt_tokens,
+            max_tokens: plan.max_tokens?.try_into().ok()?,
+            prefill_policy: schedule.prefill_policy,
+        };
+        table.turn_forecast(base.retained_key(Some(input)))
+    }
+
     #[cfg(feature = "backend-llamacpp")]
     fn retained_scope(
         &self,
@@ -718,6 +748,11 @@ impl<'a> Turn<'a> {
         let schedule = self.explain_schedule();
         let plan = self.explain();
         if !base.warm
+            || self
+                .model
+                .loaded()
+                .retained_variant
+                .is_some_and(|variant| variant != base.variant)
             || !crate::planning::RetainedInput::eligible(&plan, &schedule)
             || schedule
                 .host

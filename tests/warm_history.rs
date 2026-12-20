@@ -36,6 +36,15 @@ fn seed_history(
     repeats: usize,
     policy: gen2::planning::PrefillPolicy,
 ) -> (Session, usize) {
+    let (session, reply) = seed_reply(model, repeats, policy);
+    (session, reply.usage().total_tokens() as usize)
+}
+
+fn seed_reply(
+    model: &Model,
+    repeats: usize,
+    policy: gen2::planning::PrefillPolicy,
+) -> (Session, gen2::Response) {
     let mut session = Session::new();
     let seed = "Identify the repeated fruit in one word.".to_owned() + &" apple".repeat(repeats);
     let reply = model
@@ -49,7 +58,7 @@ fn seed_history(
         .unwrap();
     assert_eq!(reply.usage().completion_tokens, 1);
     assert!(!reply.text().is_empty());
-    (session, reply.usage().total_tokens() as usize)
+    (session, reply)
 }
 
 struct Measurement {
@@ -158,8 +167,16 @@ fn measure(
 }
 
 fn warm_model(slots: usize) -> (Model, Option<Value>, usize) {
+    warm_model_with_policy(slots, gen2::planning::PrefillPolicy::Responsive)
+}
+
+fn warm_model_with_policy(
+    slots: usize,
+    policy: gen2::planning::PrefillPolicy,
+) -> (Model, Option<Value>, usize) {
     let path = env::var_os("PIO_TEST_MODEL").unwrap();
     let builder = Runtime::builder()
+        .prefill_policy(policy)
         .execution_history(8)
         .max_active_sessions(slots);
     let builder = if slots == 1 {

@@ -66,7 +66,7 @@ pub(crate) struct PromptRequest {
     generation: u64,
     started_at: u64,
     revoked: Arc<AtomicBool>,
-    pub(crate) resident: bool,
+    pub(crate) resident_policy: Option<crate::planning::PrefillPolicy>,
     suffix: parking_lot::Mutex<Option<Vec<i32>>>,
     parent: Option<Weak<Self>>,
     restored: OnceLock<usize>,
@@ -78,17 +78,20 @@ pub(crate) struct PromptRequest {
 impl Cache {
     #[cfg(test)]
     pub(crate) fn prompt_request(&self) -> Arc<PromptRequest> {
-        self.new_prompt_request(false)
+        self.new_prompt_request(None)
     }
 
-    pub(crate) fn new_prompt_request(&self, resident: bool) -> Arc<PromptRequest> {
+    pub(crate) fn new_prompt_request(
+        &self,
+        resident_policy: Option<crate::planning::PrefillPolicy>,
+    ) -> Arc<PromptRequest> {
         let state = self.state.lock();
         Arc::new(PromptRequest {
             cache: self.clone(),
             generation: state.generation,
             started_at: self.interrupts.load(Ordering::Acquire),
             revoked: Arc::default(),
-            resident,
+            resident_policy,
             suffix: Default::default(),
             parent: None,
             restored: OnceLock::new(),
@@ -106,7 +109,7 @@ impl PromptRequest {
             generation: self.generation,
             started_at: self.started_at,
             revoked: Arc::default(),
-            resident: self.resident,
+            resident_policy: self.resident_policy,
             suffix: Default::default(),
             parent: Some(Arc::downgrade(self)),
             restored: OnceLock::new(),
@@ -231,7 +234,11 @@ impl PromptRequest {
             .as_ref()
             .map_or(crate::kv::KvCachePolicy::DEFAULT_RETENTION, |p| p.retention);
         deadline.evaluate(
-            PromptExecution::Resident { identity, rewind },
+            PromptExecution::Resident {
+                identity,
+                rewind,
+                policy: self.resident_policy.ok_or(PromptStatus::Ineligible)?,
+            },
             (boundary, retained),
             state.signals.schedule().host,
             &mut state.prompt_history,
@@ -322,12 +329,12 @@ impl PromptRequest {
         {
             return Revoked;
         }
-        if (!self.resident || self.report.get().is_none())
+        if (self.resident_policy.is_none() || self.report.get().is_none())
             && self.deadline.get().is_some_and(|d| Instant::now() >= d.at)
         {
             return DeadlineExceeded;
         }
-        if self.resident {
+        if self.resident_policy.is_some() {
             if self.report.get().is_none()
                 && self.parent.as_ref().is_some_and(|p| {
                     p.upgrade().is_none_or(|parent| {
@@ -634,7 +641,7 @@ mod tests {
         for policy in [None, Some(KvCachePolicy::disabled())] {
             let cache = Cache::new(policy).unwrap();
             let start = |rewind| {
-                let request = cache.new_prompt_request(true);
+                let request = cache.new_prompt_request(Some(Default::default()));
                 assert!(
                     request
                         .deadline
@@ -689,7 +696,7 @@ mod tests {
     fn resident_tokens_are_single_use_and_not_shared_checkpoints() {
         let cache = Cache::new(Some(KvCachePolicy::disabled())).unwrap();
         for action in ["submit", "revoke", "clear", "interrupt"] {
-            let r = cache.new_prompt_request(true);
+            let r = cache.new_prompt_request(Some(Default::default()));
             assert_eq!(r.status(), PromptStatus::Eligible);
             r.stage(100, vec![1, 2, 3]);
             r.publish_resident();
@@ -714,7 +721,7 @@ mod tests {
     fn resident_extensions_transfer_only_the_exact_parent_once() {
         use PromptStatus::*;
         let cache = Cache::new(Some(KvCachePolicy::disabled())).unwrap();
-        let parent = cache.new_prompt_request(true);
+        let parent = cache.new_prompt_request(Some(Default::default()));
         parent.stage(100, vec![1, 2]);
         parent.publish_resident();
         let original = parent.report();
@@ -748,7 +755,7 @@ mod tests {
     fn a_resident_draft_can_be_finalized_once_at_the_same_length() {
         use PromptInput::{Message, Prefix};
         let cache = Cache::new(Some(KvCachePolicy::disabled())).unwrap();
-        let parent = cache.new_prompt_request(true);
+        let parent = cache.new_prompt_request(Some(Default::default()));
         parent.input.set(Prefix(20)).unwrap();
         let next = parent.successor();
         assert_eq!(next.check_growth(Prefix(20)), Err(PromptStatus::Ineligible));
@@ -773,7 +780,7 @@ mod tests {
     fn interrupted_resident_extensions_never_steal_or_resurrect_the_parent() {
         let cache = Cache::new(Some(KvCachePolicy::disabled())).unwrap();
         for action in ["cancel", "revoke", "clear"] {
-            let parent = cache.new_prompt_request(true);
+            let parent = cache.new_prompt_request(Some(Default::default()));
             parent.stage(100, vec![1, 2]);
             parent.publish_resident();
             let child = parent.successor();
@@ -800,7 +807,7 @@ mod tests {
             (PromptStatus::Revoked, false),
             (PromptStatus::DeadlineExceeded, true),
         ] {
-            let r = cache.new_prompt_request(true);
+            let r = cache.new_prompt_request(Some(Default::default()));
             r.stage(100, vec![7, 8]);
             if late {
                 assert!(

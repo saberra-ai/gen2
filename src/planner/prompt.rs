@@ -4,8 +4,9 @@ use super::{
 use crate::controller::ControllerCmd;
 use crate::generation::ThinkingMode;
 use crate::kv::PromptRequest;
-use crate::types::message::MessageBody;
+use crate::types::message::{MessageBody, MessageContent};
 use crate::{Message, Model, Priority, Session};
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Instant;
 
@@ -33,6 +34,21 @@ impl<'a> PromptInput<&'a str> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct MessagePreview {
+    context: crate::api::session::ContextFingerprint,
+    user: [u8; 32],
+}
+
+impl MessagePreview {
+    fn new(session: &Session, text: &str) -> Self {
+        Self {
+            context: session.fingerprint(),
+            user: Sha256::digest(text.as_bytes()).into(),
+        }
+    }
+}
+
 /// A single opportunity to prepare input without sampling. Keep the hint
 /// alive until the real turn consumes it. Dropping it withdraws unused work.
 #[must_use]
@@ -43,6 +59,7 @@ pub struct PromptHint {
     clock: Arc<ControllerClock>,
     request: Arc<PromptRequest>,
     result: OnceLock<PromptReport>,
+    message: OnceLock<MessagePreview>,
 }
 
 /// A queued prefix preparation. It borrows the hint only. The application can
@@ -127,8 +144,14 @@ impl Model {
             thinking: ThinkingMode::default(),
             deadline: None,
             clock: Arc::default(),
-            request: cache.new_prompt_request(resident),
+            request: cache.new_prompt_request(resident.then(
+                || match self.runtime().prefill_policy() {
+                    super::PrefillPolicy::Interruptible => super::PrefillPolicy::Interruptible,
+                    _ => super::PrefillPolicy::Responsive,
+                },
+            )),
             result: OnceLock::new(),
+            message: OnceLock::new(),
         }
     }
 }
@@ -171,6 +194,7 @@ impl PromptHint {
             clock: Arc::default(),
             request: self.request.successor(),
             result: OnceLock::new(),
+            message: OnceLock::new(),
         }
     }
 
@@ -197,6 +221,41 @@ impl PromptHint {
         self.eligibility(session, PromptInput::Message(text))
     }
 
+    pub(crate) fn message_tokens(
+        &self,
+        model: &Model,
+        session: &Session,
+        staged: &[Message],
+    ) -> Option<u32> {
+        let preview = self.message.get()?;
+        let [
+            Message {
+                role,
+                name: None,
+                tool_call_id: None,
+                body:
+                    MessageBody::Content {
+                        content: MessageContent::SingleText(text),
+                    },
+            },
+        ] = staged
+        else {
+            return None;
+        };
+        let owner = self.clock.session_owner.get()?.upgrade()?;
+        if role != "user"
+            || !Arc::ptr_eq(model.loaded(), self.model.loaded())
+            || !Arc::ptr_eq(session.lifetime.as_ref()?, &owner)
+            || self.clock.snapshot().slot_released_us.is_none()
+            || self.request.status() != PromptStatus::Eligible
+            || !self.request.owns_suffix()
+            || *preview != MessagePreview::new(session, text)
+        {
+            return None;
+        }
+        self.request.report()?.tokens.try_into().ok()
+    }
+
     fn eligibility(&self, session: &Session, input: PromptInput<&str>) -> PromptStatus {
         use PromptStatus::*;
         if self.deadline.is_some_and(|at| Instant::now() >= at) {
@@ -206,7 +265,7 @@ impl PromptHint {
         if !model.source.is_local() || !model.is_resident() || model.draft_configured {
             return Ineligible;
         }
-        if matches!(input, PromptInput::Message(_)) && !self.request.resident {
+        if matches!(input, PromptInput::Message(_)) && self.request.resident_policy.is_none() {
             return Ineligible;
         }
         let text = input.text();
@@ -223,7 +282,7 @@ impl PromptHint {
         {
             return Ineligible;
         }
-        if self.request.resident {
+        if self.request.resident_policy.is_some() {
             if text.is_none() {
                 return Ineligible;
             }
@@ -311,16 +370,19 @@ impl PromptHint {
                 self.model.loaded().residency_generation(),
             ));
         }
-        let mut messages = if self.request.resident {
+        let mut messages = if self.request.resident_policy.is_some() {
             session.pending(self.model.engine().sent_through(session.id().as_str()))
         } else {
             session.transcript()
         };
+        if let PromptInput::Message(text) = input {
+            let _ = self.message.set(MessagePreview::new(session, text));
+        }
         let _ = self.request.input.set(input.lengths());
         if let Some(text) = input.text() {
             messages.push(Message::user(text));
         }
-        let chat_id = if self.request.resident {
+        let chat_id = if self.request.resident_policy.is_some() {
             let owner = session.lifetime.as_ref().ok_or(Ineligible)?;
             let _ = self.clock.session_owner.set(Arc::downgrade(owner));
             session.id().to_string()

@@ -339,6 +339,8 @@ impl Binding {
 
 #[derive(Clone)]
 struct Selection {
+    #[cfg(feature = "backend-llamacpp")]
+    verified_target: Option<[u8; 32]>,
     binding: Binding,
     settings: Settings,
 }
@@ -1171,6 +1173,11 @@ impl Request {
         snapshot.already_resident = a.resident;
         snapshot.quota_mb = cap;
         a.admission = Some(snapshot.into());
-        Ok(Selection { binding, settings })
+        Ok(Selection {
+            #[cfg(feature = "backend-llamacpp")]
+            verified_target: c.digest,
+            binding,
+            settings,
+        })
     }
 }

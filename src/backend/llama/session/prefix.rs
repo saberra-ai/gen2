@@ -123,7 +123,7 @@ impl Session {
         let request = clock
             .prompt
             .get()
-            .filter(|r| r.resident)
+            .filter(|r| r.resident_policy.is_some())
             .ok_or(Ineligible)?;
         let prompt = self.text_prompt.as_ref().ok_or(Ineligible)?;
         if self.as_kv_snapshot().is_none()
@@ -421,7 +421,7 @@ fn check_snapshot_fence(engine: &crate::backend::llama::Engine, input: PromptInp
         .unwrap();
     let original = std::fs::read(&path).unwrap();
     let clock = Arc::new(crate::planning::ControllerClock::default());
-    let request = Cache::default().new_prompt_request(true);
+    let request = Cache::default().new_prompt_request(Some(Default::default()));
     request.input.set(input).unwrap();
     clock.prompt.set(request.clone()).unwrap();
     let mut messages = vec![
@@ -480,7 +480,7 @@ fn check_output_reserve(engine: &crate::backend::llama::Engine, input: PromptInp
         })
         .unwrap();
     let clock = Arc::new(crate::planning::ControllerClock::default());
-    let request = crate::kv::Cache::default().new_prompt_request(true);
+    let request = crate::kv::Cache::default().new_prompt_request(Some(Default::default()));
     request.input.set(input).unwrap();
     clock.prompt.set(request.clone()).unwrap();
     let reply = Message::assistant_structured("Red.", None);

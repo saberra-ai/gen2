@@ -1,8 +1,8 @@
 use super::*;
 use gen2::output::OutputMode;
 use gen2::planning::{
-    Calibration, CalibrationScope, Measurement, MemoryPeaks, NativePhase, ReplyForecast,
-    TrialOutcome,
+    Calibration, CalibrationScope, Measurement, MemoryPeaks, NativePhase, PrefillPolicy,
+    ReplyForecast, TrialOutcome,
 };
 use sha2::{Digest, Sha256};
 
@@ -18,21 +18,70 @@ fn forecast(f: ReplyForecast, expected: usize) -> [u64; 2] {
 #[test]
 #[ignore = "requires a pinned Metal GGUF and fresh GEN2_LATENCY_OUTPUT"]
 fn writing() {
-    compare(false);
+    compare(Mode::Prefix);
 }
 
 #[test]
 #[ignore = "requires a pinned Metal GGUF and fresh GEN2_LATENCY_OUTPUT"]
 fn live_writing() {
-    compare(true);
+    compare(Mode::LivePrefix);
 }
 
-fn compare(live: bool) {
+#[test]
+#[ignore = "requires a pinned Metal GGUF and fresh GEN2_LATENCY_OUTPUT"]
+fn live_message() {
+    compare(Mode::LiveMessage);
+}
+
+#[derive(PartialEq, Eq)]
+enum Mode {
+    Prefix,
+    LivePrefix,
+    LiveMessage,
+}
+
+fn measured_seed(model: &Model, policy: PrefillPolicy) -> (Session, Value) {
+    let (session, reply) = seed_reply(model, 32, policy);
+    let id = reply.execution_report().unwrap().request_id;
+    let start = Instant::now();
+    let stats = loop {
+        if let Some(stats) = model.runtime().prefill_stats(id) {
+            break stats;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    };
+    let mut row = json!({"policy": policy, "batches": stats.batch_tokens(), "text": reply.text()});
+    if policy == PrefillPolicy::Responsive {
+        let analysis = model.runtime().explain_analyze(id).unwrap();
+        let native = &analysis.native[&NativePhase::Prefill];
+        assert_eq!(native.calls, stats.steps);
+        assert_eq!(
+            native.submitted_tokens,
+            Some(reply.usage().prompt_tokens.into())
+        );
+        assert_eq!(stats.steps.min(8) as usize, stats.batch_tokens().len());
+        row["steps"] = json!(stats.steps);
+        row["submitted"] = json!(native.submitted_tokens);
+        row["max_batch"] = json!(stats.max_adaptive_tokens);
+    } else {
+        assert_eq!(stats.steps as usize, stats.batch_tokens().len());
+    }
+    (session, row)
+}
+
+fn compare(mode: Mode) {
+    let live = mode != Mode::Prefix;
+    let complete = mode == Mode::LiveMessage;
     if cfg!(debug_assertions) {
         panic!("run this test with --release");
     }
     let mut output = File::create_new(env::var_os("GEN2_LATENCY_OUTPUT").unwrap()).unwrap();
-    let (model, profile, _) = warm_model(1);
+    let (model, profile, _) = if complete {
+        warm_model_with_policy(1, PrefillPolicy::Interruptible)
+    } else {
+        warm_model(1)
+    };
     let mut profile = profile.unwrap();
     let meta = profile.as_object_mut().unwrap();
     meta.remove("history");
@@ -47,7 +96,11 @@ fn compare(live: bool) {
     };
     let scope = CalibrationScope {
         device: "M4 Pro Metal, retained writing v1",
-        workload: "ship story, 32 seed, greedy, thinking off, cap 16, responsive",
+        workload: if complete {
+            "ship story, 32 seed FirstText, greedy, thinking off, cap 16, interruptible"
+        } else {
+            "ship story, 32 seed, greedy, thinking off, cap 16, responsive"
+        },
     };
     let base = request()
         .calibration_key(scope, profile["model"].as_str().unwrap())
@@ -55,6 +108,7 @@ fn compare(live: bool) {
     assert!(base.warm);
     let (early, later) = growing::story();
     let mut table = Calibration::new(2);
+    let mut foreign = Calibration::new(1);
     let mut pooled = Calibration::new(1);
     let mut holdout = Calibration::new(2);
     let mut inputs = [None; 2];
@@ -74,12 +128,29 @@ fn compare(live: bool) {
                 "the medic",
             ][pair % 5]
         };
+        let color = if complete && pair >= TRAIN {
+            ["red", "green", "white"][(pair - TRAIN) / 5]
+        } else {
+            "blue"
+        };
+        let text = format!("{later} {role}.").replacen("blue", color, 1);
         let mut control = None;
         for prepared in [pair % 2 == 0, pair % 2 == 1] {
             let revoke = !prepared && pair >= TRAIN && (pair - TRAIN).is_multiple_of(3);
-            let mut chat = history(&model, 32).0;
+            let (mut chat, seed) = if complete {
+                measured_seed(&model, PrefillPolicy::FirstText)
+            } else {
+                (history(&model, 32).0, Value::Null)
+            };
             let hint = (prepared || revoke).then(|| {
                 let parent = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
+                if complete {
+                    assert_eq!(
+                        parent.prepare_user_message(&chat, &text).status,
+                        PromptStatus::Prepared
+                    );
+                    return parent;
+                }
                 let ready = parent.prepare_user_prefix(&chat, early);
                 assert_eq!(ready.status, PromptStatus::Prepared);
                 let child = parent.extend();
@@ -95,7 +166,7 @@ fn compare(live: bool) {
                 let probe = |session: &mut Session, cap, mode, key| {
                     model
                         .turn(session)
-                        .user(format!("{later} {role}."))
+                        .user(text.clone())
                         .greedy()
                         .reasoning(ThinkingMode::Off)
                         .max_tokens(cap)
@@ -115,12 +186,22 @@ fn compare(live: bool) {
             let turn = trial
                 .retained_turn(&mut chat)
                 .unwrap()
-                .user(format!("{later} {role}."))
+                .user(text.clone())
                 .greedy()
                 .reasoning(ThinkingMode::Off)
                 .max_tokens(CAP);
-            let preview = inputs[usize::from(hint.is_some())]
+            let measured = inputs[usize::from(hint.is_some())]
                 .and_then(|input| turn.retained_forecast(&table, base, input));
+            let mut preview_us = None;
+            let preview = if complete && let Some(ready) = &hint {
+                let start = Instant::now();
+                let preview = turn.prepared_message_forecast(&table, base, ready);
+                preview_us = Some(start.elapsed().as_micros());
+                assert_eq!(preview, measured);
+                preview
+            } else {
+                measured
+            };
             let prediction = if pair < TRAIN {
                 assert!(preview.is_none());
                 None
@@ -130,7 +211,12 @@ fn compare(live: bool) {
                 Some(json!({"selected":selected,"pooled":mixed}))
             };
             if revoke {
-                hint.as_ref().unwrap().revoke();
+                let withdrawn = hint.as_ref().unwrap();
+                withdrawn.revoke();
+                assert!(
+                    turn.prepared_message_forecast(&table, base, withdrawn)
+                        .is_none()
+                );
             }
             let mut tracked = None;
             let response = if live {
@@ -169,7 +255,7 @@ fn compare(live: bool) {
             let text = response.text();
             assert!(!text.trim().is_empty());
             let digest = hex::encode(Sha256::digest(text.as_bytes()));
-            assert_eq!(control.get_or_insert_with(|| digest.clone()), &digest);
+            let expected = control.get_or_insert_with(|| digest.clone());
             let start = Instant::now();
             let analysis = loop {
                 let analysis = runtime.explain_analyze(report.request_id).unwrap();
@@ -200,11 +286,49 @@ fn compare(live: bool) {
             assert_eq!(keys[idx].get_or_insert(key), &key);
             if pair < TRAIN {
                 pooled.record(base, Measurement::Success(cost)).unwrap();
+                if complete && prepared {
+                    let mut other = key;
+                    other.variant[0] ^= 1;
+                    foreign.record(other, Measurement::Success(cost)).unwrap();
+                }
             }
             let mut row = json!({"pair":pair,"role":role,"prepared":prepared,"revoked":revoke,"input":input,
                 "profile":profile,"cost":cost,"prediction":prediction,"request_id":report.request_id,
-                "submitted":analysis.native[&NativePhase::Prefill].submitted_tokens,
+                "submitted":analysis.native.get(&NativePhase::Prefill).and_then(|p| p.submitted_tokens),
                 "reused":report.kv_reuse,"workload":hex::encode(key.workload),"digest":digest});
+            if complete {
+                row["color"] = json!(color);
+                row["seed"] = seed;
+                row["preview_us"] = json!(preview_us);
+                row["foreground"] = json!(runtime.prefill_stats(report.request_id));
+                row["worker"] = json!(hint.as_ref().and_then(|h| h.prefill_stats()));
+                row["checks"] = json!(
+                    analysis
+                        .native
+                        .get(&NativePhase::LogitsCheck)
+                        .map_or(0, |c| c.calls)
+                );
+                row["prefill_calls"] = json!(
+                    analysis
+                        .native
+                        .get(&NativePhase::Prefill)
+                        .map_or(0, |p| p.calls)
+                );
+                row["prepared_us"] = json!(hint.as_ref().and_then(|h| h.timing().slot_released_us));
+                if let Some(ready) = &hint {
+                    let repeated = model
+                        .turn(&mut chat)
+                        .user(text.clone())
+                        .greedy()
+                        .reasoning(ThinkingMode::Off)
+                        .max_tokens(CAP);
+                    assert!(
+                        repeated
+                            .prepared_message_forecast(&table, base, ready)
+                            .is_none()
+                    );
+                }
+            }
             if let Some((boundary, estimate, read_us)) = tracked {
                 assert_eq!(analysis.retained_boundary, Some(boundary));
                 assert_eq!(boundary.input, input);
@@ -215,6 +339,7 @@ fn compare(live: bool) {
                 assert!(analysis.retained_boundary.is_none());
             }
             writeln!(output, "{row}").unwrap();
+            assert_eq!(expected, &digest, "pair {pair}, color {color}, role {role}");
         }
         assert_ne!(keys[0], keys[1]);
     }
@@ -222,8 +347,74 @@ fn compare(live: bool) {
     if live {
         let mut chat = history(&model, 32).0;
         let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
-        let prepared = hint.prepare_user_prefix(&chat, &later);
+        let prepared = if complete {
+            hint.prepare_user_message(&chat, &format!("{later} the cook."))
+        } else {
+            hint.prepare_user_prefix(&chat, &later)
+        };
         assert_eq!(prepared.status, PromptStatus::Prepared);
+        if complete {
+            let original = format!("{later} the cook.");
+            let mut other_key = keys[1].unwrap();
+            other_key.variant[0] ^= 1;
+            assert_eq!(foreign.turn_forecast(other_key).unwrap().successes, TRAIN);
+            let mut other_base = base;
+            other_base.variant[0] ^= 1;
+            let trial = model
+                .turn(&mut chat)
+                .user(original.clone())
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(CAP);
+            assert_eq!(
+                trial
+                    .prepared_message_forecast(&table, base, &hint)
+                    .unwrap()
+                    .successes,
+                TRAIN
+            );
+            assert!(
+                trial
+                    .prepared_message_forecast(&foreign, other_base, &hint)
+                    .is_none()
+            );
+            assert!(
+                trial
+                    .retained_forecast(&foreign, other_base, inputs[1].unwrap())
+                    .is_none()
+            );
+            assert!(
+                trial
+                    .user("extra")
+                    .prepared_message_forecast(&table, base, &hint)
+                    .is_none()
+            );
+            let mut named = gen2::Message::user(original.clone());
+            named.name = Some("alternate".into());
+            assert!(
+                model
+                    .turn(&mut chat)
+                    .message(named)
+                    .greedy()
+                    .reasoning(ThinkingMode::Off)
+                    .max_tokens(CAP)
+                    .prepared_message_forecast(&table, base, &hint)
+                    .is_none()
+            );
+            let changed = original.replacen("blue", "pink", 1);
+            assert_eq!(original.len(), changed.len());
+            assert_ne!(original, changed);
+            assert!(
+                model
+                    .turn(&mut chat)
+                    .user(changed)
+                    .greedy()
+                    .reasoning(ThinkingMode::Off)
+                    .max_tokens(CAP)
+                    .prepared_message_forecast(&table, base, &hint)
+                    .is_none()
+            );
+        }
         let edited = later.replacen("a blue light", "a red light", 1);
         assert_ne!(edited, later);
         let turn = model
@@ -232,6 +423,10 @@ fn compare(live: bool) {
             .greedy()
             .reasoning(ThinkingMode::Off)
             .max_tokens(CAP);
+        assert!(
+            turn.prepared_message_forecast(&table, base, &hint)
+                .is_none()
+        );
         for known in inputs.into_iter().flatten() {
             assert!(turn.retained_forecast(&table, base, known).is_some());
         }
@@ -267,5 +462,71 @@ fn compare(live: bool) {
         let watch = watch.unwrap();
         assert!(watch.boundary().is_none());
         assert!(watch.get().is_none());
+    }
+}
+
+#[test]
+#[ignore = "requires a pinned Metal GGUF and fresh GEN2_LATENCY_OUTPUT"]
+fn batch_parity() {
+    use gen2::planning::{HostSignals, PrefillPolicy::*};
+    let mut output = File::create_new(env::var_os("GEN2_LATENCY_OUTPUT").unwrap()).unwrap();
+    let (model, profile, _) = warm_model(1);
+    let mut profile = profile.unwrap();
+    let meta = profile.as_object_mut().unwrap();
+    meta.remove("history");
+    meta.remove("addition");
+    let runtime = model.runtime();
+    let (_, later) = growing::story();
+    let text = format!("{} a sailor.", later.replacen("blue", "green", 1));
+    for seed in [Responsive, FirstText] {
+        for trial in 0..3 {
+            for case in ["warm", "message", "capped", "interruptible", "first"] {
+                let (mut chat, seed_run) = measured_seed(&model, seed);
+                let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
+                if case == "message" {
+                    assert_eq!(
+                        hint.prepare_user_message(&chat, &text).status,
+                        PromptStatus::Prepared
+                    );
+                }
+                if case == "capped" {
+                    let mut signals = HostSignals::at(Instant::now());
+                    signals.power_saving = Some(true);
+                    assert!(runtime.update_host_signals(signals));
+                }
+                let policy = match case {
+                    "first" => FirstText,
+                    "interruptible" => Interruptible,
+                    _ => Responsive,
+                };
+                let reply = model
+                    .turn(&mut chat)
+                    .user(text.clone())
+                    .greedy()
+                    .reasoning(ThinkingMode::Off)
+                    .max_tokens(CAP)
+                    .prefill_policy(policy)
+                    .run()
+                    .unwrap();
+                let report = reply.execution_report().unwrap();
+                let analysed = runtime.explain_analyze(report.request_id).unwrap();
+                let stats = if case == "message" {
+                    hint.prefill_stats()
+                } else {
+                    runtime.prefill_stats(report.request_id)
+                }
+                .unwrap();
+                let row = json!({
+                    "profile":profile,"case":case, "trial":trial,"seed":seed_run, "text":reply.text(),
+                    "hash":hex::encode(Sha256::digest(reply.text().as_bytes())), "reuse":report.kv_reuse,
+                    "input":report.prompt_tokens,"output":report.completion_tokens, "prefill":stats,
+                    "native":analysed.native
+                });
+                writeln!(output, "{row}").unwrap();
+                if case == "capped" {
+                    assert!(runtime.update_host_signals(HostSignals::at(Instant::now())));
+                }
+            }
+        }
     }
 }

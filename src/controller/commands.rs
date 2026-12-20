@@ -2130,7 +2130,7 @@ pub(super) fn tick_active_chats(
                 });
                 #[cfg(feature = "backend-llamacpp")]
                 if let Some(request) = chat.prompt() {
-                    if request.resident && matches!(step, Ok(true)) {
+                    if request.resident_policy.is_some() && matches!(step, Ok(true)) {
                         request.publish_resident();
                     }
                     if super::prompt::finished(request, matches!(step, Ok(false)))

@@ -186,6 +186,8 @@ pub(crate) struct Loaded {
     pub(crate) session_cache: Option<crate::kv::Cache>,
     pub(crate) draft_configured: bool,
     binding: Option<planning::Binding>,
+    #[cfg(feature = "backend-llamacpp")]
+    pub(super) retained_variant: Option<[u8; 32]>,
     pub(crate) load_preview: Option<crate::planning::LoadPreview>,
     pub(crate) memory_plan: Option<crate::residency_policy::ModelMemoryPlan>,
     pub(crate) engine: Engine,
@@ -241,6 +243,8 @@ impl Loaded {
             session_cache: None,
             draft_configured: false,
             binding: None,
+            #[cfg(feature = "backend-llamacpp")]
+            retained_variant: None,
             load_preview: None,
             memory_plan: None,
             engine,
@@ -967,7 +971,7 @@ impl Runtime {
         self.inner.scheduler.reuse_one_shot_contexts
     }
 
-    pub(super) fn prefill_policy(&self) -> crate::planning::PrefillPolicy {
+    pub(crate) fn prefill_policy(&self) -> crate::planning::PrefillPolicy {
         self.inner.scheduler.prefill_policy
     }
 
@@ -1138,6 +1142,10 @@ impl Runtime {
         });
         loaded.draft_configured = draft_configured;
         loaded.binding = binding.cloned();
+        #[cfg(feature = "backend-llamacpp")]
+        {
+            loaded.retained_variant = plan.and_then(|p| p.retained_variant(concurrent));
+        }
         loaded.memory_plan = memory_plan;
         if let Some(plan) = plan {
             plan.check_cancelled()?;
@@ -1750,6 +1758,7 @@ impl RuntimeBuilder {
 
     /// Choose the scheduling tradeoff for ordinary foreground text prompts.
     /// FirstText can increase cancellation latency while a batch runs.
+    /// Interruptible also limits preparation on idle resident sessions.
     pub fn prefill_policy(mut self, policy: crate::planning::PrefillPolicy) -> Self {
         self.scheduler.prefill_policy = policy;
         self
