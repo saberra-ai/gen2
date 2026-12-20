@@ -433,6 +433,22 @@ The 4,096 MiB budget held at the measured checkpoints. Every cycle returned to z
 
 The release executable used the default features plus `resource-audit` on a shared 64 GB M4 Pro, macOS 26.3, Rust 1.98.0, with the [two pinned GGUFs](../../benches/fixtures/embedded/models.json). Native revision was `8642541b255bfb5dc39cd351a178be09013a55d6`. Executable SHA-256 was `0860bc9cea6120d8a1b4c78bd7b5c00265c9c253f0811738a46592fcd50b09e2`.
 
+### The Qwen pilot failed the memory check
+
+The 24-hour pilot on this same executable tripped the [growth check](../../benches/soak/README.md) at cycle 2,743, just over five hours in. The minimum idle RSS rose in four completed hours. The median fell in the fourth of those intervals. The original checker retains the failure even if later samples recover.
+
+| Elapsed hours | Timed cycles | Minimum RSS KiB | Median RSS KiB | Maximum RSS KiB |
+| --- | ---: | ---: | ---: | ---: |
+| 0–1 | 577 | 208,480 | 229,344 | 236,608 |
+| 1–2 | 540 | 164,176 | 191,456 | 245,024 |
+| 2–3 | 549 | 191,456 | 203,936 | 208,672 |
+| 3–4 | 534 | 194,272 | 207,264 | 209,616 |
+| 4–5 | 542 | 196,144 | 196,184 | 208,496 |
+
+The minimum thread count stayed at six, the minimum descriptor count at eight and every idle charge at zero. The prefix includes the baseline through the first checkpoint past five hours, SHA-256 `8e12a1458680c77e8b6e7f260339d33752245f707e90e16210afc2abead97a40`. The last checkpoint closes the previous interval. This is a partial observation without teardown.
+
+After the warning, four consecutive macOS heap samples taken during cooldown grew by seven 16-byte allocations per cycle. During cooldown after checkpoint 2,795, `leaks --noContent` reported 19,579 unreachable allocations totaling 313,264 bytes. This matches seven per cycle including warmup and the cycle in progress. That volume alone cannot explain the rise in hourly RSS minima. The runtime's owner counts reconciled at the checkpoints.
+
 ## Temporary requests before eviction
 
 The [mixed soak](../../benches/soak/README.md#check-temporary-requests-before-eviction) held one conversation open with two available session slots in total. Before evicting anything, it checked three temporary calls. One hit a one-token limit, one was cancelled after visible text and one lost its reader after visible text. At each checkpoint only the conversation's session and context remained. The continuation reused 73 tokens on Qwen and 90 on Llama. The probe allows five seconds for asynchronous cleanup. These counts cannot establish how quickly cancellation released compute.

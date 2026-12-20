@@ -136,8 +136,11 @@ accepted only for smoke tests and reports `owners_checked: false`.
 The checker rejects gaps over five minutes, incomplete cycles, a missing
 teardown, residual runtime charges or sessions, and four strictly increasing
 hourly idle minima for RSS, descriptors, or threads.
-The last rule flags a trend for investigation. A smoke run cannot meet
-the 72-hour threshold.
+The checker reports the first four rising minima for each affected metric,
+even if later samples fall. Hours start at zero. For example, hours 1–4
+cover elapsed times from one hour up to five hours. Inspect the samples
+and owner counts around that interval. A smoke run cannot meet the
+72-hour threshold.
 
 The summary reports the minimum and maximum RSS across timed idle
 checkpoints. The signed `teardown_rss_delta_kib` compares the process

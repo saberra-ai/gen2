@@ -6,6 +6,7 @@ from collections import deque
 HOUR_MS = 3_600_000
 RELEASE_MS = 72 * HOUR_MS
 MAX_GAP_MS = 300_000
+IDLE_METRICS = ("rss_kib", "descriptors", "threads")
 
 
 PERSISTENT = {"runtimes", "model_handles", "controllers", "utility_workers"}
@@ -113,7 +114,7 @@ class Audit:
         self.windows = deque(maxlen=4)
         self.window = 0
         self.floor = None
-        self.growth = False
+        self.growth = {}
 
     def accept(self, row):
         fields = ("cycle", "elapsed_ms", "cancelled", "recovered", "refused", "reloaded",
@@ -152,7 +153,7 @@ class Audit:
             raise ValueError("invalid budget observation")
         if self.last.get("budget_mb", row["budget_mb"]) != row["budget_mb"]:
             raise ValueError("budget changed")
-        host = [row[k] for k in ("rss_kib", "descriptors", "threads")]
+        host = [row[k] for k in IDLE_METRICS]
         if not all(host) or not row["peak_rss_kib"]:
             raise ValueError("missing host measurements")
         reconcile(self.last, row)
@@ -168,9 +169,9 @@ class Audit:
         if hour != self.window:
             self.windows.append(self.floor)
             if len(self.windows) == 4:
-                for values in zip(*self.windows):
+                for metric, values in zip(IDLE_METRICS, zip(*self.windows)):
                     if all(a < b for a, b in zip(values, values[1:])):
-                        self.growth = True
+                        self.growth.setdefault(metric, (hour - len(values), values))
             self.window, self.floor = hour, None
         self.floor = host if self.floor is None else list(map(min, host, self.floor))
         self.last = row
@@ -187,7 +188,11 @@ class Audit:
         if required_hours and not tracked:
             raise ValueError(f"{required_hours}-hour observations require resource-audit")
         if self.growth:
-            raise ValueError("investigate four increasing hourly idle minima")
+            evidence = ", ".join(
+                f"{metric} hours {start}-{start + len(values) - 1} {list(values)}"
+                for metric, (start, values) in self.growth.items()
+            )
+            raise ValueError(f"investigate four increasing hourly idle minima ({evidence})")
         if self.last["elapsed_ms"] < required_hours * HOUR_MS:
             raise ValueError(f"less than {required_hours} hours of continuous activity")
         peak = max(self.max_rss, teardown["peak_rss_kib"])

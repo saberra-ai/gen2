@@ -279,6 +279,19 @@ class Qualification(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "increasing"):
             run(rows, True)
 
+    def test_growth_identifies_first_window_even_after_recovery(self):
+        rows = [checkpoint(i) for i in range(85)]
+        rows.append(checkpoint(84, final=True))
+        for row in rows[1:-1]:
+            hour = row["elapsed_ms"] // 3_600_000
+            row["rss_kib"] = (500, 410, 420, 430, 440, 450, 400, 400)[hour]
+            row["threads"] += min(hour, 3)
+        with self.assertRaises(ValueError) as error:
+            run(rows)
+        self.assertIn("rss_kib hours 1-4 [410, 420, 430, 440]", str(error.exception))
+        self.assertIn("threads hours 0-3 [4, 5, 6, 7]", str(error.exception))
+        self.assertNotIn("descriptors", str(error.exception))
+
     def test_slow_descriptor_leak_cannot_qualify(self):
         cycles = RELEASE_MS // MAX_GAP_MS
         rows = [checkpoint(i) for i in range(cycles + 1)]
