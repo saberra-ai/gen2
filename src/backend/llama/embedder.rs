@@ -145,6 +145,19 @@ impl EmbedderKind {
     }
 }
 
+const TOKEN_BUDGET: usize = 2048;
+const MAX_SEQS: usize = 8;
+
+fn batch_shape(
+    lengths: impl ExactSizeIterator<Item = usize>,
+    per_seq_max: usize,
+) -> (usize, usize) {
+    let requested = lengths.len().clamp(1, MAX_SEQS);
+    let longest = lengths.max().unwrap_or(1).min(per_seq_max).max(1);
+    let slots = requested.min(TOKEN_BUDGET / longest);
+    (slots, slots * longest)
+}
+
 pub struct LlamaEmbedder {
     backend: Arc<LlamaBackend>,
     model: LlamaModel,
@@ -234,63 +247,16 @@ impl LlamaEmbedder {
         // One slot per input; empty vec means no embedding (tokenless after tokenization).
         let mut output = vec![Vec::new(); prompts.len()];
 
-        // Hard cap on context size — matches EmbeddingGemma 300M's native
-        // 2048 training limit and prevents allocating huge contexts for a
-        // single short query.
-        const MAX_EMBED_CTX: u32 = 2048;
-        let model_max_ctx = self.model.n_ctx_train().min(MAX_EMBED_CTX);
-        let n_threads = std::thread::available_parallelism()?.get().try_into()?;
-
-        // Create ONE context at the full supported size and reuse it for
-        // every prompt in this call. Metal kernel JIT compilation is the
-        // dominant cost (~5-10s), so creating a new context per prompt
-        // would make backfill impossibly slow. Each `batch_decode` call
-        // clears the KV cache, so sequential reuse is safe.
-        // Three limits have to line up, and they are not independent.
-        //
-        // `n_ctx` is the whole KV cache and llama.cpp divides it evenly across
-        // `n_seq_max`, so each sequence really gets `n_ctx / n_seq_max` cells.
-        // Ask for more sequences without growing `n_ctx` and every prompt
-        // longer than that share fails with `NoKvCacheSlot`. So `n_ctx` is
-        // sized as slots x per-sequence length, not as a token budget.
-        //
-        // `n_ubatch` must cover the tokens in one `decode`, and it drives the
-        // activation buffer — 8192 asked Metal for 4.8 GB. It is therefore the
-        // thing to keep small, and it, not `n_ctx`, is what bounds a group.
-        const MAX_SEQS: usize = 8;
-        // Tokens per decode. Also `n_ubatch`, hence the modest value: eight
-        // ordinary documents fit comfortably, and one full-length document
-        // still fits alone.
-        const TOKEN_BUDGET: usize = 2048;
-
-        // Individual inputs stay capped at what the model was trained on, so
-        // packing never truncates a document that would have fit before.
-        let per_seq_max = (model_max_ctx as usize).min(TOKEN_BUDGET);
-
-        // Size the context to THIS call, not to the worst case.
-        //
-        // A context is built per `embed` call and its compute buffer is
-        // allocated and freed with it — at a 16384 context that was 1.2 GB of
-        // setup on every call, which cost more than the packing saved and grew
-        // worse as memory fragmented. Tokenisation already happened above, so
-        // the real shape of the work is known: use the longest sequence
-        // actually present rather than the longest one permitted.
-        let longest = tokens_lines_list
-            .iter()
-            .map(|tokens| tokens.len().min(per_seq_max))
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let seq_slots = MAX_SEQS.min(tokens_lines_list.len().max(1));
-        let ctx_size = (seq_slots * longest) as u32;
+        let per_seq_max = (self.model.n_ctx_train() as usize).min(TOKEN_BUDGET);
+        let (seq_slots, group_budget) =
+            batch_shape(tokens_lines_list.iter().map(Vec::len), per_seq_max);
+        let ctx_size = group_budget as u32;
         let n_ctx_nz =
             std::num::NonZeroU32::new(ctx_size).with_context(|| "context size must be non-zero")?;
+        let n_threads = std::thread::available_parallelism()?.get().try_into()?;
 
         let ctx_params = LlamaContextParams::default()
             .with_n_ctx(Some(n_ctx_nz))
-            // The micro-batch only has to cover one decode, and it drives the
-            // activation buffer, so it follows the context rather than the
-            // constant.
             .with_n_batch(ctx_size)
             .with_n_ubatch(ctx_size)
             .with_n_seq_max(seq_slots as u32)
@@ -305,12 +271,11 @@ impl LlamaEmbedder {
             .new_context(&self.backend, ctx_params)
             .with_context(|| "unable to create the llama_context")?;
 
-        let group_budget = ctx_size as usize;
         let mut batch = LlamaBatch::new(group_budget, seq_slots as i32);
 
         // Greedily pack prompts into groups that fit both limits, then decode
         // each group in a single pass.
-        let mut group: Vec<(usize, &[LlamaToken])> = Vec::with_capacity(MAX_SEQS);
+        let mut group: Vec<(usize, &[LlamaToken])> = Vec::with_capacity(seq_slots);
         let mut group_tokens = 0usize;
 
         for (orig_idx, tokens) in tokens_lines_list.iter().enumerate() {
@@ -445,6 +410,24 @@ fn normalize_vec(input: &[f32]) -> Vec<f32> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn embedding_batch_budget_covers_all_sequences() {
+        for count in [0, 1, 2, 7, 8, 9, 128] {
+            for longest in [0, 1, 256, 257, 384, 1024, 1025, 2048, 8192] {
+                let lengths = std::iter::repeat_n(longest, count);
+                let (slots, tokens) = batch_shape(lengths, TOKEN_BUDGET);
+                assert!((1..=MAX_SEQS).contains(&slots));
+                assert!((1..=TOKEN_BUDGET).contains(&tokens));
+                if count > 0 {
+                    assert!(tokens / slots >= longest.min(TOKEN_BUDGET));
+                }
+            }
+        }
+        assert_eq!(batch_shape([1024, 7, 3, 2].into_iter(), 512), (4, 2048));
+        assert_eq!(batch_shape([384; 8].into_iter(), TOKEN_BUDGET), (5, 1920));
+        assert_eq!(batch_shape([2048; 8].into_iter(), TOKEN_BUDGET), (1, 2048));
+    }
 
     /// By-machine embedder pick: a capable machine (≥16 GB) gets the
     /// higher-MTEB Qwen3-Embedding; a smaller/mobile one stays on the default

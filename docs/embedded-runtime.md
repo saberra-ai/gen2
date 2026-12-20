@@ -727,6 +727,12 @@ for both foreground latency and background progress.
 
 Dropping an unfinished stream releases its local decoder at a scheduling boundary even while background work is paused. To retain a partial answer, cancel the turn explicitly and finish reading its stream.
 
+### Queue limits for chat and retrieval
+
+`Runtime::builder().queue_limits(32, 8 * 1024 * 1024)` allows each controller up to 32 pending jobs and 8 MiB of queued payloads. The defaults are 512 jobs and 64 MiB per controller. An embedding or reranking request holds its place until the utility worker takes it. The byte count includes the command, the input vector's allocated storage, each string's capacity and any ranking query. A full queue returns `Error::Busy`. Split oversized batches before retrying. Cancellation and shutdown can still reach the controller.
+
+These limits cover waiting work. Account separately for active model memory, temporary native buffers and returned vectors. The llama.cpp embedder requests at most 2,048 tokens across a batch of up to eight documents. Longer documents reduce how many fit together. Each input still uses up to the lesser of 2,048 tokens and the model's training context.
+
 ### Slow stream readers
 
 If an application stops reading a local stream, Gen2 pauses that turn after 512 queued data events by default. Text fragments, tool calls, speech chunks and media boundaries each occupy one entry. Four more entries cover a context notice, acceptance, final statistics and termination. This limits the number of events. The bytes in each event vary. Tokio also buffers up to 64 events in the async bridge.

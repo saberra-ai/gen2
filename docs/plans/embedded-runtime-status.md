@@ -281,6 +281,12 @@ cargo test --locked --features tokio --lib -- --test-threads=4 occupied_slot \
   queued_cancellation_without queued_deadline dropping_a_queued_stream host_limits_busy
 ```
 
+## Pending embedding and reranking requests
+
+At `e0995a44` the [controller queue](../../src/controller/queue.rs) charges embedding and reranking requests through handoff to the utility worker. The [gated worker tests](../../src/utilities/acceptance_tests.rs) reproduced the earlier bypass of both the job and byte limits. With one active embedding and one pending rerank, the next request received `Busy` and the controller answered a status query. A later request succeeded after the worker drained the abandoned rerank.
+
+The [native pressure test](../../tests/host_pressure.rs) declined oversized inputs before running Qwen3 Embedding and BGE reranking and verified the final model charges returned to zero. The [batch comparison](../../benches/results/embedded/utility/README.md) checked a separate limit on token capacity inside the worker. These checks cover pending input and requested batch sizes. Reconciliation of active utility scratch space, returned vectors and device allocations remains open.
+
 ## Recovery from slow prefill at 92e6d544
 
 The old controller rounded a fractional estimate down even when a batch finished below its 16 ms target. At one token per batch this could prevent growth indefinitely. The revised calculation rounds up below the target and down above it. Capacity, the eight-token probe and the maximum twofold change per step remain unchanged.

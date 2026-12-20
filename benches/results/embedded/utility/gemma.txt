@@ -1,0 +1,188 @@
+original 1
+
+running 1 test
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=485 min_cosine=0.9999999587415556
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s
+
+        1.27 real         0.35 user         0.08 sys
+           638697472  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               45913  page reclaims
+                  28  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   5  voluntary context switches
+                 978  involuntary context switches
+          4988202118  instructions retired
+          1694894064  cycles elapsed
+           379274512  peak memory footprint
+
+limited 1
+
+running 1 test
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=441 min_cosine=0.9999999628565535
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.87s
+
+       11.61 real         0.31 user         0.11 sys
+           576864256  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               42035  page reclaims
+                1715  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                  32  voluntary context switches
+                2320  involuntary context switches
+          4965772162  instructions retired
+          1645031655  cycles elapsed
+           316540152  peak memory footprint
+
+original 2
+
+running 1 test
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=384 min_cosine=0.9999999587415556
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.97s
+
+        0.98 real         0.29 user         0.06 sys
+           635731968  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               46005  page reclaims
+                   7  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   6  voluntary context switches
+                 812  involuntary context switches
+          4950642475  instructions retired
+          1394283336  cycles elapsed
+           376194296  peak memory footprint
+
+limited 2
+
+running 1 test
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=264 min_cosine=0.9999999628565535
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
+
+        0.84 real         0.28 user         0.06 sys
+           566755328  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               41231  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   2  voluntary context switches
+                 749  involuntary context switches
+          4799887156  instructions retired
+          1352306313  cycles elapsed
+           306562248  peak memory footprint
+
+original 3
+
+running 1 test
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=273 min_cosine=0.9999999587415556
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s
+
+        0.86 real         0.29 user         0.06 sys
+           636928000  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               45497  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                 618  involuntary context switches
+          4942561796  instructions retired
+          1402824194  cycles elapsed
+           377505016  peak memory footprint
+
+limited 3
+
+running 1 test
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=268 min_cosine=0.9999999628565535
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.88s
+
+        0.88 real         0.29 user         0.05 sys
+           568000512  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               41075  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                 557  involuntary context switches
+          4753039594  instructions retired
+          1391137120  cycles elapsed
+           307758232  peak memory footprint
+
+final
+
+running 1 test
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=273 min_cosine=0.9999999628565535
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.86s
+
+        0.87 real         0.29 user         0.06 sys
+           568868864  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               41352  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                 574  involuntary context switches
+          4775194679  instructions retired
+          1408986475  cycles elapsed
+           308643040  peak memory footprint
