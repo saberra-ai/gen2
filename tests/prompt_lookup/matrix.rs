@@ -381,4 +381,82 @@ fn lookup_delivery() {
         let review = trials.stream_review(first, limit, gap, limit);
         writeln!(file, "{}", json!({"review":review})).unwrap();
     }
+    for budget in [limit, Duration::MAX] {
+        check_selection(&model, &trials, first.max(budget), budget);
+    }
+}
+
+fn check_selection(model: &Model, trials: &LookupCalibration, first: Duration, budget: Duration) {
+    use gen2::planning::{LookupFallback, LookupLimits};
+    let limits = LookupLimits {
+        first_visible: first,
+        block: budget,
+        gap: budget,
+        cancellation: budget,
+    };
+    let width = trials
+        .stream_review(first, budget, budget, budget)
+        .preferred;
+    let calibrated = |input| trial(model, input, 1).calibrated_prompt_lookup(trials, limits);
+    let request = || calibrated(task("copy").0);
+    let changed_cap = request().max_tokens(CAP + 1).explain_schedule();
+    assert_eq!(
+        changed_cap.lookup_selection.unwrap().fallback,
+        Some(LookupFallback::OutputLimit)
+    );
+    assert_eq!(
+        request()
+            .priority(gen2::Priority::Background)
+            .explain_schedule()
+            .lookup_selection
+            .unwrap()
+            .fallback,
+        Some(LookupFallback::Priority)
+    );
+    assert!(
+        request()
+            .prompt_lookup()
+            .explain_schedule()
+            .lookup_selection
+            .is_none()
+    );
+    for case in ["copy", "edit"] {
+        let (input, expected) = task(case);
+        let request = calibrated(input.replace("market", "castle"));
+        let plan = request.explain_schedule();
+        let selection = plan.lookup_selection.unwrap();
+        assert_eq!(selection.groups, 60);
+        assert_eq!(selection.cancellation_groups, 60);
+        assert_eq!(selection.width, width);
+        assert_eq!(
+            selection.fallback,
+            width.is_none().then_some(LookupFallback::NoQualifiedWidth)
+        );
+        assert!(plan.lookup_trial.is_none());
+        let reply = request.run().unwrap();
+        assert_eq!(reply.text(), expected.replace("market", "castle"));
+        let rt = model.runtime();
+        assert_eq!(rt.stats().active_sessions, 0);
+        let analysis = rt
+            .explain_analyze(reply.execution_report().unwrap().request_id)
+            .unwrap();
+        assert_eq!(analysis.schedule, Some(plan));
+        let prefill = analysis.prefill.unwrap();
+        let draft = analysis.decode.unwrap().draft.unwrap_or_default();
+        println!(
+            "budget {budget:?}, {case}, {selection:?}, batches {:?}, fallback {:?}, accepted {}",
+            prefill.batch_tokens(),
+            prefill.lookup_fallback,
+            draft.accepted
+        );
+        let mismatch = case == "edit" && width.is_some();
+        assert_eq!(
+            prefill.lookup_fallback,
+            mismatch.then_some(LookupFallback::Prefill)
+        );
+        assert_eq!(draft.accepted > 0, width.is_some() && !mismatch);
+        if let Some(w) = width {
+            assert!(draft.verified <= draft.blocks * w.proposals() as u64);
+        }
+    }
 }

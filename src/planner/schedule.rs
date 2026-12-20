@@ -135,6 +135,8 @@ pub enum PromptLookupPolicy {
     OutputLimit,
     /// The requested block limit is less than one microsecond.
     StepBudget,
+    /// The request did not qualify for the measured width. See lookup_selection.
+    Unqualified,
 }
 
 #[cfg(feature = "llama-prompt-lookup")]
@@ -211,6 +213,9 @@ pub struct SchedulePlan {
     #[cfg(feature = "llama-prompt-lookup")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lookup_trial: Option<LookupWidth>,
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup_selection: Option<super::LookupSelection>,
     /// Requested soft limit for proposing and verifying one lookup block,
     /// in whole microseconds. Zero declines lookup.
     #[cfg(feature = "llama-prompt-lookup")]
@@ -256,6 +261,8 @@ impl HostState {
             prompt_lookup: None,
             #[cfg(feature = "llama-prompt-lookup")]
             lookup_trial: None,
+            #[cfg(feature = "llama-prompt-lookup")]
+            lookup_selection: None,
             #[cfg(feature = "llama-prompt-lookup")]
             lookup_block_budget_us: None,
             expected_context: None,
@@ -429,6 +436,9 @@ pub struct PrefillStats {
     /// First live veto. Subsequent batches stay responsive.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<PrefillFallback>,
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup_fallback: Option<super::LookupFallback>,
 }
 
 impl PrefillStats {

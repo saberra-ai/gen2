@@ -1051,8 +1051,9 @@ fn attach_user_turn(
         #[cfg(feature = "llama-prompt-lookup")]
         let lookup = chat
             .slot
-            .as_ref()
-            .and_then(crate::planning::Slot::lookup_plan)
+            .as_mut()
+            .and_then(crate::planning::Slot::lookup_at_decode)
+            .copied()
             .filter(|_| {
                 use crate::planning::PromptLookupPolicy;
                 PromptLookupPolicy::for_spec(&spec, spec.max_tokens, true)
@@ -1074,7 +1075,10 @@ fn attach_user_turn(
             puller.0.discard_after_turn();
             #[cfg(feature = "llama-prompt-lookup")]
             if let Some(plan) = lookup {
-                if let Some(width) = plan.lookup_trial {
+                if let Some(width) = plan
+                    .lookup_trial
+                    .or_else(|| plan.lookup_selection.and_then(|s| s.width))
+                {
                     puller.0.set_prompt_lookup_width(width);
                 } else if let Some(us) = plan.lookup_block_budget_us {
                     puller.0.set_prompt_lookup_budget(us);
@@ -2043,8 +2047,13 @@ pub(super) fn tick_active_chats(
     #[cfg(feature = "llama-prompt-lookup")]
     let lookup_allowed = selected.as_ref().and_then(|id| {
         let chat = &state.chats[id];
-        (chat.state.is_generating() && chat.slot.as_ref()?.lookup_plan().is_some()).then(|| {
+        let slot = chat.slot.as_ref()?;
+        let dispatch = slot.lookup_plan()?;
+        chat.state.is_generating().then(|| {
             plan.prewarm_allowed
+                && (dispatch.lookup_selection.is_none()
+                    || (dispatch.host == plan.host
+                        && slot.priority() != Some(crate::Priority::Background)))
                 && !state
                     .chats
                     .iter()

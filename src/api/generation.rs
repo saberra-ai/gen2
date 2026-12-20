@@ -154,6 +154,22 @@ impl<'m> Generation<'m> {
         self
     }
 
+    /// Snapshot a streaming comparison for one foreground request. Use only
+    /// for the same task and generation settings after validating held-out
+    /// inputs. Mismatched profiles and missing measurements keep ordinary
+    /// decoding. Replaces any previous lookup setting.
+    #[cfg(feature = "llama-prompt-lookup")]
+    pub fn calibrated_prompt_lookup(
+        mut self,
+        trials: &crate::planning::LookupCalibration,
+        limits: crate::planning::LookupLimits,
+    ) -> Self {
+        self.options.prompt_lookup = Some(PromptLookupRequest::Measured(std::sync::Arc::new(
+            trials.snapshot(self.model, limits),
+        )));
+        self
+    }
+
     /// Try [Self::prompt_lookup] with a soft time limit per block for proposal
     /// and verification together. An overrun on more than two tokens limits
     /// future proposals to two tokens. An overrun on two or fewer stops new

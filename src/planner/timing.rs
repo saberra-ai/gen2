@@ -58,6 +58,8 @@ pub struct ControllerClock {
     pub(crate) cancel: OnceLock<Instant>,
     pub(crate) prefill_policy: OnceLock<super::PrefillRequest>,
     pub(crate) schedule: OnceLock<super::SchedulePlan>,
+    #[cfg(feature = "llama-prompt-lookup")]
+    pub(crate) lookup_profile: OnceLock<Arc<super::LookupSnapshot>>,
     pub(crate) draft: OnceLock<Box<super::DraftRequest>>,
     pub(crate) prefill: OnceLock<Box<super::PrefillStats>>,
     started: OnceLock<Instant>,
@@ -160,9 +162,25 @@ impl Slot {
     }
 
     #[cfg(feature = "llama-prompt-lookup")]
+    pub(crate) fn lookup_at_decode(&mut self) -> Option<&super::SchedulePlan> {
+        if self.lookup_plan()?.lookup_selection.is_some() {
+            self.prefill.lookup_fallback =
+                match (self.clock.lookup_profile.get(), self.clock.native.get()) {
+                    (Some(profile), Some(recorder)) => {
+                        profile.check_execution(&self.prefill, &recorder.snapshot())
+                    }
+                    _ => Some(super::LookupFallback::Context),
+                };
+        }
+        self.lookup_plan()
+    }
+
+    #[cfg(feature = "llama-prompt-lookup")]
     pub(crate) fn lookup_plan(&self) -> Option<&super::SchedulePlan> {
         self.clock.schedule.get().filter(|plan| {
-            plan.one_shot && plan.prompt_lookup == Some(super::PromptLookupPolicy::TryLookup)
+            plan.one_shot
+                && self.prefill.lookup_fallback.is_none()
+                && plan.prompt_lookup == Some(super::PromptLookupPolicy::TryLookup)
         })
     }
 

@@ -83,8 +83,9 @@ impl ToolChoice {
 }
 
 #[cfg(feature = "llama-prompt-lookup")]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum PromptLookupRequest {
+    Measured(Arc<crate::planning::LookupSnapshot>),
     Default,
     Limited(std::time::Duration),
     Trial(crate::planning::LookupWidth),
@@ -241,7 +242,7 @@ impl GenerationOptions {
             let greedy = spec.as_ref().is_some_and(|s| s.temperature == Some(0.0));
             plan = plan.for_generation(enabled, candidate && ordinary, greedy);
             #[cfg(feature = "llama-prompt-lookup")]
-            if let Some(request) = self.prompt_lookup {
+            if let Some(request) = &self.prompt_lookup {
                 use crate::planning::PromptLookupPolicy;
                 let policy = match spec {
                     Some(spec)
@@ -252,8 +253,8 @@ impl GenerationOptions {
                     _ => PromptLookupPolicy::Incompatible,
                 };
                 match request {
-                    PromptLookupRequest::Default => {}
-                    PromptLookupRequest::Trial(width) => plan.lookup_trial = Some(width),
+                    PromptLookupRequest::Default | PromptLookupRequest::Measured(_) => {}
+                    PromptLookupRequest::Trial(width) => plan.lookup_trial = Some(*width),
                     PromptLookupRequest::Limited(limit) => {
                         plan.lookup_block_budget_us =
                             Some(u64::try_from(limit.as_micros()).unwrap_or(u64::MAX));
@@ -276,7 +277,12 @@ impl GenerationOptions {
                 });
             }
         }
-        plan.for_request(request, priority, prefill && ordinary, self.max_tokens)
+        plan = plan.for_request(request, priority, prefill && ordinary, self.max_tokens);
+        #[cfg(feature = "llama-prompt-lookup")]
+        if one_shot && let Some(PromptLookupRequest::Measured(profile)) = &self.prompt_lookup {
+            profile.apply(&mut plan, priority, self.max_tokens);
+        }
+        plan
     }
 
     /// Lay these options over a backend spec. A field left `None` keeps
@@ -953,6 +959,12 @@ impl<'a> Turn<'a> {
                 .zip(self.model.history())
                 .map(|((id, clock), history)| {
                     let _ = clock.schedule.set(schedule);
+                    #[cfg(feature = "llama-prompt-lookup")]
+                    if let Some(PromptLookupRequest::Measured(profile)) =
+                        &self.options.prompt_lookup
+                    {
+                        let _ = clock.lookup_profile.set(Arc::clone(profile));
+                    }
                     crate::planning::Recording::start(
                         Arc::clone(history),
                         *id,

@@ -71,7 +71,11 @@ struct Observation {
     block_us: u64,
 }
 
-#[derive(PartialEq)]
+mod selection;
+pub(crate) use selection::LookupSnapshot;
+pub use selection::{LookupFallback, LookupLimits, LookupSelection};
+
+#[derive(Debug, Clone, PartialEq)]
 struct Scope {
     policy: PrefillPolicy,
     batches: Vec<usize>,
@@ -285,6 +289,7 @@ impl LookupCalibration {
         let waits = trial.yields.ok_or_else(invalid)?;
         if plan.host != self.host
             || !plan.prewarm_allowed
+            || plan.lookup_selection.is_some()
             || plan.lookup_trial != width
             || plan.lookup_block_budget_us.is_some()
             || plan.prompt_lookup != width.map(|_| PromptLookupPolicy::TryLookup)
@@ -581,5 +586,42 @@ mod tests {
                 .iter()
                 .all(|c| c.decision == Costs(Recommendation::InsufficientEvidence))
         );
+    }
+
+    #[test]
+    fn delivery_needs_paired_windows_and_strict_release() {
+        let mut rows = VecDeque::from(
+            [[
+                observation(100, 100),
+                observation(80, 100),
+                observation(60, 100),
+            ]; HISTORY],
+        );
+        let stream = |rows: &VecDeque<_>| {
+            let mut r = summarize(rows);
+            r.check_delivery(rows, Duration::from_micros(8), Duration::from_micros(20));
+            r
+        };
+        for arm in rows.iter_mut().skip(1).flatten() {
+            arm.release_us = Some(19);
+        }
+        let partial = stream(&rows);
+        assert_eq!(partial.preferred, None);
+        assert_eq!(partial.comparisons[0].decision, MissingCancellations);
+        assert_eq!(partial.delivery.unwrap().release_p95_us, None);
+        assert_eq!(summarize(&rows).preferred, Some(Four));
+        for arm in &mut rows[0] {
+            arm.release_us = Some(19);
+        }
+        rows[0][2].release_us = Some(20);
+        rows[WINDOW][1].gap_us = 9;
+        assert_eq!(stream(&rows).preferred, Some(Four));
+        rows[1][2].release_us = Some(20);
+        assert_eq!(stream(&rows).preferred, Some(Two));
+        rows[WINDOW + 1][1].gap_us = 9;
+        let r = stream(&rows);
+        assert_eq!(r.preferred, None);
+        assert_eq!(r.comparisons[0].decision, DeliveryGapLimit);
+        assert_eq!(r.comparisons[1].decision, CancellationLimit);
     }
 }
