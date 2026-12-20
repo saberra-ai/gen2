@@ -239,6 +239,10 @@ impl GenerationOptions {
         let mut plan = runtime.host_state().schedule();
         plan.runtime_prefill = runtime.prefill_policy();
         plan.residency_generation = residency_generation;
+        #[cfg(feature = "backend-llamacpp")]
+        {
+            plan.calibration_variant = model.loaded().calibration_variant;
+        }
         if one_shot {
             let greedy = spec.as_ref().is_some_and(|s| s.temperature == Some(0.0));
             plan = plan.for_generation(enabled, candidate && ordinary, greedy);
@@ -721,14 +725,11 @@ impl<'a> Turn<'a> {
         hint: &crate::planning::PromptHint,
     ) -> Option<crate::planning::ReplyForecast> {
         let (plan, schedule) = self.retained_scope(base)?;
-        self.model.loaded().retained_variant?;
+        let context = schedule.calibration_variant?.context_tokens;
         let prompt_tokens = hint.message_tokens(self.model, self.session, &self.staged)?;
-        let context = self.model.loaded().memory_plan.as_ref()?.context_tokens;
         let reserve =
             crate::session_rt::prompt::generation_reserve(context as usize, plan.max_tokens);
-        if context != base.context_tokens
-            || prompt_tokens as usize > (context as usize).saturating_sub(reserve)
-        {
+        if prompt_tokens as usize > (context as usize).saturating_sub(reserve) {
             return None;
         }
         let input = crate::planning::RetainedInput {
@@ -748,16 +749,8 @@ impl<'a> Turn<'a> {
         let schedule = self.explain_schedule();
         let plan = self.explain();
         if !base.warm
-            || self
-                .model
-                .loaded()
-                .retained_variant
-                .is_some_and(|variant| variant != base.variant)
+            || !schedule.matches_calibration(&base)
             || !crate::planning::RetainedInput::eligible(&plan, &schedule)
-            || schedule
-                .host
-                .power_saving
-                .is_some_and(|saving| saving != base.power_saving)
             || self.draft_policy.is_some()
             || self.model.loaded().draft_configured
             || self.system_override.is_some()

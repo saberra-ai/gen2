@@ -32,6 +32,12 @@ pub struct CalibrationKey {
     pub power_saving: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CalibrationVariant {
+    pub digest: [u8; 32],
+    pub context_tokens: u32,
+}
+
 /// Native context allocation expected or observed for a one-shot generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum GenerationContext {
@@ -73,6 +79,15 @@ impl super::PrefillPolicy {
 }
 
 impl super::SchedulePlan {
+    pub(crate) fn matches_calibration(&self, base: &CalibrationKey) -> bool {
+        self.calibration_variant
+            .is_none_or(|v| v.digest == base.variant && v.context_tokens == base.context_tokens)
+            && self
+                .host
+                .power_saving
+                .is_none_or(|saving| saving == base.power_saving)
+    }
+
     pub(crate) fn prefill_key(&self, mut base: CalibrationKey) -> CalibrationKey {
         use sha2::{Digest, Sha256};
         if self.prefill_policy != self.runtime_prefill {
@@ -89,6 +104,7 @@ impl super::SchedulePlan {
     /// Forecast using only the expected one-shot allocation profile. Supply
     /// the exact original calibration key (before [`CalibrationKey::for_generation`]),
     /// including workload, token counts, weight residency and power mode.
+    /// Verified loads reject a different model variant or context size.
     /// This advisory snapshot reserves nothing and may race with dispatch.
     pub fn generation_forecast(
         &self,
@@ -102,10 +118,7 @@ impl super::SchedulePlan {
         let context = self.expected_context?;
         if context == GenerationContext::Unobserved
             || (context == GenerationContext::Reused && !base.warm)
-            || self
-                .host
-                .power_saving
-                .is_some_and(|saving| saving != base.power_saving)
+            || !self.matches_calibration(&base)
         {
             return None;
         }
@@ -1082,6 +1095,19 @@ fn generation_forecast_requires_exact_context_and_environment() {
     plan.expected_context = Some(Reused);
     assert_eq!(plan.generation_forecast(&table, base), None);
     fill(&mut table, base.for_generation(Reused), 30);
+    let verified = CalibrationVariant {
+        digest: base.variant,
+        context_tokens: base.context_tokens,
+    };
+    let public = serde_json::to_value(plan).unwrap();
+    plan.calibration_variant = Some(verified);
+    assert_eq!(serde_json::to_value(plan).unwrap(), public);
+    let mut changed = plan;
+    changed.calibration_variant.as_mut().unwrap().digest[0] ^= 1;
+    assert_eq!(changed.generation_forecast(&table, base), None);
+    changed = plan;
+    changed.calibration_variant.as_mut().unwrap().context_tokens += 1;
+    assert_eq!(changed.generation_forecast(&table, base), None);
     assert_eq!(
         plan.generation_forecast(&table, base)
             .unwrap()

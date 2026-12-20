@@ -272,3 +272,6 @@ mod forecast;
 
 #[path = "context_reuse/prepare.rs"]
 mod prepare;
+
+#[path = "context_reuse/variants.rs"]
+mod variants;

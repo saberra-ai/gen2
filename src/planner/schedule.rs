@@ -256,6 +256,8 @@ pub struct SchedulePlan {
     #[serde(skip)]
     pub(crate) runtime_prefill: PrefillPolicy,
     #[serde(skip)]
+    pub(crate) calibration_variant: Option<super::CalibrationVariant>,
+    #[serde(skip)]
     pub(crate) residency_generation: u64,
 }
 
@@ -293,6 +295,7 @@ impl HostState {
             prefill_fallback: None,
             requested: PrefillPolicy::Responsive,
             runtime_prefill: PrefillPolicy::Responsive,
+            calibration_variant: None,
             residency_generation: 0,
         }
     }

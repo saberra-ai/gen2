@@ -22,7 +22,6 @@ pub use prompt_cost::PromptPlan;
 #[cfg(feature = "backend-llamacpp")]
 pub(crate) use prompt_cost::{PromptDeadline, PromptExecution, PromptHistory};
 mod calibration;
-pub(crate) use calibration::Pair;
 #[cfg(feature = "backend-llamacpp")]
 pub use calibration::RetainedForecast;
 #[cfg(feature = "backend-llamacpp")]
@@ -32,6 +31,7 @@ pub use calibration::{
     CostChange, CostSample, Estimate, GenerationContext, Measurement, MemoryPeaks, Recommendation,
     ReplyForecast, RetainedBoundary, RetainedInput, WindowCosts,
 };
+pub(crate) use calibration::{CalibrationVariant, Pair};
 mod decode;
 #[cfg(feature = "llama-prompt-lookup")]
 pub use decode::LookupFeedback;

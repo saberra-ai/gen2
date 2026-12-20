@@ -38,12 +38,18 @@ fn variant(
 
 #[cfg(feature = "backend-llamacpp")]
 impl super::LoadPlan {
-    pub(in crate::api::runtime) fn retained_variant(&self, concurrent: usize) -> Option<[u8; 32]> {
+    pub(in crate::api::runtime) fn calibration_variant(
+        &self,
+        concurrent: usize,
+    ) -> Option<crate::planning::CalibrationVariant> {
         let system = &self.selected.settings.system;
         if system.dflash2.is_some() {
             return None;
         }
-        variant(system, self.selected.verified_target?, None, concurrent).ok()
+        Some(crate::planning::CalibrationVariant {
+            digest: variant(system, self.selected.verified_target?, None, concurrent).ok()?,
+            context_tokens: system.ctx_size?,
+        })
     }
 }
 
