@@ -3,7 +3,7 @@ use super::{Result, SpeechError};
 /// Validated finite, normalized mono float32 samples at 16 kHz.
 #[derive(Debug, Clone)]
 pub struct Audio {
-    pub(crate) samples: Vec<f32>,
+    pub(crate) samples: Box<[f32]>,
 }
 impl Audio {
     /// Bark's supported envelope is 20 ms through 60 seconds inclusive.
@@ -14,7 +14,9 @@ impl Audio {
                 "use finite mono 16 kHz PCM between 20 ms and 60 seconds".into(),
             ));
         }
-        Ok(Self { samples })
+        Ok(Self {
+            samples: samples.into_boxed_slice(),
+        })
     }
     pub fn duration_seconds(&self) -> f64 {
         self.samples.len() as f64 / 16_000.
@@ -113,4 +115,13 @@ fn validate_pcm_shape(frames: usize, rate: u32, channels: usize) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[test]
+fn short_recording_releases_unused_input_capacity() {
+    let mut samples = Vec::with_capacity(2_000_000);
+    samples.resize(320, 0.25);
+    let audio = Audio::mono_16khz(samples).unwrap();
+    assert_eq!(audio.samples(), &[0.25; 320]);
+    assert_eq!(Vec::from(audio.samples).capacity(), 320);
 }

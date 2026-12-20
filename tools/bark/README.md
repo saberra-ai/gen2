@@ -92,6 +92,18 @@ native kernel finishes; its reservation remains charged until sessions drop.
 Dropping the last handle stops the worker. A fresh load starts with clean state.
 `Runtime::speech_models`, `speech_reserved_mb` and `stats` expose residency.
 
+`Audio::mono_16khz` releases spare vector capacity before returning. At most
+65 recordings (64 queued and one active) retain 249,600,000 bytes of PCM
+at the 60-second limit. The speech reservation covers these inputs. The
+caller owns its other audio buffers and any copies kept outside the worker.
+
+A host emergency pressure signal prevents new transcription on a loaded
+worker. Gen2 checks at submission and again before starting a queued job.
+The caller receives `SpeechError::ResourceLimit` if either check refuses it.
+The running job can finish. After the host reports recovery, check
+`runtime.host_state().allows_local_start()` before resubmitting. See the
+[pressure and release tests](../../benches/results/embedded/speech/README.md).
+
 Other stable error codes distinguish invalid audio, corrupt bundle, unavailable
 runtime, execution/output failure, resource limit, cancellation, deadline and
 unloaded worker. Only queue saturation is marked retryable by `gen2::Error`.

@@ -630,3 +630,94 @@ fn coexistence(laya_first: bool) {
     );
     assert_eq!(runtime.stats().estimated_resident_mb, 0);
 }
+
+#[test]
+#[ignore = "requires GEN2_BARK_BUNDLE and GEN2_ORT_LIBRARY"]
+fn emergency_preserves_active_speech_and_refuses_new_audio_until_recovery() {
+    use gen2::planning::{HostSignals, Pressure};
+    let runtime = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .build()
+        .unwrap();
+    let speech = runtime
+        .load_transcriber(
+            std::env::var_os("GEN2_BARK_BUNDLE").unwrap(),
+            LoadOptions {
+                native_library: Some(std::env::var_os("GEN2_ORT_LIBRARY").unwrap().into()),
+                queue_capacity: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let publish = |level| {
+        let mut sample = HostSignals::at(Instant::now());
+        sample.pressure = Some(level);
+        assert!(runtime.update_host_signals(sample));
+    };
+    let check_ledger = || {
+        let ledger = runtime.admission_ledger().unwrap();
+        assert_eq!(ledger.speech_reserved_mb, 4096);
+        assert_eq!(ledger.total_mb, Some(4096));
+        assert!(runtime.reserve_working_memory(1).is_err());
+    };
+    let probe = || {
+        speech.transcribe(
+            Audio::mono_16khz(vec![0.; 320]).unwrap(),
+            TranscribeOptions {
+                deadline: Some(Instant::now() + Duration::from_millis(250)),
+                ..Default::default()
+            },
+        )
+    };
+    check_ledger();
+    let running = speech.clone();
+    let active = std::thread::spawn(move || {
+        running.transcribe(
+            Audio::mono_16khz(vec![0.; 960000]).unwrap(),
+            Default::default(),
+        )
+    });
+    let until = Instant::now() + Duration::from_secs(5);
+    while speech.status() != SpeechStatus::Running {
+        assert!(Instant::now() < until && !active.is_finished());
+        std::thread::yield_now();
+    }
+    publish(Pressure::Emergency);
+    check_ledger();
+    let denied = probe();
+    assert!(
+        matches!(denied, Err(SpeechError::ResourceLimit(_))),
+        "{denied:?}"
+    );
+    let completed = active.join().unwrap().unwrap();
+    assert_eq!(completed.duration_seconds, 60.0);
+    assert!(completed.encoder_micros > 0);
+    check_ledger();
+    publish(Pressure::Emergency);
+    publish(Pressure::Normal);
+    assert!(runtime.host_state().cooling_down);
+    assert!(matches!(probe(), Err(SpeechError::ResourceLimit(_))));
+    let limit = Instant::now() + Duration::from_secs(7);
+    while runtime.host_state().cooling_down {
+        assert!(Instant::now() < limit);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let recovered = speech
+        .transcribe(
+            Audio::mono_16khz(vec![0.; 320]).unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+    check_ledger();
+    speech.shutdown();
+    assert_eq!(speech.status(), SpeechStatus::Unloaded);
+    assert_eq!(runtime.admission_ledger().unwrap().total_mb, Some(0));
+    let all = runtime.reserve_working_memory(4096).unwrap();
+    assert_eq!(runtime.working_memory_reserved_mb(), 4096);
+    drop(all);
+    assert_eq!(runtime.admission_ledger().unwrap().total_mb, Some(0));
+    println!(
+        "pressure active_us={} recovered_us={}",
+        completed.execution_micros, recovered.execution_micros
+    );
+}

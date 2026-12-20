@@ -281,6 +281,12 @@ cargo test --locked --features tokio --lib -- --test-threads=4 occupied_slot \
   queued_cancellation_without queued_deadline dropping_a_queued_stream host_limits_busy
 ```
 
+## Speech admission and release
+
+Local text turns and Bark share the planner's emergency pressure check. Bark checks each recording at submission and before worker activation. An active 60-second recording finished during pressure. New and queued work returned `SpeechError::ResourceLimit`. A new recording succeeded after recovery. The existing speech reservation covers bounded PCM inputs. A short clip now releases unused capacity from a caller's oversized vector.
+
+In [eight mixed launches](../../benches/results/embedded/speech/README.md) speech shutdown released 4,096 MiB in each load order. With Laya English the total charge fell from 9,216 to 5,120 MiB. Each run restored the original chat reply after recovery and reached zero managed memory after cleanup. The Metal allocation after dropping the runtime remained 640 KiB above the initial sample. Its cause and longer-term behavior remain open.
+
 ## Foreground generation during retrieval
 
 The default still permits independent execution. [Shared GPU scheduling](../embedded-runtime.md#inspect-shared-gpu-scheduling) can now include each managed GPU embedding batch and reranking document. The [native probe](../../tests/utility_scheduling.rs) checked three batches, three documents, invalid input and subsequent recovery.

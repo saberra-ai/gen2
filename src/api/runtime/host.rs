@@ -58,6 +58,12 @@ pub struct HostState {
 }
 
 impl HostState {
+    /// Whether host pressure permits starting foreground work on a local model.
+    /// Loading weights and reserving memory still require admission.
+    pub fn allows_local_start(self) -> bool {
+        self.pressure != Some(Pressure::Emergency)
+    }
+
     pub fn allows_background(self) -> bool {
         !self.paused
             && self.foreground != Some(false)
@@ -364,6 +370,31 @@ mod tests {
         rt.disable_kv_cache();
         assert!(!rt.resume_kv_cache().unwrap());
         assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(0));
+    }
+
+    #[test]
+    fn emergency_blocks_local_starts_through_cooldown() {
+        let signals = Signals::default();
+        let now = Instant::now();
+        assert!(signals.state(now).allows_local_start());
+        let mut emergency = HostSignals::at(now);
+        emergency.pressure = Some(Pressure::Emergency);
+        assert!(signals.update(emergency, now));
+        assert!(!signals.state(now).allows_local_start());
+        assert!(
+            signals
+                .state(now + MAX_SAMPLE_AGE + Duration::from_millis(1))
+                .allows_local_start()
+        );
+        let later = now + Duration::from_secs(1);
+        let mut severe = HostSignals::at(later);
+        severe.pressure = Some(Pressure::Severe);
+        assert!(signals.update(severe, later));
+        assert!(!signals.state(later).allows_local_start());
+        let recovered = signals.state(now + RECOVERY_DELAY);
+        assert_eq!(recovered.pressure, Some(Pressure::Severe));
+        assert!(recovered.allows_local_start());
+        assert!(!recovered.allows_background());
     }
 
     #[test]

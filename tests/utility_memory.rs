@@ -16,32 +16,13 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
     dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()
 }
 
-#[cfg(target_os = "macos")]
-fn allocation_probe() -> impl Fn() -> Option<usize> {
-    use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions};
-
-    let device = MTLCreateSystemDefaultDevice().expect("requires Metal on macOS");
-    let before = device.currentAllocatedSize();
-    let size = 4 * MIB as usize;
-    let buffer = device
-        .newBufferWithLength_options(size, MTLResourceOptions::StorageModeShared)
-        .unwrap();
-    let delta = device.currentAllocatedSize().checked_sub(before).unwrap();
-    assert!(delta >= size);
-    drop(buffer);
-    println!("device {} probe_bytes={delta}", device.name());
-    move || Some(device.currentAllocatedSize())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn allocation_probe() -> impl Fn() -> Option<usize> {
-    || None
-}
+#[path = "support/metal.rs"]
+mod metal;
 
 #[test]
 #[ignore = "requires GEN2_TEST_EMBEDDER and GEN2_TEST_RERANKER GGUFs"]
 fn concurrent_utility_peaks() -> gen2::Result<()> {
-    let allocated = allocation_probe();
+    let allocated = metal::allocation_probe();
     let runtime = Runtime::builder().resident_memory_budget_mb(4096).build()?;
     let embedder = runtime.load_embedder(std::env::var_os("GEN2_TEST_EMBEDDER").unwrap())?;
     let reranker = runtime.load_reranker(std::env::var_os("GEN2_TEST_RERANKER").unwrap())?;

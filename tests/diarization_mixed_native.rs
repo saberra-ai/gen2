@@ -8,8 +8,14 @@
 use gen2::{
     Runtime,
     diarization::{Audio, DiarizationError, LoadOptions},
+    planning::{HostSignals, Pressure},
+    speech::SpeechError,
 };
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[path = "support/metal.rs"]
+mod metal;
 
 #[test]
 #[ignore = "requires GEN2_NEMOTRON_ASSETS, GEN2_NEMO_LIBRARY, GEN2_BARK_BUNDLE, GEN2_ORT_LIBRARY, GEN2_CHAT_GGUF; fresh process"]
@@ -36,6 +42,7 @@ fn mixed_real_laya_diarization_first() {
 }
 
 fn mixed(chat_first: bool, real_laya: bool) {
+    let allocated = metal::allocation_probe();
     let assets = std::env::var("GEN2_NEMOTRON_ASSETS").unwrap();
     let library = std::env::var("GEN2_NEMO_LIBRARY").unwrap();
     let bark = std::env::var("GEN2_BARK_BUNDLE").unwrap();
@@ -57,6 +64,20 @@ fn mixed(chat_first: bool, real_laya: bool) {
         .resident_memory_budget_mb(budget)
         .build()
         .unwrap();
+    let observe = |phase| {
+        let ledger = runtime.admission_ledger().unwrap();
+        assert!(ledger.total_mb.unwrap() <= budget);
+        println!(
+            "usage {}",
+            serde_json::json!({
+                "phase": phase, "metal_bytes": allocated(), "budget_mb": budget,
+                "total_mb": ledger.total_mb, "speech_mb": ledger.speech_reserved_mb,
+                "chat_mb": ledger.resident_models_mb, "laya_mb": ledger.decision_reserved_mb,
+                "diarization_mb": ledger.diarization_reserved_mb
+            })
+        );
+    };
+    observe("empty");
     let (chat, diarizer) = if chat_first {
         let chat = runtime.load(&chat_path).unwrap();
         (
@@ -77,7 +98,9 @@ fn mixed(chat_first: bool, real_laya: bool) {
             .temperature(0.)
             .run()
     };
-    assert!(!generate().unwrap().text().is_empty());
+    let first = generate().unwrap();
+    assert!(!first.text().is_empty());
+    observe("initial");
     let laya = runtime
         .load_decider(
             &laya_bundle,
@@ -123,15 +146,38 @@ fn mixed(chat_first: bool, real_laya: bool) {
         Default::default(),
     )
     .unwrap();
-    speech
-        .transcribe(
+    let transcribe = || {
+        speech.transcribe(
             gen2::speech::Audio::mono_16khz(vec![0.; 320]).unwrap(),
             Default::default(),
         )
-        .unwrap();
+    };
+    transcribe().unwrap();
+    let mut emergency = HostSignals::at(Instant::now());
+    emergency.pressure = Some(Pressure::Emergency);
+    assert!(runtime.update_host_signals(emergency));
+    assert_eq!(runtime.trim_idle().unwrap(), 0);
+    assert!(matches!(transcribe(), Err(SpeechError::ResourceLimit(_))));
+    assert_eq!(runtime.admission_ledger().unwrap().total_mb, Some(budget));
+    observe("emergency");
     speech.shutdown();
-    assert_eq!(runtime.speech_reserved_mb(), 0);
-    assert!(!generate().unwrap().text().is_empty());
+    let after = runtime.admission_ledger().unwrap();
+    assert_eq!(after.speech_reserved_mb, 0);
+    assert_eq!(after.decision_reserved_mb, laya_mb);
+    assert_eq!(after.diarization_reserved_mb, 1024);
+    assert_eq!(after.total_mb, Some(budget - 4096));
+    observe("speech_released");
+    assert!(runtime.reserve_working_memory(1).is_err());
+    let mut normal = HostSignals::at(Instant::now());
+    normal.pressure = Some(Pressure::Normal);
+    assert!(runtime.update_host_signals(normal));
+    let limit = Instant::now() + Duration::from_secs(7);
+    while runtime.host_state().cooling_down {
+        assert!(Instant::now() < limit);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(generate().unwrap().text(), first.text());
+    observe("restored");
     diarizer.shutdown();
     laya.shutdown();
     assert_eq!(runtime.diarization_reserved_mb(), 0);
@@ -147,4 +193,14 @@ fn mixed(chat_first: bool, real_laya: bool) {
         .unwrap();
     reloaded.shutdown();
     assert_eq!(runtime.diarization_reserved_mb(), 0);
+    runtime.evict(&chat).unwrap();
+    assert_eq!(runtime.admission_ledger().unwrap().total_mb, Some(0));
+    observe("released");
+    assert_eq!(generate().unwrap().text(), first.text());
+    observe("chat_only");
+    runtime.evict(&chat).unwrap();
+    assert_eq!(runtime.admission_ledger().unwrap().total_mb, Some(0));
+    observe("released_again");
+    drop((first, chat, speech, diarizer, reloaded, laya, runtime));
+    println!("after_drop_metal_bytes={:?}", allocated());
 }

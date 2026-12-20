@@ -599,7 +599,11 @@ Use `turn.explain_schedule()` to preview the current host policy. With execution
 | Fair thermal state | Deferred | Up to eight tokens on llama.cpp | Allowed |
 | Serious or critical thermal state, constrained or higher memory pressure, power saving, pause or app in background | Deferred | Up to eight tokens on llama.cpp | Deferred |
 
-A local turn also refuses admission under emergency memory pressure. The eight-token suggestion matches the initial probe used for long prompts. Shortening a batch can increase time to first text and can affect numerical results. Fixed batches, aligned prefix copies and synchronous backends retain their existing behavior. The 16 ms target is advisory.
+The eight-token suggestion matches the initial probe used for long prompts. Shortening a batch can increase time to first text and can affect numerical results. Fixed batches, aligned prefix copies and synchronous backends retain their existing behavior. The 16 ms target is advisory.
+
+Use `runtime.host_state().allows_local_start()` to preview the emergency pressure check shared by local text turns and [Bark transcription](../tools/bark/README.md). This checks the latest host signal, including the five-second recovery hold. Memory admission and queue limits apply separately.
+
+Emergency pressure returns `Error::Busy` for a new local text turn and `SpeechError::ResourceLimit` for a new Bark recording. A queued recording checks again when the worker takes it. If it cannot start, the worker returns the error and discards the recording. A running transcription can finish. The host can still cancel it. Wait for `shutdown()` on a worker if you need to reclaim the speech reservation before starting another model.
 
 After slot release, `runtime.prefill_stats(id)` summarizes cooperative calls for a retained request. It returns `None` if none ran. Compare `limited_requests` (steps requesting a ceiling) with `limited_steps` (adaptive batches reporting counts under that request) and `max_limited_tokens` (largest reported count). `over_target_steps` and `max_step_us` measure controller wall time including backend waits. A missing token count cannot establish that the backend honored a limit.
 

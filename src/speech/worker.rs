@@ -124,11 +124,27 @@ pub enum SpeechStatus {
     Unloaded,
 }
 struct State {
+    signals: Arc<crate::api::runtime::host::Signals>,
     status: Mutex<SpeechStatus>,
     done: Condvar,
     stop: AtomicBool,
     active: Mutex<Option<Cancellation>>,
 }
+
+impl State {
+    fn check_start(&self) -> Result<()> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(SpeechError::Unloaded);
+        }
+        if !self.signals.schedule().host.allows_local_start() {
+            return Err(SpeechError::ResourceLimit(
+                "emergency memory pressure prevents starting transcription".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct Inner {
     tx: mpsc::SyncSender<Job>,
     state: Arc<State>,
@@ -225,9 +241,7 @@ impl Transcriber {
     }
     pub fn transcribe(&self, audio: Audio, options: TranscribeOptions) -> Result<Transcription> {
         options.check()?;
-        if self.inner.state.stop.load(Ordering::Acquire) {
-            return Err(SpeechError::Unloaded);
-        }
+        self.inner.state.check_start()?;
         let (reply, rx) = mpsc::channel();
         self.inner
             .tx
@@ -267,10 +281,11 @@ pub(crate) fn spawn(
     bundle: SpeechBundle,
     options: LoadOptions,
     reservation: Box<dyn Send>,
+    signals: Arc<crate::api::runtime::host::Signals>,
 ) -> Result<Transcriber> {
     #[cfg(not(feature = "backend-asr-onnx"))]
     {
-        let _ = (bundle, options, reservation);
+        let _ = (bundle, options, reservation, signals);
         Err(SpeechError::BackendUnavailable(
             "enable asr-dynamic or backend-asr-onnx".into(),
         ))
@@ -279,6 +294,7 @@ pub(crate) fn spawn(
     {
         options.validate()?;
         let state = Arc::new(State {
+            signals,
             status: Mutex::new(SpeechStatus::Ready),
             done: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -309,13 +325,19 @@ pub(crate) fn spawn(
                             Err(mpsc::RecvTimeoutError::Timeout) => continue,
                             Err(_) => break,
                         };
-                        *worker_state
-                            .active
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) =
-                            Some(job.options.cancellation.clone());
-                        if worker_state.stop.load(Ordering::Acquire) {
-                            job.options.cancellation.cancel();
+                        {
+                            let mut active = worker_state
+                                .active
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if let Err(error) =
+                                job.options.check().and_then(|_| worker_state.check_start())
+                            {
+                                drop(active);
+                                let _ = job.reply.send(Err(error));
+                                continue;
+                            }
+                            *active = Some(job.options.cancellation.clone());
                         }
                         {
                             let mut status = worker_state
@@ -405,4 +427,48 @@ pub(crate) fn spawn(
             }),
         })
     }
+}
+
+#[cfg(all(test, feature = "asr-dynamic"))]
+#[test]
+#[ignore = "requires GEN2_BARK_BUNDLE and GEN2_ORT_LIBRARY"]
+fn queued_recording_rechecks_pressure_before_native_execution() {
+    use crate::planning::{HostSignals, Pressure};
+    let runtime = crate::Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .build()
+        .unwrap();
+    let speech = runtime
+        .load_transcriber(
+            std::env::var_os("GEN2_BARK_BUNDLE").unwrap(),
+            LoadOptions {
+                native_library: Some(std::env::var_os("GEN2_ORT_LIBRARY").unwrap().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let gate = speech.inner.state.active.lock().unwrap();
+    let (reply, rx) = mpsc::channel();
+    speech
+        .inner
+        .tx
+        .try_send(Job {
+            audio: Audio::mono_16khz(vec![0.; 320]).unwrap(),
+            options: TranscribeOptions::default(),
+            queued: Instant::now(),
+            reply,
+        })
+        .unwrap();
+    let mut sample = HostSignals::at(Instant::now());
+    sample.pressure = Some(Pressure::Emergency);
+    assert!(runtime.update_host_signals(sample));
+    drop(gate);
+    let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        matches!(result, Err(SpeechError::ResourceLimit(_))),
+        "{result:?}"
+    );
+    assert_eq!(runtime.speech_reserved_mb(), 4096);
+    speech.shutdown();
+    assert_eq!(runtime.speech_reserved_mb(), 0);
 }

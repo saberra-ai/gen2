@@ -412,7 +412,12 @@ impl Runtime {
                 mb,
             }
         };
-        let model = crate::speech::spawn(bundle, options, Box::new(reservation))?;
+        let model = crate::speech::spawn(
+            bundle,
+            options,
+            Box::new(reservation),
+            self.inner.scheduler.signals.clone(),
+        )?;
         self.inner
             .speech_models
             .lock()

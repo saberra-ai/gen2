@@ -1,0 +1,62 @@
+# Speech admission under emergency pressure
+
+Gen2 refused new and queued Bark recordings after the host reported emergency pressure. The active recording finished. On the same loaded worker a short recording succeeded after the recovery hold. In [eight mixed launches](mixed.jsonl) speech shutdown released exactly 4,096 MiB of managed memory each time. The ledger returned to zero after final eviction. Metal retained 640 KiB above the initial reading after the runtime dropped.
+
+## Admission and lifetime
+
+The [Bark test](../../../../tests/bark_native.rs) ran a 60-second silent recording on a loaded worker at its 4,096 MiB budget. Before the fix a second request hit its 250 ms deadline. It now returns `SpeechError::ResourceLimit` during emergency pressure and during the five-second recovery hold. The original job completed encoder work and reported 60 seconds. After recovery the worker transcribed 20 ms of silence. Peak RSS was 1,687.36 MiB in this launch. Shutdown allowed a new reservation for the full budget.
+
+The [worker test](../../../../src/speech/worker.rs) held the activation lock while placing a job in the queue, published the emergency signal, then released the lock. Before the fix that job produced a transcript. It now fails before native execution. The [audio test](../../../../src/speech/audio.rs) gave a 320-sample clip storage for 2,000,000 samples. The clip now retains space for 320. At the 60-second limit the maximum queued and active PCM payload is 65 × 960,000 × 4 bytes. This fits the existing [speech allowance](../../../../tools/bark/README.md). These checks cover normalized inputs inside Gen2. They exclude copies held by the caller and preprocessing before submission.
+
+## Shared runtime
+
+The [mixed test](../../../../tests/diarization_mixed_native.rs) loads chat and diarization in both orders, runs chat, then loads decisions and speech. These loads fill the budget and evict the idle chat model. The test verifies refusal to restore chat, runs each of the three remaining models and signals emergency pressure. After speech shutdown the other two reservations stay charged. A 1 MiB reservation still fails while the emergency is active. Once normal pressure and the recovery hold allow admission, chat reloads and returns the original text. The test shuts down the other models, reloads the diarizer, releases it and evicts chat. It restores chat alone, checks the text again, evicts it and drops the handles and runtime.
+
+Each row covers four fresh release processes, two per load order. Managed amounts and maximum resident set size are in MiB. RSS shows the median and range of the four process maxima from `/usr/bin/time -l`.
+
+| Decision model | Full budget | After speech shutdown | Chat restored | Final ledger | RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Laya English | 9,216 | 5,120 | 7,348 | 0 | 2,813.23 (2,812.31–2,817.12) |
+| Synthetic fixture | 5,121 | 1,025 | 3,253 | 0 | 1,350.14 (1,347.59–1,352.09) |
+
+The [Metal probe](../../../../tests/support/metal.rs) first verified a 4 MiB allocation and released it. Across all runs the default device reported 80 KiB before model loads, 873.58 MiB with chat resident and 720 KiB after either eviction and after dropping the runtime. These are checkpoints. They can miss peaks, and the device allocation can overlap process RSS. The repeated eviction showed no further increase at these checkpoints. The remaining 640 KiB needs attribution and longer observation. The test establishes neither 72-hour stability nor model accuracy.
+
+## Reproduce
+
+Run from the repository root. Set `GEN2_CHAT_GGUF`, `GEN2_NEMOTRON_ASSETS`, `GEN2_NEMO_LIBRARY`, `GEN2_BARK_BUNDLE`, `GEN2_ORT_LIBRARY` and `GEN2_LAYA_BUNDLE` to local paths. Use the [pinned CPU SDK](../../../../tools/nemotron-diarization/runtime.lock.json). An initial trial with a separate local pooled CPU build failed the native frame-count check. The recorded runs used the CPU library from revision `083861c241061562b8ec29eb06d7f6cdc3af8775` and kept the original check.
+
+```bash
+set -euo pipefail
+base=(--release --locked --offline --no-default-features)
+cargo test "${base[@]}" --features asr-dynamic --lib -- --include-ignored --test-threads=1 \
+    short_recording_releases_unused_input_capacity queued_recording_rechecks_pressure_before_native_execution
+cargo test "${base[@]}" --features asr-dynamic --test bark_native -- --ignored --test-threads=1 \
+    emergency_preserves_active_speech_and_refuses_new_audio_until_recovery \
+    real_worker_bounds_queue_cancellation_shutdown_and_admission
+features=backend-llamacpp,backend-diar-nemo,laya-dynamic,asr-dynamic
+stage=$(mktemp -d)
+cargo test "${base[@]}" --features "$features" --test diarization_mixed_native \
+    --no-run --message-format=json >"$stage/build.jsonl"
+exe=$(python3 -c 'import json,sys
+print(next(x["executable"] for x in map(json.loads,sys.stdin)
+           if x.get("executable") and x["target"]["name"]=="diarization_mixed_native"))' <"$stage/build.jsonl")
+cp "$exe" "$stage/mixed"
+for output in --nocapture --show-output
+do
+    for name in mixed_real_laya_chat_first mixed_chat_first mixed_real_laya_diarization_first mixed_diarization_first
+    do
+        /usr/bin/time -l "$stage/mixed" --ignored --test-threads=1 "$output" --exact "$name"
+    done
+done
+```
+
+The shared host was a 64 GiB Apple M4 Pro on macOS 26.3 with three CPU soak pilots running. The second pass reversed the case order. Each JSON line records the test name, executable digest, RSS maximum, eight checkpoints and the allocation after drop. The `repeat` rows used `--nocapture` and the `show` rows used `--show-output`, which preserves the test result lines used by the integration evidence collector.
+
+| Input | SHA-256 |
+| --- | --- |
+| Qwen3 0.6B Q4_K_M | `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a` |
+| Bark manifest | `8cd94f24f677b74f9e92306039491f23e3e22863205e59a5bdda322026f98f8c` |
+| Laya English manifest | `afa03f193640ee599cc9b656fd1b708fd32077864d932c8c0a5c04b62b0c5772` |
+| Nemotron Q8 | `08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1` |
+| NeMo C library | `acf2f41e39826f643ebb409c28ba7c831532a172ed344b60c96de8e931167ef2` |
+| ONNX Runtime 1.24.4 | `f958c8c8f50a787f64cd13aa5f07710b97075d9869c6983dc0001d2452100eaa` |

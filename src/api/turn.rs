@@ -1201,8 +1201,7 @@ impl<'a> Turn<'a> {
             return Err(Error::DeadlineExceeded);
         }
         if (priority == crate::Priority::Background && !schedule.background_allowed)
-            || (self.model.loaded().source.is_local()
-                && schedule.host.pressure == Some(crate::planning::Pressure::Emergency))
+            || (self.model.loaded().source.is_local() && !schedule.host.allows_local_start())
         {
             return Err(Error::Busy);
         }
