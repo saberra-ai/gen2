@@ -1,0 +1,103 @@
+EmbeddingGemma 2 Q8_0, eight 384-word documents
+The original and final binary hashes are in README.md.
+Each row group below comes from a separate launch.
+
+repro (target/debug/deps, final binary)
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=309 min_cosine=0.9999999628565535
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.67s
+        7.88 real         2.05 user         1.80 sys
+           772816896  maximum resident set size
+           512689592  peak memory footprint
+
+confirm-1-original (small directory, original binary)
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=301 min_cosine=0.9999999587415556
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
+        1.02 real         0.38 user         0.07 sys
+           636551168  maximum resident set size
+           377144592  peak memory footprint
+
+confirm-1-final (small directory, final binary)
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=331 min_cosine=0.9999999628565535
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.10s
+        1.13 real         0.41 user         0.08 sys
+           568049664  maximum resident set size
+           307807456  peak memory footprint
+
+confirm-2-final (small directory, final binary)
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=285 min_cosine=0.9999999628565535
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.97s
+        0.98 real         0.38 user         0.06 sys
+           569884672  maximum resident set size
+           309658872  peak memory footprint
+
+confirm-2-original (small directory, original binary)
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=327 min_cosine=0.9999999587415556
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
+        1.08 real         0.38 user         0.08 sys
+           638238720  maximum resident set size
+           378815736  peak memory footprint
+
+repeat (target/debug/deps, final binary)
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=295 min_cosine=0.9999999628565535
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.55s
+        4.56 real         2.20 user         1.76 sys
+           772751360  maximum resident set size
+           512574856  peak memory footprint
+
+list-local (small directory, final binary)
+1 test, 0 benchmarks
+        0.00 real         0.00 user         0.00 sys
+            11354112  maximum resident set size
+             4129176  peak memory footprint
+
+launch-local (small directory, final binary)
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=353 min_cosine=0.9999999628565535
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.15s
+        1.16 real         0.42 user         0.08 sys
+           568672256  maximum resident set size
+           308397232  peak memory footprint
+
+list-deps (target/debug/deps, final binary)
+1 test, 0 benchmarks
+        0.00 real         0.00 user         0.00 sys
+            11304960  maximum resident set size
+             4096408  peak memory footprint
+
+launch-deps (target/debug/deps, final binary)
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=281 min_cosine=0.9999999628565535
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.12s
+        4.14 real         1.96 user         1.64 sys
+           774242304  maximum resident set size
+           514082184  peak memory footprint
+
+staged (fresh directory, final binary with original Cargo basename)
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=310 min_cosine=0.9999999628565535
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.43s
+       12.19 real         0.32 user         0.11 sys
+           578158592  maximum resident set size
+           317801696  peak memory footprint
+
+Separate sampled run from target/debug/deps during load
+macOS sample, 2 seconds, interval 4 ms. Selected stack down to the directory read.
+385 ggml_metal_device_get
+385 ggml_metal_device_init
+385 MTLCreateSystemDefaultDevice
+385 MTLDeviceArrayInitialize()
+385 _dispatch_once_callout
+385 _dispatch_client_callout
+385 invocation function for block in MTLDeviceArrayInitialize()
+385 IOSurfaceClientCopyGPUPolicies
+385 _ioSurfaceConnectInternal
+385 _dispatch_once_callout
+385 _dispatch_client_callout
+200 ___ioSurfaceConnectInternal_block_invoke
+200 +[NSBundle mainBundle]
+200 CFBundleGetMainBundle
+107 _CFBundleCreate
+107 CFBundleGetInfoDictionary
+107 _CFBundleRefreshInfoDictionaryAlreadyLocked
+107 _CFBundleCopyInfoDictionaryInDirectoryWithVersion
+82 _CFIterateDirectory
+82 readdir
+82 _readdir_unlocked
+82 __getdirentries64
