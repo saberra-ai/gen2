@@ -36,7 +36,7 @@ The check set before measurement was at least 10% lower median paired completion
 | Llama edit | 322.2–402.0 | 225.1–276.4 | 33.9 | 28.2 | 29.3 | 22 → 10 | 12/20 |
 | Llama free | 392.6–443.6 | 387.1–493.0 | 0.1 | 0.5 | −2.3 | 31 → 30 | 1/4 |
 
-All 72 high-overlap pairs finished sooner. Three Qwen and four Llama free-writing pairs finished later. The longest completed proposal and verification block took 7.8 ms on Qwen and 24.9 ms on Llama. A block can delay the next scheduling decision. These clocks do not establish cancellation latency.
+All 72 high-overlap pairs finished sooner. Three Qwen and four Llama free-writing pairs finished later. The longest completed proposal and verification block took 7.8 ms on Qwen and 24.9 ms on Llama. A block can delay the next scheduling decision. These clocks do not establish cancellation latency. The [separate cancellation experiment](stops/README.md) measures actual release after the caller signals the decoder.
 
 ## Reproduce
 

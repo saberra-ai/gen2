@@ -182,7 +182,7 @@ fn stop_at(model: &Model, point: &Point, lookup: bool) -> Stop {
 fn paired_stops() {
     let file = File::create_new(env::var_os("GEN2_LOOKUP_OUTPUT").unwrap()).unwrap();
     let seed = env::var("GEN2_LOOKUP_SEED").unwrap().parse().unwrap();
-    let (model, mut copies) = pinned();
+    let (model, mut copies) = pinned(1);
     model
         .generate("warm")
         .greedy()
@@ -233,8 +233,13 @@ impl Batch {
             assert!(lookup.accepted > 0);
         }
         assert_eq!(self.trials.len(), PAIR_COUNT + 1);
+        let mut first = [[0; 2]; PASSAGES.len()];
+        let mut cancelled = [0; 2];
         for (i, (trial, point)) in self.trials.iter().zip(points(self.seed)).enumerate() {
             assert_eq!(trial.point, point);
+            if i > 0 {
+                first[point.passage][usize::from(trial.stops[0].lookup)] += 1;
+            }
             for (j, row) in trial.stops.iter().enumerate() {
                 assert_eq!(row.lookup, order(self.seed, i)[j]);
                 assert!(!row.seen.is_empty() && row.partial.starts_with(&row.seen));
@@ -242,6 +247,7 @@ impl Batch {
                 assert!(row.cancel_us <= row.terminal_us && row.terminal_us <= row.barrier_us);
                 assert!(row.release_us.is_none_or(|us| us <= row.barrier_us));
                 if row.cancelled {
+                    cancelled[usize::from(row.lookup)] += usize::from(i > 0);
                     assert!(row.release_us.is_some() && !row.reset && !row.spare);
                 } else {
                     assert_eq!(row.partial, PASSAGES[point.passage]);
@@ -256,5 +262,153 @@ impl Batch {
                 }
             }
         }
+        assert_eq!(first, [[2, 2]; PASSAGES.len()]);
+        assert!(
+            cancelled.iter().all(|&n| n > 0),
+            "no timed cancellation in one arm"
+        );
     }
+}
+
+#[test]
+fn replay_paired_stops() {
+    let pins: serde_json::Value =
+        serde_json::from_str(include_str!("../../benches/fixtures/embedded/models.json")).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("benches/results/embedded/lookup/stops");
+    for (name, model) in [("qwen", "qwen3-0.6b"), ("llama", "llama-3.2-3b-instruct")] {
+        let launches = (1..=3)
+            .map(|i| {
+                let path = root.join(format!("{name}-{i}.json"));
+                let batch: Batch = serde_json::from_reader(File::open(path).unwrap()).unwrap();
+                let capture = &batch.copies;
+                assert_eq!(capture.model, model);
+                assert_eq!(pins[model]["sha256"], capture.sha256);
+                assert_eq!(capture.native, "8642541b255bfb5dc39cd351a178be09013a55d6");
+                assert!(capture.device.contains("MTL") && capture.device.contains("Apple M4 Pro"));
+                assert_eq!(batch.seed, 7829 + i);
+                batch.validate();
+                batch
+            })
+            .collect::<Vec<_>>();
+        for lookup in [false, true] {
+            let stops = launches
+                .iter()
+                .flat_map(|batch| &batch.trials[1..])
+                .flat_map(|trial| &trial.stops)
+                .filter(|s| s.lookup == lookup && s.cancelled)
+                .collect::<Vec<_>>();
+            let cancelled = stops.len();
+            let mut releases = stops
+                .iter()
+                .map(|s| s.release_us.unwrap())
+                .collect::<Vec<_>>();
+            let mut terminals = stops.iter().map(|s| s.terminal_us).collect::<Vec<_>>();
+            let p95 = |samples: &mut [u64]| {
+                samples.sort_unstable();
+                samples[(samples.len() * 95).div_ceil(100) - 1]
+            };
+            println!(
+                "{name} lookup={lookup} cancelled={cancelled} completed={} release_p95_us={} terminal_p95_us={} release_max_us={} at_or_above_20ms={}",
+                launches.len() * PAIR_COUNT - cancelled,
+                p95(&mut releases),
+                p95(&mut terminals),
+                releases.last().unwrap(),
+                releases.iter().filter(|&&us| us >= 20_000).count()
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a pinned Metal GGUF"]
+fn lookup_yields_to_a_second_generation() {
+    use gen2::{Priority, planning::HostSignals};
+
+    let (model, _) = pinned(2);
+    let rt = model.runtime();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let copy = |i| {
+        model
+            .generate(prompt(i))
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(CAP)
+            .start_before(deadline)
+            .prompt_lookup()
+    };
+    let peer = copy(0).priority(Priority::Background);
+    let control = peer.priority_handle();
+    let mut peer = peer.stream().unwrap();
+    let handle = peer.canceller();
+    for _ in 0..8 {
+        assert!(peer.any(|e| matches!(e.unwrap(),Event::TextDelta(s) if !s.is_empty())));
+    }
+
+    let foreground = copy(1);
+    let preview = foreground.explain_schedule();
+    assert_eq!(preview.prompt_lookup, Some(PromptLookupPolicy::TryLookup));
+    let answer = foreground.run().unwrap();
+    assert_eq!(answer.text(), PASSAGES[1]);
+    let report = answer.execution_report().unwrap();
+    assert_eq!(report.plan.priority, Priority::Foreground);
+    assert!(report.plan.has_start_deadline);
+    assert!(
+        handle
+            .controller_timing()
+            .unwrap()
+            .slot_released_us
+            .is_none()
+    );
+    assert_eq!(rt.stats().active_sessions, 1);
+    let analysis = rt.explain_analyze(report.request_id).unwrap();
+    assert!(analysis.controller.slot_released_us.is_some());
+    assert_eq!(analysis.schedule, Some(preview));
+    assert!(analysis.decode.unwrap().draft.is_none());
+    assert!(!analysis.native.contains_key(&NativePhase::Draft));
+
+    let pause = |paused| {
+        let mut sample = HostSignals::at(Instant::now());
+        sample.paused = paused;
+        while !rt.update_host_signals(sample) {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+    };
+    pause(true);
+    let probe = copy(2).run().unwrap();
+    assert_eq!(probe.text(), PASSAGES[2]);
+    assert!(
+        handle
+            .controller_timing()
+            .unwrap()
+            .slot_released_us
+            .is_none()
+    );
+    control.set(Priority::Foreground);
+    let done = peer.finish().unwrap();
+    assert_eq!(done.text(), PASSAGES[0]);
+    assert_eq!(rt.stats().active_sessions, 0);
+    assert!(rt.host_state().paused);
+    let id = done.execution_report().unwrap().request_id;
+    let background = rt.explain_analyze(id).unwrap();
+    assert_eq!(background.report.plan.priority, Priority::Background);
+    let waits = background.yields.unwrap();
+    assert!(waits.host_us > 0 && waits.other_turn_us > 0);
+    assert!(background.decode.unwrap().draft.unwrap().accepted > 0);
+    pause(false);
+    let normal = copy(1).run().unwrap();
+    assert_eq!(normal.text(), answer.text());
+    assert_eq!(rt.stats().active_sessions, 0);
+    let id = normal.execution_report().unwrap().request_id;
+    assert!(
+        rt.explain_analyze(id)
+            .unwrap()
+            .decode
+            .unwrap()
+            .draft
+            .unwrap()
+            .accepted
+            > 0
+    );
 }

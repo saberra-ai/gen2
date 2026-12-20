@@ -204,7 +204,7 @@ const PAIRS: usize = WORDS.len() + 3 * PROMPTS.len();
 #[path = "prompt_lookup/interrupt.rs"]
 mod interrupt;
 
-fn pinned() -> (Model, Capture) {
+fn pinned(slots: usize) -> (Model, Capture) {
     if cfg!(debug_assertions) {
         panic!("use --release");
     }
@@ -221,7 +221,7 @@ fn pinned() -> (Model, Capture) {
     let rt = Runtime::builder()
         .catalog([candidate])
         .execution_history(4)
-        .max_active_sessions(1)
+        .max_active_sessions(slots)
         .resident_memory_budget_mb(4096)
         .include_meta(false)
         .prefill_policy(PrefillPolicy::FirstText)
@@ -249,7 +249,7 @@ fn pinned() -> (Model, Capture) {
 #[test]
 #[ignore = "requires a pinned Metal GGUF and fresh GEN2_LOOKUP_OUTPUT"]
 fn live_prompt_lookup() {
-    let (loaded, mut run_data) = pinned();
+    let (loaded, mut run_data) = pinned(1);
     let rt = loaded.runtime();
     let warm = repeat("yellow", 16);
     loaded

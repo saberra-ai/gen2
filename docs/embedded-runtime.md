@@ -334,11 +334,11 @@ The first token follows the ordinary path. After that, Gen2 looks for a matching
 
 Check `explain_analyze` after controller release. With history enabled, `decode.draft` reports completed blocks. A trial can finish with no blocks. Completed replies also expose `response.stats().execution().spec_accepted`. An interrupted stream may end before it receives final counters. Lookup requests stay out of ordinary generation forecasts and calibration even when no block runs.
 
-The [paired measurements](../benches/results/embedded/lookup/README.md) show shorter completion times on copying and edits, longer gaps between updates and little benefit for free writing. Changes in batch shape can change greedy answers. Check answer quality, gaps and cancellation on the target device before enabling lookup.
+The [paired measurements](../benches/results/embedded/lookup/README.md) show shorter completion times on copying and edits, longer gaps between updates and little benefit for free writing. The [cancellation comparison](../benches/results/embedded/lookup/stops/README.md) found higher p95 time to release on both models. Changes in batch shape can change greedy answers. Check answer quality, gaps and cancellation on the target device before enabling lookup.
 
 ## Handle resource changes
 
-- Use `Turn::priority(Priority::Background)` for disposable work. A full queue returns a retryable busy error. A start deadline limits waiting to begin work. Native calls can delay cancellation.
+- Use `.priority(Priority::Background)` on a turn or one-shot generation for disposable work. A full queue returns a retryable busy error. A start deadline limits waiting to begin work. Native calls can delay cancellation.
 - Report complete device observations with `Runtime::update_host_signals`. Older readings, future timestamps and readings older than 30 seconds are ignored. Memory pressure can tighten admission. Allow five seconds for a pressure spike to subside. Call [`trim_idle`](#release-snapshot-memory-under-pressure) on a worker to release idle resources.
 - Keep the logical history in `SessionStore`. The session limit on the runtime bounds active contexts per model. Namespace the history and KV cache separately for each user. The KV memory limit is a standing reservation in bytes rounded up to MiB. Disk caching requires an explicit private directory. `KvCachePolicy::disabled()` overrides legacy environment-based persistence.
 - `execution_history(n)` retains at most n content-free execution reports. Use `Turn::request_id` before dispatch to look up a failed or dropped turn. Reading a report never starts inference. Reported charges are estimates. Monitor actual process and device memory separately.
@@ -490,7 +490,28 @@ Inspect the dispatch decision in `runtime.schedule_plan(id)`. After slot release
 
 ### Change the priority of one turn
 
-Take a handle before starting work. A host can clone it for another thread and update it without waiting on the model.
+Use the same controls on `model.generate(...)` and `model.turn(...)`. Take a handle before starting work. A host can clone it for another thread and update it without waiting on the model.
+
+For example, begin a preview in the background. If the user opens the document, promote that same generation. The half-second limit applies to starting the request. It leaves a running generation alone.
+
+```rust
+use gen2::Priority;
+use std::time::{Duration, Instant};
+
+let preview = model.generate("Give this note a title. The meeting moved to noon.")
+    .priority(Priority::Background)
+    .start_before(Instant::now() + Duration::from_millis(500));
+let priority = preview.priority_handle();
+let stream = preview.stream()?;
+if document_open {
+    priority.set(Priority::Foreground);
+}
+let title = stream.finish()?.text();
+```
+
+Calling `.options(...)` changes sampling and output settings while keeping the priority, handle and deadline. A separate call to `prepare_context()` only prepares an empty allocation. A deadline on the builder applies to the later generation.
+
+For a conversation, keep the session between requests.
 
 ```rust
 use gen2::Priority;
