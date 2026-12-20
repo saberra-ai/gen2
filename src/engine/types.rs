@@ -445,6 +445,15 @@ impl SystemSettings {
         if option_env!("GEN2_SHORT_PREFILL_KERNEL") == Some("1") {
             id.to_mut().push_str(":short-prefill-v1");
         }
+        #[cfg(all(
+            feature = "backend-llamacpp",
+            target_os = "macos",
+            target_arch = "aarch64"
+        ))]
+        if option_env!("GEN2_ARM_BATCH_PARITY") == Some("1") {
+            id.to_mut()
+                .push_str(crate::backend::llama::arm_batch_identity());
+        }
         id
     }
 }
@@ -538,6 +547,16 @@ mod tests {
             None => "",
             _ => panic!("unrecognized short prefill version"),
         };
+        let arm = match option_env!("GEN2_ARM_BATCH_PARITY") {
+            #[cfg(all(
+                feature = "backend-llamacpp",
+                target_os = "macos",
+                target_arch = "aarch64"
+            ))]
+            Some("1") => crate::backend::llama::arm_batch_identity(),
+            None => "",
+            _ => panic!("unrecognized ARM batch version"),
+        };
         for flash in [None, Some(true), Some(false)] {
             system.flash_attn = flash;
             let base = if flash == Some(false) {
@@ -545,7 +564,10 @@ mod tests {
             } else {
                 "revision"
             };
-            assert_eq!(system.llama_identity("revision"), format!("{base}{suffix}"));
+            assert_eq!(
+                system.llama_identity("revision"),
+                format!("{base}{suffix}{arm}")
+            );
         }
     }
 

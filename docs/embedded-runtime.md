@@ -211,7 +211,7 @@ Start with `verified_local` and pin GPU layers explicitly (zero selects CPU). Us
 
 The first review replaces any ordinary scores for that UUID. Subsequent reviews add or replace individual windows, up to 16. Calling `quality` or `quality_by_context` replaces the review with a host assertion for that task. Use the reviewed candidate in the runtime catalog or pass it to each selection and keep the floor on production requests.
 
-Repeat critical cases even with `greedy()`. Temperature zero and a fixed seed cannot guarantee identical model scores across parallel executions. In a [CPU repeatability check](../benches/results/embedded/README.md#greedy-cpu-repeatability), one prompt thread produced consistent text at a latency cost. Review any thread change before relying on it.
+Repeat critical cases even with `greedy()`. Temperature zero and a fixed seed cannot guarantee identical model scores across parallel executions. A [macOS CPU fix](../benches/results/embedded/README.md#arm-prompt-batch-parity) restored repeatability across tested prompt splits on two models. Recheck results on the target build after changing thread settings, native kernels or model files.
 
 ### Limit task scores to tested context windows
 

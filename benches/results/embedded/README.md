@@ -286,7 +286,7 @@ python3 -B -m unittest discover -s benches -p 'test_quality.py'
 
 ### Greedy CPU repeatability
 
-A CPU recovery test produced different eighth tokens before and after an eviction on the same M4 Pro. Three of ten isolated reruns also failed the exact-text check. We repeated the same request on one loaded model to check whether the answer could vary even before eviction.
+Before the [ARM kernel fix](#arm-prompt-batch-parity), a CPU recovery test produced different eighth tokens before and after an eviction on the same M4 Pro. Three of ten isolated reruns also failed the exact-text check. We repeated the same request on one loaded model to check whether the answer could vary even before eviction.
 
 The [96 replies](quality/cpu-repeat.jsonl) used the pinned Qwen3 0.6B, CPU only, a 2,048-token context and greedy generation with reasoning off. Each independent request asked for one example of a tree and stopped at the eight-token limit. Each row below used one model handle. The test evicted it after request 12 and restored it through the same handle. The reference is the first reply of the first row. A match requires the same text digest and finish reason.
 
@@ -297,7 +297,7 @@ The [96 replies](quality/cpu-repeat.jsonl) used the pinned Qwen3 0.6B, CPU only,
 | 1 | 1 | 12/12 | 12/12 | 1 | 481.3 ms |
 | 4 | 4 | 12/12 | 4/12 | 3 | 153.8 ms |
 
-The four-prompt-thread, one-decode-thread run gave three distinct answers **before the first eviction**. Greedy sampling can select a different token if its inputs change. These results do not isolate a native kernel or establish that restoration always preserves scores. The [recovery test](../../../tests/selection.rs) now uses one prompt thread and four decode threads. It kept the full-text assertion and passed ten consecutive isolated reruns. The separate measurement requires matching replies in both single-prompt-thread runs and records all four-thread outcomes. Runtime defaults are unchanged.
+The four-prompt-thread, one-decode-thread run gave three distinct answers **before the first eviction**. Greedy sampling can select a different token if its inputs change. These results do not isolate a native kernel or establish that restoration always preserves scores. The [recovery test](../../../tests/selection.rs) initially used one prompt thread and four decode threads. It kept the full-text assertion and passed ten consecutive isolated reruns. On builds without the ARM fix, the separate measurement requires matching replies in both single-prompt-thread runs and records all four-thread outcomes. Runtime defaults are unchanged.
 
 Warm time includes generation through return, excluding each group's first request and the first request after eviction (indices 0 and 12). The run used a shared host, fixed group order and one prompt. Use a paired trial on the target workload before choosing thread counts. Release test executable SHA-256 was `12c24f58ab39c2ad9263795968ae6418cf032de342dcfff62d4fe59215c9e96d`.
 
@@ -305,6 +305,37 @@ Warm time includes generation through return, excluding each group's first reque
 # Set PIO_TEST_MODEL to the pinned Qwen3 0.6B file.
 cargo test --release --locked --features resource-audit,validation,llama-prompt-lookup \
   --test selection measure_cpu_replies -- --ignored --nocapture --test-threads=1
+```
+
+### ARM prompt batch parity
+
+On the same M4 Pro, the [follow-up](quality/arm-batch.json) matched the reference text and finish reason in **96 of 96** Qwen replies, up from 90 of 96 on a fresh baseline. All four thread combinations ran 12 times before and 12 times after eviction. The recovery test again uses four prompt threads on patched builds. It passed ten consecutive isolated reruns. There is no new limit on thread count or adaptive prompt processing.
+
+The scheduler uses elapsed time to choose how many tokens to process together. Identical input can therefore reach llama.cpp in different groups. The packed ARM backend uses matrix multiplication for groups of four rows and matrix-vector multiplication for leftovers. Its Q6_K kernels rounded products differently. The I8MM path also scaled Q4_K partial sums in a different order. Replaying the same token IDs and batch widths reproduced the differences without eviction. The [macOS build](../../../vendor/llama-cpp-sys-2/apple.cmake) now makes both paths round and accumulate in the same order for the affected layouts.
+
+The [partition test](../../../tests/cpu_partitions.rs) compares every final logit bit with the result of 60 single-token calls on the same backend. It uses 60 fixed synthetic token IDs, one full batch and three splits observed in the tree example. All logits must be finite. The baseline failed on the first comparison. Both corrected libraries matched on every comparison within their own builds.
+
+| Model | Scores compared per split | Original 8×4, differing scores on full batch | Exported 8×4, splits matched | Native 8×8, splits matched |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3 0.6B Q4_K_M | 151,936 | 151,936 | 4/4 | 4/4 |
+| Llama 3.2 3B Q4_K_M | 128,256 | Untested | 4/4 | 4/4 |
+
+The test logs confirmed Q4_K and Q6_K layout selection. The link maps identified the CPU archive used by each test executable. The two layouts can differ from each other. The result covers these prompts, models, compiler and macOS device. It provides no general guarantee of deterministic inference.
+
+**Timing was inconclusive.** An earlier comparison isolated the 8×4 Q6_K change by linking two otherwise identical release clients with either the original or corrected ARM object. Six process pairs alternated launch order. Each loaded Qwen once on CPU, used four prompt and four decode threads, and ran ten independent requests with the same 60-token prompt and eight-token limit. The timer covers the generation call through return. The original matched the reference on 51/60 answers and the correction on 60/60. Excluding each process's first call, the median of process medians was 713 ms (247–912) and 497 ms (305–883), respectively. Builds and endurance jobs shared the machine. Each side won three pairs. Repeat under controlled load before drawing a performance conclusion.
+
+In the archive, each digit of `replies` indexes `text_sha256`, in request order. Zero identifies the original single-prompt-thread reference. `different` counts differing logits in the order of `widths`, starting with the reference. The [offline check](../../test_quality.py) validates case counts, kernel layouts, score differences and reply totals. Executable hashes identify the runs before the final cache identity refinement.
+
+Use the [pinned files](../../fixtures/embedded/models.json) in `PIO_TEST_MODEL` (Qwen) and `PIO_TEST_SECOND_MODEL` (Llama). Run the same commands with `RUSTFLAGS="-C target-cpu=native"` to exercise the CPU-specific build on a compatible Mac. Check the native log for the actual layout.
+
+```sh
+features=resource-audit,validation,llama-prompt-lookup
+cargo test --locked --release --features "$features" --test cpu_partitions -- --ignored --nocapture
+GEN2_FIRST_TEXT_MODEL=llama-3.2-3b-instruct PIO_TEST_MODEL="$PIO_TEST_SECOND_MODEL" \
+  cargo test --locked --release --features "$features" --test cpu_partitions -- --ignored --nocapture
+cargo test --locked --release --features "$features" --test selection \
+  measure_cpu_replies -- --ignored --nocapture --test-threads=1
+python3 -B -m unittest discover -s benches -p 'test_quality.py'
 ```
 
 ## Compare two warm policies on unseen instructions

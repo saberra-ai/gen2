@@ -853,7 +853,7 @@ These tests inject host observations. They do not measure physical memory reclam
 
 ## Idle release and load outcomes
 
-[CPU repeatability](../../benches/results/embedded/README.md#greedy-cpu-repeatability) remains an open qualification issue. On one Qwen prompt, four prompt threads produced multiple greedy responses before any eviction. One prompt thread preserved the reply across 48 requests at a latency cost. The recovery test uses the latter setting and still checks exact text after restoration.
+[ARM prompt batch parity](../../benches/results/embedded/README.md#arm-prompt-batch-parity) resolved the observed Qwen variation across adaptive prompt splits. Both Qwen and Llama matched all reference logits within the tested 8×4 and 8×8 CPU builds on an M4 Pro. All 96 Qwen replies matched across four thread combinations and eviction. The ten isolated recovery reruns passed with four prompt threads. Latency under controlled load, other architectures and additional model families remain open.
 
 On macOS, [fixed-width packing for CPU weights](../../benches/results/embedded/soak/reloads/repack/README.md) lowered median preload through eviction from 347.5 to 178.6 ms for Qwen and 1,732.1 to 618.5 ms for Llama. The median wait from preload through an eight-token answer fell from 522.8 to 340.7 ms and from 2,667.7 to 1,896.4 ms respectively. P95 preload improved on both models while p95 time through the answer increased on both. Generation alone was slower on Llama in the pooled comparison. All 168 packing cases matched the pinned source byte for byte. The planner separates the optimized build's calibration profiles. The ongoing memory pilot at `4848a810` predates this optimization.
 

@@ -29,6 +29,24 @@ pub use puller::TokenPuller;
 pub(crate) use session::{DecodeState, SessionCtxCell};
 pub use session::{Session, SpareContext};
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn arm_batch_identity() -> &'static str {
+    // SAFETY: Both ggml queries read compile-time feature bits and require no backend initialization.
+    let (i8mm, dotprod) = unsafe {
+        (
+            llama_cpp_sys_2::ggml_cpu_has_matmul_int8(),
+            llama_cpp_sys_2::ggml_cpu_has_dotprod(),
+        )
+    };
+    if i8mm != 0 {
+        ":arm-batch-8x8-v1"
+    } else if dotprod != 0 {
+        ":arm-batch-8x4-v1"
+    } else {
+        ":arm-batch-generic-v1"
+    }
+}
+
 fn timed<T>(phase: crate::planning::NativePhase, work: impl FnOnce() -> T) -> T {
     timed_submission(phase, |_| (work(), None))
 }

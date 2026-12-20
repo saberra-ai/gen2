@@ -1375,7 +1375,7 @@ fn measure_cpu_replies_before_and_after_reloading() {
                     "elapsed_us": micros, "result": result,
                 })
             );
-            if prefill == 1 {
+            if prefill == 1 || option_env!("GEN2_ARM_BATCH_PARITY") == Some("1") {
                 assert_eq!(&result, reference.get_or_insert_with(|| result.clone()));
             }
         }
@@ -1387,7 +1387,14 @@ fn measure_cpu_replies_before_and_after_reloading() {
 fn idle_recovery_preserves_exact_context_and_tracks_releases_across_a_race() {
     use gen2::planning::{Decision, Degradation, DegradationPolicy, LoadStatus};
     let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
-    let rt = recovery_runtime(4, 1);
+    let rt = recovery_runtime(
+        4,
+        if option_env!("GEN2_ARM_BATCH_PARITY").is_some() {
+            4
+        } else {
+            1
+        },
+    );
     let request = |ctx| rt.load_with(&path).gpu_layers(0).context(ctx);
     let cap = request(4096).explain().unwrap().candidates[0]
         .admission

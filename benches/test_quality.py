@@ -102,6 +102,45 @@ class Scorecard(unittest.TestCase):
             warm = [r["elapsed_us"] for r in group if r["index"] not in (0, 12)]
             self.assertEqual(round(median(warm) / 1000, 1), warm_ms)
 
+    def test_arm_prompt_partitions_and_recovery(self):
+        directory = FIXTURE.parents[2] / "results" / "embedded" / "quality"
+        report = json.loads((directory / "arm-batch.json").read_text())
+        self.assertEqual(report["widths"][:2], [[1] * 60, [60]])
+        self.assertEqual(len({tuple(s) for s in report["widths"]}), 5)
+        for widths in report["widths"]:
+            self.assertTrue(all(n > 0 for n in widths))
+            self.assertEqual(sum(widths), 60)
+        layouts = {"original": 4, "release": 4, "archive": 4, "i8native": 8,
+                   "llama-archive": 4, "llama-i8": 8}
+        self.assertCountEqual(report["partitions"], layouts)
+        for name, run in report["partitions"].items():
+            self.assertEqual(run["scores"], 128256 if name.startswith("llama") else 151936)
+            self.assertEqual(run["kernels"], [f"q{n}_K_8x{layouts[name]}" for n in (4, 6)])
+            self.assertEqual(run["different"], [0, 151936] if name == "original" else [0] * 5)
+        prior = (directory / "cpu-repeat.jsonl").read_text().splitlines()
+        self.assertEqual(report["text_sha256"][0], json.loads(prior[0])["result"]["sha256"])
+        self.assertEqual(len(set(report["text_sha256"])), 3)
+        for phase, count in [("before", 90), ("after", 96)]:
+            groups = report["replies"][phase]["groups"]
+            self.assertCountEqual([(g["prefill"], g["decode"]) for g in groups],
+                                  [(1, 1), (1, 4), (4, 1), (4, 4)])
+            for group in groups:
+                self.assertRegex(group["replies"], "^[012]{24}$")
+            self.assertEqual(sum(g["replies"].count("0") for g in groups), count)
+        timings = {}
+        for phase, count in [("old", 51), ("new", 60)]:
+            runs = report["comparison"][phase]["runs"]
+            self.assertEqual(len(runs), 6)
+            for run in runs:
+                self.assertEqual(len(run["elapsed_us"]), 10)
+                self.assertGreater(min(run["elapsed_us"]), 0)
+                self.assertRegex(run["replies"], "^[012]{10}$")
+            self.assertEqual(sum(r["replies"].count("0") for r in runs), count)
+            timings[phase] = [median(r["elapsed_us"][1:]) for r in runs]
+        pairs = list(zip(timings["old"], timings["new"]))
+        self.assertEqual(sum(old < new for old, new in pairs), 3)
+        self.assertEqual(sum(new < old for old, new in pairs), 3)
+
     def test_no_credit_for_refusal_or_unknown_variant(self):
         for case in self.run_data["answers"]:
             self.run_data["answers"][case] = {"status": "refused"}

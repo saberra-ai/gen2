@@ -14,16 +14,21 @@ use llama_cpp_2::{
 use std::{env, num::NonZeroU32};
 
 #[test]
-#[ignore = "requires the pinned Qwen3 0.6B GGUF and Apple silicon with CPU repacking"]
+#[ignore = "requires a pinned GGUF and Apple silicon with CPU repacking"]
 fn cpu_logits_agree_across_prompt_partitions() {
     let path = env::var_os("PIO_TEST_MODEL").unwrap();
     let pins: serde_json::Value =
         serde_json::from_str(include_str!("../benches/fixtures/embedded/models.json")).unwrap();
-    let hash = hex::decode(pins["qwen3-0.6b"]["sha256"].as_str().unwrap())
+    let name = env::var("GEN2_FIRST_TEXT_MODEL").unwrap_or_else(|_| "qwen3-0.6b".into());
+    assert!(matches!(
+        name.as_str(),
+        "qwen3-0.6b" | "llama-3.2-3b-instruct"
+    ));
+    let hash = hex::decode(pins[&name]["sha256"].as_str().unwrap())
         .unwrap()
         .try_into()
         .unwrap();
-    gen2::planning::Candidate::verified_local("qwen", &path, hash).unwrap();
+    gen2::planning::Candidate::verified_local(name, &path, hash).unwrap();
     let backend = LlamaBackend::init().unwrap();
     let model = LlamaModel::load_from_file(
         &backend,

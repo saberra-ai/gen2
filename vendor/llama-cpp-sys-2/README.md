@@ -42,8 +42,18 @@ When Clang builds the macOS CPU backend with repacking enabled, the
 CMake hook also generates `gen2-repack.cpp`. It inlines the Q4_K and Q6_K
 eight-row packing helpers at their fixed four- and eight-byte call sites.
 The upstream packing algorithm, dispatch and tensor layouts stay unchanged.
-This affects CPU weights at load time. It does not change the decode kernels.
+This optimization affects CPU weights at load time.
+
+On Apple silicon the same hook derives `gen2-arm-repack.cpp`. The Q6_K
+8×4 and 8×8 prompt kernels round each product before adding it, matching
+the single-row kernel. Q4_K 8×8 now accumulates integer dot products over
+one superblock and applies the scale after the bias correction in both
+paths. These changes keep [tested prompt partitions](../../benches/results/embedded/README.md#arm-prompt-batch-parity)
+consistent within each build. Gen2 keeps snapshot and calibration keys
+separate for I8MM (8×8), DOTPROD without I8MM (8×4) and builds without
+either extension. Recheck approved outputs when upgrading, particularly
+on builds with I8MM.
 
 Local macOS exports require deferred embedded Metal, mapped vocabulary
-storage and fixed-width CPU repacking. Regenerate packages when these
-build inputs change.
+storage, fixed-width CPU repacking and the ARM arithmetic changes.
+Regenerate packages when these build inputs change.

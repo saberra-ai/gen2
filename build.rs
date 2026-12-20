@@ -10,6 +10,9 @@ fn main() {
     if std::env::var("DEP_LLAMA_GEN2_FIXED_REPACK").as_deref() == Ok("1") {
         println!("cargo:rustc-env=GEN2_FIXED_REPACK=1");
     }
+    if std::env::var("DEP_LLAMA_GEN2_ARM_BATCH_PARITY").as_deref() == Ok("1") {
+        println!("cargo:rustc-env=GEN2_ARM_BATCH_PARITY=1");
+    }
     if std::env::var("DEP_LLAMA_GEN2_MAPPED_VOCAB").as_deref() == Ok("1") {
         println!("cargo:rustc-env=GEN2_MAPPED_VOCAB=1");
     }

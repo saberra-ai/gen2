@@ -498,6 +498,7 @@ fn main() {
         println!("cargo:gen2_lazy_metal=1");
         println!("cargo:gen2_mapped_vocab=1");
         println!("cargo:gen2_fixed_repack=1");
+        println!("cargo:gen2_arm_batch_parity=1");
         link_apple(&AppleVariant::MacOS);
         return;
     }
@@ -1245,6 +1246,12 @@ fn main() {
             .any(|line| line == "GEN2_FIXED_REPACK:INTERNAL=ON")
         {
             println!("cargo:gen2_fixed_repack=1");
+        }
+        if cache
+            .lines()
+            .any(|line| line == "GEN2_ARM_BATCH_PARITY:INTERNAL=ON")
+        {
+            println!("cargo:gen2_arm_batch_parity=1");
         }
         if cache
             .lines()

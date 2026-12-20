@@ -2,6 +2,7 @@ unset(GEN2_METAL_CHECKPOINTS CACHE)
 unset(GEN2_LAZY_METAL CACHE)
 unset(GEN2_MAPPED_VOCAB CACHE)
 unset(GEN2_FIXED_REPACK CACHE)
+unset(GEN2_ARM_BATCH_PARITY CACHE)
 if(CMAKE_VERSION VERSION_LESS 3.19)
     if(GEN2_METAL_SHORT_PREFILL)
         message(FATAL_ERROR "Metal short prefill requires CMake 3.19 or newer")
@@ -235,6 +236,53 @@ macro(gen2_edit_repack)
     endforeach()
 endmacro()
 
+macro(gen2_edit_arm_repack)
+    gen2_replace([=[#include "../../repack.h"]=] [=[#include "ggml-cpu/repack.h"]=])
+
+    # Round each Q6_K 8x4 and 8x8 superblock product before accumulation, as GEMV does.
+    gen2_replace([=[                    acc_f32[idx0] = vmlaq_f32(acc_f32[idx0], vcvtq_f32_s32(acc_0123), sbd_scale_0123[row]);
+                    acc_f32[idx1] = vmlaq_f32(acc_f32[idx1], vcvtq_f32_s32(acc_4567), sbd_scale_4567[row]);]=]
+                 [=[                    const float32x4_t w_0123 = vmulq_f32(vcvtq_f32_s32(acc_0123), sbd_scale_0123[row]);
+                    const float32x4_t w_4567 = vmulq_f32(vcvtq_f32_s32(acc_4567), sbd_scale_4567[row]);
+                    acc_f32[idx0] = vaddq_f32(acc_f32[idx0], w_0123);
+                    acc_f32[idx1] = vaddq_f32(acc_f32[idx1], w_4567);]=])
+    gen2_replace([=[                        const float32x4_t scale = vmulq_f32(q6_d, q8_d);
+
+                        acc_f32[2 * i + j] =
+                            vmlaq_f32(acc_f32[2 * i + j], vcvtq_f32_s32(reorder_acc[2 * i + j]), scale);]=]
+                 [=[                        const float32x4_t scale = vmulq_f32(q6_d, q8_d);
+
+                        const float32x4_t product = vmulq_f32(vcvtq_f32_s32(reorder_acc[2 * i + j]), scale);
+                        acc_f32[2 * i + j] = vaddq_f32(acc_f32[2 * i + j], product);]=])
+
+    # Match Q4_K 8x8 GEMM by accumulating integer dots and applying the scale once, after bias.
+    gen2_replace([=[            float32x4_t sb_min_1   = vmulq_f32(q4_dmin_1, q8_d);
+
+            // interleaved bias_acc: [0]->r0 0123, [1]->r0 4567]=]
+                 [=[            float32x4_t sb_min_1   = vmulq_f32(q4_dmin_1, q8_d);
+
+            // interleaved bias_acc: [0]->r0 0123, [1]->r0 4567
+            int32x4_t dot[2] = { vdupq_n_s32(0), vdupq_n_s32(0) };]=])
+    gen2_replace([=[                    int16x4_t   group_scales_hi = p == 0 ? vget_low_s16(q4sb_scales[1]) : vget_high_s16(q4sb_scales[1]);
+                    float32x4_t sb_scale        = p == 0 ? sb_scale_0 : sb_scale_1;
+
+                    // 0123 or 4567
+                    float32x4_t sumf_0 =
+                        vcvtq_f32_s32(vmulq_s32(vmovl_s16(group_scales_lo), vpaddq_s32(acc_lo[p], acc_lo[p + 1])));
+                    acc_f32[i] = vfmaq_f32(acc_f32[i], sb_scale, sumf_0);
+
+                    float32x4_t sumf_1 =
+                        vcvtq_f32_s32(vmulq_s32(vmovl_s16(group_scales_hi), vpaddq_s32(acc_hi[p], acc_hi[p + 1])));
+                    acc_f32[i] = vfmaq_f32(acc_f32[i], sb_scale, sumf_1);]=]
+                 [=[                    int16x4_t   group_scales_hi = p == 0 ? vget_low_s16(q4sb_scales[1]) : vget_high_s16(q4sb_scales[1]);
+                    dot[i] = vmlaq_s32(dot[i], vmovl_s16(group_scales_lo), vpaddq_s32(acc_lo[p], acc_lo[p + 1]));
+                    dot[i] = vmlaq_s32(dot[i], vmovl_s16(group_scales_hi), vpaddq_s32(acc_hi[p], acc_hi[p + 1]));]=])
+    gen2_replace([=[            acc_f32[1] = vmlsq_f32(acc_f32[1], vcvtq_f32_s32(bias_acc[1]), sb_min_1);]=]
+                 [=[            acc_f32[1] = vmlsq_f32(acc_f32[1], vcvtq_f32_s32(bias_acc[1]), sb_min_1);
+            acc_f32[0] = vmlaq_f32(acc_f32[0], vcvtq_f32_s32(dot[0]), sb_scale_0);
+            acc_f32[1] = vmlaq_f32(acc_f32[1], vcvtq_f32_s32(dot[1]), sb_scale_1);]=])
+endmacro()
+
 macro(gen2_edit_metal_registry)
     gen2_replace([=[    if (strcmp(name, "ggml_backend_get_features") == 0) {]=]
                  [=[    if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
@@ -281,6 +329,11 @@ function(gen2_apple)
        AND TARGET ggml-cpu AND GGML_CPU_REPACK)
         gen2_derive(ggml-cpu ggml-cpu/repack.cpp gen2-repack.cpp gen2_edit_repack)
         set(GEN2_FIXED_REPACK ON CACHE INTERNAL "Specialize Q4_K and Q6_K interleave widths")
+        get_target_property(cpu_sources ggml-cpu SOURCES)
+        if("ggml-cpu/arch/arm/repack.cpp" IN_LIST cpu_sources)
+            gen2_derive(ggml-cpu ggml-cpu/arch/arm/repack.cpp gen2-arm-repack.cpp gen2_edit_arm_repack)
+            set(GEN2_ARM_BATCH_PARITY ON CACHE INTERNAL "Match ARM Q4_K and Q6_K GEMM and GEMV rounding")
+        endif()
     endif()
     if(GEN2_MACOS_VOCAB)
         configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/macos-vocab.h" macos-vocab.h COPYONLY)
