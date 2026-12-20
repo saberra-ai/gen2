@@ -2309,3 +2309,80 @@ fn independent_reply_windows_can_veto_but_never_reselect() {
     assert_eq!(changed.explanation(), &baseline.plan);
     assert_eq!(rt.residency().resident_mb(), 0);
 }
+
+#[test]
+#[ignore = "requires the pinned Qwen3-0.6B-Q4_K_M in PIO_TEST_MODEL"]
+fn withdrawn_context_records_the_actual_whole_reply_allocation() {
+    use gen2::{
+        model::ThinkingMode,
+        planning::{
+            GenerationContext::{Created, Reused},
+            HostSignals, Thermal, TrialOutcome,
+        },
+    };
+    use std::time::{Duration, Instant};
+    let candidate = trial_model::candidate(std::env::var_os("PIO_TEST_MODEL").unwrap());
+    let rt = Runtime::builder()
+        .execution_history(2)
+        .include_meta(false)
+        .max_active_sessions(1)
+        .reuse_one_shot_contexts(true)
+        .catalog([candidate])
+        .build()
+        .unwrap();
+    let model = trial_request(&rt).load().unwrap();
+    let scope = CalibrationScope {
+        workload: "independent short sentence, reasoning off, greedy",
+        ..SCOPE
+    };
+    let mut table = Calibration::new(2);
+    let mut trial = trial_request(&rt).calibration_trial(scope).unwrap();
+    let base = trial.key();
+    let input = "Repeat exactly this sentence and nothing else: The blue bicycle is parked beside the wooden gate.";
+    let generation = trial
+        .generate_reply(input)
+        .unwrap()
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(32);
+    assert!(generation.prepare_context().unwrap());
+    let initial = generation.explain_reply_forecast(&table, base);
+    assert_eq!(initial.expected_context, Some(Reused));
+    for thermal in [Some(Thermal::Fair), None] {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut signals = HostSignals::at(Instant::now());
+            signals.thermal = thermal;
+            if rt.update_host_signals(signals) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+    assert!(rt.execution_reports().is_empty());
+    let result = generation.run().unwrap();
+    assert_eq!(
+        result.text().trim(),
+        "The blue bicycle is parked beside the wooden gate."
+    );
+    let outcome = finish_trial(&mut trial, &mut table, true, Default::default());
+    assert!(
+        matches!(outcome, TrialOutcome::Recorded(Measurement::Success(cost)) if cost.decode_intervals == 0)
+    );
+    assert_eq!(
+        trial.recorded_key(),
+        Some(base.for_generation(Created).for_reply(32))
+    );
+    let id = result.execution_report().unwrap().request_id;
+    let analysis = rt.explain_analyze(id).unwrap();
+    assert_eq!(analysis.schedule.unwrap().expected_context, Some(Created));
+    assert_eq!(analysis.generation_context(), Some(Created));
+    let table = Calibration::import(&table.export().unwrap(), 2).unwrap();
+    let next = model
+        .generate(input)
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(32);
+    assert_eq!(next.explain_reply_forecast(&table, base), initial);
+}

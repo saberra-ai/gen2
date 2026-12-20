@@ -94,6 +94,8 @@ impl super::PrefillPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub enum ForecastMiss {
+    /// A whole-reply forecast needs a positive explicit token limit.
+    OutputLimit,
     NoContextPlan,
     CheckedJson,
     PromptLookup,
@@ -102,7 +104,10 @@ pub enum ForecastMiss {
     ContextMismatch,
     VariantMismatch,
     PowerMismatch,
-    InsufficientEvidence { successes: usize, required: usize },
+    InsufficientEvidence {
+        successes: usize,
+        required: usize,
+    },
 }
 
 /// Frozen decision from a schedule and the caller's calibration table.
@@ -114,6 +119,9 @@ pub struct GenerationForecast {
     /// False means the host is responsible for matching the loaded variant.
     pub verified_load: bool,
     pub expected_context: Option<GenerationContext>,
+    /// Requested output limit for a whole-reply forecast.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
     pub outcome: std::result::Result<ReplyForecast, ForecastMiss>,
 }
 
@@ -127,6 +135,9 @@ impl std::fmt::Display for GenerationForecast {
         writeln!(f, "Variant  {source}")?;
         if let Some(context) = self.expected_context {
             writeln!(f, "Expected context  {context:?}")?;
+        }
+        if let Some(cap) = self.max_tokens {
+            writeln!(f, "Max tokens  {cap}")?;
         }
         match self.outcome {
             Ok(cost) => write!(
@@ -195,19 +206,49 @@ impl super::SchedulePlan {
         table: &Calibration,
         base: CalibrationKey,
     ) -> GenerationForecast {
+        self.explain_profile(table, None, self.generation_key(base))
+    }
+
+    pub(crate) fn explain_reply_forecast(
+        &self,
+        table: &Calibration,
+        base: CalibrationKey,
+        max_tokens: Option<usize>,
+    ) -> GenerationForecast {
+        let key = match max_tokens {
+            Some(cap) if cap > 0 => self.generation_key(base).map(|key| key.for_reply(cap)),
+            _ => Err(ForecastMiss::OutputLimit),
+        };
+        self.explain_profile(table, max_tokens, key)
+    }
+
+    fn explain_profile(
+        &self,
+        table: &Calibration,
+        max_tokens: Option<usize>,
+        key: std::result::Result<CalibrationKey, ForecastMiss>,
+    ) -> GenerationForecast {
         GenerationForecast {
             version: 1,
             verified_load: self.calibration_variant.is_some(),
             expected_context: self.expected_context,
-            outcome: self.forecast_outcome(table, base),
+            max_tokens,
+            outcome: key.and_then(|key| {
+                let samples = table.samples(key).unwrap_or_default();
+                samples
+                    .forecast()
+                    .ok_or(ForecastMiss::InsufficientEvidence {
+                        successes: samples.rows.len(),
+                        required: WINDOW,
+                    })
+            }),
         }
     }
 
-    fn forecast_outcome(
+    fn generation_key(
         &self,
-        table: &Calibration,
         base: CalibrationKey,
-    ) -> std::result::Result<ReplyForecast, ForecastMiss> {
+    ) -> std::result::Result<CalibrationKey, ForecastMiss> {
         if self.checked_json {
             return Err(ForecastMiss::CheckedJson);
         }
@@ -226,14 +267,7 @@ impl super::SchedulePlan {
             return Err(ForecastMiss::ResidencyMismatch);
         }
         self.check_calibration(&base)?;
-        let key = self.prefill_key(base).for_generation(context);
-        let samples = table.samples(key).unwrap_or_default();
-        samples
-            .forecast()
-            .ok_or(ForecastMiss::InsufficientEvidence {
-                successes: samples.rows.len(),
-                required: WINDOW,
-            })
+        Ok(self.prefill_key(base).for_generation(context))
     }
 }
 

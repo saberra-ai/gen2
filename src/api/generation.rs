@@ -281,6 +281,20 @@ impl<'m> Generation<'m> {
         self.schedule(Invocation::OneShot)
     }
 
+    /// Forecast elapsed time for a whole one-shot text reply at this generation's
+    /// positive token limit. Supply the original trial key before any profile
+    /// derivation. Enable `reuse_one_shot_contexts(true)` and use eligible greedy
+    /// text. Without a context prediction this returns `ForecastMiss::NoContextPlan`.
+    /// The preview reserves no context and may race with dispatch.
+    pub fn explain_reply_forecast(
+        &self,
+        table: &crate::planning::Calibration,
+        base: crate::planning::CalibrationKey,
+    ) -> crate::planning::GenerationForecast {
+        self.explain_schedule()
+            .explain_reply_forecast(table, base, self.options.max_tokens)
+    }
+
     /// Preview the scheduling and allocation policy for [`Self::validated_request`].
     /// Schema validation and the exact token budget check still run on submission.
     #[cfg(feature = "validation")]
