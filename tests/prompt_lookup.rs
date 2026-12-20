@@ -201,9 +201,10 @@ impl Sample {
 
 const PAIRS: usize = WORDS.len() + 3 * PROMPTS.len();
 
-#[test]
-#[ignore = "requires a pinned Metal GGUF and fresh GEN2_LOOKUP_OUTPUT"]
-fn live_prompt_lookup() {
+#[path = "prompt_lookup/interrupt.rs"]
+mod interrupt;
+
+fn pinned() -> (Model, Capture) {
     if cfg!(debug_assertions) {
         panic!("use --release");
     }
@@ -235,6 +236,21 @@ fn live_prompt_lookup() {
         .unwrap();
     let offload = loaded.info().offload.unwrap();
     assert!(offload.layers > 0 && offload.backend.as_deref() == Some("MTL"));
+    let capture = Capture {
+        model,
+        sha256,
+        native: env!("GEN2_LLAMA_REVISION").into(),
+        device: format!("{offload:?}"),
+        pairs: Vec::new(),
+    };
+    (loaded, capture)
+}
+
+#[test]
+#[ignore = "requires a pinned Metal GGUF and fresh GEN2_LOOKUP_OUTPUT"]
+fn live_prompt_lookup() {
+    let (loaded, mut run_data) = pinned();
+    let rt = loaded.runtime();
     let warm = repeat("yellow", 16);
     loaded
         .generate(warm.clone())
@@ -246,7 +262,7 @@ fn live_prompt_lookup() {
     assert_eq!(rt.stats().active_sessions, 0);
     run(&loaded, &warm, 16, false);
     assert!(run(&loaded, &warm, 16, true).blocks > 0);
-    let pairs = (0..PAIRS)
+    run_data.pairs = (0..PAIRS)
         .map(|i| {
             let (prompt, cap) = input(i);
             let pair = [i % 2 == 1, i % 2 == 0].map(|lookup| run(&loaded, &prompt, cap, lookup));
@@ -254,15 +270,8 @@ fn live_prompt_lookup() {
             pair
         })
         .collect();
-    let run = Capture {
-        model,
-        sha256,
-        native: env!("GEN2_LLAMA_REVISION").into(),
-        device: format!("{offload:?}"),
-        pairs,
-    };
     let file = File::create_new(env::var_os("GEN2_LOOKUP_OUTPUT").unwrap()).unwrap();
-    serde_json::to_writer(file, &run).unwrap();
+    serde_json::to_writer(file, &run_data).unwrap();
 }
 
 #[test]
