@@ -87,6 +87,42 @@ Only the built-in llama.cpp text route is eligible for automatic selection. Host
 
 For GGUF, `model.capabilities().tools` means the template mentions tools. A turn with `ToolChoice::Auto` checks `RequestCapabilities::TOOL_DECLARATIONS` when tools are offered. The model can reply with text. Request `RequestCapabilities::NATIVE_TOOLS` when the application needs a tool round trip. The planner and loaded-model check also look for `tool_calls` in the template. This excludes declaration-only templates such as the tested LFM2.5 1.2B file. It can exclude custom templates with different field names. A template match alone cannot guarantee the model will emit a parseable call. Verify your task with the chosen model and validate each proposal.
 
+### Choose a model for a completion target
+
+For a result the app must consume as a whole, set `completion_target` and the expected number of output tokens. A target guides the choice among eligible models. The request can still miss it. Use `first_visible_target` too if the user sees a stream.
+
+```rust
+use gen2::{Runtime, planning::Task};
+use std::time::Duration;
+
+fn choose(rt: &Runtime) -> gen2::Result<gen2::Model> {
+    let request = rt.auto()
+        .task(Task::Extraction)
+        .min_quality(85)
+        .expected_output_tokens(10)
+        .completion_target(Duration::from_millis(600));
+    let plan = request.plan()?;
+    println!("{}", plan.explain_detailed());
+    plan.load()
+}
+```
+
+Supply an approved catalog with task scores and cold or resident costs. For measured ranking, attach a [verified calibration pair](#bind-a-comparison-to-approved-files) after setting the targets. Changing a target clears the attached comparison and the preview. Expected output length leaves context reservations and generation limits unchanged.
+
+1. Gen2 rules out candidates that violate the explicit constraints, quality floor or live admission limits.
+2. It minimizes lateness against the first-text target, then the completion target. A model that meets a target ties every other model meeting it. Among models that miss, the smallest miss wins. An unknown time ranks behind every known time for that target.
+3. Ties go to higher task quality, then shorter completion in balanced mode or lower energy in power-saving mode. Existing residency, memory and stable ID rules break remaining ties.
+
+`request.explain_detailed()?.completion` and `plan.explain_detailed().completion` show the target and the estimates for eligible candidates. The load commit in EXPLAIN ANALYZE retains the same comparison. Compact explanations report a duration loss as `Preference::Duration`. Use the detailed preview to distinguish a missed target from a tie broken on time.
+
+| Estimate | What it includes |
+| --- | --- |
+| `MeasuredP95` | Whole replies from an applied comparison at this output length, including measured setup, queueing, generation and validation. This target check also applies in power-saving mode. |
+| `Linear` | First visible time plus the remaining token intervals and validation. Include setup in cold catalog costs. |
+| `Unknown` | Missing costs, absent or zero expected length, or arithmetic overflow. If all timings are unknown, the target cannot separate the candidates. |
+
+Give each prompt template and length range a distinct workload label. A fresh template can take longer even with the same output schema. The two targets compare separate estimates. Use the [deadline report](#check-two-latency-targets-together) to count requests that actually met both. See the [CPU extraction experiment](../benches/results/embedded/energy/deadlines/README.md) for a complete selection and validation run.
+
 ### Offer multiple ways to run one model
 
 Register a separate variant for each combination you have qualified. This example uses a model with 28 blocks and an output layer. Supply the two scores from your own assistant evaluation.
@@ -204,6 +240,23 @@ Cancellation followed by `finish` preserves the partial response in `ValidationE
 With execution history enabled, `runtime.explain_analyze(id)` shows the generation outcome and a separate `validation` field. A normal stop can still fail a required tool check. Reading a finished generation before validation shows `Pending`. Dropping the stream without finishing or a generation error leaves `Skipped`. Read the analysis again after finishing to see `Accepted` or `Rejected(reason)`. Later host rules and manual response checks leave this record unchanged. It contains no schema, argument values or text.
 
 For repeated classification, keep the model loaded and pass the allowed labels for each request. By default the first constrained turn builds a parser factory for the loaded vocabulary. Later turns reuse the factory and get fresh parsers, even when their allowed labels differ. Eviction drops the model’s reference. A schema can prevent a value outside the list, but a valid choice can still be wrong. The [checked label benchmark](../benches/results/embedded/latency/README.md#checked-labels) checks both the returned value and the time until the caller can use it.
+
+### Limit the fields in a structured reply
+
+If the application accepts exactly one field, include that constraint in the type used to build the schema. By default, a derived schema can permit additional fields. A successful typed decode can then hide work spent generating fields the application discards.
+
+```rust
+#[derive(serde::Deserialize, gen2::schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Product {
+    value: String,
+}
+
+let schema = gen2::RequestSchema::<Product>::new()?
+    .string_enum_at("/properties/value", ["garden hose", "desk fan"])?;
+```
+
+Use a separate workload label for a different output contract. In the [packing-list comparison](../benches/results/embedded/energy/deadlines/README.md#limit-the-output-fields), constraining the object reduced generated tokens on the same Llama model. Keep an open schema when additional fields are part of the contract. Check the actual value in either case.
 
 ### Prepare the vocabulary before the first structured request
 
@@ -1653,14 +1706,14 @@ assert_eq!(load.calibration_evidence(), detail.calibration_evidence.as_deref());
 
 The [mixed-residency replay](../benches/results/embedded/energy/mixed/README.md#when-both-states-have-verified-observations) shows a faster challenger that used too much process energy. The comparison uses exact totals across 30 successes per variant. JSON encodes each energy sum as a decimal string because a sum can exceed 64 bits. Completion p95 is in microseconds. Use `Calibration::placement_evidence` to inspect a pair offline.
 
-A cost recommendation can still lose on the first-visible target or quality. Read `detail.plan.selected()` for the final choice. The windows are absent when the comparison is unavailable, incompatible or superseded by a memory limit. With execution history enabled, `explain_analyze` includes the frozen comparison on the corresponding load commit. No raw samples or profile fingerprints travel with it.
+A cost recommendation can still lose on the first-visible target, completion target or quality. Read `detail.plan.selected()` for the final choice. The windows are absent when the comparison is unavailable, incompatible or superseded by a memory limit. With execution history enabled, `explain_analyze` includes the frozen comparison on the corresponding load commit. No raw samples or profile fingerprints travel with it.
 
 
 Set `first_visible_target` **before** attaching the comparison. Once the pair qualifies, `RankByFirstVisible` shows the requested time and each variant's p95 time to first text over the retained trials. Each trial includes setup and queue time once. A variant that misses the target ranks behind one that meets it. If both miss, the smaller miss wins. Equal misses and two on-time variants use the normal quality and cost ranking. Validation time affects completion only.
 
-For a qualified pair in balanced mode, Gen2 breaks ties on first-text lateness and quality using the observed p95 through completion. This applies to every expected output length. Each observation counts setup, queueing, first text, remaining decode and terminal validation once. Qualification checks two 30-observation windows separately. Ranking pools the 60 observations from the same output bucket. Inspect `decision.ranked_completion_p95(id)` or, when the review is applied in balanced mode, its `p95_us` in JSON.
+For a qualified pair in balanced mode, Gen2 breaks ties on latency targets and quality using the observed p95 through completion. This applies to every expected output length. Each observation counts setup, queueing, first text, remaining decode and terminal validation once. Qualification checks two 30-observation windows separately. Ranking pools the 60 observations from the same output bucket. Inspect `decision.ranked_completion_p95(id)` or, when the review is applied in balanced mode, its `p95_us` in JSON.
 
-The bucket describes the expected workload. Individual outputs can vary in length. A change to `expected_output_tokens` requires a matching profile. For extrapolation to an arbitrary length, `Alternative::expected_duration` still combines median first text, average cost per remaining token and median validation. It can miss slow turns. Power saving compares energy. Without a qualified comparison the planner keeps the static cost model.
+The bucket describes the expected workload. Individual outputs can vary in length. A change to `expected_output_tokens` requires a matching profile. For extrapolation to an arbitrary length, `Alternative::expected_duration` still combines median first text, average cost per remaining token and median validation. It can miss slow turns. Power saving compares energy after any latency targets and task quality. Without a qualified comparison the planner keeps the static cost model.
 
 See the [warm placement comparison](../benches/results/embedded/energy/placement.md) for a measured example that includes catalog selection and execution.
 

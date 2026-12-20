@@ -2,6 +2,8 @@
 
 For the same model on two backends, the [CPU and Metal placement experiment](placement.md) measures the static and calibrated choices through the public runtime. The comparison below varies the model and keeps both on CPU.
 
+See the [completion target comparison](deadlines/README.md) for two-model selection with different application targets and a workload change.
+
 ## Two models on CPU
 
 The static planner selected Qwen3 0.6B. After 60 paired observations the planner kept that choice in both launches. **The calibration data supports retaining the default for this fixture.** This comparison establishes no advantage for learned routing. It covers one shared Mac, two CPU configurations and a constrained task.

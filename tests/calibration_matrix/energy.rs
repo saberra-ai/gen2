@@ -78,6 +78,38 @@ fn summarize(pairs: &[Pair], first: usize, ids: [&str; 2]) -> serde_json::Value 
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum Training {
+    #[default]
+    Copy,
+    PackingList,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Training {
+    fn scope(self, placement: bool) -> super::CalibrationScope<'static> {
+        let mut scope = energy_scope(placement);
+        if self == Self::PackingList {
+            scope.workload = "ten-choice two-word extraction, packing list v1, greedy, reasoning off, max 64, fresh session";
+        }
+        scope
+    }
+
+    fn prompt(self) -> fn(&str) -> String {
+        match self {
+            Self::Copy => super::copy_prompt,
+            Self::PackingList => packing_prompt,
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn packing_prompt(item: &str) -> String {
+    format!(
+        "Packing list\nProduct: {item}\nCount: 3\nReturn the product name as the JSON field value."
+    )
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn energy_scope(placement: bool) -> super::CalibrationScope<'static> {
     super::CalibrationScope {
@@ -90,6 +122,8 @@ fn energy_scope(placement: bool) -> super::CalibrationScope<'static> {
     }
 }
 
+#[path = "deadlines.rs"]
+mod deadlines;
 #[path = "residency.rs"]
 mod residency;
 #[path = "routed.rs"]
@@ -99,19 +133,26 @@ mod routed;
 #[test]
 #[ignore = "requires both pinned GGUFs and a fresh GEN2_ENERGY_OUTPUT path"]
 fn paired_process_energy() {
-    collect_energy(false);
+    collect_energy(false, Training::Copy);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires both pinned GGUFs and a fresh GEN2_ENERGY_OUTPUT path"]
+fn paired_packing_energy() {
+    collect_energy(false, Training::PackingList);
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 #[ignore = "requires pinned Qwen, Metal and a fresh GEN2_ENERGY_OUTPUT path"]
 fn paired_placement_energy() {
-    collect_energy(true);
+    collect_energy(true, Training::Copy);
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn collect_energy(placement: bool) {
-    use super::{Answer, FILES, Task, ThinkingMode, UNSEEN, choices, copy_prompt, pinned_fixtures};
+fn collect_energy(placement: bool, template: Training) {
+    use super::{Answer, FILES, Task, ThinkingMode, UNSEEN, choices, pinned_fixtures};
     use gen2::{
         Session,
         model::RequestCapabilities as Caps,
@@ -159,7 +200,8 @@ fn collect_energy(placement: bool) {
         assert_eq!(offload[1].layers, offload[1].total);
         assert_eq!(offload[1].backend.as_deref(), Some("MTL"));
     }
-    let scope = energy_scope(placement);
+    let scope = template.scope(placement);
+    let prompt = template.prompt();
     let keys = [0, 1].map(|i| single(i).calibration_key(scope, ids[i]).unwrap());
     assert!(keys.iter().all(|k| k.warm));
     let attempt = |i,
@@ -217,13 +259,7 @@ fn collect_energy(placement: bool) {
     let schema = choices(&UNSEEN);
     for i in 0..2 {
         let last = UNSEEN.last().unwrap();
-        attempt(
-            i,
-            last,
-            copy_prompt(last),
-            &schema,
-            &mut Calibration::new(1),
-        );
+        attempt(i, last, prompt(last), &schema, &mut Calibration::new(1));
     }
     let batch = |labels: &[&str],
                  prompt_for: fn(&str) -> String,
@@ -248,7 +284,7 @@ fn collect_energy(placement: bool) {
     };
 
     let mut screen = Vec::new();
-    batch(&UNSEEN, copy_prompt, &mut screen, &mut Calibration::new(2));
+    batch(&UNSEEN, prompt, &mut screen, &mut Calibration::new(2));
     let scores = ids.map(|id| {
         10 * screen
             .iter()
@@ -273,7 +309,7 @@ fn collect_energy(placement: bool) {
         .map(|noun| format!("{adjective} {noun}"));
         batch(
             &words.each_ref().map(String::as_str),
-            copy_prompt,
+            prompt,
             &mut training,
             &mut table,
         );
@@ -327,6 +363,7 @@ fn collect_energy(placement: bool) {
     assert_eq!(rt.stats().resident_models, 2);
     let mut archive = serde_json::json!({
         "version": 1,
+        "template": template,
         "first": ids[first],
         "native": env!("GEN2_LLAMA_REVISION"),
         "debug_assertions": cfg!(debug_assertions),
@@ -365,6 +402,8 @@ fn collect_energy(placement: bool) {
 
 #[derive(Deserialize)]
 struct Run {
+    #[serde(default)]
+    template: Training,
     native: String,
     version: u8,
     #[serde(default)]
@@ -425,6 +464,10 @@ fn replay_process_energy() {
     for (ids, first, series) in [
         (IDS, 0, ""),
         (IDS, 1, ""),
+        (IDS, 0, "deadlines"),
+        (IDS, 1, "deadlines"),
+        (IDS, 0, "deadlines/packing"),
+        (IDS, 1, "deadlines/packing"),
         (PLACEMENTS, 0, ""),
         (PLACEMENTS, 1, ""),
         (PLACEMENTS, 0, "repeat"),
@@ -432,6 +475,10 @@ fn replay_process_energy() {
     ] {
         let placement = ids == PLACEMENTS;
         let mut run = Run::from_path(archive(series).join(format!("{}-first.json", ids[first])));
+        assert_eq!(
+            run.template == Training::PackingList,
+            series.ends_with("packing")
+        );
         assert_eq!(run.version, if placement { 2 } else { 1 });
         assert!(!run.debug_assertions);
         assert_eq!(run.ids, ids);
