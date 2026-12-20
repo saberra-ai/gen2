@@ -1,5 +1,5 @@
 use super::{Candidate, DegradationPolicy, INVALID, Request, Result, Runtime, Task, failure};
-use gen2::planning::{Costs, Degradation};
+use gen2::planning::{Costs, Degradation, PrefillPolicy};
 use serde::{Deserialize, Deserializer};
 use std::time::Duration;
 
@@ -11,6 +11,8 @@ pub(super) struct Catalog {
     workload_id: Option<String>,
     min_quality: Option<u8>,
     gpu_layers: Option<u32>,
+    #[serde(default, deserialize_with = "prefill_policy")]
+    prefill_policy: PrefillPolicy,
     #[serde(default)]
     fallback: Vec<Fallback>,
     #[serde(default, deserialize_with = "present")]
@@ -46,6 +48,17 @@ enum Workload {
         #[serde(default, deserialize_with = "present")]
         cold_costs: Option<ColdCosts>,
     },
+}
+
+fn prefill_policy<'de, D: Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<PrefillPolicy, D::Error> {
+    match String::deserialize(input)?.as_str() {
+        "responsive" => Ok(PrefillPolicy::Responsive),
+        "first_text" => Ok(PrefillPolicy::FirstText),
+        "interruptible" => Ok(PrefillPolicy::Interruptible),
+        _ => Err(serde::de::Error::custom("invalid prefill policy")),
+    }
 }
 
 fn workload(value: &str) -> Result<Task> {
@@ -281,6 +294,7 @@ impl Catalog {
         let runtime = Runtime::builder()
             .catalog(models)
             .execution_history(1)
+            .prefill_policy(self.prefill_policy)
             .resident_memory_budget_mb(budget_mb)
             .build()
             .map_err(failure)?;

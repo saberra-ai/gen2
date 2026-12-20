@@ -107,6 +107,27 @@ test('catalog serialization cannot silently discard a constraint', async () => {
   }
 })
 
+test('the catalog rejects invalid prompt policies', async () => {
+  const models = [{ id: 'local', path: 'missing' }]
+  for (const prefill_policy of [null, 'FirstText', { first_text: null }, 1]) {
+    await assert.rejects(open({ models, prefill_policy }), status(-1))
+  }
+})
+
+test('power saving overrides a request for earlier text', { skip: !small }, async t => {
+  const chat = await conversation(t, {
+    models: [{ id: 'local', path: small }],
+    prefill_policy: 'first_text'
+  })
+  await chat.load()
+  for (const powerSaving of [false, true]) {
+    await chat.signals({ powerSaving })
+    await collect(chat.stream('Name a city.', { tokens: 4, greedy: true }))
+    const { schedule } = await chat.explainAnalyze()
+    assert.equal(schedule.prefill_policy, powerSaving ? 'Responsive' : 'FirstText')
+  }
+})
+
 test('invalid duration targets and cold costs fail at open', async () => {
   const model = { id: 'a', path: 'missing' }
   const costs = { first_visible_us: 20, per_token_us: 5 }

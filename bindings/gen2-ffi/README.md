@@ -75,6 +75,25 @@ load report. Send host signals through any handle in that group. Pressure
 and the resident memory budget apply to the group. A session handle reserves
 no dedicated inference slot. The scheduler admits work when submitted.
 
+## Choose a prompt processing policy
+
+Set the optional top-level `prefill_policy` string in a local catalog.
+The [execution planner](../../docs/embedded-runtime.md#favor-earlier-text-on-a-quiet-device)
+uses it across sessions on this runtime. Omit it for the default.
+Older libraries that lack the field reject the catalog at open.
+
+| Value | Use |
+| --- | --- |
+| `responsive` | Default. Adapt prompt batches to the scheduler's step target. |
+| `first_text` | Allow up to 64 tokens per adaptive batch on a quiet Metal device. A running batch can delay cancellation. CPU batch sizing stays unchanged. |
+| `interruptible` | Ask for at most four tokens per adaptive batch when the user is likely to interrupt. This can delay first text. |
+
+Read `schedule.prefill_policy` in `gen2_v1_explain_analyze` for the dispatch
+decision. Power saving can change `FirstText` to `Responsive`. Check
+`prefill.max_adaptive_tokens` after slot release for actual batch sizes.
+Fixed batches can keep their existing sizes. The preference sets no time
+guarantee. Check answer quality when changing batch sizes.
+
 ## Copy or edit text on one turn
 
 Call `gen2_v1_start_greedy(handle, prompt, tokens, 0)` for ordinary greedy

@@ -89,6 +89,30 @@ class CatalogTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.ai.open("x", **{key: value})
 
+    def test_catalog_prefill_requires_a_known_string(self):
+        for policy in (None, True, 1, [], {"first_text": None}, "FirstText", "fast"):
+            with self.subTest(policy=policy), self.assertRaises(Gen2Error) as exc:
+                self.ai.open({"models": [{"id": "a", "path": "missing"}], "prefill_policy": policy})
+            self.assertEqual(exc.exception.code, -1)
+
+    @unittest.skipUnless(MODEL, "requires a local GGUF")
+    def test_planner_controls_prefill_across_independent_sessions(self):
+        for fields, expected in (({}, "Responsive"), ({"prefill_policy": "first_text"}, "FirstText"),
+                                 ({"prefill_policy": "interruptible"}, "Interruptible")):
+            catalog = {"models": [{"id": "local", "path": MODEL}], **fields}
+            with self.subTest(policy=expected), self.ai.open(catalog) as root:
+                root.load()
+                for saving in (False, True):
+                    root.signals(power_saving=saving)
+                    with root.new_session() as chat:
+                        chat.start("Name a city near a mountain.", 4, greedy=True)
+                        self.assertTrue(drain(chat))
+                        plan = chat.explain_analyze()["schedule"]
+                        active = "Responsive" if saving and expected == "FirstText" else expected
+                        self.assertEqual(plan["prefill_policy"], active)
+                        if active == "Interruptible":
+                            self.assertLessEqual(plan["adaptive_prefill_limit"], 4)
+
     def test_invalid_context_scores_reject_the_catalog(self):
         row = {"context": 2048, "score": 90}
         model = {"id": "a", "path": "/private/a.gguf"}

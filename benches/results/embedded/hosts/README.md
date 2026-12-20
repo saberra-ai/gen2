@@ -6,6 +6,8 @@ For time to the last token, the [warm copy comparison](lookup/README.md) measure
 
 For unrelated inputs, [share the loaded model across fresh conversations](sessions/README.md). Each turn processes a full prompt and keeps its own report.
 
+The [prompt batching comparison](prefill/README.md) measures the effect of larger or smaller batches on time to first text, completion and cancellation through slot release.
+
 ## What the application saw
 
 Times are p95 milliseconds from the final [Python wheel](../../../hosts/message.py) and [Node package](../../../hosts/message.cjs). Each row includes 30 ordinary and 30 prepared turns. The first two columns measure time from submission to the first nonblank fragment. Preparation includes waiting for the receipt. The next column measures first text from the start of preparation on each turn, before taking p95. The last column measures the prepared stream through completion from submission.

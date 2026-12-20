@@ -69,6 +69,25 @@ slots still limit simultaneous inference. Call `ai.open(...)` again for a
 separate runtime or a new selection. Older v1 libraries without this
 extension raise `NotImplementedError` on `new_session()`.
 
+## Choose a prompt processing policy
+
+When interruptions are likely, request smaller batches in the catalog.
+Inspect the dispatch decision after draining a turn.
+
+```python
+catalog = {"models": [{"id": "local", "path": os.environ["PIO_TEST_MODEL"]}],
+           "prefill_policy": "interruptible"}
+with ai.open(catalog) as chat:
+    chat.load()
+    asyncio.run(reply(chat))
+    print(chat.explain_analyze()["schedule"]["prefill_policy"])
+```
+
+The [available preferences](../gen2-ffi/README.md#choose-a-prompt-processing-policy)
+include `first_text` for earlier output on a quiet Metal device.
+The default is `responsive`. Compare both first text and cancellation
+on your workload before changing it.
+
 ## Copy or edit text
 
 Pass `greedy=True` to `start()` or `stream()` for greedy decoding on one

@@ -118,6 +118,15 @@ another row in that approval supplies one.
   load can delay shutdown. Closing again is safe. The library stays mapped for
   Rust thread cleanup. Restart the process before replacing it.
 
+## Choose a prompt processing policy
+
+Add `prefill_policy: 'interruptible'` to a catalog to request smaller
+prompt batches. Use `'first_text'` when earlier output on Metal is worth
+potentially slower cancellation. The default is `'responsive'`. Inspect
+`(await chat.explainAnalyze())?.schedule?.prefill_policy` after the stream
+ends. The [planner](../gen2-ffi/README.md#choose-a-prompt-processing-policy)
+can adjust the preference when the host is busy.
+
 ## Copy or edit text with greedy decoding
 
 Pass `greedy: true` on a turn to select the highest scoring token at each step.
