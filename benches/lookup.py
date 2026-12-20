@@ -1,5 +1,6 @@
 """Check three-arm lookup recordings and independently replay the two planner windows."""
 import argparse
+from itertools import count
 import json
 from pathlib import Path
 
@@ -54,8 +55,11 @@ def compare(control, rows, width):
                               maximum_regression_percent=5, windows=windows))
 
 
-def check_row(row, expected_id, batches, case):
+def check_row(row, expected_id, batches, case, cancelled=False):
     arm, work, reading = row["arm"], row["draft"], row["reading"]
+    require(all(type(n) is int and n >= 0 for n in
+                (row["id"], arm, row["decodes"], reading["elapsed_us"], *work.values())),
+            "invalid counter or clock")
     require(row["id"] == expected_id, "request order")
     require(row["batches"] == batches, "prefill shape")
     require(positive(row["managed_mb"]) and row["managed_mb"] <= 4096, "managed budget")
@@ -70,22 +74,139 @@ def check_row(row, expected_id, batches, case):
         "copy": [(15, 0, 0, 0), (6, 10, 10, 5), (4, 12, 12, 3)],
         "edit": [(15, 0, 0, 0), (8, 8, 9, 5), (6, 10, 10, 3)],
     }.get(case, [(15, 0, 0, 0), (7, 8, 12, 6), (5, 11, 11, 4)])
-    require(counts == expected[arm], "lookup work")
+    if cancelled:
+        decodes, accepted, verified, blocks = counts
+        width = arm * 2
+        queued = width if blocks and decodes == blocks + 1 else 0
+        advanced = decodes + accepted
+        require(0 < decodes <= expected[arm][0] and 0 <= blocks <= expected[arm][3]
+                and blocks < decodes and bool(blocks) == bool(arm)
+                and accepted == verified == blocks * width
+                and row["tokens"] - int(row["tokens"] == 16) <= advanced
+                <= min(16, row["tokens"] + queued + 1), "cancelled lookup work")
+    else:
+        require(counts == expected[arm], "lookup work")
     require(work["proposed"] == work["verified"] and "lookup" not in work, "fixed trial")
     total = work["proposal_us"] + work["verification_us"]
     require(0 <= work["max_block_us"] <= total <= row["completion_us"]
             and bool(work["max_block_us"]) == bool(arm), "block timing")
 
 
+def choose(comparisons):
+    eligible = [c for c in comparisons if c["decision"] == "Qualified"]
+    if eligible:
+        return min(eligible, key=lambda c: max(w["challenger"]["completion_p95_us"]
+                                               for w in c["evidence"]["windows"]))["width"]
+
+
+def check_interrupt(row, after, delay):
+    release = row["release_us"]
+    require(type(row["cancelled"]) is bool and positive(row["tokens"])
+            and after <= row["tokens"] <= 16 and row["text_events"] == row["tokens"]
+            and (row["cancelled"] or row["tokens"] == 16), "cancellation outcome")
+    require(all(type(row[k]) is int and row[k] >= 0 for k in ("pause_us", "cancel_us", "terminal_us"))
+            and row["pause_us"] >= delay and row["cancel_us"] <= row["terminal_us"]
+            and positive(row["terminal_us"]), "cancellation clock")
+    elapsed = row["reading"]["elapsed_us"] - row["first_us"] - row["pause_us"]
+    require(row["terminal_us"] <= elapsed and
+            ((not row["cancelled"] and release is None) or positive(release) and release <= elapsed),
+            "release clock")
+    require(all(row[k] == row["draft"][k] for k in ("accepted", "max_block_us")),
+            "cancellation counters")
+
+
+def window_p95(arms, key):
+    return [[p95([row[key] for row in rows[i:i+30]]) for rows in arms] for i in (0, 30)]
+
+
+def delivery_review(arms, gaps, releases, limit):
+    def duration(us):
+        return dict(secs=0, nanos=us * 1000)
+
+    comparisons = [compare(arms[0], arms[i], WIDTHS[i]) for i in (1, 2)]
+    for i, candidate in enumerate(comparisons, 1):
+        if candidate["decision"] != "Qualified":
+            continue
+        if any(w[i] > limit for w in gaps):
+            candidate["decision"] = "DeliveryGapLimit"
+        elif any(w[i] >= 20_000 for w in releases):
+            candidate["decision"] = "CancellationLimit"
+    return dict(groups=60, first_visible_limit=duration(FIRST_US), block_limit=duration(BLOCK_US),
+                comparisons=comparisons, preferred=choose(comparisons),
+                delivery=dict(gap_limit=duration(limit), cancellation_limit=duration(20_000),
+                              cancellation_groups=60, gap_p95_us=gaps, release_p95_us=releases))
+
+
+def replay_delivery(lines):
+    meta = lines[0]
+    require(type(meta["seed"]) is int and 0 <= meta["seed"] < 2**64, "random seed")
+    groups = lines[1:-2]
+    require(60 <= len(groups) - 60 <= 75, "incomplete delivery series")
+    batches = [38 if meta["model"] == "qwen3-0.6b" else 61]
+    arms, stops = [[], [], []], [[], [], []]
+    records = iter(groups)
+    ids = count(4)
+    attempts = 0
+
+    def next_group(index, interrupt):
+        group = next(records, {})
+        require(group.get("group") == index and ("attempt" in group) == interrupt,
+                "delivery group identity")
+        order = ORDERS[(meta["offset"] + index + int(interrupt)) % 6]
+        require([r["arm"] for r in group["rows"]] == order, "arm order")
+        return group
+
+    for i in range(60):
+        full = next_group(i, False)
+        for row in full["rows"]:
+            require("cancelled" not in row and row["tokens"] == row["text_events"] == 16,
+                    "completed copy")
+            check_row(row, next(ids), batches, "copy")
+            arms[row["arm"]].append(row)
+
+        trigger = None
+        while True:
+            group = next_group(i, True)
+            attempts += 1
+            after, delay = group["after"], group["offset_us"]
+            require(group["attempt"] == attempts and type(after) is type(delay) is int
+                    and 4 <= after <= 6 and 0 <= delay <= 2500
+                    and trigger in (None, (after, delay)), "cancellation attempt")
+            trigger = after, delay
+            for row in group["rows"]:
+                check_row(row, next(ids), batches, "copy", row["cancelled"])
+                check_interrupt(row, after, delay)
+            matched = all(r["cancelled"] for r in group["rows"])
+            require(group["matched"] is matched, "cancellation match")
+            if matched:
+                for row in group["rows"]:
+                    stops[row["arm"]].append(row)
+                break
+    require(next(records, None) is None, "extra delivery group")
+    gaps = window_p95(arms, "longest_gap_us")
+    releases = window_p95(stops, "release_us")
+    result = dict(attempts=attempts, gap_p95_us=gaps, release_p95_us=releases, reviews={})
+    for limit, record in zip((20_000, 10_000), lines[-2:]):
+        review = delivery_review(arms, gaps, releases, limit)
+        require(record == dict(review=review), "delivery review")
+        result["reviews"][limit] = dict(preferred=review["preferred"],
+                                        decisions=[c["decision"] for c in review["comparisons"]])
+    return result
+
+
 def replay(lines):
-    require(len(lines) == 123, "expected two complete series")
+    require(lines, "expected complete series")
     meta = lines[0]
     require(meta["model"] in PINS and PINS[meta["model"]]["sha256"] == meta["sha256"]
             and metal(meta["device"]) and "Apple M4 Pro" in meta["device"]
             and meta["native"] == "8642541b255bfb5dc39cd351a178be09013a55d6", "model or device")
+    require(type(meta["offset"]) is int and 0 <= meta["offset"] < 6 and meta["cap"] == 16,
+            "workload settings")
+    if "seed" in meta:
+        return replay_delivery(lines)
+    require(len(lines) == 123, "expected two complete series")
     require(meta["first"] == dict(secs=0, nanos=FIRST_US * 1000)
-            and meta["block"] == dict(secs=0, nanos=BLOCK_US * 1000)
-            and meta["cap"] == 16, "workload settings")
+            and meta["block"] == dict(secs=0, nanos=BLOCK_US * 1000), "workload settings")
     result = {}
     transfer = lines[1].get("word") == "copy"
     frozen = "Four" if transfer and meta["model"] == "qwen3-0.6b" else None
@@ -104,11 +225,7 @@ def replay(lines):
                 arms[row["arm"]].append(row)
                 expected_id += 1
         comparisons = [compare(arms[0], arms[i], WIDTHS[i]) for i in (1, 2)]
-        eligible = [c for c in comparisons if c["decision"] == "Qualified"]
-        preferred = None
-        if eligible:
-            preferred = min(eligible, key=lambda c: max(w["challenger"]["completion_p95_us"]
-                                                        for w in c["evidence"]["windows"]))["width"]
+        preferred = choose(comparisons)
         review = dict(groups=60, first_visible_limit=meta["first"], block_limit=meta["block"],
                       comparisons=comparisons, preferred=preferred)
         require(lines[start+60] == dict(word=word, review=review, frozen=frozen), "review or freeze")

@@ -1,3 +1,4 @@
+from copy import deepcopy
 import json
 from pathlib import Path
 import unittest
@@ -8,8 +9,8 @@ import lookup
 ROOT = Path(__file__).parent / "results/embedded/lookup/matrix"
 
 
-def read(name):
-    return [json.loads(row) for row in (ROOT / name).read_text().splitlines()]
+def read(name, root=ROOT):
+    return [json.loads(row) for row in (root / name).read_text().splitlines()]
 
 
 class TestLookup(unittest.TestCase):
@@ -60,3 +61,94 @@ class TestLookup(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, reason):
                     lookup.replay(lines)
                 obj[key] = original
+
+
+DELIVERY = ROOT.parent / "delivery"
+
+
+def delivery(name):
+    return read(name, DELIVERY)
+
+
+class TestDelivery(unittest.TestCase):
+    def test_seeded_delivery_reviews_on_both_pins(self):
+        for series, offset, seed in (("initial", 0, 9801), ("repeat", 3, 9802)):
+            triggers = []
+            for label, model in (("qwen", "qwen3-0.6b"), ("llama", "llama-3.2-3b-instruct")):
+                with self.subTest(model=model, series=series):
+                    rows = delivery(f"{label}-{series}.jsonl")
+                    meta = rows[0]
+                    self.assertEqual((meta["model"], meta["offset"], meta["seed"]),
+                                     (model, offset, seed))
+                    lookup.replay(rows)
+                    triggers.append([(g["after"], g["offset_us"]) for g in rows if g.get("matched")])
+            self.assertEqual(triggers[0], triggers[1])
+
+    def test_cancel_with_verified_tokens_awaiting_delivery(self):
+        lines = delivery("qwen-initial.jsonl")
+        group = lines[2]
+        group["after"] = 4
+        stop = group["rows"][0]
+        stop.update(decodes=2, tokens=4, text_events=4)
+        lookup.replay(lines)
+        stop["decodes"] = 3
+        with self.assertRaisesRegex(ValueError, "cancelled lookup work"):
+            lookup.replay(lines)
+
+    def test_invalid_delivery(self):
+        lines = delivery("qwen-initial.jsonl")
+        group = lines[2]
+        stop = group["rows"][0]
+        for obj, key, value, reason in [
+            (group, "attempt", 2, "attempt"),
+            (group, "after", 3, "attempt"),
+            (group, "matched", False, "match"),
+            (stop, "arm", 0, "arm order"),
+            (stop, "pause_us", group["offset_us"] - 1, "clock"),
+            (stop, "cancel_us", stop["terminal_us"] + 1, "clock"),
+            (stop, "release_us", None, "clock"),
+            (stop, "release_us", stop["reading"]["elapsed_us"], "clock"),
+            (stop, "release_us", 1.5, "clock"),
+            (stop, "accepted", 0, "counters"),
+            (lines[-1]["review"], "preferred", "Four", "review"),
+            (lines[-2]["review"]["delivery"], "release_p95_us", [], "review"),
+        ]:
+            with self.subTest(key=key, value=value):
+                original = obj[key]
+                obj[key] = value
+                with self.assertRaisesRegex(ValueError, reason):
+                    lookup.replay(lines)
+                obj[key] = original
+
+    def test_retry_keeps_trigger_and_excludes_race(self):
+        lines = delivery("qwen-initial.jsonl")
+        race = deepcopy(lines[2])
+        race["matched"] = False
+        full = lines[1]["rows"][2]
+        race["rows"][0].update(full, id=7, cancelled=False, release_us=None,
+                               accepted=full["draft"]["accepted"],
+                               max_block_us=full["draft"]["max_block_us"])
+        for group in lines[2:-2]:
+            if "attempt" in group:
+                group["attempt"] += 1
+            for row in group["rows"]:
+                row["id"] += 3
+        lines.insert(2, race)
+        self.assertEqual(lookup.replay(lines)["attempts"], 61)
+        race["offset_us"] -= 1
+        with self.assertRaisesRegex(ValueError, "attempt"):
+            lookup.replay(lines)
+
+    def test_gap_inclusive_release_strict_in_either_window(self):
+        lines = delivery("qwen-initial.jsonl")
+        arms = [[row for group in lines if "group" in group and "attempt" not in group
+                 for row in group["rows"] if row["arm"] == arm] for arm in range(3)]
+        for i in range(2):
+            gaps = [[10_000] * 3 for _ in range(2)]
+            releases = [[19_999] * 3 for _ in range(2)]
+            releases[i][2] += 1
+            review = lookup.delivery_review(arms, gaps, releases, 10_000)
+            self.assertEqual(review["preferred"], "Two")
+            self.assertEqual(review["comparisons"][1]["decision"], "CancellationLimit")
+            gaps[i][1] += 1
+            self.assertIsNone(lookup.delivery_review(arms, gaps, releases, 10_000)["preferred"])
