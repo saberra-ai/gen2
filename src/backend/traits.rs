@@ -311,6 +311,10 @@ pub trait TokenPullerDyn {
 
     #[cfg(feature = "llama-prompt-lookup")]
     #[doc(hidden)]
+    fn set_prompt_lookup_width(&mut self, _width: crate::planning::LookupWidth) {}
+
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[doc(hidden)]
     fn set_prompt_lookup_budget(&mut self, _max_block_us: u64) {}
 
     /// Called only after successful terminal delivery on a disposable turn.

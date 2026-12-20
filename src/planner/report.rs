@@ -250,6 +250,9 @@ impl fmt::Display for ExecutionAnalysis {
             #[cfg(feature = "llama-prompt-lookup")]
             if let Some(policy) = plan.prompt_lookup {
                 writeln!(f, "Prompt lookup policy {policy:?}")?;
+                if let Some(width) = plan.lookup_trial {
+                    writeln!(f, "Lookup trial width {} proposals", width.proposals())?;
+                }
                 if let Some(us) = plan.lookup_block_budget_us {
                     writeln!(f, "Lookup block budget {us} µs")?;
                 }

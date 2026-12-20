@@ -1,4 +1,4 @@
-use crate::planning::LookupFeedback;
+use crate::planning::{LookupFeedback, LookupWidth};
 use std::time::Instant;
 
 use super::{DraftNext, DraftStats, ExecError, LlamaBatch, LlamaToken, NativePhase, TokenPuller};
@@ -34,6 +34,10 @@ impl PromptLookup {
 
     pub(super) fn observe(&mut self, token: LlamaToken) {
         self.predictor.observe(token.0 as u32);
+    }
+
+    pub(super) fn set_width(&mut self, width: LookupWidth) {
+        self.rows = self.rows.min(1 + width.proposals());
     }
 
     pub(super) fn set_budget(&mut self, us: u64) {
@@ -147,6 +151,24 @@ mod tests {
         assert_eq!(lookup.proposal_limit(10, 64), 0);
         lookup.rows = 2;
         assert_eq!(lookup.proposal_limit(10, 4), 1);
+    }
+
+    #[test]
+    fn lookup_width_only_narrows_the_current_request() {
+        for (width, proposals) in [(LookupWidth::Four, 4), (LookupWidth::Two, 2)] {
+            let mut lookup = PromptLookup::new(&[], LOOKUP_ROWS, 64);
+            lookup.set_width(width);
+            assert_eq!(lookup.proposal_limit(10, 4), proposals);
+            assert_eq!(lookup.proposal_limit(2, 4), 1);
+            assert_eq!(lookup.proposal_limit(10, 62), 1);
+            let mut small_batch = PromptLookup::new(&[], 2, 64);
+            small_batch.set_width(width);
+            assert_eq!(small_batch.proposal_limit(10, 4), 1);
+        }
+        assert_eq!(
+            PromptLookup::new(&[], LOOKUP_ROWS, 64).proposal_limit(10, 4),
+            4
+        );
     }
 
     #[test]

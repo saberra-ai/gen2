@@ -1049,13 +1049,19 @@ fn attach_user_turn(
         #[cfg(not(feature = "llama-prompt-lookup"))]
         let pull_spec = spec.clone();
         #[cfg(feature = "llama-prompt-lookup")]
-        let pull_spec = {
-            use crate::planning::{PromptLookupPolicy, Slot};
-            let mut pull_spec = spec.clone();
-            if chat.slot.as_ref().is_some_and(Slot::may_lookup_prompt)
-                && PromptLookupPolicy::for_spec(&spec, spec.max_tokens, true)
+        let lookup = chat
+            .slot
+            .as_ref()
+            .and_then(crate::planning::Slot::lookup_plan)
+            .filter(|_| {
+                use crate::planning::PromptLookupPolicy;
+                PromptLookupPolicy::for_spec(&spec, spec.max_tokens, true)
                     == PromptLookupPolicy::TryLookup
-            {
+            });
+        #[cfg(feature = "llama-prompt-lookup")]
+        let pull_spec = {
+            let mut pull_spec = spec.clone();
+            if lookup.is_some() {
                 pull_spec.speculative =
                     Some(crate::backend::common::speculative::SpeculativeMode::Pld);
             }
@@ -1067,12 +1073,12 @@ fn attach_user_turn(
         if chat.one_shot() {
             puller.0.discard_after_turn();
             #[cfg(feature = "llama-prompt-lookup")]
-            if let Some(us) = chat
-                .slot
-                .as_ref()
-                .and_then(crate::planning::Slot::lookup_block_budget_us)
-            {
-                puller.0.set_prompt_lookup_budget(us);
+            if let Some(plan) = lookup {
+                if let Some(width) = plan.lookup_trial {
+                    puller.0.set_prompt_lookup_width(width);
+                } else if let Some(us) = plan.lookup_block_budget_us {
+                    puller.0.set_prompt_lookup_budget(us);
+                }
             }
         }
         attach_generating_puller(chat, puller, spec);
@@ -2037,7 +2043,7 @@ pub(super) fn tick_active_chats(
     #[cfg(feature = "llama-prompt-lookup")]
     let lookup_allowed = selected.as_ref().and_then(|id| {
         let chat = &state.chats[id];
-        (chat.state.is_generating() && chat.slot.as_ref()?.may_lookup_prompt()).then(|| {
+        (chat.state.is_generating() && chat.slot.as_ref()?.lookup_plan().is_some()).then(|| {
             plan.prewarm_allowed
                 && !state
                     .chats

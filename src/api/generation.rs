@@ -145,12 +145,21 @@ impl<'m> Generation<'m> {
         self
     }
 
+    /// Try [Self::prompt_lookup] with a fixed ceiling on proposals per block.
+    /// The anchor is separate. Context, batch and output limits can shorten
+    /// blocks. This replaces any previous lookup setting, including a time limit.
+    #[cfg(feature = "llama-prompt-lookup")]
+    pub fn prompt_lookup_trial(mut self, width: crate::planning::LookupWidth) -> Self {
+        self.options.prompt_lookup = Some(PromptLookupRequest::Trial(width));
+        self
+    }
+
     /// Try [Self::prompt_lookup] with a soft time limit per block for proposal
     /// and verification together. An overrun on more than two tokens limits
     /// future proposals to two tokens. An overrun on two or fewer stops new
     /// proposals for this generation. In-flight work can exceed the limit.
     ///
-    /// Limits below one microsecond disable proposals. Calling either lookup
+    /// Limits below one microsecond disable proposals. Calling any lookup
     /// method replaces the previous setting.
     #[cfg(feature = "llama-prompt-lookup")]
     pub fn prompt_lookup_with_block_limit(mut self, max_block: std::time::Duration) -> Self {
@@ -549,6 +558,68 @@ mod tests {
             assert!(display.contains("Prompt lookup policy TryLookup"));
             assert!(display.contains("Prompt lookup 1 blocks"));
             assert!(!display.contains("DFlash2"));
+        }
+    }
+
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[test]
+    fn lookup_trial_replaces_limits_and_matches_dispatch() {
+        use crate::planning::{LookupWidth::*, PromptLookupPolicy::*};
+        use std::time::Duration;
+
+        for (history, width, proposals) in [(0, Two, 2), (4, Two, 2), (4, Four, 4)] {
+            let runtime = Runtime::builder()
+                .execution_history(history)
+                .build()
+                .unwrap();
+            let script = Script::new().say(["ok"]);
+            let model = runtime.scripted_in(script.clone(), 0);
+            let trial = || {
+                model
+                    .generate("go")
+                    .prompt_lookup_with_block_limit(Duration::ZERO)
+                    .prompt_lookup_trial(width)
+                    .options(GenerationOptions::new().greedy().max_tokens(8))
+            };
+            let preview = trial().explain_schedule();
+            assert_eq!(preview.lookup_trial, Some(width));
+            assert_eq!(preview.lookup_block_budget_us, None);
+            assert_eq!(preview.prompt_lookup, Some(TryLookup));
+            assert_eq!(
+                serde_json::to_value(preview).unwrap()["lookup_trial"],
+                format!("{width:?}")
+            );
+            assert_eq!(
+                trial().temperature(0.4).explain_schedule().prompt_lookup,
+                Some(NonGreedy)
+            );
+            let reset = trial().prompt_lookup().explain_schedule();
+            assert!(
+                serde_json::to_value(reset)
+                    .unwrap()
+                    .get("lookup_trial")
+                    .is_none()
+            );
+            let limited = trial()
+                .prompt_lookup_with_block_limit(Duration::ZERO)
+                .explain_schedule();
+            assert_eq!(limited.lookup_trial, None);
+            assert_eq!(limited.prompt_lookup, Some(StepBudget));
+            trial().run().unwrap();
+            assert_eq!(
+                script.specs_seen()[0].speculative,
+                Some(crate::backend::common::speculative::SpeculativeMode::Pld)
+            );
+            if history != 0 {
+                let id = runtime.execution_reports()[0].request_id;
+                let analysis = runtime.explain_analyze(id).unwrap();
+                assert_eq!(analysis.schedule, Some(preview));
+                assert!(
+                    analysis
+                        .to_string()
+                        .contains(&format!("Lookup trial width {proposals} proposals"))
+                );
+            }
         }
     }
 

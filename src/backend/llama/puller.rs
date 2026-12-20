@@ -1064,6 +1064,13 @@ impl crate::backend::traits::TokenPullerDyn for TokenPuller {
     }
 
     #[cfg(feature = "llama-prompt-lookup")]
+    fn set_prompt_lookup_width(&mut self, width: crate::planning::LookupWidth) {
+        if let Some(lookup) = &mut self.lookup {
+            lookup.set_width(width);
+        }
+    }
+
+    #[cfg(feature = "llama-prompt-lookup")]
     fn set_prompt_lookup_budget(&mut self, max_block_us: u64) {
         if let Some(lookup) = &mut self.lookup {
             lookup.set_budget(max_block_us);

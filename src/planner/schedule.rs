@@ -81,6 +81,27 @@ pub enum PrefillFallback {
     PromptShape,
 }
 
+/// Maximum proposals per verification block in a prompt lookup trial.
+#[cfg(feature = "llama-prompt-lookup")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum LookupWidth {
+    /// Propose up to two tokens.
+    Two,
+    /// Propose up to four tokens.
+    Four,
+}
+
+#[cfg(feature = "llama-prompt-lookup")]
+impl LookupWidth {
+    /// Number of proposals, excluding the anchor token.
+    pub fn proposals(self) -> usize {
+        match self {
+            Self::Two => 2,
+            Self::Four => 4,
+        }
+    }
+}
+
 /// Permission to try a cleared allocation for a fresh generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -186,6 +207,10 @@ pub struct SchedulePlan {
     #[cfg(feature = "llama-prompt-lookup")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_lookup: Option<PromptLookupPolicy>,
+    /// Requested proposal ceiling for an explicit width trial, even if declined.
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup_trial: Option<LookupWidth>,
     /// Requested soft limit for proposing and verifying one lookup block,
     /// in whole microseconds. Zero declines lookup.
     #[cfg(feature = "llama-prompt-lookup")]
@@ -229,6 +254,8 @@ impl HostState {
             context_policy: None,
             #[cfg(feature = "llama-prompt-lookup")]
             prompt_lookup: None,
+            #[cfg(feature = "llama-prompt-lookup")]
+            lookup_trial: None,
             #[cfg(feature = "llama-prompt-lookup")]
             lookup_block_budget_us: None,
             expected_context: None,

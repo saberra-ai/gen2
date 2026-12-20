@@ -87,6 +87,7 @@ impl ToolChoice {
 pub(super) enum PromptLookupRequest {
     Default,
     Limited(std::time::Duration),
+    Trial(crate::planning::LookupWidth),
 }
 
 /// The controls that mean the same thing on every backend (api_spec.md §12).
@@ -250,12 +251,14 @@ impl GenerationOptions {
                     }
                     _ => PromptLookupPolicy::Incompatible,
                 };
-                plan.lookup_block_budget_us = match request {
-                    PromptLookupRequest::Default => None,
+                match request {
+                    PromptLookupRequest::Default => {}
+                    PromptLookupRequest::Trial(width) => plan.lookup_trial = Some(width),
                     PromptLookupRequest::Limited(limit) => {
-                        Some(u64::try_from(limit.as_micros()).unwrap_or(u64::MAX))
+                        plan.lookup_block_budget_us =
+                            Some(u64::try_from(limit.as_micros()).unwrap_or(u64::MAX));
                     }
-                };
+                }
                 plan.prompt_lookup = Some(policy.with_block_budget(plan.lookup_block_budget_us));
             }
             #[cfg(feature = "backend-llamacpp")]

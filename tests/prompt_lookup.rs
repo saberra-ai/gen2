@@ -589,3 +589,11 @@ fn replay_prompt_lookup() {
         }
     }
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "calibration_matrix/meter.rs"]
+mod meter;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "prompt_lookup/matrix.rs"]
+mod matrix;

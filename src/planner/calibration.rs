@@ -632,8 +632,18 @@ impl Calibration {
                 return Err(InsufficientEvidence);
             }
         }
-        let (l1, l2) = l.split_at(WINDOW);
-        let (r1, r2) = r.split_at(WINDOW);
+        Self::compare_samples(&l, &r)
+    }
+
+    pub(super) fn compare_samples(
+        control: &[CostSample],
+        candidate: &[CostSample],
+    ) -> std::result::Result<CalibrationEvidence, Recommendation> {
+        if control.len() != HISTORY || candidate.len() != HISTORY {
+            return Err(Recommendation::InsufficientEvidence);
+        }
+        let (l1, l2) = control.split_at(WINDOW);
+        let (r1, r2) = candidate.split_at(WINDOW);
         Ok(CalibrationEvidence::new([
             CalibrationWindow::measure(l1, r1)?,
             CalibrationWindow::measure(l2, r2)?,
