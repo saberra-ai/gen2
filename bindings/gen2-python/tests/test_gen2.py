@@ -4,7 +4,7 @@ import os
 import tempfile
 import time
 import unittest
-from contextlib import aclosing
+from contextlib import ExitStack, aclosing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -37,6 +37,8 @@ class TurnOptionsTests(unittest.TestCase):
         native.gen2_v1_close.return_value.code = 0
         with Conversation(native, 7) as chat:
             chat.start("draft")
+            with self.assertRaises(NotImplementedError):
+                chat.new_session()
             for budget in (None, 16_000):
                 with self.assertRaises(NotImplementedError):
                     chat.start("draft", greedy=True, lookup_block_us=budget)
@@ -477,6 +479,75 @@ class CatalogTests(unittest.TestCase):
         with self.ai.open(MODEL) as chat:
             chat.load()
             asyncio.run(asyncio.wait_for(run(chat), 90))
+
+    @unittest.skipUnless(MODEL, "requires a local GGUF")
+    def test_sessions_share_load_and_keep_separate_turns(self):
+        with self.ai.open({"models": [{"id": "shared", "path": MODEL}], "gpu_layers": 0}) as root:
+            with self.assertRaises(Gen2Error) as idle:
+                root.new_session()
+            self.assertEqual(idle.exception.code, 5)
+            root.load()
+            load = root.load_report()
+            prompt = "Reply with one color."
+            root.start(prompt, 4, greedy=True)
+            self.assertTrue(drain(root))
+            previous = root.report()
+
+            def check_empty_turn(session):
+                session.start(prompt, 4, greedy=True)
+                self.assertTrue(drain(session))
+                report = session.report()
+                self.assertEqual(report["plan"]["session_revision"], 0)
+                self.assertEqual(report["plan"]["active_messages"], 0)
+                self.assertEqual(report["prompt_tokens"], previous["prompt_tokens"])
+                self.assertEqual(report["kv_reuse"], "Cold")
+                self.assertNotEqual(report["request_id"], previous["request_id"])
+                return report
+
+            root.prepare_message("private draft")
+            with root.new_session() as second:
+                self.assertIsNone(second.preparation())
+                self.assertIsNone(second.report())
+                self.assertIsNone(second.explain_analyze())
+                self.assertFalse(second.withdraw())
+                self.assertTrue(root.withdraw())
+                self.assertEqual(second.load_report(), load)
+                other = check_empty_turn(second)
+                self.assertEqual(root.report(), previous)
+                self.assertEqual(root.explain_analyze()["report"], previous)
+                root.start("Count to one hundred.", 128)
+                with root.new_session() as third:
+                    self.assertFalse(third.cancel())
+                    root.close()
+                    with self.assertRaises(Gen2Error) as stale:
+                        root.new_session()
+                    self.assertEqual(stale.exception.code, -2)
+                    self.assertNotEqual(check_empty_turn(third)["request_id"], other["request_id"])
+                    self.assertEqual(third.explain_analyze()["load"]["id"], load["id"])
+                self.assertEqual(second.explain_analyze()["report"], other)
+                second.start("Another color?", 4, greedy=True)
+                self.assertTrue(drain(second))
+                self.assertGreater(second.report()["prompt_tokens"], other["prompt_tokens"])
+
+    @unittest.skipUnless(MODEL, "requires a local GGUF")
+    def test_two_active_sessions_among_500_share_host_pressure(self):
+        with self.ai.open(MODEL) as root, ExitStack() as stack:
+            root.load()
+            sessions = [stack.enter_context(root.new_session()) for _ in range(500)]
+            first, last = sessions[0], sessions[-1]
+            first.start("Name a river.", 4, greedy=True)
+            last.start("Name a tree.", 8, greedy=True)
+            self.assertTrue(drain(last))
+            self.assertTrue(drain(first))
+            self.assertEqual(first.explain_analyze()["report"]["plan"]["max_tokens"], 4)
+            self.assertEqual(last.explain_analyze()["report"]["plan"]["max_tokens"], 8)
+            self.assertIsNone(sessions[1].report())
+            sessions[1].signals(memory=4)
+            first.start("Another river?", 4)
+            with self.assertRaises(Gen2Error):
+                drain(first)
+            self.assertEqual(first.report()["outcome"], "Refused")
+            self.assertEqual(last.report()["plan"]["max_tokens"], 8)
 
     @unittest.skipUnless(MODEL, "requires a local GGUF")
     def test_live_interrupt_and_reuse(self):

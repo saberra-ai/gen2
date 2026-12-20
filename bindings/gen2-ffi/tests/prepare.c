@@ -56,6 +56,7 @@ int main(int argc, char **argv) {
     assert(opened.code == GEN2_OK);
     uint64_t h = opened.value;
     const char *draft = "A private question. Name a blue fruit.";
+    assert(gen2_v1_new_session(h).code == GEN2_IDLE);
     assert(gen2_v1_load(h).code == GEN2_OK);
     assert(gen2_v1_prepare_message(h, NULL).code == GEN2_INVALID);
     assert(gen2_v1_prepare_message(h, draft).code == GEN2_OK);
@@ -99,6 +100,13 @@ int main(int argc, char **argv) {
     power.power_saving = 0;
     assert(gen2_v1_signals(h, power).code == GEN2_OK);
     assert(gen2_v1_prepare_message(h, draft).code == GEN2_OK);
+    gen2_result next = gen2_v1_new_session(h);
+    assert(next.code == GEN2_OK && next.value != h);
+    assert(gen2_v1_preparation(next.value, NULL, 0).code == GEN2_IDLE);
+    assert(gen2_v1_report(next.value, NULL, 0).code == GEN2_IDLE);
     assert(gen2_v1_close(h).code == GEN2_OK);
+    assert(gen2_v1_new_session(h).code == GEN2_STALE);
+    answer(next.value, draft, 0, 0);
+    assert(gen2_v1_close(next.value).code == GEN2_OK);
     puts("Preparation passed");
 }

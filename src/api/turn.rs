@@ -385,6 +385,7 @@ pub struct Turn<'a> {
     raw_grammar: bool,
     schema_prepared: bool,
     one_shot: bool,
+    receipt: Option<crate::planning::ExecutionReceipt>,
     observation: Option<(
         crate::planning::RequestId,
         Arc<crate::planning::ControllerClock>,
@@ -415,6 +416,7 @@ impl<'a> Turn<'a> {
             one_shot: false,
             resume_costs: None,
             draft_policy: None,
+            receipt: None,
             observation: model
                 .history()
                 .map(|h| (request_id.unwrap_or_else(|| h.next()), Arc::default())),
@@ -686,6 +688,17 @@ impl<'a> Turn<'a> {
     /// Lookup key for this invocation when the runtime collects reports.
     pub fn request_id(&self) -> Option<crate::planning::RequestId> {
         self.observation.as_ref().map(|(id, _)| *id)
+    }
+
+    /// Keep this turn's report and analysis even after runtime history eviction.
+    /// Request before dispatch. Returns None when execution history is disabled.
+    pub fn execution_receipt(&mut self) -> Option<crate::planning::ExecutionReceipt> {
+        self.observation.as_ref()?;
+        Some(
+            self.receipt
+                .get_or_insert_with(crate::planning::ExecutionReceipt::new)
+                .clone(),
+        )
     }
 
     /// Preview scheduling advice without dispatch. The controller can
@@ -1109,7 +1122,7 @@ impl<'a> Turn<'a> {
         }
     }
 
-    fn dispatch(self, microphone: bool) -> Result<Dispatch<'a>> {
+    fn dispatch(mut self, microphone: bool) -> Result<Dispatch<'a>> {
         let priority = self.scheduling.current_priority();
         // Pin before freezing the plan. Defer a pin error to the usual
         // admission point so rejected turns still get a report.
@@ -1118,6 +1131,7 @@ impl<'a> Turn<'a> {
             requires_restore: self.model.loaded().requires_restore(),
         };
         let schedule = self.schedule_at(priority, microphone, residency.requires_restore);
+        let receipt = self.receipt.take();
         let mut recording =
             self.observation
                 .as_ref()
@@ -1136,6 +1150,7 @@ impl<'a> Turn<'a> {
                         self.explain_at(priority, residency.requires_restore),
                         self.model.handle_load_trace.clone(),
                         clock.clone(),
+                        receipt,
                     )
                 });
         let result = self.begin_dispatch(microphone, schedule, priority, residency, &mut recording);

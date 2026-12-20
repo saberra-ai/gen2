@@ -6,7 +6,8 @@ use gen2::{
     event::Canceller,
     model::ThinkingMode,
     planning::{
-        Candidate, DegradationPolicy, HostSignals, Pressure, Request, RequestId, Task, Thermal,
+        Candidate, DegradationPolicy, ExecutionReceipt, HostSignals, Pressure, Request, Task,
+        Thermal,
     },
 };
 use std::{
@@ -116,10 +117,10 @@ impl Buffer {
 }
 
 struct Conversation {
-    plan: Plan,
-    latest: Option<RequestId>,
+    plan: Arc<Plan>,
+    latest: Option<ExecutionReceipt>,
     pending_analysis: Option<String>,
-    load_report: Option<String>,
+    load_report: Option<Arc<str>>,
     model: Option<Model>,
     session: Arc<Mutex<Session>>,
     #[cfg(feature = "llama")]
@@ -136,7 +137,6 @@ enum Decoding {
 struct Worker {
     #[cfg(feature = "llama")]
     preparation: Option<Box<gen2::planning::QueuedMessage>>,
-    request_id: Option<RequestId>,
     cancel: Canceller,
     events: Receiver<(i32, String)>,
     pending: Option<(i32, String)>,
@@ -149,7 +149,7 @@ impl Worker {
         prompt: String,
         tokens: u32,
         decoding: Decoding,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<ExecutionReceipt>)> {
         let session = conversation.session.clone();
         let (ready, setup) = mpsc::channel();
         let (tx, events) = mpsc::sync_channel(16);
@@ -161,13 +161,16 @@ impl Worker {
                     .user(prompt)
                     .reasoning(ThinkingMode::Off)
                     .max_tokens(tokens as usize);
-                let turn = match decoding {
+                let mut turn = match decoding {
                     Decoding::Sample => turn,
                     Decoding::Greedy => turn.greedy(),
                     #[cfg(feature = "llama-prompt-lookup")]
                     Decoding::Lookup(limit) => turn.greedy().prompt_lookup_with_block_limit(limit),
                 };
-                if ready.send((turn.canceller(), turn.request_id())).is_err() {
+                if ready
+                    .send((turn.canceller(), turn.execution_receipt()))
+                    .is_err()
+                {
                     return Ok(());
                 }
                 let mut stream = turn.stream().map_err(failure)?;
@@ -186,19 +189,21 @@ impl Worker {
                 Ok(())
             })
             .map_err(|e| (RESOURCE, e.to_string()))?;
-        let Ok((cancel, request_id)) = setup.recv() else {
+        let Ok((cancel, receipt)) = setup.recv() else {
             let _ = thread.join();
             return Err(panic_error());
         };
-        Ok(Self {
-            #[cfg(feature = "llama")]
-            preparation: conversation.preparation.take(),
-            request_id,
-            cancel,
-            events,
-            pending: None,
-            thread,
-        })
+        Ok((
+            Self {
+                #[cfg(feature = "llama")]
+                preparation: conversation.preparation.take(),
+                cancel,
+                events,
+                pending: None,
+                thread,
+            },
+            receipt,
+        ))
     }
     fn join(self) -> Result<()> {
         drop(self.events);
@@ -278,12 +283,28 @@ pub unsafe extern "C" fn gen2_v1_open_catalog(
 }
 
 fn open(catalog: Catalog, budget_mb: u64, context: u32) -> Result<Reply> {
+    register(Arc::new(catalog.plan(budget_mb, context)?), None, None)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gen2_v1_new_session(id: u64) -> Reply {
+    boundary(|| {
+        access(id, |c| {
+            let Some(model) = &c.model else {
+                return Ok(status(IDLE));
+            };
+            register(c.plan.clone(), Some(model.clone()), c.load_report.clone())
+        })
+    })
+}
+
+fn register(plan: Arc<Plan>, model: Option<Model>, load_report: Option<Arc<str>>) -> Result<Reply> {
     let slot = Arc::new(Mutex::new(Some(Conversation {
-        plan: catalog.plan(budget_mb, context)?,
+        plan,
         latest: None,
         pending_analysis: None,
-        load_report: None,
-        model: None,
+        load_report,
+        model,
         session: Arc::new(Mutex::new(Session::new())),
         #[cfg(feature = "llama")]
         preparation: None,
@@ -322,7 +343,7 @@ pub extern "C" fn gen2_v1_load(id: u64) -> Reply {
         access(id, |c| {
             if c.model.is_none() {
                 let report = c.plan.request.load_with_policy(&c.plan.policy);
-                c.load_report = Some(serde_json::to_string(&report).map_err(failure)?);
+                c.load_report = Some(serde_json::to_string(&report).map_err(failure)?.into());
                 c.model = Some(report.result.map_err(failure)?);
             }
             Ok(status(OK))
@@ -402,13 +423,10 @@ pub unsafe extern "C" fn gen2_v1_report(id: u64, out: *mut c_char, cap: usize) -
             if c.active.is_some() {
                 return Ok(status(PENDING));
             }
-            let Some(report) = c
-                .latest
-                .and_then(|key| c.plan.runtime.execution_report(key))
-            else {
+            let Some(report) = c.latest.as_ref().and_then(ExecutionReceipt::report) else {
                 return Ok(status(IDLE));
             };
-            Ok(buf.write(OK, &serde_json::to_string(&*report).map_err(failure)?))
+            Ok(buf.write(OK, &serde_json::to_string(report).map_err(failure)?))
         })
     })
 }
@@ -426,8 +444,10 @@ pub unsafe extern "C" fn gen2_v1_explain_analyze(id: u64, out: *mut c_char, cap:
             let json = match c.pending_analysis.take() {
                 Some(json) => json,
                 None => {
-                    let Some(analysis) =
-                        c.latest.and_then(|key| c.plan.runtime.explain_analyze(key))
+                    let Some(analysis) = c
+                        .latest
+                        .as_ref()
+                        .and_then(ExecutionReceipt::explain_analyze)
                     else {
                         return Ok(status(IDLE));
                     };
@@ -564,13 +584,13 @@ unsafe fn start(id: u64, prompt: *const c_char, tokens: u32, decoding: Decoding)
                     "token limit outside the declared output range".into(),
                 ));
             }
-            let worker =
+            let (worker, receipt) =
                 Worker::start(model.clone(), c, unsafe { text(prompt) }?, tokens, decoding)?;
             #[cfg(feature = "llama")]
             let value = u64::from(worker.preparation.is_some());
             #[cfg(not(feature = "llama"))]
             let value = 0;
-            c.latest = worker.request_id;
+            c.latest = receipt;
             c.pending_analysis = None;
             c.active = Some(worker);
             Ok(Reply { code: OK, value })

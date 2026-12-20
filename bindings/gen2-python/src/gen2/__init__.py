@@ -65,6 +65,8 @@ class Gen2:
         if hasattr(native, "gen2_v1_start_greedy"):
             self._bind(native, "start_greedy", handle, c.c_char_p, c.c_uint32, c.c_uint32)
         self._bind(native, "signals", handle, _Signals)
+        if hasattr(native, "gen2_v1_new_session"):
+            self._bind(native, "new_session", handle)
         if hasattr(native, "gen2_v1_prepare_message"):
             self._bind(native, "prepare_message", handle, c.c_char_p)
             self._bind(native, "preparation", handle, c.POINTER(c.c_char), c.c_size_t)
@@ -128,6 +130,13 @@ class Conversation:
 
     def load(self):
         _check(self._native.gen2_v1_load(self._handle), "load")
+
+    def new_session(self):
+        """Start with empty history on the same loaded model and shared host budget."""
+        if not hasattr(self._native, "gen2_v1_new_session"):
+            raise NotImplementedError("This library lacks gen2_v1_new_session")
+        result = self._native.gen2_v1_new_session(self._handle)
+        return Conversation(self._native, _check(result, "new_session"))
 
     def load_report(self):
         return self._read("load_report")

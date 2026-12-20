@@ -123,7 +123,7 @@ Supply an approved catalog with task scores and cold or resident costs. For meas
 | `Linear` | First visible time plus the remaining token intervals and validation. Include setup in cold catalog costs. |
 | `Unknown` | Missing costs, absent or zero expected length, or arithmetic overflow. If all timings are unknown, the target cannot separate the candidates. |
 
-The [C, Python and Node catalogs](../bindings/gen2-ffi/README.md#rank-models-by-response-time) accept both targets and cold estimates. Each handle starts a separate runtime.
+The [C, Python and Node catalogs](../bindings/gen2-ffi/README.md#rank-models-by-response-time) accept both targets and cold estimates. Opening a catalog starts a runtime. C and Python hosts can [share the selected model](../bindings/gen2-ffi/README.md#share-a-loaded-model) across independent conversations.
 
 Give each prompt template and length range a distinct workload label. A fresh template can take longer even with the same output schema. The two targets compare separate estimates. Use the [deadline report](#check-two-latency-targets-together) to count requests that actually met both. See the [CPU extraction experiment](../benches/results/embedded/energy/deadlines/README.md) for a complete selection and validation run.
 
@@ -416,6 +416,8 @@ if let Some(analysis) = id.and_then(|id| runtime.explain_analyze(id)) {
 }
 let reply = result?;
 ```
+
+When several sessions share a runtime, later completions can evict a report before you read it. Call `turn.execution_receipt()` on a mutable turn before dispatch to retain its diagnostics independently of the history limit. It returns `None` when history is disabled. After the turn ends, use `receipt.report()` or `receipt.explain_analyze()`. Drop receipts when you finish inspecting them. Each retained receipt keeps a report and its timing and load data alive.
 
 The version 1 analysis joins a turn report with controller timing, scheduling waits, prompt batches, decode timing, cache decisions and any draft decision. Compare `draft_at_dispatch` with `draft` to see a later veto. A failure code identifies the category without copying a backend message. A read runs no inference and returns an owned snapshot. After a stream ends, a later read can include the controller's release time. An unfinished or evicted request has no entry.
 

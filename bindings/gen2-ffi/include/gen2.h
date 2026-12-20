@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-/* One handle owns an offline planner request, model and mutable session.
+/* Each handle owns an independent mutable session.
  * Calls on different handles can run concurrently. Calls on one handle
  * serialize. Assign one consumer to each conversation. Another thread
  * may cancel or close. Synchronize between turns to avoid cancelling a
@@ -34,6 +34,10 @@ gen2_result gen2_v1_open(const char *gguf, uint64_t budget_mb, uint32_t context)
 gen2_result gen2_v1_open_catalog(const char *json, uint64_t budget_mb, uint32_t context);
 gen2_result gen2_v1_explain(uint64_t handle, char *out, size_t cap);
 gen2_result gen2_v1_load(uint64_t handle);
+/* OK returns a new handle with empty history on the same loaded model.
+ * IDLE before load. Host signals, budget and load report are shared.
+ * Close each handle independently, in any order. */
+gen2_result gen2_v1_new_session(uint64_t handle);
 /* Latest load attempt as JSON, including failures. IDLE before load.
  * A retry replaces it. Loading an already loaded model preserves it. */
 gen2_result gen2_v1_load_report(uint64_t handle, char *out, size_t cap);

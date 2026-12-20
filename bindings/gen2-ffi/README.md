@@ -59,6 +59,22 @@ query, retry the read later or close. Fallible registry reservation and
 worker creation report `GEN2_RESOURCE`. Rust allocator exhaustion and
 native aborts remain process fatal.
 
+## Share a loaded model
+
+After a successful load, call `gen2_v1_new_session(handle)`. On `GEN2_OK`,
+`value` holds a new handle ready for its first turn. Before load the
+call returns `GEN2_IDLE`. Check for this optional symbol on older v1 libraries.
+
+Each handle starts with empty history and owns its stream, cancellation,
+preparation and latest turn report. You can create another session while a
+turn is active. Close each handle once, in any order. Closing the original
+leaves the others usable.
+
+The handles share one runtime, frozen selection, loaded model and original
+load report. Send host signals through any handle in that group. Pressure
+and the resident memory budget apply to the group. A session handle reserves
+no dedicated inference slot. The scheduler admits work when submitted.
+
 ## Copy or edit text on one turn
 
 Call `gen2_v1_start_greedy(handle, prompt, tokens, 0)` for ordinary greedy
@@ -141,8 +157,8 @@ builds retain the ABI and return `GEN2_IDLE` for this extension.
 Use `gen2_v1_open(path, budget_mb, context)` for a single installed file
 with no degradation. To choose from several approved local GGUFs, pass
 a trusted JSON string to `gen2_v1_open_catalog(json, budget_mb, context)`.
-Both calls return one conversation handle. The runtime budget applies
-to that handle. The first EXPLAIN or load freezes the primary plan.
+Both calls return one conversation handle. The runtime budget covers
+that handle and any sessions created from it. The first EXPLAIN or load freezes the primary plan.
 Read `selected` for its catalog ID or JSON null on refusal.
 
 For example, a host calling `gen2_v1_open_catalog(json, 4096, 8192)`
@@ -310,6 +326,6 @@ An attempt denied at preview has no commit.
 | 1 | [Swift and JNI examples](../../examples/embedded-mobile/README.md) | llama.cpp, Qwen3 0.6B Q4_K_M | macOS probes, Swift simulator run, arm64 iOS and Android builds |
 
 The C and C++ tests use POSIX threads. Physical mobile operation is
-unverified. Each handle loads one model. Version 1 omits persistent
+unverified. Each handle uses one model. Version 1 omits persistent
 sessions, callbacks, multimodal inputs, tools and separate draft models.
 It disables reasoning for text turns.

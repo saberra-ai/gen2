@@ -523,6 +523,63 @@ struct Entry {
     clock: Arc<super::ControllerClock>,
 }
 
+impl Entry {
+    fn analysis(&self) -> ExecutionAnalysis {
+        let Entry {
+            failure_code,
+            report,
+            load,
+            clock,
+        } = self;
+        let draft = clock.draft.get();
+        ExecutionAnalysis {
+            version: 1,
+            report: (**report).clone(),
+            #[cfg(feature = "validation")]
+            validation: clock.validation.get().map(|v| v.snapshot()),
+            failure_code: *failure_code,
+            emergency_action: clock.emergency_action.get().copied(),
+            load: load.as_deref().cloned(),
+            controller: clock.snapshot(),
+            #[cfg(feature = "backend-llamacpp")]
+            retained_boundary: clock.retained.get().and_then(|w| w.boundary.get()).copied(),
+            native: clock
+                .native
+                .get()
+                .map(super::NativeRecorder::snapshot)
+                .unwrap_or_default(),
+            schedule: clock.schedule.get().copied(),
+            prefill: clock.prefill.get().map(|stats| **stats),
+            decode: clock.decode.get().map(|stats| **stats),
+            yields: clock.yields.get().copied(),
+            resume: clock.resume.get().and_then(|r| r.plan.get()).copied(),
+            draft_at_dispatch: draft.map(|r| r.initial),
+            draft: draft.map(|r| r.decision()),
+        }
+    }
+}
+
+/// A single turn's diagnostics, retained independently of runtime history eviction.
+/// Clones share the same report and live controller timings.
+#[derive(Clone)]
+pub struct ExecutionReceipt(Arc<OnceLock<Entry>>);
+
+impl ExecutionReceipt {
+    pub(crate) fn new() -> Self {
+        Self(Arc::default())
+    }
+
+    /// Returns None until the turn ends, or if it was never dispatched.
+    pub fn report(&self) -> Option<&ExecutionReport> {
+        Some(&self.0.get()?.report)
+    }
+
+    /// Includes any controller timings that have settled since the turn ended.
+    pub fn explain_analyze(&self) -> Option<ExecutionAnalysis> {
+        self.0.get().map(Entry::analysis)
+    }
+}
+
 pub(crate) struct History {
     capacity: usize,
     next: AtomicU64,
@@ -572,37 +629,7 @@ impl History {
     }
 
     pub(crate) fn analysis(&self, id: RequestId) -> Option<ExecutionAnalysis> {
-        let Entry {
-            failure_code,
-            report,
-            load,
-            clock,
-        } = self.lookup(id, Entry::clone)?;
-        let draft = clock.draft.get();
-        Some(ExecutionAnalysis {
-            version: 1,
-            report: (*report).clone(),
-            #[cfg(feature = "validation")]
-            validation: clock.validation.get().map(|v| v.snapshot()),
-            failure_code,
-            emergency_action: clock.emergency_action.get().copied(),
-            load: load.as_deref().cloned(),
-            controller: clock.snapshot(),
-            #[cfg(feature = "backend-llamacpp")]
-            retained_boundary: clock.retained.get().and_then(|w| w.boundary.get()).copied(),
-            native: clock
-                .native
-                .get()
-                .map(super::NativeRecorder::snapshot)
-                .unwrap_or_default(),
-            schedule: clock.schedule.get().copied(),
-            prefill: clock.prefill.get().map(|stats| **stats),
-            decode: clock.decode.get().map(|stats| **stats),
-            yields: clock.yields.get().copied(),
-            resume: clock.resume.get().and_then(|r| r.plan.get()).copied(),
-            draft_at_dispatch: draft.map(|r| r.initial),
-            draft: draft.map(|r| r.decision()),
-        })
+        self.lookup(id, Entry::clone).map(|entry| entry.analysis())
     }
 
     fn record(&self, entry: Entry) {
@@ -663,6 +690,7 @@ fn elapsed(start: Instant) -> u64 {
 }
 
 pub(crate) struct Recording {
+    receipt: Option<ExecutionReceipt>,
     load: Option<Arc<LoadTrace>>,
     history: Arc<History>,
     report: Option<ExecutionReport>,
@@ -678,12 +706,14 @@ impl Recording {
         plan: TurnPlan,
         load: Option<Arc<LoadTrace>>,
         clock: Arc<super::ControllerClock>,
+        receipt: Option<ExecutionReceipt>,
     ) -> Box<Self> {
         let start = *clock.dispatch.get_or_init(Instant::now);
         #[cfg(feature = "backend-llamacpp")]
         clock.native.get_or_init(Default::default);
         Box::new(Self {
             history,
+            receipt,
             load,
             clock,
             reuse: None,
@@ -755,12 +785,16 @@ impl Recording {
         report.longest_text_gap_us =
             (report.text_events > 1).then(|| clocks.max_gap.load(Ordering::Relaxed));
         let report = Arc::new(report);
-        self.history.record(Entry {
+        let entry = Entry {
             failure_code,
             report: Arc::clone(&report),
             clock: self.clock.clone(),
             load: self.load.take(),
-        });
+        };
+        if let Some(receipt) = self.receipt.take() {
+            let _ = receipt.0.set(entry.clone());
+        }
+        self.history.record(entry);
         report
     }
 
@@ -908,6 +942,33 @@ mod tests {
     }
 
     #[test]
+    fn retained_turn_survives_eviction_without_extending_history() {
+        let runtime = Runtime::builder().execution_history(1).build().unwrap();
+        let model = runtime.scripted_in(Script::new().say(["ok"]), 0);
+        let mut session = Session::new();
+        let mut turn = model.turn(&mut session).user("first");
+        let id = turn.request_id().unwrap();
+        let receipt = turn.execution_receipt().unwrap();
+        let duplicate = turn.execution_receipt().unwrap();
+        assert!(receipt.report().is_none());
+        assert!(receipt.explain_analyze().is_none());
+        turn.run().unwrap();
+        let mut refused = model
+            .turn(&mut session)
+            .user("second")
+            .tool_choice(ToolChoice::Required);
+        let other = refused.execution_receipt().unwrap();
+        assert!(refused.run().is_err());
+        assert_eq!(other.report().unwrap().outcome, Outcome::Refused);
+        assert!(runtime.execution_report(id).is_none());
+        assert_eq!(receipt.report().unwrap().request_id, id);
+        assert_eq!(
+            duplicate.explain_analyze().unwrap().report.outcome,
+            Outcome::Stop
+        );
+    }
+
+    #[test]
     fn failure_analysis_discards_arbitrary_backend_text() {
         use crate::test_support::Step;
         let runtime = Runtime::builder().execution_history(1).build().unwrap();
@@ -1051,7 +1112,7 @@ mod resident_tests {
         let id = history.next();
         let plan = model.turn(&mut Session::new()).max_tokens(4).explain();
         let clock = Arc::new(ControllerClock::default());
-        let mut recording = Recording::start(history.clone(), id, plan, None, clock.clone());
+        let mut recording = Recording::start(history.clone(), id, plan, None, clock.clone(), None);
         let host = HostState::default();
         clock.schedule.set(host.schedule()).unwrap();
         let drafted = accepted.is_some();

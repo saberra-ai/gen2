@@ -94,8 +94,8 @@ pub use crate::api::runtime::planning::{
 #[cfg(feature = "tokio")]
 pub(crate) use report::Delivery;
 pub use report::{
-    EmergencyAction, ExecutionAnalysis, ExecutionReport, LoadCommit, LoadId, LoadTrace, Outcome,
-    RequestId, TurnPlan,
+    EmergencyAction, ExecutionAnalysis, ExecutionReceipt, ExecutionReport, LoadCommit, LoadId,
+    LoadTrace, Outcome, RequestId, TurnPlan,
 };
 pub(crate) use report::{History, Recording};
 pub(crate) use selection::TaskQuality;

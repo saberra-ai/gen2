@@ -42,11 +42,32 @@ with ai.open(os.environ["PIO_TEST_MODEL"], budget_mb=4096, context=2048) as chat
     print(chat.report()["outcome"])
 ```
 
-Each conversation has its own runtime and memory budget. Use one consumer
+Each `ai.open(...)` creates a runtime with its own memory budget. Use one consumer
 per conversation. Opening, previewing, loading and closing can block.
 Run them off the UI thread. Closing stops any active worker and joins it.
 Use `aclosing` to cancel and drain the stream on an early exit. Reuse
 the conversation after it drains. Partial text remains in history.
+
+## Share a loaded model
+
+Use `new_session()` for independent conversations on one approved model.
+Open and load the model once. Each new session starts with empty history
+and its own stream, cancellation, preparation and turn report.
+
+```python
+with ai.open(os.environ["PIO_TEST_MODEL"]) as root:
+    root.load()
+    with root.new_session() as first, root.new_session() as second:
+        asyncio.run(reply(first))
+        asyncio.run(reply(second))
+        print(first.report(), second.report())
+```
+
+Closing the original leaves the other sessions usable. They share the
+selection, original load report, resident budget and host signals. Native
+slots still limit simultaneous inference. Call `ai.open(...)` again for a
+separate runtime or a new selection. Older v1 libraries without this
+extension raise `NotImplementedError` on `new_session()`.
 
 ## Copy or edit text
 
@@ -147,7 +168,7 @@ Set [cold costs per window](../gen2-ffi/README.md#time-each-approved-window)
 when estimates differ by context. A row with no estimate stays unknown if
 another row in that approval supplies one.
 
-The first preview freezes the primary selection. Open a new conversation
+The first preview freezes the primary selection. Call `ai.open(...)` again
 to refresh it. Only an authorized retry gets a fresh observation.
 The returned reports include catalog IDs, so keep identifiers safe to log.
 
