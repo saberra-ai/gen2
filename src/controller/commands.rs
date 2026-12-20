@@ -1066,6 +1066,14 @@ fn attach_user_turn(
             .pull_cancellable(pull_spec, chat.cancel.clone())?;
         if chat.one_shot() {
             puller.0.discard_after_turn();
+            #[cfg(feature = "llama-prompt-lookup")]
+            if let Some(us) = chat
+                .slot
+                .as_ref()
+                .and_then(crate::planning::Slot::lookup_block_budget_us)
+            {
+                puller.0.set_prompt_lookup_budget(us);
+            }
         }
         attach_generating_puller(chat, puller, spec);
     }

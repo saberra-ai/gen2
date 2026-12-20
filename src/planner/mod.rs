@@ -27,6 +27,8 @@ pub use calibration::{
     ReplyForecast, WindowCosts,
 };
 mod decode;
+#[cfg(feature = "llama-prompt-lookup")]
+pub use decode::LookupFeedback;
 pub use decode::{DecodeStats, DraftStats, FirstSample};
 mod draft;
 mod draft_calibration;

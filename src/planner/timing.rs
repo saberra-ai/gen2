@@ -160,6 +160,15 @@ impl Slot {
     }
 
     #[cfg(feature = "llama-prompt-lookup")]
+    pub(crate) fn lookup_block_budget_us(&self) -> Option<u64> {
+        self.clock
+            .schedule
+            .get()
+            .filter(|_| self.may_lookup_prompt())?
+            .lookup_block_budget_us
+    }
+
+    #[cfg(feature = "llama-prompt-lookup")]
     pub(crate) fn may_lookup_prompt(&self) -> bool {
         self.clock.schedule.get().is_some_and(|plan| {
             plan.one_shot && plan.prompt_lookup == Some(super::PromptLookupPolicy::TryLookup)

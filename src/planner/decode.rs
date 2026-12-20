@@ -46,6 +46,53 @@ pub struct DraftStats {
     pub proposal_us: u64,
     pub verification_us: u64,
     pub max_block_us: u64,
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup: Option<LookupFeedback>,
+}
+
+/// State after the last completed block of a time-limited prompt lookup.
+#[cfg(feature = "llama-prompt-lookup")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct LookupFeedback {
+    pub overruns: u8,
+    /// Ceiling for subsequent proposals. Zero leaves only ordinary decoding.
+    pub proposal_limit: usize,
+}
+
+#[cfg(feature = "llama-prompt-lookup")]
+impl LookupFeedback {
+    pub(crate) fn new(proposal_limit: usize) -> Self {
+        Self {
+            overruns: 0,
+            proposal_limit,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, proposed: usize, elapsed_us: u64, budget_us: u64) {
+        if self.proposal_limit > 0 && elapsed_us > budget_us {
+            self.overruns += 1;
+            self.proposal_limit = if proposed > 2 { 2 } else { 0 };
+        }
+    }
+}
+
+#[cfg(all(test, feature = "llama-prompt-lookup"))]
+#[test]
+fn prompt_lookup_only_shrinks_after_a_slow_block() {
+    let mut state = LookupFeedback::new(4);
+    state.observe(4, 16, 16);
+    assert_eq!(state, LookupFeedback::new(4));
+    state.observe(3, 17, 16);
+    assert_eq!((state.overruns, state.proposal_limit), (1, 2));
+    state.observe(2, 10, 16);
+    assert_eq!((state.overruns, state.proposal_limit), (1, 2));
+    state.observe(2, u64::MAX, 16);
+    assert_eq!((state.overruns, state.proposal_limit), (2, 0));
+    let mut short = LookupFeedback::new(4);
+    short.observe(1, 17, 16);
+    assert_eq!((short.overruns, short.proposal_limit), (1, 0));
 }
 
 impl DecodeStats {

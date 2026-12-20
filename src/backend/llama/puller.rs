@@ -655,14 +655,23 @@ impl TokenPuller {
         self.block.accepted = self.block.accepted.saturating_add(accepted as u32);
         if let Some((stats, proposal_us, start)) = verification {
             let verification_us = start.elapsed().as_micros() as u64;
+            let stats = stats.get_or_insert_default();
             record_draft_block(
-                stats.get_or_insert_default(),
+                stats,
                 drafted,
                 proposed.len(),
                 accepted,
                 proposal_us,
                 verification_us,
             );
+            #[cfg(feature = "llama-prompt-lookup")]
+            if let Some(lookup) = &mut self.lookup {
+                lookup.record_block(
+                    stats,
+                    proposed.len(),
+                    proposal_us.saturating_add(verification_us),
+                );
+            }
         }
         Ok(())
     }
@@ -1051,6 +1060,13 @@ impl crate::backend::traits::TokenPullerDyn for TokenPuller {
             if self.lookup.is_some() {
                 self.disable_session_restore();
             }
+        }
+    }
+
+    #[cfg(feature = "llama-prompt-lookup")]
+    fn set_prompt_lookup_budget(&mut self, max_block_us: u64) {
+        if let Some(lookup) = &mut self.lookup {
+            lookup.set_budget(max_block_us);
         }
     }
 

@@ -82,6 +82,13 @@ impl ToolChoice {
     }
 }
 
+#[cfg(feature = "llama-prompt-lookup")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum PromptLookupRequest {
+    Default,
+    Limited(std::time::Duration),
+}
+
 /// The controls that mean the same thing on every backend (api_spec.md §12).
 ///
 /// Everything here maps onto the sampler every backend exposes. Expert
@@ -122,7 +129,7 @@ pub struct GenerationOptions {
     /// The requested reply format.
     pub output_mode: OutputMode,
     #[cfg(feature = "llama-prompt-lookup")]
-    pub(super) prompt_lookup: bool,
+    pub(super) prompt_lookup: Option<PromptLookupRequest>,
 }
 
 impl GenerationOptions {
@@ -206,7 +213,7 @@ impl GenerationOptions {
                 || (!requires_restore && self.max_tokens.is_some_and(|n| n > 0)));
         let enabled = one_shot && runtime.reuse_one_shot_contexts();
         #[cfg(feature = "llama-prompt-lookup")]
-        let lookup = one_shot && self.prompt_lookup;
+        let lookup = one_shot && self.prompt_lookup.is_some();
         #[cfg(not(feature = "llama-prompt-lookup"))]
         let lookup = false;
         let candidate = (enabled || lookup)
@@ -233,16 +240,23 @@ impl GenerationOptions {
             let greedy = spec.as_ref().is_some_and(|s| s.temperature == Some(0.0));
             plan = plan.for_generation(enabled, candidate && ordinary, greedy);
             #[cfg(feature = "llama-prompt-lookup")]
-            if lookup {
+            if let Some(request) = self.prompt_lookup {
                 use crate::planning::PromptLookupPolicy;
-                plan.prompt_lookup = Some(match spec {
+                let policy = match spec {
                     Some(spec)
                         if candidate && model.engine().controller().model.is_llama_backend() =>
                     {
                         PromptLookupPolicy::for_spec(&spec, self.max_tokens, plan.prewarm_allowed)
                     }
                     _ => PromptLookupPolicy::Incompatible,
-                });
+                };
+                plan.lookup_block_budget_us = match request {
+                    PromptLookupRequest::Default => None,
+                    PromptLookupRequest::Limited(limit) => {
+                        Some(u64::try_from(limit.as_micros()).unwrap_or(u64::MAX))
+                    }
+                };
+                plan.prompt_lookup = Some(policy.with_block_budget(plan.lookup_block_budget_us));
             }
             #[cfg(feature = "backend-llamacpp")]
             if plan.context_policy == Some(crate::planning::ContextPolicy::TryReuse) {
@@ -547,7 +561,7 @@ impl<'a> Turn<'a> {
             self.one_shot,
             || {
                 #[cfg(feature = "llama-prompt-lookup")]
-                if self.options.prompt_lookup && self.schema_prepared {
+                if self.options.prompt_lookup.is_some() && self.schema_prepared {
                     return false;
                 }
                 !microphone && self.draft_policy.is_none() && self.ordinary_input()

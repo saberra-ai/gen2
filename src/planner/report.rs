@@ -250,6 +250,9 @@ impl fmt::Display for ExecutionAnalysis {
             #[cfg(feature = "llama-prompt-lookup")]
             if let Some(policy) = plan.prompt_lookup {
                 writeln!(f, "Prompt lookup policy {policy:?}")?;
+                if let Some(us) = plan.lookup_block_budget_us {
+                    writeln!(f, "Lookup block budget {us} µs")?;
+                }
             }
             if let Some(policy) = plan.context_policy {
                 writeln!(f, "Context policy {policy:?}")?;
@@ -375,6 +378,14 @@ impl fmt::Display for ExecutionAnalysis {
                     draft.verification_us,
                     draft.max_block_us
                 )?;
+                #[cfg(feature = "llama-prompt-lookup")]
+                if let Some(state) = draft.lookup {
+                    writeln!(
+                        f,
+                        "Lookup overruns {}   Next proposal limit {}",
+                        state.overruns, state.proposal_limit
+                    )?;
+                }
             }
         }
         if let Some(y) = self.yields {
@@ -854,6 +865,8 @@ mod resident_tests {
             proposal_us: 8,
             verification_us: 12,
             max_block_us: 20,
+            #[cfg(feature = "llama-prompt-lookup")]
+            lookup: None,
         });
         drop(slot);
         let mut report = recording.report.take().unwrap();

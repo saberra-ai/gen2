@@ -1,3 +1,4 @@
+use crate::planning::LookupFeedback;
 use std::time::Instant;
 
 use super::{DraftNext, DraftStats, ExecError, LlamaBatch, LlamaToken, NativePhase, TokenPuller};
@@ -13,6 +14,7 @@ pub(super) struct PromptLookup {
     pub(super) allowed: bool,
     rows: usize,
     context: usize,
+    budget: Option<(u64, LookupFeedback)>,
 }
 
 impl PromptLookup {
@@ -26,6 +28,7 @@ impl PromptLookup {
             allowed: false,
             rows,
             context,
+            budget: None,
         }
     }
 
@@ -33,11 +36,31 @@ impl PromptLookup {
         self.predictor.observe(token.0 as u32);
     }
 
+    pub(super) fn set_budget(&mut self, us: u64) {
+        self.budget = Some((us, LookupFeedback::new(self.rows - 1)));
+    }
+
+    pub(super) fn record_block(
+        &mut self,
+        stats: &mut DraftStats,
+        proposed: usize,
+        elapsed_us: u64,
+    ) {
+        if let Some((us, feedback)) = &mut self.budget {
+            feedback.observe(proposed, elapsed_us, *us);
+            stats.lookup = Some(*feedback);
+        }
+    }
+
     fn proposal_limit(&self, remaining: usize, pos: usize) -> usize {
         self.rows
             .min(remaining)
             .min(self.context.saturating_sub(pos))
             .saturating_sub(1)
+            .min(
+                self.budget
+                    .map_or(usize::MAX, |(_, state)| state.proposal_limit),
+            )
     }
 }
 
@@ -88,7 +111,10 @@ impl TokenPuller {
             self.decode_single(anchor)?;
             return Ok(anchor);
         }
-        let timer = draft.map(|stats| (stats, Instant::now()));
+        let mut scratch = None;
+        let timer = draft
+            .or_else(|| lookup.budget.as_ref().map(|_| &mut scratch))
+            .map(|stats| (stats, Instant::now()));
         let proposed = timed(NativePhase::Draft, || {
             lookup
                 .predictor

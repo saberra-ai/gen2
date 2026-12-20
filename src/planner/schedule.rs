@@ -112,10 +112,19 @@ pub enum PromptLookupPolicy {
     NonGreedy,
     /// The request needs an explicit output cap of 4 through 4096 tokens.
     OutputLimit,
+    /// The requested block limit is less than one microsecond.
+    StepBudget,
 }
 
 #[cfg(feature = "llama-prompt-lookup")]
 impl PromptLookupPolicy {
+    pub(crate) fn with_block_budget(self, budget_us: Option<u64>) -> Self {
+        match (self, budget_us) {
+            (Self::TryLookup, Some(0)) => Self::StepBudget,
+            _ => self,
+        }
+    }
+
     pub(crate) fn for_spec(
         spec: &crate::generation::GenSpec,
         explicit_cap: Option<usize>,
@@ -177,6 +186,11 @@ pub struct SchedulePlan {
     #[cfg(feature = "llama-prompt-lookup")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_lookup: Option<PromptLookupPolicy>,
+    /// Requested soft limit for proposing and verifying one lookup block,
+    /// in whole microseconds. Zero declines lookup.
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup_block_budget_us: Option<u64>,
     /// Advisory allocation snapshot for eligible one-shot requests. The spare
     /// can change before dispatch. See [`super::ExecutionAnalysis::generation_context`]
     /// for the observed outcome.
@@ -215,6 +229,8 @@ impl HostState {
             context_policy: None,
             #[cfg(feature = "llama-prompt-lookup")]
             prompt_lookup: None,
+            #[cfg(feature = "llama-prompt-lookup")]
+            lookup_block_budget_us: None,
             expected_context: None,
             prewarm_allowed,
             background_allowed,

@@ -10,6 +10,8 @@ use super::model::Model;
 use super::response::Response;
 use super::session::Session;
 use super::tool_defs::{ToolDefinition, ToolSet};
+#[cfg(feature = "llama-prompt-lookup")]
+use super::turn::PromptLookupRequest;
 use super::turn::{GenerationOptions, InvocationSchedule, ToolChoice, Turn};
 
 /// How tools are introduced to a model that is offered them one-shot. The
@@ -139,7 +141,20 @@ impl<'m> Generation<'m> {
     /// request from ordinary generation forecasts and calibration.
     #[cfg(feature = "llama-prompt-lookup")]
     pub fn prompt_lookup(mut self) -> Self {
-        self.options.prompt_lookup = true;
+        self.options.prompt_lookup = Some(PromptLookupRequest::Default);
+        self
+    }
+
+    /// Try [Self::prompt_lookup] with a soft time limit per block for proposal
+    /// and verification together. An overrun on more than two tokens limits
+    /// future proposals to two tokens. An overrun on two or fewer stops new
+    /// proposals for this generation. In-flight work can exceed the limit.
+    ///
+    /// Limits below one microsecond disable proposals. Calling either lookup
+    /// method replaces the previous setting.
+    #[cfg(feature = "llama-prompt-lookup")]
+    pub fn prompt_lookup_with_block_limit(mut self, max_block: std::time::Duration) -> Self {
+        self.options.prompt_lookup = Some(PromptLookupRequest::Limited(max_block));
         self
     }
 
@@ -539,6 +554,52 @@ mod tests {
 
     #[cfg(feature = "llama-prompt-lookup")]
     #[test]
+    fn prompt_lookup_block_limit_survives_options_and_dispatch() {
+        use crate::backend::common::speculative::SpeculativeMode;
+        use crate::planning::PromptLookupPolicy::{StepBudget, TryLookup};
+        use std::time::Duration;
+
+        for (history, limit, budget_us, policy) in [
+            (0, Duration::from_nanos(1999), 1, TryLookup),
+            (4, Duration::from_millis(5), 5000, TryLookup),
+            (4, Duration::MAX, u64::MAX, TryLookup),
+            (4, Duration::from_nanos(999), 0, StepBudget),
+            (0, Duration::ZERO, 0, StepBudget),
+        ] {
+            let runtime = Runtime::builder()
+                .execution_history(history)
+                .build()
+                .unwrap();
+            let script = Script::new().say(["ok"]);
+            let model = runtime.scripted_in(script.clone(), 0);
+            let generation = model
+                .generate("go")
+                .prompt_lookup()
+                .prompt_lookup_with_block_limit(limit)
+                .options(GenerationOptions::new().greedy().max_tokens(4));
+            let preview = generation.explain_schedule();
+            assert_eq!(preview.prompt_lookup, Some(policy));
+            assert_eq!(preview.lookup_block_budget_us, Some(budget_us));
+            assert_eq!(
+                serde_json::to_value(preview).unwrap()["lookup_block_budget_us"],
+                budget_us
+            );
+            generation.run().unwrap();
+            assert_eq!(
+                script.specs_seen()[0].speculative,
+                (policy == TryLookup).then_some(SpeculativeMode::Pld)
+            );
+            if history == 0 {
+                assert!(runtime.execution_reports().is_empty());
+            } else {
+                let id = runtime.execution_reports()[0].request_id;
+                assert_eq!(runtime.schedule_plan(id), Some(preview));
+            }
+        }
+    }
+
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[test]
     fn prompt_lookup_declines_incompatible_requests_and_host_pressure() {
         use crate::planning::{HostSignals, PromptLookupPolicy::*};
         let mut settings = crate::engine::Settings::default();
@@ -558,6 +619,16 @@ mod tests {
         }
         let capped = || text().max_tokens(4096);
         assert_eq!(policy(capped()), TryLookup);
+        let limited = || capped().prompt_lookup_with_block_limit(std::time::Duration::ZERO);
+        assert_eq!(policy(limited().temperature(0.4)), NonGreedy);
+        let reset = limited().prompt_lookup().explain_schedule();
+        assert_eq!(reset, capped().explain_schedule());
+        assert!(
+            serde_json::to_value(reset)
+                .unwrap()
+                .get("lookup_block_budget_us")
+                .is_none()
+        );
         assert_eq!(policy(capped().temperature(0.4)), NonGreedy);
         assert_eq!(policy(capped().image("never-opened.png")), Incompatible);
         assert_eq!(
@@ -583,6 +654,11 @@ mod tests {
         crate::api::runtime::host::publish_host_sample(&runtime, host);
         let preview = capped().explain_schedule();
         assert_eq!(preview.prompt_lookup, Some(Host));
+        assert_eq!(policy(limited()), Host);
+        assert_eq!(
+            policy(capped().prompt_lookup_with_block_limit(std::time::Duration::from_millis(1))),
+            Host
+        );
         capped().run().unwrap();
         let id = runtime.execution_reports()[0].request_id;
         assert_eq!(runtime.schedule_plan(id), Some(preview));

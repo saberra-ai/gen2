@@ -73,20 +73,62 @@ struct Sample {
     proposal_us: u64,
     verification_us: u64,
     max_block_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feedback: Option<Feedback>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Feedback {
+    overruns: u8,
+    proposal_limit: usize,
+}
+
+impl From<gen2::planning::LookupFeedback> for Feedback {
+    fn from(state: gen2::planning::LookupFeedback) -> Self {
+        Self {
+            overruns: state.overruns,
+            proposal_limit: state.proposal_limit,
+        }
+    }
+}
+
+fn configure(
+    request: gen2::model::Generation<'_>,
+    lookup: bool,
+    budget_us: Option<u64>,
+) -> gen2::model::Generation<'_> {
+    let request = match (lookup, budget_us) {
+        (true, Some(us)) => {
+            request.prompt_lookup_with_block_limit(std::time::Duration::from_micros(us))
+        }
+        (true, None) => request.prompt_lookup(),
+        (false, _) => request,
+    };
+    assert_eq!(
+        request.explain_schedule().lookup_block_budget_us,
+        budget_us.filter(|_| lookup)
+    );
+    request
 }
 
 fn run(model: &Model, input: &str, cap: usize, lookup: bool) -> Sample {
+    run_with_budget(model, input, cap, lookup, None)
+}
+
+fn run_with_budget(
+    model: &Model,
+    input: &str,
+    cap: usize,
+    lookup: bool,
+    budget_us: Option<u64>,
+) -> Sample {
     let rt = model.runtime();
     let request = model
         .generate(input.to_owned())
         .greedy()
         .reasoning(ThinkingMode::Off)
         .max_tokens(cap);
-    let request = if lookup {
-        request.prompt_lookup()
-    } else {
-        request
-    };
+    let request = configure(request, lookup, budget_us);
     let preview = request.explain_schedule();
     assert_eq!(
         preview.prompt_lookup,
@@ -164,6 +206,7 @@ fn run(model: &Model, input: &str, cap: usize, lookup: bool) -> Sample {
         proposal_us: d.proposal_us,
         verification_us: d.verification_us,
         max_block_us: d.max_block_us,
+        feedback: d.lookup.map(Feedback::from),
     };
     row.validate(cap, lookup);
     row
@@ -316,6 +359,15 @@ fn lookup_without_history() {
         for cap in [3, 4, 5, 6, 7, 8, 9, 16] {
             check(cap, cap >= 4);
         }
+        let limited = request(16)
+            .prompt_lookup_with_block_limit(std::time::Duration::from_micros(1))
+            .run()
+            .unwrap();
+        let normal = request(16).run().unwrap();
+        assert_eq!(limited.text(), normal.text());
+        assert_eq!(limited.finish_reason(), normal.finish_reason());
+        let accepted = limited.stats().execution().spec_accepted;
+        assert!(accepted > 0 && accepted < normal.stats().execution().spec_accepted);
         for saving in [true, false] {
             let start = Instant::now();
             loop {

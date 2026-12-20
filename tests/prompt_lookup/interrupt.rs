@@ -36,6 +36,8 @@ struct Stop {
     blocks: u64,
     accepted: u64,
     max_block_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feedback: Option<Feedback>,
     max_pull_us: u64,
     max_decode_us: u64,
     max_sample_us: u64,
@@ -57,6 +59,8 @@ struct Trial {
 #[derive(Serialize, Deserialize)]
 struct Batch {
     copies: Capture,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_budget_us: Option<u64>,
     seed: u64,
     trials: Vec<Trial>,
 }
@@ -75,17 +79,13 @@ fn points(seed: u64) -> impl Iterator<Item = Point> {
     })
 }
 
-fn stop_at(model: &Model, point: &Point, lookup: bool) -> Stop {
+fn stop_at(model: &Model, point: &Point, lookup: bool, budget_us: Option<u64>) -> Stop {
     let request = model
         .generate(prompt(point.passage))
         .greedy()
         .reasoning(ThinkingMode::Off)
         .max_tokens(CAP);
-    let request = if lookup {
-        request.prompt_lookup()
-    } else {
-        request
-    };
+    let request = configure(request, lookup, budget_us);
     request.prepare_context().unwrap();
     let preview = request.explain_schedule();
     assert_eq!(preview.expected_context, Some(GenerationContext::Reused));
@@ -171,6 +171,7 @@ fn stop_at(model: &Model, point: &Point, lookup: bool) -> Stop {
         blocks: d.blocks,
         accepted: d.accepted,
         max_block_us: d.max_block_us,
+        feedback: d.lookup.map(Feedback::from),
         max_pull_us: stats.max_us,
         max_decode_us: analysis.native[&NativePhase::Decode].max_us,
         max_sample_us: analysis.native[&NativePhase::Sampling].max_us,
@@ -182,6 +183,10 @@ fn stop_at(model: &Model, point: &Point, lookup: bool) -> Stop {
 fn paired_stops() {
     let file = File::create_new(env::var_os("GEN2_LOOKUP_OUTPUT").unwrap()).unwrap();
     let seed = env::var("GEN2_LOOKUP_SEED").unwrap().parse().unwrap();
+    let block_budget_us = env::var("GEN2_LOOKUP_BUDGET_US")
+        .ok()
+        .map(|s| s.parse::<u64>().unwrap());
+    assert_ne!(block_budget_us, Some(0));
     let (model, mut copies) = pinned(1);
     model
         .generate("warm")
@@ -190,22 +195,31 @@ fn paired_stops() {
         .prepare_context()
         .unwrap();
     for lookup in [false, true] {
-        run(&model, &super::repeat("yellow", 16), 16, lookup);
+        run_with_budget(
+            &model,
+            &super::repeat("yellow", 16),
+            16,
+            lookup,
+            block_budget_us,
+        );
     }
     for i in 0..PASSAGES.len() {
-        copies
-            .pairs
-            .push(order(seed, i).map(|lookup| run(&model, &prompt(i), CAP, lookup)));
+        copies.pairs.push(
+            order(seed, i)
+                .map(|lookup| run_with_budget(&model, &prompt(i), CAP, lookup, block_budget_us)),
+        );
     }
     let trials = points(seed)
         .enumerate()
         .map(|(i, point)| {
-            let stops = order(seed, i).map(|lookup| stop_at(&model, &point, lookup));
+            let stops =
+                order(seed, i).map(|lookup| stop_at(&model, &point, lookup, block_budget_us));
             Trial { point, stops }
         })
         .collect();
     let batch = Batch {
         copies,
+        block_budget_us,
         seed,
         trials,
     };
@@ -214,6 +228,20 @@ fn paired_stops() {
 }
 
 impl Batch {
+    fn check_budget(&self, feedback: &Option<Feedback>, lookup: bool, longest: u64, blocks: u64) {
+        let Some(us) = self.block_budget_us.filter(|_| lookup) else {
+            assert!(feedback.is_none());
+            return;
+        };
+        let state = feedback.as_ref().unwrap();
+        assert_eq!(longest > us, state.overruns > 0);
+        assert!(u64::from(state.overruns) <= blocks);
+        assert!(matches!(
+            (state.overruns, state.proposal_limit),
+            (0, 4) | (1, 2 | 0) | (2, 0)
+        ));
+    }
+
     fn validate(&self) {
         assert_eq!(self.copies.pairs.len(), PASSAGES.len());
         for (i, [a, b]) in self.copies.pairs.iter().enumerate() {
@@ -222,6 +250,13 @@ impl Batch {
             } else {
                 (a, b)
             };
+            self.check_budget(
+                &ordinary.feedback,
+                false,
+                ordinary.max_block_us,
+                ordinary.blocks,
+            );
+            self.check_budget(&lookup.feedback, true, lookup.max_block_us, lookup.blocks);
             ordinary.validate(CAP, false);
             lookup.validate(CAP, true);
             assert_eq!(ordinary.batches, lookup.batches);
@@ -242,6 +277,7 @@ impl Batch {
             }
             for (j, row) in trial.stops.iter().enumerate() {
                 assert_eq!(row.lookup, order(self.seed, i)[j]);
+                self.check_budget(&row.feedback, row.lookup, row.max_block_us, row.blocks);
                 assert!(!row.seen.is_empty() && row.partial.starts_with(&row.seen));
                 assert!(PASSAGES[point.passage].starts_with(&row.partial));
                 assert!(row.cancel_us <= row.terminal_us && row.terminal_us <= row.barrier_us);
