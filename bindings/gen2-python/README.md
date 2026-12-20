@@ -72,6 +72,10 @@ with ai.open(catalog) as chat:
         print(chat.load_report())
 ```
 
+To approve only a 2048-token window, replace a model's `"quality"` field with
+`"quality_by_context": [{"context": 2048, "score": 90}]`. List up to 16 windows,
+including any approved retry window. Unlisted windows get `UnqualifiedContext`.
+
 The first preview freezes the primary selection. Open a new conversation
 to refresh it. Only an authorized retry gets a fresh observation.
 The returned reports include catalog IDs, so keep identifiers safe to log.

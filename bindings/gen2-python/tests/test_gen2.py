@@ -31,6 +31,33 @@ class CatalogTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.ai.open("x", **{key: value})
 
+    def test_invalid_context_scores_reject_the_catalog(self):
+        row = {"context": 2048, "score": 90}
+        model = {"id": "a", "path": "/private/a.gguf"}
+        for rows in (None, [], row, [[2048, 90]], [row, dict(row, score=70)],
+                     [dict(row, context=n) for n in range(1, 18)],
+                     [{"context": 2048}], [{"score": 90}], [dict(row, private=True)],
+                     [dict(row, context=0)], [dict(row, context=2**32)],
+                     [dict(row, score=101)], [dict(row, score=80.5)]):
+            with self.subTest(rows=rows):
+                with self.assertRaises(Gen2Error) as exc:
+                    self.ai.open({"models": [dict(model, quality_by_context=rows)]})
+                self.assertEqual(exc.exception.code, -1)
+                self.assertNotIn("private", str(exc.exception))
+        for score in (None, 90):
+            with self.assertRaises(Gen2Error) as exc:
+                self.ai.open({"models": [dict(model, quality=score, quality_by_context=[row])]})
+            self.assertEqual(exc.exception.code, -1)
+
+    def test_exact_context_score(self):
+        catalog = {"models": [{"id": "a", "path": "/missing/a.gguf", "quality_by_context": [
+            {"context": 2048, "score": 90}, {"context": 1024, "score": 70}]}], "min_quality": 80}
+        for context, score in ((2048, 90), (1024, 70)):
+            with self.ai.open(catalog, context=context) as chat:
+                candidate = chat.explain()["candidates"][0]
+                self.assertEqual(candidate["quality"], score)
+                self.assertEqual("BelowQualityFloor" in candidate["reasons"], score == 70)
+
     def test_refusal_is_readable_without_a_turn(self):
         with self.ai.open({"models": [
             {"id": "b", "path": "/missing/private.gguf", "quality": 50},
@@ -84,6 +111,13 @@ class CatalogTests(unittest.TestCase):
                 chat.load()
             self.assertEqual(len(chat.load_report()["attempts"]), 1)
         config["fallback"] = [{"reduce_context": {"prompt_tokens": 1536, "output_tokens": 512}}]
+        scores = [{"context": 16384, "score": 95}]
+        config["models"][0] = {"id": "small", "path": MODEL, "quality_by_context": scores}
+        with self.ai.open(config, budget_mb=budget, context=16384) as chat:
+            with self.assertRaises(Gen2Error):
+                chat.load()
+            self.assertEqual(len(chat.load_report()["attempts"]), 1)
+        scores.append({"context": 2048, "score": 80})
         with self.ai.open(config, budget_mb=budget, context=16384) as chat:
             self.assertIsNone(chat.explain()["selected"])
             chat.load()
@@ -92,6 +126,9 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(first["status"], "Denied")
             self.assertEqual(retry["action"], "ReduceContext")
             self.assertEqual(retry["explanation"]["selected"], "small")
+            for attempt, score in ((first, 95), (retry, 80)):
+                candidates = attempt["explanation"]["candidates"]
+                self.assertEqual(next(c for c in candidates if c["id"] == "small")["quality"], score)
             self.assertEqual(retry["explanation"]["requirements"]["context"], 2048)
             with self.assertRaises(Gen2Error):
                 chat.start("Over budget", 513)

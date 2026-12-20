@@ -68,6 +68,15 @@ test('catalog serialization cannot silently discard a constraint', async () => {
   }
 })
 
+test('context approval requires an exact match even without a quality floor', async t => {
+  const model = { id: 'a', path: '/private/a.gguf', quality_by_context: [{ context: 2048, score: 90 }] }
+  const chat = await conversation(t, { models: [model] }, { context: 1024 })
+  const [candidate] = (await chat.explain()).candidates
+  assert.equal(candidate.quality, null)
+  assert.ok(candidate.reasons.includes('UnqualifiedContext'))
+  await assert.rejects(open({ models: [{ ...model, quality: 90 }] }), status(-1))
+})
+
 test('a refused load has a stable plan and a content-free report', async t => {
   const chat = await conversation(t, {
     models: [{ id: 'b', path: '/private/b.gguf', quality: 50 }, { id: 'a', path: '/private/a.gguf' }],

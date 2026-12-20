@@ -3,8 +3,13 @@ export class Gen2Error extends Error {
   readonly code: number
 }
 
+type CatalogModel = { id: string, path: string, sha256?: string } & (
+  | { quality?: number, quality_by_context?: never }
+  | { quality?: never, quality_by_context: readonly { context: number, score: number }[] }
+)
+
 export interface Catalog {
-  models: readonly { id: string, path: string, sha256?: string, quality?: number }[]
+  models: readonly CatalogModel[]
   min_quality?: number
   gpu_layers?: number
   fallback?: readonly ('cpu' | 'smaller_model' | {

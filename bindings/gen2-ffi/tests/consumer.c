@@ -70,6 +70,10 @@ static void catalog_contract(void) {
         "{\"models\":[{\"id\":\"a\",\"path\":\"private\",\"extra\":1}]}",
         "{\"models\":[{\"id\":\"a\",\"path\":\"x\\u0000y\"}]}",
         "{\"models\":[{\"id\":\"a\",\"path\":\"x\",\"sha256\":\"123\"}]}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\",\"quality_by_context\":["
+        "{\"context\":2048,\"score\":50,\"score\":90}]}]}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\",\"quality_by_context\":["
+        "{\"context\":2048,\"score\":50}],\"quality_by_context\":[{\"context\":1024,\"score\":90}]}]}",
         "{\"models\":[{\"id\":\"a\",\"path\":\"x\"}],\"fallback\":[\"unapproved\"]}",
         "{\"models\":[{\"id\":\"a\",\"path\":\"x\"}],\"min_qualty\":90}",
         "{\"models\":[{\"id\":\"a\",\"path\":\"x\"}],\"fallback\":[{\"reduce_context\":"

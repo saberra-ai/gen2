@@ -1,6 +1,6 @@
 use super::{Candidate, DegradationPolicy, INVALID, Request, Result, Runtime, Task, failure};
 use gen2::planning::Degradation;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,8 +17,27 @@ pub(super) struct Catalog {
 struct Entry {
     id: String,
     path: String,
-    quality: Option<u8>,
+    #[serde(default, deserialize_with = "present")]
+    quality: Option<Option<u8>>,
     sha256: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    quality_by_context: Option<Vec<ContextScore>>,
+}
+
+// Legacy catalogs can set quality to null. It still counts as a supplied field.
+fn present<'de, D, T>(input: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(input).map(Some)
+}
+
+// An untagged struct variant accepts objects only. A struct also accepts [2048, 90].
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ContextScore {
+    Row { context: u32, score: u8 },
 }
 
 #[derive(Deserialize)]
@@ -46,6 +65,7 @@ impl Catalog {
                 id: "installed".into(),
                 path,
                 quality: None,
+                quality_by_context: None,
                 sha256: None,
             }],
             ..Self::default()
@@ -107,7 +127,7 @@ impl Catalog {
             if entry.path.is_empty() || entry.path.contains('\0') {
                 return Err((INVALID, "invalid model path".into()));
             }
-            let mut model = if let Some(digest) = entry.sha256 {
+            let model = if let Some(digest) = entry.sha256 {
                 let mut bytes = [0; 32];
                 hex::decode_to_slice(digest, &mut bytes)
                     .map_err(|_| (INVALID, "expected a 64-digit SHA-256 digest".into()))?;
@@ -115,9 +135,18 @@ impl Catalog {
             } else {
                 Candidate::local(entry.id, entry.path)
             };
-            if let Some(quality) = entry.quality {
-                model = model.quality(Task::Assistant, quality);
-            }
+            let model = match (entry.quality, entry.quality_by_context) {
+                (Some(_), Some(_)) => return Err((INVALID, "conflicting quality fields".into())),
+                (None, Some(rows)) => model
+                    .quality_by_context(
+                        Task::Assistant,
+                        rows.into_iter()
+                            .map(|ContextScore::Row { context, score }| (context, score)),
+                    )
+                    .map_err(|_| (INVALID, "invalid quality_by_context".into()))?,
+                (Some(Some(score)), None) => model.quality(Task::Assistant, score),
+                _ => model,
+            };
             models.push(model);
         }
         let runtime = Runtime::builder()

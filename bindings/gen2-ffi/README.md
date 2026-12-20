@@ -95,10 +95,24 @@ digits to that entry. Failure to verify rejects the entire open. Without
 a digest a missing file becomes an ineligible candidate. Use immutable
 storage. Gen2 rechecks the file metadata before loading.
 
-Quality is the host's assistant-task score from 0 to 100. Setting
-`min_quality` rejects entries with lower or missing scores. Rust validates
-IDs and scores at the first preview or load. Omit `gpu_layers` for automatic
-placement or set it to zero at the top level to require CPU execution.
+The host supplies assistant-task scores from 0 to 100. A single `quality`
+applies to every context. To approve only specific windows, omit `quality`
+and supply a `quality_by_context` array with 1 to 16 entries.
+
+```json
+{"id":"compact","path":"/models/compact.gguf","quality_by_context":[
+  {"context":2048,"score":90},
+  {"context":1024,"score":75}
+]}
+```
+
+Use distinct positive context sizes in tokens. Invalid rows or conflicting
+quality fields fail at open. An unlisted window gets `UnqualifiedContext`
+even without a floor. Each attempt uses the score for its exact window.
+With `min_quality` set to 80, this example passes the quality check at 2048
+tokens and fails it on a retry at 1024. The floor also rejects missing scores.
+Rust validates IDs and scalar scores at the first preview or load.
+Omit `gpu_layers` for automatic placement or set it to zero to require CPU execution.
 
 The initial selection already considers all eligible models. The optional
 `fallback` array authorizes at most one retry per load call, before generation.
