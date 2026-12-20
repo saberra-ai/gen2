@@ -32,7 +32,9 @@ Each update had a 10-second publication deadline. The planner recorded zero rewi
 
 From the repository root, run `python3 -B benches/resident_growing.py`. The [checker](../../../../../resident_growing.py) validates model pins, device, rotation, plan boundaries, worker batches, foreground reuse, clocks, decode counts and the recorded comparison. The trace stores at most eight batch sizes. For a longer foreground prefill, the checker bounds unlisted tokens using the number of remaining batches and the maximum batch size.
 
-The measured release executable had SHA-256 `41d34e05d9fba8eec0889e6768ddde462c44198bc33a6c279c0681e8a0f9cd29`. Its source patch from `bd52b953` under `src` and `tests` had SHA-256 `6b70b3c2d15286cfab35fecadd71121df97cd9b9bdd23e0886f29d6b875510ab` from `git diff bd52b953 -- src tests`.
+The measured release executable had SHA-256 `41d34e05d9fba8eec0889e6768ddde462c44198bc33a6c279c0681e8a0f9cd29`. Its source patch from `bd52b953` under `src` and `tests` had SHA-256 `6b70b3c2d15286cfab35fecadd71121df97cd9b9bdd23e0886f29d6b875510ab` from `git diff bd52b953 acfe6827 -- src tests`.
+
+A follow-up takeover check set a 250 ms publication deadline on a 3,072-repetition update. The worker ran 49 steps on Qwen and 14 on Llama before reporting `DeadlineExceeded`. The controller reported slot release at 253.7 and 262.7 ms, respectively. Neither attempt trained the successful work estimate. The real turn reused the previous draft and matched the control. This window was chosen to expire during active work on these models and can miss that interval on other hosts. The deadline bounds publication. An in-flight batch can delay release.
 
 To collect another series, set `PIO_TEST_MODEL` and `PIO_TEST_SECOND_MODEL` to the [pinned local GGUFs](../../../../../fixtures/embedded/models.json) for Qwen and Llama, respectively. Use a fresh output directory. The takeover test covers early submission, cancellation, dropping work, cache clear, revocation, deadline expiry, an edited prefix, stale siblings and successive updates.
 

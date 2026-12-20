@@ -9,7 +9,7 @@ fn takeover() {
     let longer = " apple".repeat(24);
     let control = foreground(&model, &mut history(&model, 96).0, 0, "control");
     for action in [
-        "edit", "expired", "cancel", "submit", "drop", "chain", "clear", "revoke",
+        "edit", "expired", "late", "cancel", "submit", "drop", "chain", "clear", "revoke",
     ] {
         let mut chat = history(&model, 96).0;
         let before = serde_json::to_vec(&chat).unwrap();
@@ -34,6 +34,17 @@ fn takeover() {
                         .status,
                     DeadlineExceeded
                 );
+            }
+            "late" => {
+                let input = " apple".repeat(3072);
+                let child = child.ready_by(Instant::now() + Duration::from_millis(250));
+                let result = child.prepare_user_prefix(&chat, &input);
+                assert_eq!(result.status, DeadlineExceeded);
+                assert_eq!(child.restored_tokens(), ready.tokens);
+                let timing = child.timing();
+                assert!(timing.cooperative_steps > 0 && timing.slot_released_us.is_some());
+                assert!(child.measured_work_us().is_none());
+                println!("late extension {timing:?}");
             }
             "cancel" | "drop" | "submit" => {
                 let task = child.start_user_prefix(&chat, &" apple".repeat(1024));
