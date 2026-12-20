@@ -123,7 +123,12 @@ impl DraftRequest {
         }
         let current = self.initial.costs.plan(
             host,
-            Some(self.initial.output_tokens as usize),
+            Some(
+                self.initial
+                    .review
+                    .and_then(|r| r.reply_cap)
+                    .unwrap_or(self.initial.output_tokens) as usize,
+            ),
             None,
             self.initial.review,
         );
@@ -157,15 +162,22 @@ impl DraftCosts {
         let output_tokens = self
             .expected_output_tokens
             .min(cap.and_then(|n| n.try_into().ok()).unwrap_or(u32::MAX));
-        let estimate = |cost: Costs| {
+        let reply_cap = review.and_then(|r| r.reply_cap);
+        let estimate = |cost: Costs, arm: usize| {
+            if let Some(limit) = reply_cap {
+                if cap != Some(limit as usize) {
+                    return None;
+                }
+                return review?.completion_p95.map(|times| times[arm]);
+            }
             if review.is_some_and(|r| r.pairs == 0) {
                 None
             } else {
                 cost.completion(output_tokens, Duration::ZERO)
             }
         };
-        let ordinary_time = estimate(self.ordinary);
-        let drafted_time = estimate(self.drafted);
+        let ordinary_time = estimate(self.ordinary, 0);
+        let drafted_time = estimate(self.drafted, 1);
         let (enable, reason) = if let Some(reason) = refusal {
             (false, reason)
         } else if host_veto(host) {
@@ -173,7 +185,7 @@ impl DraftCosts {
         } else if review.is_some_and(|r| {
             r.recommendation != Recommendation::Candidate
                 || r.power_saving != host.power_saving
-                || cap != Some(self.expected_output_tokens as usize)
+                || cap != Some(reply_cap.unwrap_or(self.expected_output_tokens) as usize)
         }) {
             (false, Unqualified)
         } else if output_tokens == 0 || ordinary_time.is_none() || drafted_time.is_none() {

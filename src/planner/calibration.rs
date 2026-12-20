@@ -203,9 +203,34 @@ impl Measurement {
         {
             return None;
         }
+        Self::text_timing(
+            report,
+            report.completion_tokens?.checked_sub(1)?,
+            setup_us,
+            peak_bytes,
+            energy_microjoules,
+        )
+    }
+
+    pub(super) fn whole_reply(
+        report: &ExecutionReport,
+        energy_microjoules: Option<u64>,
+    ) -> Option<Self> {
+        if report.text_events == 0 || report.first_tool_call_us.is_some() {
+            return None;
+        }
+        Self::text_timing(report, 0, 0, 0, energy_microjoules)
+    }
+
+    fn text_timing(
+        report: &ExecutionReport,
+        decode_intervals: u32,
+        setup_us: u64,
+        peak_bytes: u64,
+        energy_microjoules: Option<u64>,
+    ) -> Option<Self> {
         let queue_us = report.queue_delay_us?;
         let first = report.first_visible_us?;
-        let decode_intervals = report.completion_tokens?.checked_sub(1)?;
         Some(Self::Success(CostSample {
             setup_us,
             queue_us,
@@ -513,6 +538,15 @@ impl Calibration {
 
     pub(super) fn first_visible_p95(&self, key: CalibrationKey) -> Option<Duration> {
         Some(self.samples(key)?.visible(95))
+    }
+
+    pub(super) fn whole_reply_costs(&self, key: CalibrationKey) -> Option<Costs> {
+        let samples = self.samples(key)?;
+        Some(Costs {
+            first_visible: samples.visible(50),
+            per_token: Duration::ZERO,
+            energy_microjoules: mean_energy(&samples.rows),
+        })
     }
 
     pub fn estimate(&self, key: CalibrationKey) -> Option<Estimate> {

@@ -1055,6 +1055,37 @@ Each window of 30 pairs must include accepted draft tokens. The same metric must
 
 `calibrated_draft` snapshots the review for one turn. A missing qualification, different model or power mode, required reload, changed cap, or drafted p95 time to first text above the target keeps proposals off. The planner still checks ordinary completion cost, power preference and host pressure. The last draft policy set on the turn wins. Inspect `DraftPlan.review` for the evidence behind the choice and `explain_analyze` for the work the backend performed. The [resident comparison test](../tests/dflash2_public.rs) shows how to collect a pair and inspect its block counters.
 
+### Plan for replies that can stop early
+
+Use `DraftCalibration::for_replies` for a task where the output length varies. Keep the same explicit maximum on the trials and the next turn. Follow the [paired trial procedure](#qualify-a-fixed-length-workload-on-a-resident-pair) with a separate profile for each task, prompt shape, reasoning setting and device. Include short replies as well as long ones.
+
+```rust
+use gen2::planning::DraftCalibration;
+use std::time::Duration;
+
+let mut profile = DraftCalibration::for_replies(&model, 128)?;
+for pair in held_out_trials {
+    profile.record_pair(
+        pair.ordinary_id,
+        pair.drafted_id,
+        pair.accepted,
+        pair.energy_microjoules,
+    )?;
+}
+let turn = model.turn(&mut session).user(prompt).greedy().max_tokens(128)
+    .calibrated_draft(&profile, Some(Duration::from_millis(100)));
+let plan = turn.explain_draft();
+let reply = turn.run()?;
+```
+
+Both arms must deliver text, agree on the stop reason and actual token count, and match the prompt length and KV reuse. A normal stop can finish below the cap. A length stop must reach the cap. Check the text, task success and memory use before accepting a pair. Include a rejection when the outputs differ. The profile cannot verify content.
+
+The first visible clock includes time spent reasoning before the first text. Completion includes the wait for termination. These clocks also work when a single delivery contains multiple tokens. Gen2 uses the reported completion count to estimate length and leaves the linear per-token rate unset at zero.
+
+After 30 pairs, `DraftPlan.output_tokens` estimates the lower median token count, and `review.reply_cap` preserves the limit. `review.completion_p95` gives ordinary and drafted p95 times in that order. The plan uses these measured durations only at the matching cap. A one-token median can coexist with a much slower p95. Changing the cap invalidates the forecast for that turn.
+
+The same two 30-pair windows, energy checks, first-text target, step limit and host vetoes apply. Inspect `profile.evidence()` for each window's first-visible p95, completion p95 and energy totals. `profile.review()` also checks whether the draft contributed any accepted tokens in both windows. A qualified turn in balanced mode prefers the faster completion p95. In power-saving mode it compares mean energy. Missing evidence or a tie keeps drafting off.
+
 ### Bound the observed cost of a draft step
 
 For a host that must return control frequently, use the longest recorded backend call as an additional condition. This example allows a 100 ms first-visible target and up to 16 ms for any measured decode step.

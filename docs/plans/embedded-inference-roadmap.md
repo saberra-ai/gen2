@@ -495,7 +495,7 @@ drafted seconds  = 0.977 + (N − 1) / 21.04 + extra setup seconds
 
 With zero extra setup, drafting wins starting at 15 tokens. With 500 ms of extra setup, it wins starting at 36. Assert the choices at 14, 15, 35, and 36 tokens. Set equal quality and no binding first-visible target for that test. Then make the draft fail admission or miss the first-visible goal and verify the reason changes.
 
-These are illustrative crossovers. Estimate length from the task and observed output distribution. A maximum token limit is an upper bound. Include hidden reasoning and batched first events in measured profiles. Account for queueing, residency changes, cache loss, energy, and contention with the host. Never count load or restore time twice.
+These are illustrative crossovers. Estimate length from the task and observed output distribution. A maximum token limit is an upper bound. Include hidden reasoning and batched first events in measured profiles. For [variable-length resident trials](../embedded-runtime.md#plan-for-replies-that-can-stop-early), keep the cap independent of the observed length distribution. Compare whole-turn p95 through termination for matched arms and retain the visible latency and energy gates. Test the decision again when the cap changes. Account for queueing, residency changes, cache loss, energy, and contention with the host. Never count load or restore time twice.
 
 Evaluate draft residency during model selection. Disabling speculative pulls does not release loaded draft weights. Admit the full target and draft cost through `plan_gguf`. Check the actual compiled feature, approved model pair, draft width, KV type, and batch settings.
 

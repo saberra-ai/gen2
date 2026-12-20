@@ -180,6 +180,19 @@ mod live {
     #[test]
     #[ignore = "requires local Saluki and DFlash2 GGUFs; run serially"]
     fn resident_pair_switches_pulls_without_reloading_or_changing_greedy_output() {
+        compare_resident_turns(PROMPT, None);
+    }
+
+    #[test]
+    #[ignore = "requires local Saluki and DFlash2 GGUFs; run serially"]
+    fn resident_pair_records_naturally_stopped_replies() {
+        compare_resident_turns(
+            "Repeat this sentence exactly and return nothing else. The old bridge crosses the river just north of the market.",
+            Some("The old bridge crosses the river just north of the market."),
+        );
+    }
+
+    fn compare_resident_turns(prompt: &str, expected: Option<&str>) {
         use gen2::{
             Session,
             planning::{DraftCalibration, DraftReason, Recommendation, Speculation},
@@ -189,14 +202,18 @@ mod live {
             .load(std::env::var("GEN2_DFLASH2_TARGET").unwrap())
             .unwrap();
         let charge = runtime.admission_ledger().unwrap().resident_models_mb;
-        let mut calibration = DraftCalibration::new(&model, 64).unwrap();
+        let mut calibration = if expected.is_some() {
+            DraftCalibration::for_replies(&model, 64).unwrap()
+        } else {
+            DraftCalibration::new(&model, 64).unwrap()
+        };
         let mut ordinary = None;
         let mut reference = None;
         for trial in [Some(Speculation::Off), Some(Speculation::DFlash2), None] {
             let mut session = Session::new();
             let turn = model
                 .turn(&mut session)
-                .user(PROMPT)
+                .user(prompt)
                 .greedy()
                 .reasoning(ThinkingMode::Off)
                 .max_tokens(64);
@@ -247,7 +264,13 @@ mod live {
             } else {
                 assert!(draft.is_none());
             }
-            assert_eq!(reply.usage.completion_tokens, 64);
+            if let Some(sentence) = expected {
+                assert_eq!(reply.text().trim(), sentence);
+                assert_eq!(reply.finish_reason, gen2::output::FinishReason::Stop);
+                assert!((1..64).contains(&reply.usage.completion_tokens));
+            } else {
+                assert_eq!(reply.usage.completion_tokens, 64);
+            }
             assert_eq!(
                 reply.stats.execution().spec_drafted > 0,
                 choice == Speculation::DFlash2
@@ -399,4 +422,23 @@ fn native_ordinary_turn_records_why_drafting_stayed_off() {
     assert_eq!(result.stats.execution().spec_drafted, 0);
     assert_eq!(runtime.draft_plan(id), Some(preview));
     assert_eq!(result.execution_report().unwrap().request_id, id);
+
+    let replies = DraftCalibration::for_replies(&model, 8).unwrap();
+    let turn = model
+        .turn(&mut session)
+        .user("Continue.")
+        .greedy()
+        .max_tokens(8)
+        .reasoning(ThinkingMode::Off)
+        .calibrated_draft(&replies, None);
+    let plan = turn.explain_draft().unwrap();
+    assert_eq!(plan.reason, DraftReason::NoPair);
+    assert_eq!(plan.review.unwrap().reply_cap, Some(8));
+    assert_eq!(plan.ordinary_time, None);
+    assert_eq!(plan.drafted_time, None);
+    let id = turn.request_id().unwrap();
+    let reply = turn.run().unwrap();
+    assert!(!reply.text().is_empty());
+    assert_eq!(reply.stats.execution().spec_drafted, 0);
+    assert_eq!(runtime.draft_plan(id), Some(plan));
 }

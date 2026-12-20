@@ -18,6 +18,12 @@ pub struct DraftReview {
     #[serde(skip)]
     pub(crate) residency_generation: u64,
     pub pairs: usize,
+    /// Only for variable-length replies. Kept separate from predicted length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_cap: Option<u32>,
+    /// Whole-reply p95 in ordinary, drafted order after 30 pairs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_p95: Option<[Duration; 2]>,
     pub recommendation: Recommendation,
     pub work: DraftStats,
     /// Longest full backend pull across the retained drafted turns.
@@ -30,7 +36,13 @@ pub struct DraftReview {
     pub power_saving: Option<bool>,
 }
 
-/// Rolling, in-memory comparison for a single model and fixed-length workload.
+struct DraftObservation {
+    work: DraftStats,
+    longest_pull: Duration,
+    tokens: u32,
+}
+
+/// Rolling, in-memory comparison for a single model and workload.
 /// Collect ordinary and drafted turns explicitly. This profile never runs a turn.
 pub struct DraftCalibration {
     history: Weak<History>,
@@ -41,7 +53,8 @@ pub struct DraftCalibration {
     workload: Option<(u32, Option<KvReuse>)>,
     last: Option<RequestId>,
     table: Calibration,
-    work: VecDeque<(DraftStats, Duration)>,
+    replies: bool,
+    work: VecDeque<DraftObservation>,
 }
 
 fn invalid() -> Error {
@@ -69,7 +82,18 @@ impl DraftCalibration {
             workload: None,
             last: None,
             table: Calibration::new(2),
+            replies: false,
             work: VecDeque::new(),
+        })
+    }
+
+    /// Compare elapsed time through completion under one shared output cap.
+    /// Natural stops, reasoning and batched text deliveries are allowed. Keep
+    /// one profile per task, prompt shape, reasoning setting and device.
+    pub fn for_replies(model: &Model, max_tokens: u32) -> Result<Self> {
+        Ok(Self {
+            replies: true,
+            ..Self::new(model, max_tokens)?
         })
     }
 
@@ -97,8 +121,9 @@ impl DraftCalibration {
     /// ordinary, drafted order. Acceptance attests identical workload, correct
     /// equivalent outputs and acceptable memory use on both arms. A failed
     /// turn or rejected pair clears prior evidence. Each turn must have the
-    /// explicit output cap from construction and deliver that many tokens,
-    /// one per text event. Wait for both controller slots to be released.
+    /// explicit output cap from construction. Unless using [Self::for_replies],
+    /// require exactly that many tokens, one per text event. Wait for both
+    /// controller slots to be released.
     pub fn record_pair(
         &mut self,
         ordinary: RequestId,
@@ -154,6 +179,14 @@ impl DraftCalibration {
         {
             return Err(invalid());
         }
+        let tokens = a
+            .report
+            .completion_tokens
+            .filter(|&n| n > 0 && n <= self.output_tokens)
+            .ok_or_else(invalid)?;
+        if self.replies && a.report.outcome == Outcome::Length && tokens != self.output_tokens {
+            return Err(invalid());
+        }
         let decode = b.decode.ok_or_else(invalid)?;
         let work = decode.draft.ok_or_else(invalid)?;
         let block_us = work
@@ -164,7 +197,7 @@ impl DraftCalibration {
             || work.verified == 0
             || work.verified > work.proposed
             || work.accepted > work.verified
-            || work.accepted > u64::from(self.output_tokens)
+            || work.accepted > u64::from(tokens)
             || work.proposal_us == 0
             || work.verification_us == 0
             || work.max_block_us == 0
@@ -182,8 +215,11 @@ impl DraftCalibration {
         if self.work.len() == HISTORY {
             self.work.pop_front();
         }
-        self.work
-            .push_back((work, Duration::from_micros(decode.max_us)));
+        self.work.push_back(DraftObservation {
+            work,
+            longest_pull: Duration::from_micros(decode.max_us),
+            tokens,
+        });
         self.last = Some(ordinary.max(drafted));
         Ok(())
     }
@@ -211,7 +247,7 @@ impl DraftCalibration {
             || r.plan.full_context
             || r.plan.grammar
             || r.plan.max_tokens != Some(self.output_tokens as usize)
-            || r.completion_tokens != Some(self.output_tokens)
+            || (!self.replies && r.completion_tokens != Some(self.output_tokens))
             || r.elapsed_us == 0
             || trial.controller.slot_released_us.is_none()
             || trial.yields != Some(YieldStats::default())
@@ -219,7 +255,17 @@ impl DraftCalibration {
         {
             return Err(invalid());
         }
-        Measurement::visible_text(r, true, 0, 0, energy).ok_or_else(invalid)
+        if self.replies {
+            Measurement::whole_reply(r, energy).ok_or_else(invalid)
+        } else {
+            Measurement::visible_text(r, true, 0, 0, energy).ok_or_else(invalid)
+        }
+    }
+
+    /// Inspect the two cost windows separately. A cost gain alone does not
+    /// clear the acceptance, first-visible or decode-step requirements.
+    pub fn evidence(&self) -> std::result::Result<super::CalibrationEvidence, Recommendation> {
+        self.table.matched_evidence(self.key(false), self.key(true))
     }
 
     pub fn review(&self) -> DraftReview {
@@ -230,13 +276,14 @@ impl DraftCalibration {
                     .iter()
                     .skip(start)
                     .take(WINDOW)
-                    .all(|(w, _)| w.accepted == 0)
+                    .all(|row| row.work.accepted == 0)
             })
         {
             recommendation = Recommendation::KeepControl;
         }
         let mut work = DraftStats::default();
-        for (w, _) in &self.work {
+        for row in &self.work {
+            let w = row.work;
             work.blocks = work.blocks.saturating_add(w.blocks);
             work.proposed = work.proposed.saturating_add(w.proposed);
             work.verified = work.verified.saturating_add(w.verified);
@@ -248,13 +295,25 @@ impl DraftCalibration {
         DraftReview {
             residency_generation: self.residency_generation,
             pairs: self.work.len(),
+            reply_cap: self.replies.then_some(self.output_tokens),
+            completion_p95: self.completion_p95(),
             recommendation,
             work,
-            longest_drafted_pull: self.work.iter().map(|(_, duration)| *duration).max(),
+            longest_drafted_pull: self.work.iter().map(|row| row.longest_pull).max(),
             decode_step_limit: None,
             drafted_first_visible_p95: self.table.first_visible_p95(self.key(true)),
             power_saving: self.power_saving,
         }
+    }
+
+    fn completion_p95(&self) -> Option<[Duration; 2]> {
+        if !self.replies {
+            return None;
+        }
+        Some([
+            self.table.reply_forecast(self.key(false))?.completion_p95,
+            self.table.reply_forecast(self.key(true))?.completion_p95,
+        ])
     }
 
     pub(crate) fn snapshot(
@@ -272,20 +331,32 @@ impl DraftCalibration {
             review.recommendation = Recommendation::Incompatible;
         }
         let costs = |drafted| {
-            self.table.estimate(self.key(drafted)).map_or(
-                Costs {
-                    first_visible: Duration::ZERO,
-                    per_token: Duration::ZERO,
-                    energy_microjoules: None,
-                },
-                |e| e.costs,
-            )
+            let key = self.key(drafted);
+            if self.replies {
+                self.table.whole_reply_costs(key)
+            } else {
+                self.table.estimate(key).map(|e| e.costs)
+            }
+            .unwrap_or(Costs {
+                first_visible: Duration::ZERO,
+                per_token: Duration::ZERO,
+                energy_microjoules: None,
+            })
+        };
+        let expected_output_tokens = if !self.replies {
+            self.output_tokens
+        } else if self.work.len() < WINDOW {
+            0
+        } else {
+            let mut lengths: Vec<_> = self.work.iter().map(|row| row.tokens).collect();
+            lengths.sort_unstable();
+            lengths[(lengths.len() - 1) / 2]
         };
         (
             DraftCosts {
                 ordinary: costs(false),
                 drafted: costs(true),
-                expected_output_tokens: self.output_tokens,
+                expected_output_tokens,
                 first_visible_target,
             },
             review,

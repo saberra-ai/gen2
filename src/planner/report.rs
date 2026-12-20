@@ -318,6 +318,16 @@ impl fmt::Display for ExecutionAnalysis {
                     r.work.proposal_us,
                     r.work.verification_us
                 )?;
+                if let Some(cap) = r.reply_cap {
+                    writeln!(f, "Draft reply cap {cap} tokens")?;
+                    if let Some([ordinary, drafted]) = r.completion_p95 {
+                        writeln!(
+                            f,
+                            "Draft completion p95   Ordinary {ordinary:?}   Drafted {drafted:?}   Median output {} tokens",
+                            plan.costs.expected_output_tokens
+                        )?;
+                    }
+                }
                 if let Some(limit) = r.decode_step_limit {
                     write!(f, "Draft decode step limit {limit:?}")?;
                     if let Some(longest) = r.longest_drafted_pull {
@@ -861,6 +871,17 @@ mod resident_tests {
         first: u64,
         pull_us: u64,
     ) -> RequestId {
+        record_trial(model, decision, accepted, first, pull_us, |_| {})
+    }
+
+    fn record_trial(
+        model: &Model,
+        decision: DraftPlan,
+        accepted: Option<u64>,
+        first: u64,
+        pull_us: u64,
+        edit: impl FnOnce(&mut ExecutionReport),
+    ) -> RequestId {
         let history = model.history().unwrap();
         let id = history.next();
         let plan = model.turn(&mut Session::new()).max_tokens(4).explain();
@@ -896,6 +917,7 @@ mod resident_tests {
         report.text_events = 4;
         report.prompt_tokens = Some(15);
         report.completion_tokens = Some(4);
+        edit(&mut report);
         history.record(Entry {
             failure_code: None,
             load: None,
@@ -1088,6 +1110,203 @@ mod resident_tests {
         assert!(profile.record_pair(a, b, false, None).is_err());
         assert_eq!(profile.review().pairs, 0);
         assert!(profile.record_pair(a, b, true, None).is_err());
+        assert!(script.specs_seen().is_empty());
+    }
+
+    #[test]
+    fn natural_drafts_rank_whole_replies_and_keep_the_original_cap() {
+        let rt = Runtime::builder().execution_history(2).build().unwrap();
+        let script = Script::new().say(["ok"]);
+        let model = rt.scripted_pair(script.clone());
+        let mut fixed = DraftCalibration::new(&model, 4).unwrap();
+        let mut replies = DraftCalibration::for_replies(&model, 4).unwrap();
+        let pair = |i: usize| {
+            let tokens = if i.is_multiple_of(3) { 4 } else { 1 };
+            let row = |choice| {
+                let drafted = choice == Speculation::DFlash2;
+                record_trial(
+                    &model,
+                    arm(choice),
+                    drafted.then_some(u64::from(tokens > 1)),
+                    if drafted { 20 } else { 10 },
+                    30,
+                    |r| {
+                        r.outcome = if tokens == 4 {
+                            Outcome::Length
+                        } else {
+                            Outcome::Stop
+                        };
+                        r.completion_tokens = Some(tokens);
+                        r.text_events = 1;
+                        r.first_reasoning_us = (tokens > 1).then_some(5);
+                        r.elapsed_us = if tokens == 4 {
+                            if drafted { 120 } else { 210 }
+                        } else if drafted {
+                            70
+                        } else {
+                            60
+                        };
+                    },
+                )
+            };
+            (row(Speculation::Off), row(Speculation::DFlash2))
+        };
+        for i in 0..60 {
+            let (a, b) = pair(i);
+            assert!(fixed.record_pair(a, b, true, Some([100, 100])).is_err());
+            replies.record_pair(a, b, true, Some([100, 100])).unwrap();
+            if i < 59 {
+                assert_eq!(
+                    replies.review().recommendation,
+                    Recommendation::InsufficientEvidence
+                );
+            }
+        }
+        for window in replies.evidence().unwrap().windows {
+            assert_eq!(window.control.completion_p95_us, 210);
+            assert_eq!(window.challenger.completion_p95_us, 120);
+            assert_eq!(window.challenger.first_visible_p95_us, 20);
+        }
+        let mut session = Session::new();
+        let turn = model
+            .turn(&mut session)
+            .user("hi")
+            .greedy()
+            .max_tokens(4)
+            .calibrated_draft(&replies, None);
+        let preview = turn.explain_draft().unwrap();
+        assert_eq!(preview.choice, Speculation::DFlash2);
+        assert_eq!(preview.output_tokens, 1);
+        assert_eq!(preview.ordinary_time, Some(Duration::from_micros(210)));
+        assert_eq!(preview.drafted_time, Some(Duration::from_micros(120)));
+        assert_eq!(preview.review.unwrap().reply_cap, Some(4));
+        let id = turn.request_id().unwrap();
+        turn.run().unwrap();
+        let report = rt.explain_analyze(id).unwrap();
+        assert_eq!(report.draft, Some(preview));
+        assert!(report.to_string().contains("Draft completion p95"));
+        let preview = |cap, limit| {
+            model
+                .turn(&mut Session::new())
+                .user("hi")
+                .greedy()
+                .max_tokens(cap)
+                .calibrated_draft(&replies, limit)
+                .explain_draft()
+                .unwrap()
+        };
+        let changed = preview(1, None);
+        assert_eq!(changed.reason, DraftReason::Unqualified);
+        assert_eq!(changed.drafted_time, None);
+        assert_eq!(
+            preview(4, Some(Duration::from_micros(19))).reason,
+            DraftReason::FirstVisibleTarget
+        );
+        let (a, b) = pair(1);
+        replies.record_pair(a, b, true, None).unwrap();
+        assert_eq!(
+            replies.review().recommendation,
+            Recommendation::UnmeasuredEnergy
+        );
+        assert_eq!(replies.evidence(), Err(Recommendation::UnmeasuredEnergy));
+        replies.reset();
+        assert!(replies.record_pair(a, b, true, None).is_err());
+        assert_eq!(replies.review().pairs, 0);
+        assert_eq!(replies.review().completion_p95, None);
+    }
+
+    #[test]
+    fn reply_calibration_rejects_unusable_deliveries_and_mismatches() {
+        let rt = Runtime::builder().execution_history(2).build().unwrap();
+        let model = rt.scripted_pair(Script::new());
+        let mut profile = DraftCalibration::for_replies(&model, 4).unwrap();
+        let pair = |tokens: u32, accepted: u64, change: fn(&mut ExecutionReport)| {
+            let row = |choice| {
+                let drafted = choice == Speculation::DFlash2;
+                record_trial(
+                    &model,
+                    arm(choice),
+                    drafted.then_some(accepted),
+                    10,
+                    30,
+                    |r| {
+                        r.completion_tokens = Some(tokens);
+                        r.outcome = Outcome::Stop;
+                        r.text_events = 1;
+                        if drafted {
+                            change(r);
+                        }
+                    },
+                )
+            };
+            (row(Speculation::Off), row(Speculation::DFlash2))
+        };
+        let mut reject = |(a, b)| assert!(profile.record_pair(a, b, true, None).is_err());
+        reject(pair(0, 0, |_| {}));
+        reject(pair(5, 1, |_| {}));
+        reject(pair(1, 2, |_| {}));
+        reject(pair(2, 1, |r| r.first_visible_us = None));
+        reject(pair(2, 1, |r| r.first_visible_us = Some(71)));
+        reject(pair(2, 1, |r| r.first_tool_call_us = Some(20)));
+        reject(pair(2, 1, |r| r.text_events = 0));
+        let (a, b) = pair(2, 1, |_| {});
+        profile.record_pair(a, b, true, None).unwrap();
+        assert_eq!(profile.review().pairs, 1);
+        let (a, b) = pair(2, 1, |r| r.completion_tokens = Some(3));
+        assert!(profile.record_pair(a, b, true, None).is_err());
+        assert_eq!(profile.review().pairs, 0);
+    }
+
+    #[test]
+    #[ignore = "release decision timing, run in isolation with GEN2_DRAFT_DECISIONS"]
+    fn resident_decision_cost() {
+        use std::{fs::File, hint::black_box, io::Write};
+
+        if cfg!(debug_assertions) {
+            panic!("use --release");
+        }
+        let mut output =
+            File::create_new(std::env::var_os("GEN2_DRAFT_DECISIONS").unwrap()).unwrap();
+        let rt = Runtime::builder().execution_history(2).build().unwrap();
+        let script = Script::new();
+        let model = rt.scripted_pair(script.clone());
+        let mut fixed = DraftCalibration::new(&model, 4).unwrap();
+        let mut replies = DraftCalibration::for_replies(&model, 4).unwrap();
+        for _ in 0..60 {
+            let a = trial(&model, arm(Speculation::Off), None, 10);
+            let b = trial(&model, arm(Speculation::DFlash2), Some(2), 10);
+            for profile in [&mut fixed, &mut replies] {
+                profile.record_pair(a, b, true, Some([100, 100])).unwrap();
+            }
+        }
+        let static_costs = fixed.snapshot(&model, None).0;
+        let mut order = [0, 1, 2];
+        for group in 0..360 {
+            let mut nanos = [0u128; 3];
+            for mode in order {
+                let mut session = Session::new();
+                let base = model
+                    .turn(&mut session)
+                    .user("hello")
+                    .greedy()
+                    .max_tokens(4);
+                let start = Instant::now();
+                let turn = match mode {
+                    0 => base.draft_costs(black_box(static_costs)),
+                    1 => base.calibrated_draft(black_box(&fixed), None),
+                    _ => base.calibrated_draft(black_box(&replies), None),
+                };
+                let decision = black_box(turn.explain_draft().unwrap());
+                nanos[mode] = start.elapsed().as_nanos();
+                assert_eq!(decision.choice, Speculation::DFlash2);
+                assert_eq!(decision.ordinary_time, Some(Duration::from_micros(100)));
+                assert_eq!(decision.drafted_time, Some(Duration::from_micros(70)));
+            }
+            if group >= 60 {
+                writeln!(output, "{},{},{}", nanos[0], nanos[1], nanos[2]).unwrap();
+            }
+            order.rotate_left(1);
+        }
         assert!(script.specs_seen().is_empty());
     }
 }
