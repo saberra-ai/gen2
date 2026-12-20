@@ -157,6 +157,31 @@ Q8 changes the target's key and value cache. The planner rounds context up to th
 
 The [warm cache comparison](../benches/results/embedded/latency/resident/cache/README.md) checks the native allocation alongside first text and completion. Use task scores for the exact configuration before choosing a smaller cache.
 
+### Approve a specific workload
+
+Use `Task::Workload` when two application features need independent quality floors. Give each prompt contract a stable non-nil UUID. Reuse it across approved models and application restarts. Issue a new ID when the prompt template, response format, reasoning policy, sampler or evaluator changes. The ID appears in EXPLAIN and load attempts. Keep user and device identifiers out of it.
+
+```rust
+use gen2::{Runtime, planning::{Candidate, Costs, Task}};
+use std::path::Path;
+
+fn choose_classifier(path: &Path, sha256: [u8; 32], score: u8, cold: Costs, warm: Costs)
+    -> gen2::Result<gen2::Model>
+{
+    let task = Task::Workload("87bf35dc-3988-44d6-ae90-e6bf4668fe4c".parse().unwrap());
+    let model = Candidate::verified_local("classifier", path, sha256)?
+        .quality_by_context(task, [(2048, score)])?
+        .task_costs(task, Some(cold), Some(warm));
+    let runtime = Runtime::builder().catalog([model]).build()?;
+    runtime.auto().task(task).context(2048).min_quality(80)
+        .expected_output_tokens(1).load()
+}
+```
+
+Use `quality_by_context` again with another workload on the same candidate to approve another feature. A workload always needs a score, even without `min_quality`. `MissingEvidence` means the candidate has no score for that ID. `UnverifiedWorkload` means that a supplied score lacks a verified target or draft. A reduced window must have its own approval when using context-specific scores. Use separate candidates for different placement or KV settings.
+
+`task_costs` replaces both estimates for that task. Pass `None` for an unknown state. Workload IDs never inherit general costs. Built-in tasks keep the general estimates unless the host supplies a task override. Verified calibration keys also include the task, even with the same calibration scope. Host code remains responsible for running the approved prompt and checking the answer. The [held-out ticket experiment](../benches/results/embedded/hosts/classify/routing/README.md) illustrates why the selection score alone cannot certify task accuracy.
+
 ### Limit task scores to tested context windows
 
 Use `quality_by_context` when results depend on the configured context size. A short answer in a 2,048-token window provides no evidence for a 32,768-token window. The key is the configured token capacity, including room for output. It does not describe the current prompt length or the padded allocation.

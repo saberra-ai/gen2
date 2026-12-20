@@ -25,8 +25,8 @@ def now():
     return perf_counter_ns() // 1000
 
 
-async def classify(chat, index, prepared, words):
-    text, _ = CASES[index]
+async def classify(chat, index, prepared, words, cases=CASES):
+    text, _ = cases[index]
     prompt = ("Classify this support ticket. Reply with only one letter. "
               "A = account access, B = billing, C = shipping.\nTicket: " + text)
     if words:
@@ -65,7 +65,8 @@ def digest(path):
 async def measure(model, words):
     from gen2 import Gen2
     path, library = os.environ["PIO_TEST_MODEL"], os.environ["GEN2_LIBRARY"]
-    if digest(path) != MODELS[model]["sha256"]:
+    model_sha256 = digest(path)
+    if model_sha256 != MODELS[model]["sha256"]:
         raise ValueError("wrong model")
     binary = digest(library)
     ai = Gen2(library)
@@ -80,7 +81,7 @@ async def measure(model, words):
                 for i in range(len(CASES)):
                     rows.append(await classify(chat, (batch + i) % len(CASES), prepared, words))
                 print(json.dumps(dict(model=model, binary=binary, batch=batch, seed=seed, words=words,
-                                      prepared=prepared, rows=rows)), flush=True)
+                                      model_sha256=model_sha256, prepared=prepared, rows=rows)), flush=True)
 
 
 if __name__ == "__main__":

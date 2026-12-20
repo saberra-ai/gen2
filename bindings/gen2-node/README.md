@@ -80,6 +80,11 @@ To approve only a 2048-token window, replace a model's `quality` with
 `quality_by_context: [{ context: 2048, score: 90 }]`. List up to 16 windows,
 including any approved retry window. Unlisted windows get `UnqualifiedContext`.
 
+For app-specific scores, use a [workload catalog](../gen2-ffi/README.md#scope-approvals-to-an-application-workload).
+Set `workload_id` to a stable UUID and supply matching `workloads` entries on
+verified models. Each approval has its own context scores and optional cold costs.
+The same ID appears in `requirements.task.Workload`.
+
 - The first preview or load freezes the primary plan. Reopen to refresh it.
   `loadReport()` returns the attempts, including refusals and any authorized
   recovery. It returns `null` before load. A failed load rejects its promise.

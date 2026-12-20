@@ -212,6 +212,28 @@ the action, status and explanation with its own `selected` field. An
 authorized recovery can differ from the primary preview. The binding
 never retries a generation or downloads a missing model.
 
+### Scope approvals to an application workload
+
+Supply a non-nil UUID in `workload_id` to select a versioned task. Models need a verified `sha256` and a matching entry in `workloads`. Each entry takes a workload ID, 1 to 16 `quality_by_context` scores and optional `cold_costs` in the format below. A model can list 1 to 32 distinct approvals. Duplicate UUIDs, including alternate spellings, are invalid. The following example uses a placeholder digest. Replace it and the illustrative score with your artifact's actual values.
+
+```json
+{
+  "workload_id": "87bf35dc-3988-44d6-ae90-e6bf4668fe4c",
+  "min_quality": 80,
+  "models": [{
+    "id": "local",
+    "path": "/models/local.gguf",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "workloads": [{
+      "workload_id": "87bf35dc-3988-44d6-ae90-e6bf4668fe4c",
+      "quality_by_context": [{"context": 2048, "score": 91}]
+    }]
+  }]
+}
+```
+
+On workload requests the planner ignores model-level assistant scores and general costs. Missing scores exclude a model even with no floor. An unverified approval produces `UnverifiedWorkload`. With no `workload_id`, selection retains the original assistant behavior. Omit the field for that behavior. JSON null is invalid. The preview and load attempt store the UUID under `requirements.task.Workload`. The host owns the ID and the approved execution settings. See the [Rust contract](../../docs/embedded-runtime.md#approve-a-specific-workload).
+
 ### Rank models by response time
 
 Each handle starts a new runtime. Give the planner cold estimates for this

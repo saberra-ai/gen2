@@ -26,9 +26,9 @@ def check_turn(row, index, prepared):
         raise ValueError("missing warm input")
 
 
-def score(rows, words):
+def score(rows, words, cases=CASES):
     def correct(row):
-        letter = CASES[row["index"]][1]
+        letter = cases[row["index"]][1]
         expected = LABELS[letter] if words else letter
         return row["outcome"] == "Stop" and row["reply"].strip() == expected
 
@@ -43,13 +43,16 @@ def score(rows, words):
                 serial_correct_under_100ms=sum(correct(r) and t < 100_000 for r, t in zip(rows, totals)))
 
 
-def replay(stream):
-    groups = {(model, words): [] for model in MODELS for words in (False, True)}
+def replay(stream, *, models=MODELS, require_digests=False):
+    groups = {(model, words): [] for model in models for words in (False, True)}
     binary = None
     for run in map(json.loads, stream):
         key = run["model"], run["words"]
         if key not in groups or type(run["words"]) is not bool:
             raise ValueError("unknown configuration")
+        if require_digests or "model_sha256" in run:
+            if run.get("model_sha256") != models[run["model"]]["sha256"]:
+                raise ValueError("qualification model digest mismatch")
         if not binary:
             binary = run["binary"]
         if run["binary"] != binary or not re.fullmatch("[a-f0-9]{64}", binary):

@@ -333,6 +333,8 @@ Tie scores to the model digest, quantization, template, reasoning policy, and ba
 
 Scope approval to the [exact configured context](../embedded-runtime.md#limit-task-scores-to-tested-context-windows) when quality depends on the window. For an open size, rank the approved windows that fit the minimum and budget. Recheck the score after an authorized reduction. Refuse unlisted sizes even for resident weights. The [selection tests](../../tests/context_quality.rs) cover a crossover, a constrained host, and a refusal. Preserve task-wide scores for hosts that explicitly approve every window.
 
+When a host supplies a [versioned workload](../embedded-runtime.md#approve-a-specific-workload), require its own score and verified files. Separate cold and resident estimates, retain the task on retries and reject calibration from another workload. Run an independent [held-out check](../../benches/results/embedded/hosts/classify/routing/README.md) after the planner chooses a candidate. Keep the original scores fixed throughout the check.
+
 ### 2.4 Commit the selected configuration safely
 
 Have `Runtime::load_plan` verify the runtime identity, artifact version, and live budget under the existing admission protocol. Reject a stale selection with a fresh report before evicting anything when possible. Recheck after any authorized eviction. Store the effective settings on the loaded target for restoration. Confirm actual backend, offload, and context against the plan. Surface any deviation.
