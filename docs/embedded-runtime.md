@@ -41,6 +41,7 @@ Measure from submission to the first visible text and to the finished reply. A p
 | The exact message is ready before submission | [Prepare the complete message](#prepare-a-complete-message) and stream the real turn. Use the [live forecast](#refresh-the-forecast-during-a-live-turn) if the input changes. |
 | The app can predict a read-only request | If policy permits, [start a background turn](#change-the-priority-of-one-turn) on spare capacity. Recheck the exact request and source revision before showing any output. Discard a mismatch. |
 | The runtime reports visible text before the app displays it | [Compare client and runtime timestamps](../benches/results/embedded/hosts/wait/README.md). Python uses native readiness when available. C clients can call `gen2_v1_wait` on a worker after an empty poll. |
+| Longer inputs usually take longer to answer | [Check the prediction against recent replies](#predict-completion-from-input-size). Compare the expected finish time with the deadline before starting work. |
 | Most output repeats the input | [Measure prompt lookup](#compare-prompt-lookup-widths) and check cancellation through slot release. |
 | Embeddings and reranking compete with generation | [Compare GPU scheduling scopes](#inspect-shared-gpu-scheduling) and measure all three callers. |
 | The app needs a longer original answer | [Compare ordinary and draft decoding](#choose-whether-to-draft-on-a-loaded-pair) on the device at the expected length. Include load time, memory and the first-text target in the decision. |
@@ -1935,6 +1936,50 @@ After checking the answer, call `trial.record` and handle `Pending` and `Skipped
 
 The [CPU and Metal comparison](../benches/results/embedded/energy/replies/independent/README.md) includes both fast completions and prediction misses after a change in answer lengths.
 
+### Predict completion from input size
+
+For a workload such as copying or editing, the length of the input can help predict the time to a complete answer. Start with the [one-shot setup](#forecast-a-naturally-stopping-one-shot-reply). Keep the task, output limit, settings and acceptance rule consistent. Collect a new trial for each independent request.
+
+```rust
+use gen2::{Response, model::ThinkingMode,
+           planning::{Calibration, CalibrationTrial}};
+use std::time::Duration;
+
+fn predict(
+    trial: &mut CalibrationTrial,
+    table: &Calibration,
+    input: &str,
+) -> gen2::Result<(Option<Duration>, Response)> {
+    let base = trial.key();
+    let generation = trial.generate_reply_with_input_size(input)?
+        .max_tokens(32)
+        .greedy()
+        .reasoning(ThinkingMode::Off);
+    let preview = generation.explain_reply_forecast(table, base);
+    if let Some(size) = preview.size_estimate {
+        eprintln!("Used size {}   Forward error in basis points {:?}",
+                  size.applied, size.forward_error_bps);
+    }
+    Ok((preview.estimated_completion(), generation.run()?))
+}
+```
+
+After the reply, record the task verdict through `trial.record` as in [verified trials](#record-a-verified-trial). To make a prediction without collecting a new measurement, call `explain_reply_forecast` on an ordinary `model.generate(input)` with the same options and matching base key.
+
+The opt-in trial records the size of the user text rounded up to the next 16-byte range. It excludes system text and template overhead. Empty inputs or schedules without an expected allocation contribute no size. Use a single text part. Keep other input types and decoding configurations in separate workloads. A size can reveal something about the input. Keep the table local and obtain consent before persisting it. Ordinary trials omit this field.
+
+Gen2 keeps the observed p50 and p95 unchanged. For a point prediction, `estimated_completion()` returns the following.
+
+- Without a forecast, it returns `None`. The caller can still generate an answer.
+- With a forecast, it starts with the measured completion median including load commit and queue time.
+- A size estimate can replace that median only for a matching profile whose last 60 records are successful replies with sizes. A failure, cancellation or older record without a size disables the adjustment until it leaves the history.
+
+Gen2 uses the smallest neighborhood with at least ten measurements. It tries the same size range, then includes both adjacent ranges. It takes the lower median of all matching times. If the neighborhood is too sparse it keeps the ordinary estimate.
+
+Gen2 evaluates the two most recent groups of 30 separately. Within each group it predicts every observation from the other 29. Median absolute percentage error must improve by at least 10% relative to the ordinary median in both groups. The older group must also predict all 30 newer observations with median error below 15%. This last check can catch a change in device load between groups. A later change can still make either estimate inaccurate.
+
+Inspect `size_estimate` for the candidate time, number of matching measurements, errors in basis points and whether the adjustment was applied. One hundred basis points is one percent. When the older group cannot cover every newer request, `forward_error_bps` is absent and the adjustment is declined. This is timing advice only. It cannot select a model, change the token budget or trigger generation. See the [measurement and replay](../benches/results/embedded/energy/replies/independent/size/README.md).
+
 ### Bind a comparison to approved files
 
 Register both models with `Candidate::verified_local` or `verified_hub`. Use `verified_dflash2` for each paired draft. Give both candidates task scores from a separate qualification set. Use the same scope for collection and comparison.
@@ -2136,4 +2181,4 @@ match Measurement::visible_text(report, accepted, 0, 0, energy_microjoules) {
 
 `accepted` comes from the host’s task check. Use this conversion only when setup and validation add no time and each delivery represents one token. For cold loads or validation, record disjoint intervals in a `CostSample`. See the [runnable trial](../tests/latency_forecast.rs) for a complete example.
 
-The legacy `CostSample::peak_bytes` field has no defined scope and cannot reject a model. Exports use version 2 while scoped measurements are present. Tables with only legacy observations retain the version 1 format. Both formats can be imported. A request holds its original evidence until you reconfigure it or build another request.
+The legacy `CostSample::peak_bytes` field has no defined scope and cannot reject a model. The archive version follows the newest kind of observation still present. Version 1 stores legacy observations, version 2 adds scoped memory peaks, version 3 adds whole replies and version 4 adds opt-in user input sizes. Gen2 imports all four formats. Older runtimes may reject version 4. Use ordinary trials if an older reader needs the table. A request holds its original evidence until you reconfigure it or build another request.

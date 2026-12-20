@@ -23,6 +23,10 @@ The [checked streaming tests](#checked-streaming-and-task-calibration) separate 
 
 On the [shared M4 Pro](../../benches/results/embedded/energy/replies/independent/README.md), Qwen on Metal with a cleared context completed 29 of 30 new 11-token copies under 100 ms. Caller p95 was 79.6 ms. Llama on Metal took 373.4 ms at p95 on the same arm. All 240 held-out copies across both backends and allocation paths matched exactly after trimming. Only the two Llama CPU profiles cleared the 15% completion forecast error target. A different output distribution and shared machine load limit how well the predictions transfer.
 
+The [input-size trial](../../benches/results/embedded/energy/replies/independent/size/README.md) measured a new set of nine- and sixteen-token copies. The [opt-in adjustment](../embedded-runtime.md#predict-completion-from-input-size) reduced median completion prediction error on six profiles. On Metal with a cleared context, the error fell from 27.36% to 4.43% for Qwen and from 18.45% to 7.10% for Llama. Earlier measurements predicted the next group poorly on both Llama CPU profiles, so both kept the ordinary median. These estimates leave decoding unchanged.
+
+Qwen on Metal with a cleared context finished 24 of 30 calls in under 100 ms. Llama finished none. On 27 Llama turns the time after first text alone reached 100 ms. The two input size ranges predicted the exact answer lengths for this copy task. Check prediction accuracy and actual delivery times separately on other tasks.
+
 ## Checked one-shot inference
 
 [Independent checked replies](../embedded-runtime.md#check-an-independent-json-answer) can reuse a cleared allocation with the existing runtime opt-in. The [two-model comparison](../../benches/results/embedded/grammar/context/README.md) verified the full prompt on every request and matched all 408 measured pairs. Qwen label p95 fell from 85.45 to 26.83 ms. Llama label p95 remained above 100 ms. This fixture measures constrained copying. The release target for a retained 2K history uses a different workload.

@@ -625,6 +625,40 @@ fn withdraw_context(rt: &Runtime) {
 #[test]
 #[ignore = "needs both pinned GGUFs, GEN2_REPLY_MODEL and a new GEN2_ALLOCATION_FILE"]
 fn forecast_independent_replies() {
+    run_forecast(false);
+}
+
+#[test]
+#[ignore = "needs both pinned GGUFs, GEN2_REPLY_MODEL and a new GEN2_ALLOCATION_FILE"]
+fn forecast_by_input_size() {
+    run_forecast(true);
+}
+
+fn animal_sentence(round: usize) -> String {
+    let i = round.saturating_sub(1) / 2;
+    let long = round.is_multiple_of(2);
+    if round <= 60 {
+        let color = ["red", "blue", "green", "black", "white"][i % 5];
+        let animal = ["dog", "cat", "fox", "horse", "bird", "rabbit"][i / 5];
+        let suffix = if long {
+            " at the other end of the garden"
+        } else {
+            ""
+        };
+        format!("The {color} {animal} is waiting near the gate{suffix}.")
+    } else {
+        let color = ["gray", "pink", "brown"][i % 3];
+        let animal = ["cow", "sheep", "bear", "duck", "goat"][(i - 30) / 3];
+        let suffix = if long {
+            " on the far side of the river"
+        } else {
+            ""
+        };
+        format!("A {color} {animal} is standing by the bridge{suffix}.")
+    }
+}
+
+fn run_forecast(sized: bool) {
     use gen2::planning::{
         ForecastMiss,
         GenerationContext::{Created, Reused},
@@ -654,7 +688,11 @@ fn forecast_independent_replies() {
         assert_eq!(offload.layers, 0);
     }
     let scope = CalibrationScope {
-        workload: "independent sentence copies, greedy, reasoning off, v1",
+        workload: if sized {
+            "animal sentence copies, greedy, reasoning off, v1"
+        } else {
+            "independent sentence copies, greedy, reasoning off, v1"
+        },
         device: if metal {
             "local macOS arm64 Metal, full offload"
         } else {
@@ -678,8 +716,11 @@ fn forecast_independent_replies() {
         Err(ForecastMiss::OutputLimit)
     ));
     let mut freeze = None;
-    for round in 0usize..=60 {
-        let expected = if round <= 30 {
+    let training = if sized { 60 } else { 30 };
+    for round in 0usize..=training + 30 {
+        let expected = if sized {
+            animal_sentence(round)
+        } else if round <= training {
             sentence(round, ["red", "blue", "green"][round % 3])
         } else {
             library(round).1
@@ -698,13 +739,19 @@ fn forecast_independent_replies() {
             let window = meter.start();
             let mut trial = request().calibration_trial(scope).unwrap();
             assert_eq!(trial.key(), base);
-            let turn = trial
-                .generate_reply(prompt.clone())
-                .unwrap()
-                .greedy()
-                .reasoning(ThinkingMode::Off)
-                .max_tokens(CAP);
+            let turn = if sized {
+                trial.generate_reply_with_input_size(prompt.clone())
+            } else {
+                trial.generate_reply(prompt.clone())
+            }
+            .unwrap()
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(CAP);
+            let clock = Instant::now();
             let forecast = turn.explain_reply_forecast(&table, base);
+            let prediction = forecast.estimated_completion();
+            let forecast_ns = clock.elapsed().as_nanos() as u64;
             let reply = turn.run().unwrap();
             let report = reply.execution_report().unwrap();
             let correct = report.outcome == Outcome::Stop && reply.text().trim() == expected;
@@ -719,7 +766,7 @@ fn forecast_independent_replies() {
             let mut discard = Calibration::new(1);
             let target = match round {
                 0 => &mut discard,
-                1..=30 => &mut table,
+                n if n <= training => &mut table,
                 _ => &mut holdout,
             };
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -739,13 +786,20 @@ fn forecast_independent_replies() {
             assert_eq!(analysis.generation_context(), Some(context));
             assert_eq!(analysis.schedule.unwrap().expected_context, Some(context));
             let native = &analysis.native;
-            let row = json!({"round":round,"model":name,"context":context,"correct":correct,
+            let mut row = json!({"round":round,"model":name,"context":context,"correct":correct,
                 "tokens":report.completion_tokens,"kv":report.kv_reuse,"reading":reading,"measurement":measurement,
                 "peaks":peaks,"forecast":forecast,"create":native.get(&NativePhase::ContextCreate),
                 "reuse":native.get(&NativePhase::ContextReuse),"prefill":native.get(&NativePhase::Prefill)});
+            if sized {
+                row["forecast_ns"] = json!(forecast_ns);
+                row["prediction"] = json!(prediction);
+                row["input_bucket"] = json!(prompt.len().div_ceil(16));
+            } else {
+                assert!(forecast.size_estimate.is_none());
+            }
             writeln!(file, "{row}").unwrap();
         }
-        if round == 30 {
+        if round == training {
             let data = table.export().unwrap();
             table = Calibration::import(&data, 2).unwrap();
             freeze = Some(data);
@@ -760,6 +814,12 @@ fn forecast_independent_replies() {
         }
         let key = base.for_generation(context).for_reply(CAP);
         let preview = || generation().max_tokens(CAP);
+        let distant = preview().explain_reply_forecast(&table, base);
+        assert!(distant.size_estimate.is_none());
+        assert_eq!(
+            distant.estimated_completion(),
+            distant.outcome.ok().map(|p| p.completion_p50)
+        );
         let schedule = preview().explain_schedule();
         assert_eq!(schedule.expected_context, Some(context));
         assert!(schedule.generation_forecast(&table, base).is_none());
@@ -782,7 +842,7 @@ fn forecast_independent_replies() {
     }
     let mut meta = json!({"native":env!("GEN2_LLAMA_REVISION"),"file":super::FILES[index].1,
         "model":name,"cap":CAP,"expected":base.output_tokens,"context_tokens":base.context_tokens});
-    if metal {
+    if metal || sized {
         meta["offload"] = json!(offload);
     }
     writeln!(file, "{meta}").unwrap();

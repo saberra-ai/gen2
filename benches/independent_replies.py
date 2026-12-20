@@ -20,16 +20,20 @@ def forecast(train):
     if len(train) < TRAIN:
         return {"Err": {"InsufficientEvidence": dict(successes=len(train), required=TRAIN)}}
     return {"Ok": reply_forecast([r["first_us"] for r in train], [r["completion_us"] for r in train],
-                                 TRAIN, {"after_first_p50": True})}
+                                 len(train), {"after_first_p50": True})}
 
 
 def check_turn(row, index, context, name):
+    tokens = 11 if index > TRAIN else (10 if index % 2 else 16)
+    require(row["tokens"] == tokens, "unexpected length")
+    check_native(row, index, context, name)
+
+
+def check_native(row, index, context, name):
     require(row["model"] == name and row["round"] == index and row["context"] == context,
             "unexpected turn order")
     require(row["kv"] == "Cold" and row["correct"] is True, "cached or incorrect answer")
-    tokens = 11 if index > TRAIN else (10 if index % 2 else 16)
-    require(row["tokens"] == tokens, "unexpected length")
-    expected = tokens + (20 if name == "qwen" else 43)
+    expected = row["tokens"] + (20 if name == "qwen" else 43)
     prefill = row["prefill"]
     require(prefill["submitted_tokens"] == expected and positive(prefill["calls"])
             and 0 < prefill["max_us"] <= prefill["total_us"], "prompt work")
