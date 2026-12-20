@@ -56,6 +56,15 @@ gen2_result gen2_v1_report(uint64_t handle, char *out, size_t cap);
  * SHORT pins this snapshot until a successful read, next start or close.
  * Later reads may include newly available controller timings. */
 gen2_result gen2_v1_explain_analyze(uint64_t handle, char *out, size_t cap);
+/* Queue one authorized complete message on an idle conversation. No
+ * sampling or history change. OK accepts a hint, BUSY means a hint or
+ * turn is already active. IDLE before load. Start can proceed immediately
+ * and takes the hint on success. Submit the actual prompt even if edited.
+ * Preparation returns content-free JSON, PENDING or IDLE. Withdraw
+ * discards the hint and returns IDLE if there is none. */
+gen2_result gen2_v1_prepare_message(uint64_t handle, const char *prompt);
+gen2_result gen2_v1_preparation(uint64_t handle, char *out, size_t cap);
+gen2_result gen2_v1_withdraw(uint64_t handle);
 /* Start returns after worker setup. Poll never waits for inference.
  * EVENT carries {"text":"..."}. DONE carries {"finish":"..."}.
  * Drain until DONE or negative failure before starting another turn.

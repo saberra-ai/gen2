@@ -71,6 +71,21 @@ pub struct PromptPreparation<'a> {
     state: Preparation,
 }
 
+/// A complete-message preparation that owns its hint. Keep it alive through
+/// submission. Dropping it withdraws any unused work.
+#[must_use]
+pub struct QueuedMessage {
+    hint: PromptHint,
+    state: Preparation,
+}
+
+impl QueuedMessage {
+    /// Poll without waiting for prefill or consuming the prepared message.
+    pub fn try_finish(&mut self) -> Option<PromptReport> {
+        self.state.try_finish(&self.hint)
+    }
+}
+
 enum Preparation {
     Ready(PromptReport),
     Pending {
@@ -80,10 +95,9 @@ enum Preparation {
     },
 }
 
-impl PromptPreparation<'_> {
-    /// Return the same report on each poll after controller release.
-    pub fn try_finish(&mut self) -> Option<PromptReport> {
-        match &self.state {
+impl Preparation {
+    fn try_finish(&mut self, hint: &PromptHint) -> Option<PromptReport> {
+        match self {
             Preparation::Ready(report) => return Some(*report),
             Preparation::Pending { rx, .. } => loop {
                 match rx.try_recv() {
@@ -93,7 +107,20 @@ impl PromptPreparation<'_> {
                 }
             },
         }
-        Some(self.finish())
+        Some(self.finish(hint))
+    }
+
+    fn finish(&mut self, hint: &PromptHint) -> PromptReport {
+        let report = hint.complete(PromptStatus::Failed);
+        *self = Preparation::Ready(report);
+        report
+    }
+}
+
+impl PromptPreparation<'_> {
+    /// Return the same report on each poll after controller release.
+    pub fn try_finish(&mut self) -> Option<PromptReport> {
+        self.state.try_finish(self.hint)
     }
 
     /// Wait for the controller to release the preparation.
@@ -102,13 +129,7 @@ impl PromptPreparation<'_> {
             Preparation::Ready(report) => return *report,
             Preparation::Pending { rx, .. } => for _ in rx {},
         }
-        self.finish()
-    }
-
-    fn finish(&mut self) -> PromptReport {
-        let report = self.hint.complete(PromptStatus::Failed);
-        self.state = Preparation::Ready(report);
-        report
+        self.state.finish(self.hint)
     }
 }
 
@@ -331,8 +352,22 @@ impl PromptHint {
         self.start(session, PromptInput::Message(text))
     }
 
+    /// Queue the same work as [Self::start_user_message] with one movable
+    /// owner. Use this when a host stores the pending hint between calls.
+    pub fn queue_user_message(self, session: &Session, text: &str) -> QueuedMessage {
+        let state = self.begin(session, PromptInput::Message(text));
+        QueuedMessage { hint: self, state }
+    }
+
     fn start(&self, session: &Session, input: PromptInput<&str>) -> PromptPreparation<'_> {
-        let state = if self.clock.dispatch.set(Instant::now()).is_err() {
+        PromptPreparation {
+            hint: self,
+            state: self.begin(session, input),
+        }
+    }
+
+    fn begin(&self, session: &Session, input: PromptInput<&str>) -> Preparation {
+        if self.clock.dispatch.set(Instant::now()).is_err() {
             Preparation::Ready(self.result.get().copied().unwrap_or(PromptReport {
                 status: PromptStatus::Busy,
                 tokens: 0,
@@ -341,8 +376,7 @@ impl PromptHint {
         } else {
             self.dispatch(session, input)
                 .unwrap_or_else(|reason| Preparation::Ready(self.complete(reason)))
-        };
-        PromptPreparation { hint: self, state }
+        }
     }
 
     fn complete(&self, fallback: PromptStatus) -> PromptReport {

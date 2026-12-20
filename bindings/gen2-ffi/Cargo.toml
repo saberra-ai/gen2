@@ -11,7 +11,8 @@ license = "MIT"
 crate-type = ["cdylib"]
 
 [features]
-default = ["gen2/backend-llamacpp"]
+default = ["llama"]
+llama = ["gen2/backend-llamacpp"]
 external-api = ["gen2/backend-external-api"]
 
 [dependencies]

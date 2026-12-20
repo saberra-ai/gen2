@@ -122,9 +122,13 @@ struct Conversation {
     load_report: Option<String>,
     model: Option<Model>,
     session: Arc<Mutex<Session>>,
+    #[cfg(feature = "llama")]
+    preparation: Option<Box<gen2::planning::QueuedMessage>>,
     active: Option<Worker>,
 }
 struct Worker {
+    #[cfg(feature = "llama")]
+    _preparation: Option<Box<gen2::planning::QueuedMessage>>,
     request_id: Option<RequestId>,
     cancel: Canceller,
     events: Receiver<(i32, String)>,
@@ -134,10 +138,11 @@ struct Worker {
 impl Worker {
     fn start(
         model: Model,
-        session: Arc<Mutex<Session>>,
+        conversation: &mut Conversation,
         prompt: String,
         tokens: u32,
     ) -> Result<Self> {
+        let session = conversation.session.clone();
         let (ready, setup) = mpsc::channel();
         let (tx, events) = mpsc::sync_channel(16);
         let thread = thread::Builder::new()
@@ -172,6 +177,8 @@ impl Worker {
             return Err(panic_error());
         };
         Ok(Self {
+            #[cfg(feature = "llama")]
+            _preparation: conversation.preparation.take(),
             request_id,
             cancel,
             events,
@@ -264,6 +271,8 @@ fn open(catalog: Catalog, budget_mb: u64, context: u32) -> Result<Reply> {
         load_report: None,
         model: None,
         session: Arc::new(Mutex::new(Session::new())),
+        #[cfg(feature = "llama")]
+        preparation: None,
         active: None,
     })));
     let id = NEXT
@@ -423,6 +432,76 @@ pub unsafe extern "C" fn gen2_v1_explain_analyze(id: u64, out: *mut c_char, cap:
 /// # Safety
 /// prompt must be null or a readable NUL-terminated string.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_prepare_message(id: u64, prompt: *const c_char) -> Reply {
+    boundary(|| {
+        access(id, |c| {
+            if c.active.is_some() {
+                return Ok(status(BUSY));
+            }
+            #[cfg(feature = "llama")]
+            {
+                let Some(model) = &c.model else {
+                    return Ok(status(IDLE));
+                };
+                if c.preparation.is_some() {
+                    return Ok(status(BUSY));
+                }
+                let prompt = unsafe { text(prompt) }?;
+                let session = c.session.lock().map_err(|_| panic_error())?;
+                let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
+                c.preparation = Some(Box::new(hint.queue_user_message(&session, &prompt)));
+                Ok(status(OK))
+            }
+            #[cfg(not(feature = "llama"))]
+            {
+                let _ = prompt;
+                Ok(status(IDLE))
+            }
+        })
+    })
+}
+
+/// # Safety
+/// out must be writable for cap bytes or null for a size query.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_preparation(id: u64, out: *mut c_char, cap: usize) -> Reply {
+    boundary(|| {
+        access(id, |c| {
+            let buf = unsafe { Buffer::new(out, cap) }?;
+            #[cfg(feature = "llama")]
+            if let Some(work) = &mut c.preparation {
+                return Ok(match work.try_finish() {
+                    None => status(PENDING),
+                    Some(report) => {
+                        buf.write(OK, &serde_json::to_string(&report).map_err(failure)?)
+                    }
+                });
+            }
+            #[cfg(not(feature = "llama"))]
+            let _ = (c, buf);
+            Ok(status(IDLE))
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gen2_v1_withdraw(id: u64) -> Reply {
+    boundary(|| {
+        access(id, |c| {
+            #[cfg(feature = "llama")]
+            if c.preparation.take().is_some() {
+                return Ok(status(OK));
+            }
+            #[cfg(not(feature = "llama"))]
+            let _ = c;
+            Ok(status(IDLE))
+        })
+    })
+}
+
+/// # Safety
+/// prompt must be null or a readable NUL-terminated string.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gen2_v1_start(id: u64, prompt: *const c_char, tokens: u32) -> Reply {
     boundary(|| {
         access(id, |c| {
@@ -438,12 +517,7 @@ pub unsafe extern "C" fn gen2_v1_start(id: u64, prompt: *const c_char, tokens: u
                     "token limit outside the declared output range".into(),
                 ));
             }
-            let worker = Worker::start(
-                model.clone(),
-                c.session.clone(),
-                unsafe { text(prompt) }?,
-                tokens,
-            )?;
+            let worker = Worker::start(model.clone(), c, unsafe { text(prompt) }?, tokens)?;
             c.latest = worker.request_id;
             c.pending_analysis = None;
             c.active = Some(worker);

@@ -66,7 +66,7 @@ async function open(source, {
 
   async function call(method, ...args) {
     if (stopped && method !== 'close') throw stopped
-    const limit = method === 'cancel' ? maxPending + 2 : maxPending
+    const limit = method === 'cancel' ? maxPending + 2 : method === 'withdraw' ? maxPending + 1 : maxPending
     if (pending.size >= limit && method !== 'poll' && method !== 'drain' && method !== 'close') {
       throw new Gen2Error('Too many outstanding calls', 6)
     }
@@ -129,6 +129,12 @@ async function open(source, {
     loadReport: () => call('loadReport'),
     report: () => call('report'),
     explainAnalyze: () => call('explainAnalyze'),
+    prepareMessage: async prompt => {
+      if (typeof prompt !== 'string' || !prompt.isWellFormed()) throw new TypeError('Expected valid text')
+      await call('prepareMessage', prompt)
+    },
+    preparation: () => call('preparation'),
+    withdraw: () => call('withdraw'),
     cancel: () => call('cancel'),
     signals: async ({
       memory = 0, thermal = 0, powerSaving = false, foreground = true, paused = false,

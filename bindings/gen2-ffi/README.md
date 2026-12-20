@@ -59,6 +59,43 @@ query, retry the read later or close. Fallible registry reservation and
 worker creation report `GEN2_RESOURCE`. Rust allocator exhaustion and
 native aborts remain process fatal.
 
+## Prepare the next message
+
+After a successful text turn, use this optional ABI v1 extension when the
+application already has permission to process the next message. For example,
+a dictation client can use the time before the user confirms a transcript.
+
+```c
+gen2_result queued = gen2_v1_prepare_message(handle, transcript);
+/* On confirmation, submit the final text even if it changed. */
+gen2_result started = gen2_v1_start(handle, confirmed_text, 64);
+```
+
+Check both return codes. `GEN2_OK` on preparation means Gen2 took the
+hint. It queues background work without sampling or changing the chat.
+Before the first committed turn, the planner returns an `Ineligible`
+receipt. A turn or hint already in progress returns `GEN2_BUSY`. Use
+`gen2_v1_withdraw` to discard a hint before sending another. A running
+native batch may still need to finish.
+
+While the user is deciding, `gen2_v1_preparation` returns `GEN2_PENDING`
+or a stable JSON receipt using the normal size query. A successful example
+is `{"status":"Prepared","tokens":85,"bytes":0}`. Zero bytes means the
+session reused its resident context without copying a snapshot. Reading
+the receipt releases the worker's residency pin. Submit immediately once
+the user decides. Waiting on the receipt then would add preparation time.
+
+The previous execution report stays available until a successful start.
+A rejected start keeps the hint. An accepted start consumes it, so reading
+or withdrawing it returns `GEN2_IDLE`. Once the turn drains, look for
+`kv_reuse.PreparedMessage` in its report. Edits, eviction or a host veto
+can invalidate the prepared scores. `gen2_v1_cancel` applies to the real
+turn. Closing releases both kinds of work.
+
+Use a matching header and library. Older v1 libraries can lack all three
+symbols. The default build includes the `llama` feature. External-only
+builds retain the ABI and return `GEN2_IDLE` for this extension.
+
 ## Approve a local catalog
 
 Use `gen2_v1_open(path, budget_mb, context)` for a single installed file

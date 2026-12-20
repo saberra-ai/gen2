@@ -56,6 +56,7 @@ export interface ExecutionReport {
   first_visible_us: number | null
   prompt_tokens: number | null
   completion_tokens: number | null
+  kv_reuse?: string | Record<string, number> | null
   [key: string]: unknown
 }
 
@@ -73,6 +74,9 @@ export interface Conversation {
   loadReport(): Promise<LoadReport | null>
   report(): Promise<ExecutionReport | null>
   explainAnalyze(): Promise<ExecutionAnalysis | null>
+  prepareMessage(prompt: string): Promise<void>
+  preparation(): Promise<{ status: string, tokens: number, bytes: number } | null>
+  withdraw(): Promise<boolean>
   signals(sample?: {
     memory?: 0 | 1 | 2 | 3 | 4
     thermal?: 0 | 1 | 2 | 3 | 4

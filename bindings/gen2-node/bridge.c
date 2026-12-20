@@ -8,12 +8,14 @@
 #define V1_FUNCTIONS(F) \
     F(open) F(open_catalog) F(explain) F(load) F(load_report) F(signals) \
     F(report) F(explain_analyze) F(start) F(poll) F(cancel) F(close) F(error)
+#define V1_PREPARATION(F) F(prepare_message) F(preparation) F(withdraw)
 
 typedef struct {
     void *library;
     uint64_t handle;
 #define FIELD(name) __typeof__(&gen2_v1_##name) name;
     V1_FUNCTIONS(FIELD)
+    V1_PREPARATION(FIELD)
 #undef FIELD
 } bridge;
 
@@ -107,6 +109,9 @@ static const char *resolve(bridge *b, void *library) {
     if (!b->name) return "Missing gen2_v1_" #name;
     V1_FUNCTIONS(LOAD)
 #undef LOAD
+#define OPTIONAL(name) b->name = dlsym(library, "gen2_v1_" #name);
+    V1_PREPARATION(OPTIONAL)
+#undef OPTIONAL
     return NULL;
 }
 
@@ -194,18 +199,28 @@ static napi_value load(napi_env env, napi_callback_info info) {
     return b ? checked(env, b, b->load(b->handle)) : NULL;
 }
 
-static napi_value start(napi_env env, napi_callback_info info) {
+static napi_value submit(napi_env env, napi_callback_info info, bool prepare) {
     napi_value args[2];
-    bridge *b = arguments(env, info, 2, args, true);
+    bridge *b = arguments(env, info, prepare ? 1 : 2, args, true);
     if (!b) return NULL;
-    uint64_t tokens;
-    if (!integer(env, args[1], 1, UINT32_MAX, &tokens))
+    if (prepare && !b->prepare_message)
+        return fail(env, GEN2_ERROR, "This Gen2 library lacks message preparation");
+    uint64_t tokens = 0;
+    if (!prepare && !integer(env, args[1], 1, UINT32_MAX, &tokens))
         return fail(env, GEN2_INVALID, "Expected a positive 32-bit token count");
     char *prompt = string(env, args[0]);
     if (!prompt) return NULL;
-    gen2_result result = b->start(b->handle, prompt, tokens);
+    gen2_result result = prepare ? b->prepare_message(b->handle, prompt) : b->start(b->handle, prompt, tokens);
     free(prompt);
     return checked(env, b, result);
+}
+
+static napi_value start(napi_env env, napi_callback_info info) {
+    return submit(env, info, false);
+}
+
+static napi_value prepare_message(napi_env env, napi_callback_info info) {
+    return submit(env, info, true);
 }
 
 static napi_value signals(napi_env env, napi_callback_info info) {
@@ -224,10 +239,12 @@ static napi_value signals(napi_env env, napi_callback_info info) {
     return checked(env, b, b->signals(b->handle, sample));
 }
 
-static napi_value cancel(napi_env env, napi_callback_info info) {
+static napi_value stop(napi_env env, napi_callback_info info, bool hint) {
     bridge *b = arguments(env, info, 0, NULL, true);
     if (!b) return NULL;
-    gen2_result result = b->cancel(b->handle);
+    if (hint && !b->withdraw)
+        return fail(env, GEN2_ERROR, "This Gen2 library lacks message preparation");
+    gen2_result result = (hint ? b->withdraw : b->cancel)(b->handle);
     if (result.code != GEN2_OK && result.code != GEN2_IDLE) return failure(env, b, result.code);
     napi_value value;
     if (napi_get_boolean(env, result.code == GEN2_OK, &value) != napi_ok)
@@ -235,7 +252,16 @@ static napi_value cancel(napi_env env, napi_callback_info info) {
     return value;
 }
 
+static napi_value cancel(napi_env env, napi_callback_info info) {
+    return stop(env, info, false);
+}
+
+static napi_value withdraw(napi_env env, napi_callback_info info) {
+    return stop(env, info, true);
+}
+
 static napi_value read_json(napi_env env, bridge *b, __typeof__(&gen2_v1_poll) read) {
+    if (!read) return fail(env, GEN2_ERROR, "This Gen2 library lacks message preparation");
     bool poll = read == b->poll;
     gen2_result result = read(b->handle, NULL, 0);
     napi_value value;
@@ -271,6 +297,7 @@ READER(explain)
 READER(load_report)
 READER(report)
 READER(explain_analyze)
+READER(preparation)
 READER(poll)
 
 NAPI_MODULE_INIT() {
@@ -286,6 +313,8 @@ NAPI_MODULE_INIT() {
         METHOD("explain", explain), METHOD("load", load), METHOD("loadReport", load_report),
         METHOD("signals", signals), METHOD("report", report),
         METHOD("explainAnalyze", explain_analyze), METHOD("start", start),
+        METHOD("prepareMessage", prepare_message), METHOD("preparation", preparation),
+        METHOD("withdraw", withdraw),
         METHOD("poll", poll), METHOD("cancel", cancel),
     };
     if (napi_define_properties(env, exports, sizeof(methods) / sizeof(*methods), methods) != napi_ok)

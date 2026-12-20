@@ -197,6 +197,45 @@ test('slow consumption, break, abort, and reuse share one bounded native stream'
   await closed
 })
 
+test('a prepared message only applies to the actual next turn', { skip: !small }, async t => {
+  const chat = await conversation(t, small)
+  await chat.load()
+  assert.equal(await chat.preparation(), null)
+  assert.equal(await chat.withdraw(), false)
+  for (const bad of ['', 'x\0y', '\ud800', 1]) await assert.rejects(chat.prepareMessage(bad))
+  const prompt = 'A private question. Name a blue fruit.'
+  async function send(text) {
+    assert.ok(await collect(chat.stream(text, { tokens: 8 })))
+    assert.equal(await chat.preparation(), null)
+    return chat.report()
+  }
+  async function prepare() {
+    await chat.prepareMessage(prompt)
+    await assert.rejects(chat.prepareMessage(prompt), status(6))
+    let receipt
+    while (!(receipt = await chat.preparation())) await delay(2)
+    assert.equal(receipt.status, 'Prepared')
+    assert.deepEqual(await chat.preparation(), receipt)
+    assert.ok(!JSON.stringify(receipt).includes(prompt))
+    return receipt.tokens
+  }
+  const seed = await send('Name a red fruit.')
+  const tokens = await prepare()
+  assert.deepEqual(await chat.report(), seed)
+  assert.equal(await chat.cancel(), false)
+  const submitted = await send(prompt)
+  assert.deepEqual(submitted.kv_reuse, { PreparedMessage: tokens })
+  assert.deepEqual((await chat.explainAnalyze()).report, submitted)
+  await prepare()
+  assert.equal(await chat.withdraw(), true)
+  assert.equal(await chat.withdraw(), false)
+  assert.ok(!JSON.stringify((await send(prompt)).kv_reuse).includes('PreparedMessage'))
+  await chat.prepareMessage(prompt)
+  await send('Name a white fruit.')
+  await chat.prepareMessage(prompt)
+  await chat.close()
+})
+
 test('host pressure can deny admission before native loading', { skip: !small }, async t => {
   const chat = await conversation(t, small)
   await chat.signals({ memory: 3 })

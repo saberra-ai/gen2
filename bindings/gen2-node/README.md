@@ -110,13 +110,37 @@ including any approved retry window. Unlisted windows get `UnqualifiedContext`.
   load can delay shutdown. Closing again is safe. The library stays mapped for
   Rust thread cleanup. Restart the process before replacing it.
 
+## Prepare input before confirmation
+
+After a completed turn, queue one authorized message on the same conversation.
+For example, the application can process a draft while awaiting confirmation.
+
+```js
+await chat.prepareMessage(draft)
+try {
+  const final = await waitForConfirmation()
+  if (final != null) {
+    for await (const text of chat.stream(final)) process.stdout.write(text)
+  }
+} finally {
+  await chat.withdraw()
+}
+```
+
+`await chat.preparation()` returns a receipt or `null` while pending or idle.
+Submit the actual message as soon as it is available. A successful start
+consumes the hint. Check `(await chat.report()).kv_reuse` after completion
+for actual reuse. Older native v1 libraries without
+[this extension](../gen2-ffi/README.md#prepare-the-next-message) reject
+these three methods with `Gen2Error`.
+
 ## Verify an installed package
 
 From the repository root, set `GEN2_LIBRARY` and run
 `sh bindings/gen2-node/tests/run.sh`. This packs, installs offline into a
 temporary app and tests the public API. Without models it exercises seven
 cases including ABI mismatch, declined loads, input validation and queue
-pressure. For all ten cases set `PIO_TEST_MODEL` to Qwen3 0.6B Q4_K_M and
+pressure. For the full suite set `PIO_TEST_MODEL` to Qwen3 0.6B Q4_K_M and
 `PIO_TEST_SECOND_MODEL` to Llama 3.2 3B Instruct Q4_K_M. The live cases
 exercise cancellation before and after output, reuse, pressure denial and
 one explicitly authorized context reduction.

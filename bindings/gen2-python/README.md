@@ -48,6 +48,31 @@ Run them off the UI thread. Closing stops any active worker and joins it.
 Use `aclosing` to cancel and drain the stream on an early exit. Reuse
 the conversation after it drains. Partial text remains in history.
 
+## Prepare input before confirmation
+
+In a loaded conversation with a completed text turn, the app can authorize
+Gen2 to prepare a complete draft while awaiting confirmation.
+
+```python
+async def confirm(chat, draft, wait_for_confirmation):
+    chat.prepare_message(draft)
+    try:
+        final = await wait_for_confirmation()
+        if final is not None:
+            async with aclosing(chat.stream(final, 64)) as stream:
+                async for text in stream:
+                    print(text, end="", flush=True)
+    finally:
+        chat.withdraw()
+```
+
+`chat.preparation()` returns a receipt or `None` while pending or idle.
+Submit the real text as soon as it is available. The receipt records work
+done before submission. Check `chat.report()["kv_reuse"]` after completion
+for the actual reuse. Only one hint can be outstanding. Older native v1
+libraries without [this extension](../gen2-ffi/README.md#prepare-the-next-message)
+raise `NotImplementedError` on these three methods.
+
 ## Approve more than one model
 
 Pass a dictionary in place of the path. Rust evaluates the

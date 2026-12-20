@@ -138,6 +138,52 @@ class CatalogTests(unittest.TestCase):
             self.assertNotIn(MODEL, repr(load))
 
     @unittest.skipUnless(MODEL, "requires a local GGUF")
+    def test_prepare_only_the_next_message(self):
+        async def run(chat):
+            async def send(text):
+                chunks = [chunk async for chunk in chat.stream(text, tokens=8)]
+                self.assertTrue("".join(chunks))
+                self.assertIsNone(chat.preparation())
+                return chat.report()
+
+            async def prepare(text):
+                chat.prepare_message(text)
+                with self.assertRaises(Gen2Error) as busy:
+                    chat.prepare_message(text)
+                self.assertEqual(busy.exception.code, 6)
+                while (receipt := chat.preparation()) is None:
+                    await asyncio.sleep(0.002)
+                self.assertEqual(receipt["status"], "Prepared")
+                self.assertEqual(chat.preparation(), receipt)
+                self.assertNotIn(text, repr(receipt))
+                return receipt["tokens"]
+
+            self.assertFalse(chat.withdraw())
+            self.assertIsNone(chat.preparation())
+            for bad in ("", "x\0y"):
+                with self.assertRaises(ValueError):
+                    chat.prepare_message(bad)
+            seed = await send("Name a red fruit.")
+            text = "A private question. Name a blue fruit."
+            tokens = await prepare(text)
+            self.assertEqual(chat.report(), seed)
+            self.assertFalse(chat.cancel())
+            result = await send(text)
+            self.assertEqual(result["kv_reuse"], {"PreparedMessage": tokens})
+            self.assertEqual(chat.explain_analyze()["report"], result)
+            await prepare(text)
+            self.assertTrue(chat.withdraw())
+            self.assertFalse(chat.withdraw())
+            self.assertNotIn("PreparedMessage", (await send(text))["kv_reuse"])
+            chat.prepare_message(text)
+            await send("Name a white fruit.")
+            chat.prepare_message(text)
+
+        with self.ai.open(MODEL) as chat:
+            chat.load()
+            asyncio.run(asyncio.wait_for(run(chat), 90))
+
+    @unittest.skipUnless(MODEL, "requires a local GGUF")
     def test_live_interrupt_and_reuse(self):
         async def run():
             with self.ai.open(Path(MODEL)) as chat:

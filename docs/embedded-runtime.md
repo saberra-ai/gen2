@@ -844,6 +844,8 @@ Compare `hint.prefill_stats()` after release with the time available before subm
 
 ### Prepare a complete message
 
+Hosts that store work between calls can use `let mut pending = hint.queue_user_message(chat, text)`. It returns a `QueuedMessage` that owns the hint. Poll `pending.try_finish()` for the receipt and keep the object alive through submission. Dropping it withdraws the unused work. The [C ABI](../bindings/gen2-ffi/README.md#prepare-the-next-message), [Python client](../bindings/gen2-python/README.md#prepare-input-before-confirmation) and [Node client](../bindings/gen2-node/README.md#prepare-input-before-confirmation) manage that lifetime for one hint per conversation.
+
 When a local app already knows the full text and has permission to process it, call `hint.start_user_message(chat, text)` in place of `start_user_prefix` in the [live conversation example](#prepare-input-on-a-live-conversation). For example, the app may be waiting for the user to confirm a dictated message. Start streaming the real turn as soon as the user submits. Waiting for preparation on the submit path adds its cost to the user's wait.
 
 - Preview with `explain_user_message`. This needs the same live, idle session. Shared checkpoints cannot carry the scores.

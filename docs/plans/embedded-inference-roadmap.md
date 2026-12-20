@@ -563,6 +563,8 @@ Record bandwidth, device, model, build time, download time, errors, and any huma
 
 ### 7.5 Make the runtime portable across hosts
 
+Exercise [complete-message preparation](../embedded-runtime.md#prepare-a-complete-message) through the installed clients. Use the same session for the seed, hint and submission. Check that a rejected start preserves the hint, an edited message cannot reuse mismatched scores and a host veto prevents reuse. Verify that each accepted foreground request consumes its hint. Measure first delivered text, preparation and completion separately in the host. Preserve ordinary streaming with older ABI v1 libraries that lack this extension.
+
 Keep the Rust crate as the reference implementation. Add one versioned C ABI over the same planner, scheduler, and session APIs. Use the handle and error patterns in `examples/laya-mobile/src/lib.rs` as a starting point. Define buffer ownership, cancellation, event polling, stale handles, deterministic shutdown, and thread rules. Test allocation failures, callback races, and compatibility from an external C consumer.
 
 | Integration | Proposed packages | Qualification |

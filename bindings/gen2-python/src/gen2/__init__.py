@@ -63,6 +63,10 @@ class Gen2:
             self._bind(native, name, handle, c.POINTER(c.c_char), c.c_size_t)
         self._bind(native, "start", handle, c.c_char_p, c.c_uint32)
         self._bind(native, "signals", handle, _Signals)
+        if hasattr(native, "gen2_v1_prepare_message"):
+            self._bind(native, "prepare_message", handle, c.c_char_p)
+            self._bind(native, "preparation", handle, c.POINTER(c.c_char), c.c_size_t)
+            self._bind(native, "withdraw", handle)
         self._native = native
 
     @staticmethod
@@ -138,6 +142,25 @@ class Conversation:
         sample = _Signals(memory, thermal, power_saving, foreground, paused)
         _check(self._native.gen2_v1_signals(self._handle, sample), "signals")
 
+    def _require_preparation(self):
+        if not hasattr(self._native, "gen2_v1_prepare_message"):
+            raise NotImplementedError("This Gen2 library lacks message preparation")
+
+    def prepare_message(self, prompt):
+        """Queue authorized input on an idle session without submitting it."""
+        self._require_preparation()
+        _check(self._native.gen2_v1_prepare_message(self._handle, _encode(prompt)), "prepare_message")
+
+    def preparation(self):
+        """Read the receipt, or None while pending or without a hint."""
+        self._require_preparation()
+        return self._read("preparation")
+
+    def withdraw(self):
+        """Discard the unused preparation. Return False when none exists."""
+        self._require_preparation()
+        return self._stop("withdraw")
+
     def start(self, prompt, tokens=128):
         result = self._native.gen2_v1_start(self._handle, _encode(prompt), _positive(tokens, 32))
         _check(result, "start")
@@ -147,10 +170,13 @@ class Conversation:
         return self._read("poll")
 
     def cancel(self):
-        result = self._native.gen2_v1_cancel(self._handle)
+        return self._stop("cancel")
+
+    def _stop(self, operation):
+        result = getattr(self._native, "gen2_v1_" + operation)(self._handle)
         if result.code == _IDLE:
             return False
-        _check(result, "cancel")
+        _check(result, operation)
         return True
 
     async def _next_event(self):
