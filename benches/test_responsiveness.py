@@ -11,6 +11,27 @@ def records(name):
 
 
 class ResponsivenessTests(unittest.TestCase):
+    def test_deadlines_use_the_same_turn_and_a_strict_limit(self):
+        result = responsiveness.reply_deadlines([(100_000, 100_001), (1, 100_001), (3, 99_999)])
+        self.assertEqual(result["first_under_100_ms"], 2)
+        self.assertEqual(result["complete_under_100_ms"], 1)
+        self.assertEqual(result["after_first_at_least_100_ms"], 1)
+        self.assertEqual(result["after_first_p95_us"], 100_000)
+
+    def test_digit_replay_checks_both_after_first_percentiles(self):
+        rows = records("qwen-digit-true-1.jsonl")
+        after = sorted(r["report_elapsed_us"] - r["report_first_us"] for r in rows[2:62] if r["correct"])
+        forecast = rows[62]["forecast"]
+        forecast["after_first_p50"] = dict(secs=0, nanos=after[(len(after) - 1) // 2] * 1000)
+        forecast["after_first_p95"] = dict(secs=0, nanos=responsiveness.p95(after) * 1000)
+        responsiveness.digit_completion(rows)
+        forecast["after_first_p95"]["nanos"] += 1
+        with self.assertRaisesRegex(ValueError, "forecast"):
+            responsiveness.digit_completion(rows)
+        del forecast["after_first_p95"]
+        with self.assertRaisesRegex(ValueError, "forecast"):
+            responsiveness.digit_completion(rows)
+
     def test_retained_cancellations_keep_all_work_and_both_controls(self):
         for model in ("qwen", "llama"):
             for launch, seed in (("", 7462), ("-repeat", 4931)):

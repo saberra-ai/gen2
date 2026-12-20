@@ -1100,6 +1100,30 @@ def checked_labels(rows):
                 first_setup_us=first["grammar_setup_us"], **times)
 
 
+def reply_forecast(starts, ends, attempts, recorded):
+    def duration(us):
+        return dict(secs=us // 1_000_000, nanos=(us % 1_000_000) * 1000)
+
+    if len(ends) < 30:
+        return None
+    expected = dict(successes=len(ends), failures=attempts - len(ends), cancellations=0,
+                    first_visible_p50=duration(median_low(starts)), first_visible_p95=duration(p95(starts)),
+                    completion_p50=duration(median_low(ends)), completion_p95=duration(p95(ends)))
+    if isinstance(recorded, dict) and "after_first_p50" in recorded:
+        after = [t - f for f, t in zip(starts, ends)]
+        expected.update(after_first_p50=duration(median_low(after)), after_first_p95=duration(p95(after)))
+    return expected
+
+
+def reply_deadlines(pairs):
+    first, done = zip(*pairs)
+    after = [t - f for f, t in zip(first, done)]
+    return dict(turns=len(done), first_p95_us=p95(first), completion_p95_us=p95(done),
+                after_first_p95_us=p95(after), first_under_100_ms=sum(t < 100_000 for t in first),
+                complete_under_100_ms=sum(t < 100_000 for t in done),
+                after_first_at_least_100_ms=sum(t >= 100_000 for t in after))
+
+
 def digit_completion(rows):
     """Re-score the held-out digits and freeze both forecasts at trial 60."""
     require(len(rows) == 97, "incomplete digit series")
@@ -1135,17 +1159,10 @@ def digit_completion(rows):
                 and sample["remaining_decode_us"] == end - first
                 and sample["energy_microjoules"] is None, "digit timing split")
 
-    def duration(us):
-        return dict(secs=us // 1_000_000, nanos=(us % 1_000_000) * 1000)
-
     starts = [r["report_first_us"] for r in train if r["correct"]]
     ends = [r["report_elapsed_us"] for r in train if r["correct"]]
     linear = median_low(starts) if starts else None
-    forecast = None
-    if len(ends) >= 30:
-        forecast = dict(successes=len(ends), failures=60 - len(ends), cancellations=0,
-                        first_visible_p50=duration(linear), first_visible_p95=duration(p95(starts)),
-                        completion_p50=duration(median_low(ends)), completion_p95=duration(p95(ends)))
+    forecast = reply_forecast(starts, ends, len(train), frozen.get("forecast"))
     require(frozen == dict(forecast=forecast, linear_us=linear), "digit forecast differs from training")
     correct = [r for r in check if r["correct"]]
     metrics = dict(model=model, meta=meta, device=device["device"], native=header["native"],

@@ -14,6 +14,11 @@ class MessageForecast(unittest.TestCase):
             self.assertEqual(result["ordinary"]["count"], 20)
             self.assertEqual(result["prepared"]["count"], 30)
             self.assertEqual(result["withdrawn"]["count"], 10)
+            budget = result["prepared"]["deadlines"]
+            self.assertEqual(budget["first_under_100_ms"], 30)
+            self.assertEqual(budget["complete_under_100_ms"], 30 if name == "qwen" else 0)
+            self.assertEqual(budget["after_first_at_least_100_ms"], 0 if name == "qwen" else 30)
+            self.assertEqual(result["prepared"]["serial_under_100_ms"], 0)
 
     def test_live_prediction_must_follow_the_actual_boundary(self):
         row = next(r for r in self.rows if r["revoked"])

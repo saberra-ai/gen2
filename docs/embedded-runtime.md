@@ -44,6 +44,8 @@ Measure from submission to the first visible text and to the finished reply. A p
 
 For [16-token writing on one M4 Pro](../benches/results/embedded/latency/resident/message/forecast/README.md), a prepared Qwen3 0.6B turn reached first text in 2.47 ms and completion in 72.9 ms at p95. Llama 3.2 3B took 1.58 ms and 230.2 ms. Preparation took 148 ms and 446 ms at p95 respectively. Those costs move off the submission path only when the app has enough lead time.
 
+Check [`after_first_p95`](#forecast-a-complete-reply) before spending more time on prompt preparation. If it already exceeds the entire completion budget, focus on the remaining generation, delivery and validation. For a short action, measure the smallest useful response that still satisfies the app's contract. For open-ended writing, stream the answer and compare approved variants on the same task.
+
 ## Choose the application's prompt context
 
 For local llama.cpp, use `Runtime::builder().include_meta(false).build()?` if the host supplies its own identity and context. This omits the built-in Pio Chat identity, device and date. Host instructions, personas and the model's own template remain in effect. When using advanced settings, call `include_meta` after `settings`. The default remains enabled for compatibility. The legacy `PIO_DISABLE_META_PROMPT=1` process override still takes precedence.
@@ -1315,15 +1317,17 @@ The reservation still covers up to 64 output tokens. The forecast changes how Ge
 
 ### Forecast a complete reply
 
-For another turn with the same input profile, `reply_forecast` reports first text and completion separately. It uses the most recent 60 attempts and requires at least 30 successful measurements. The two medians and two p95 values come from observed elapsed times. Each completion includes setup, queueing, the wait for first output, all remaining generation work and any measured validation. Failures and cancellations have separate counts.
+For another turn with the same input profile, `reply_forecast` reports first text, time after first text and completion. It uses the most recent 60 attempts and requires at least 30 successful measurements. Each completion includes setup, queueing, the wait for first output, all remaining generation work and any measured validation. Failures and cancellations have separate counts.
+
+`after_first_p50` and `after_first_p95` measure the remaining wait on each successful request through terminal delivery and validation. Even a one-token answer can have a measurable wait for the stream to close. Subtracting first-text p95 from completion p95 can combine times from different requests. The [writing replay](../benches/results/embedded/latency/resident/message/forecast/README.md#what-remains-after-first-text) shows the difference.
 
 ```rust
 use gen2::planning::{Calibration, CalibrationKey};
 
 fn show_timings(table: &Calibration, key: CalibrationKey) {
     if let Some(times) = table.reply_forecast(key) {
-        println!("First text p95 {:?}, completion p95 {:?}, {} failures",
-            times.first_visible_p95, times.completion_p95, times.failures);
+        println!("First text p95 {:?}, after first p95 {:?}, completion p95 {:?}, {} failures",
+            times.first_visible_p95, times.after_first_p95, times.completion_p95, times.failures);
     }
 }
 ```

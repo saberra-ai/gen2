@@ -181,9 +181,11 @@ impl CostSample {
             .checked_add(self.first_visible_us)
     }
     fn duration(&self) -> Option<u64> {
-        self.visible()?
-            .checked_add(self.remaining_decode_us)?
-            .checked_add(self.validation_us)
+        self.visible()?.checked_add(self.after_first()?)
+    }
+
+    fn after_first(&self) -> Option<u64> {
+        self.remaining_decode_us.checked_add(self.validation_us)
     }
 }
 
@@ -341,6 +343,10 @@ impl Estimate {
 pub struct ReplyForecast {
     pub first_visible_p50: Duration,
     pub first_visible_p95: Duration,
+    /// Median elapsed time from first visible text through delivery and validation.
+    pub after_first_p50: Duration,
+    /// Measured on each reply before ranking, including one-token replies.
+    pub after_first_p95: Duration,
     pub completion_p50: Duration,
     pub completion_p95: Duration,
     pub successes: usize,
@@ -357,11 +363,28 @@ struct Samples {
 
 impl Samples {
     fn forecast(&self) -> Option<ReplyForecast> {
-        (self.rows.len() >= WINDOW).then(|| ReplyForecast {
-            first_visible_p50: self.visible(50),
-            first_visible_p95: self.visible(95),
-            completion_p50: Duration::from_micros(self.completion_us(50)),
-            completion_p95: Duration::from_micros(self.completion_us(95)),
+        if self.rows.len() < WINDOW {
+            return None;
+        }
+        let mut scratch = [0; HISTORY];
+        let mut timings = |project: fn(&CostSample) -> Option<u64>| {
+            let values = &mut scratch[..self.rows.len()];
+            for (value, sample) in values.iter_mut().zip(&self.rows) {
+                *value = project(sample).unwrap();
+            }
+            values.sort_unstable();
+            [50, 95].map(|p| Duration::from_micros(ranked(values, p)))
+        };
+        let [first_visible_p50, first_visible_p95] = timings(CostSample::visible);
+        let [after_first_p50, after_first_p95] = timings(CostSample::after_first);
+        let [completion_p50, completion_p95] = timings(CostSample::duration);
+        Some(ReplyForecast {
+            first_visible_p50,
+            first_visible_p95,
+            after_first_p50,
+            after_first_p95,
+            completion_p50,
+            completion_p95,
             successes: self.rows.len(),
             failures: self.failures,
             cancellations: self.cancellations,
@@ -848,7 +871,11 @@ impl Calibration {
 fn percentile(samples: &[CostSample], project: impl Fn(&CostSample) -> u64, p: usize) -> u64 {
     let mut values: Vec<_> = samples.iter().map(project).collect();
     values.sort_unstable();
-    values[(samples.len() * p).div_ceil(100) - 1]
+    ranked(&values, p)
+}
+
+fn ranked(sorted: &[u64], p: usize) -> u64 {
+    sorted[(sorted.len() * p).div_ceil(100) - 1]
 }
 
 fn total_energy(samples: &[CostSample]) -> Option<u128> {
@@ -1090,6 +1117,8 @@ fn turn_percentiles_remove_setup_before_ranking_each_observation() {
     ] {
         let f = forecast.unwrap();
         assert_eq!((f.successes, f.failures, f.cancellations), (WINDOW, 1, 1));
+        assert_eq!(f.after_first_p50, Duration::from_micros(57));
+        assert_eq!(f.after_first_p95, Duration::from_micros(307));
         assert_eq!(
             [
                 f.first_visible_p50,

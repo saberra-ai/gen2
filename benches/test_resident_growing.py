@@ -6,7 +6,13 @@ from resident_growing import RESULTS, replay, verify
 
 class GrowingInput(unittest.TestCase):
     def test_saved_pairs(self):
-        self.assertEqual(set(replay(RESULTS / "growing")), {"qwen", "llama"})
+        results = replay(RESULTS / "growing")
+        self.assertEqual(set(results), {"qwen", "llama"})
+        for name, model in results.items():
+            stats = model["extend"]["deadlines"]
+            self.assertEqual(stats["first_under_100_ms"], 24)
+            self.assertEqual(stats["complete_under_100_ms"], 24 if name == "qwen" else 0)
+            self.assertEqual(model["extend"]["serial_under_100_ms"], 0)
 
     def test_reject_invalid_samples(self):
         lines = (RESULTS / "growing/qwen-1.jsonl").read_text().splitlines()

@@ -5,7 +5,7 @@ from pathlib import Path
 from statistics import median
 
 from resident_prefix import MODELS, RESULTS, check_controller, check_device, check_times
-from responsiveness import adaptive_steps, positive, require
+from responsiveness import adaptive_steps, positive, reply_deadlines, require
 
 CASES = ("ordinary", "rebuild", "extend")
 BOUNDARIES = {"qwen": (90, 155, 178, 190), "llama": (109, 173, 196, 204)}
@@ -74,11 +74,14 @@ def summarize(rows):
         first = [r["caller_visible_us"] for r in group]
         done = [r["caller_complete_us"] for r in group]
         times = dict(first=median(first), finish=median(done),
+                     deadlines=reply_deadlines(zip(first, done)),
                      after_first=median(t - f for t, f in zip(done, first)))
         if case != "ordinary":
             prep = [r["preparation"] for r in group]
             times.update(initial=median(p["first_us"] for p in prep),
                          update=median(p["update_us"] for p in prep),
+                         serial_under_100_ms=sum(p["first_us"] + p["update_us"] + t < 100_000
+                                                 for p, t in zip(prep, done)),
                          serial_first=median(p["first_us"] + p["update_us"] + f for p, f in zip(prep, first)))
         summary[case] = times
     saved = [r["preparation"]["update_us"] - e["preparation"]["update_us"]

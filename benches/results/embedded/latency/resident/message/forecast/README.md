@@ -28,6 +28,19 @@ Median error can hide individual misses. For the ten Llama withdrawals, the live
 | [Llama 1](llama-1.jsonl) | 3.45% | 5.89% | 30/30 |
 | [Llama 2](llama-2.jsonl) | 9.37% | 5.42% | 30/30 |
 
+## What remains after first text
+
+On the 30 fully prepared held-out messages per model, first text always arrived within 100 ms of dispatch. Qwen finished all 30 continuations in that time. Llama finished none. Even if the first text had arrived immediately, the remaining wait alone would have exceeded the budget in every Llama trial.
+
+| Model | First text p95 | After first text p50 | After first text p95 | Completion p95 | Completed under 100 ms including preparation |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen | 2.474 ms | 56.082 ms | 71.287 ms | 72.903 ms | 0/30 |
+| Llama | 1.578 ms | 170.952 ms | 228.915 ms | 230.243 ms | 0/30 |
+
+The [Rust replay](../../../../../../../tests/calibration.rs) feeds the observed costs into a separate calibration table per model. It checks the resulting distribution without changing the earlier predictions. The [Python replay](../../../../../../message_forecast.py) checks the saved replies and counts turns strictly below 100 ms. For the final column it adds the preparation and dispatch intervals from each turn before comparing against the budget. This assumes no overlap. The other four columns exclude preparation.
+
+Each response ran to the 16-token limit. The interval after first text includes delivery of the next 15 tokens and stream completion. For example, subtracting the two Qwen p95 values gives 70.429 ms. Ranking the actual intervals gives 71.287 ms. These observations cover one writing task. [Copying text from the prompt](../../../../lookup/message/README.md) allows different optimizations.
+
 ## What the comparison controls
 
 The [fixture](../../../../../../../tests/warm_history/forecast.rs) uses one resident Metal slot, no shared snapshots, automatic attention, 4096 context, greedy text, reasoning off and a 16-token cap. The same short fruit history starts each arm. Its two `FirstText` batches are 64 and 30 tokens for Qwen or 64 and 44 for Llama. The runtime uses `Interruptible` for the new user message in the worker and in the foreground. This is an explicit choice. The default stays `Responsive`.

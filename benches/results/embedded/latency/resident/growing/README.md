@@ -17,6 +17,21 @@ Times are medians in milliseconds on an Apple M4 Pro. Each row covers two launch
 
 The worker ran to completion before the simulated submission. The caller saw similar waits after both preparation methods. Extension needed less idle time. If the host waits for both preparation steps in series, the median sum through first text is 71.8 ms on Qwen and 230.1 ms on Llama. Submit directly when the user is already waiting. The final 15 generated tokens still account for most of the remaining wait on a prepared turn.
 
+## Which replies finished within 100 ms?
+
+The [replay](../../../../../resident_growing.py) counts strict matches and computes nearest-rank p95 from each set of 24 trials. First text and completion start at submission. The final column measures the remaining time on each individual response.
+
+| Model | Route | First text under 100 ms | Complete under 100 ms | Completion p95 | After first text p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen | Ordinary | 24 | 15 | 134.4 ms | 66.8 ms |
+| Qwen | Rebuild | 24 | 22 | 149.5 ms | 128.4 ms |
+| Qwen | Extend | 24 | 24 | 71.6 ms | 60.3 ms |
+| Llama | Ordinary | 0 | 0 | 426.0 ms | 193.8 ms |
+| Llama | Rebuild | 24 | 0 | 318.2 ms | 290.0 ms |
+| Llama | Extend | 24 | 0 | 288.1 ms | 261.8 ms |
+
+Adding the first draft and update time to each matching submission left zero prepared replies below 100 ms on either model. These small samples show how much the result depends on available lead time. The [complete-message study](../message/forecast/README.md#what-remains-after-first-text) used a different preparation policy and recorded dispatch time separately.
+
 ## What ran
 
 The [writing fixture](../../../../../../tests/warm_history/growing.rs) starts each case with an equivalent committed conversation. The first draft describes a research ship. The update asks for a story continuation. The submitted text adds a character's perspective. Each trial rotates the order of ordinary, rebuild and extend. All 144 foreground turns used greedy sampling with thinking off and hit the 16-token cap. Each of the 96 prepared responses matched its ordinary control on text, prompt and output counts, and finish reason. The fixture records the comparison without retaining generated text. These are partial story continuations. They provide no evidence about whole-story quality.

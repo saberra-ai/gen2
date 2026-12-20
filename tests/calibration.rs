@@ -328,6 +328,42 @@ fn sampling_tracks_managed_high_water_across_reservation_release() {
 }
 
 #[test]
+fn prepared_writing_keeps_the_wait_after_first_text() {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        prepared: bool,
+        pair: usize,
+        cost: CostSample,
+    }
+
+    for (model, median, p95) in [("qwen", 56_082, 71_287), ("llama", 170_952, 228_915)] {
+        let mut table = Calibration::new(1);
+        let key = CalibrationKey {
+            output_tokens: 16,
+            ..key(5)
+        };
+        for launch in 1..=2 {
+            let file = format!(
+                "benches/results/embedded/latency/resident/message/forecast/{model}-{launch}.jsonl"
+            );
+            for record in std::fs::read_to_string(file).unwrap().lines() {
+                let row: Row = serde_json::from_str(record).unwrap();
+                if row.prepared && row.pair >= 30 {
+                    assert_eq!(row.cost.decode_intervals, 15);
+                    table.record(key, Measurement::Success(row.cost)).unwrap();
+                }
+            }
+        }
+        let measured = table.turn_forecast(key).unwrap();
+        assert_eq!(measured.successes, 30);
+        assert_eq!(measured.after_first_p50.as_micros(), median);
+        assert_eq!(measured.after_first_p95.as_micros(), p95);
+        let json = serde_json::to_value(measured).unwrap();
+        assert_eq!(json["after_first_p95"]["nanos"], (p95 * 1000) as u64);
+    }
+}
+
+#[test]
 fn empirical_completion_keeps_each_reply_together_even_without_a_second_token() {
     let key = CalibrationKey {
         output_tokens: 1,
@@ -364,6 +400,8 @@ fn empirical_completion_keeps_each_reply_together_even_without_a_second_token() 
     );
     assert_eq!(timing.first_visible_p50.as_micros(), 30);
     assert_eq!(timing.first_visible_p95.as_micros(), 90);
+    assert_eq!(timing.after_first_p50.as_micros(), 62);
+    assert_eq!(timing.after_first_p95.as_micros(), 62);
     assert_eq!(timing.completion_p50.as_micros(), 92);
     assert_eq!(timing.completion_p95.as_micros(), 112);
     assert_eq!(table.estimate(key).unwrap().p95_us, 112);

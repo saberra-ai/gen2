@@ -3,29 +3,21 @@ import argparse
 import json
 import re
 from pathlib import Path
-from statistics import median, median_low
+from statistics import median
 
 from resident_prefix import MODELS, NATIVE, PINS, RESULTS
-from responsiveness import p95, positive, require
+from responsiveness import p95, positive, reply_forecast, require
 
 SAVED = RESULTS / "writing"
 TRAIN, CHECK = 60, 30
 SHAPES = {"qwen": (13, 44, 57), "llama": (42, 67, 79)}
 
 
-def duration(us):
-    return dict(secs=us // 1_000_000, nanos=us % 1_000_000 * 1000)
-
-
-def forecast(training):
+def forecast(training, recorded):
     good = [r for r in training if r["accepted"]]
-    if len(good) < 30:
-        return None
     first = [r["first_report_us"] for r in good]
     end = [r["elapsed_us"] for r in good]
-    return dict(successes=len(good), failures=len(training) - len(good), cancellations=0,
-                first_visible_p50=duration(median_low(first)), first_visible_p95=duration(p95(first)),
-                completion_p50=duration(median_low(end)), completion_p95=duration(p95(end)))
+    return reply_forecast(first, end, len(training), recorded)
 
 
 def check_timing(row):
@@ -70,7 +62,8 @@ def check(profile, rows, name, korean):
                 and (row["stop"] == "Stop" or row["stop"] == "Length" and row["tokens"] == 16)
                 and re.fullmatch("[a-f0-9]{64}", row["text_hash"]), "invalid output")
         check_timing(row)
-        require(row["forecast"] == forecast(training[prepared]), "forecast differs from past evidence")
+        require(row["forecast"] == forecast(training[prepared], row["forecast"]),
+                "forecast differs from past evidence")
         if 1 <= index <= TRAIN:
             training[prepared].append(row)
     return training, rows[2 * (TRAIN + 1):]

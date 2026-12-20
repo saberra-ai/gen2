@@ -10,7 +10,7 @@ from statistics import median
 from live_forecast import checked, summary
 from resident_message import ROOT, SHAPES, read
 from resident_prefix import MODELS, check_device
-from responsiveness import p95, positive, require
+from responsiveness import p95, positive, reply_deadlines, require
 from retained_forecast import TRAIN, times
 
 SAVED = ROOT / "forecast"
@@ -99,11 +99,13 @@ def diagnostic(rows, name):
 
 def measure(rows):
     result = summary(rows)
+    result["deadlines"] = reply_deadlines(map(times, rows))
     result["live_error_us"] = []
     for index in (0, 1):
         errors = [abs(r["live"]["prediction"][index] - times(r)[index]) for r in rows]
         result["live_error_us"].append(dict(median=median(errors), p95=p95(errors)))
     if rows[0]["worker"] is not None:
+        result["serial_under_100_ms"] = sum(r["prepared_us"] + times(r)[1] < 100_000 for r in rows)
         for field in ("prepared_us", "preview_us"):
             values = [row[field] for row in rows]
             result[field] = dict(median=median(values), p95=p95(values))
