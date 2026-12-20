@@ -369,6 +369,40 @@ The review uses two successive windows of 30 groups. Each width must improve com
 
 `preferred` is a recommendation. It starts no generations and changes no settings. Check `comparisons` for the costs and vetoes, then try the choice on held-out inputs. A fast reply can still have a long pause between text updates. The [recorded comparison](../benches/results/embedded/lookup/matrix/README.md) shows how this affected both models.
 
+### Apply a measured lookup width
+
+For a streaming feature, measure interruption as well as completion. After each `record_trials`, run three fresh requests and cancel them at matching points. Wait for release, check the visible prefixes and call `trials.record_cancellations(ids, accepted)?` in ordinary, two, four order. A completion that wins a cancellation race cannot supply a release measurement. Repeat that interrupted triple. Passing `false` rejects the profile.
+
+Use `stream_review(first_visible, block, gap, cancellation)` to see the results. Each of the 60 complete groups needs its own interrupted group. For each width, both windows must meet the p95 limit on the longest gap between text updates. Both p95 cancellation-to-release times must fall strictly below the limit. The [recorded trials](../benches/results/embedded/lookup/delivery/README.md) show why a tighter gap limit can change the decision.
+
+Once you have checked held-out answers, opt in for one request with the same task and settings. This example uses the limits from the copy probe.
+
+```rust
+use gen2::{Model, model::ThinkingMode, planning::{LookupCalibration, LookupLimits}};
+use std::time::Duration;
+
+fn copy(model: &Model, trials: &LookupCalibration, prompt: &str) -> gen2::Result<String> {
+    let limits = LookupLimits {
+        first_visible: Duration::from_millis(100),
+        block: Duration::from_millis(20),
+        gap: Duration::from_millis(20),
+        cancellation: Duration::from_millis(20),
+    };
+    let request = model.generate(prompt)
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(16)
+        .calibrated_prompt_lookup(trials, limits);
+    let selection = request.explain_schedule().lookup_selection;
+    eprintln!("{selection:?}");
+    request.text()
+}
+```
+
+The call snapshots the comparison. It starts no hidden trials and leaves the next request unchanged. A later lookup setter replaces it. Gen2 rechecks the runtime, model, residency, host state, foreground priority, output cap, prefill policy and expected cleared context at dispatch. Inspect `lookup_selection` for the group counts, chosen width or fallback. After prefill, a missing reused context or different prompt batch sizes disable lookup. Read `analysis.prefill` for that late `lookup_fallback` and `analysis.decode` for actual accepted tokens. New proposals yield to contention, a change in host state or a priority demotion.
+
+These limits filter measurements. They cannot interrupt a running native call or guarantee a deadline. The application still decides whether another prompt belongs to the measured task. Use fresh evidence after a workload change. A request using the calibrated choice cannot count as a new comparison arm.
+
 ## Handle resource changes
 
 - Use `.priority(Priority::Background)` on a turn or one-shot generation for disposable work. A full queue returns a retryable busy error. A start deadline limits waiting to begin work. Native calls can delay cancellation.

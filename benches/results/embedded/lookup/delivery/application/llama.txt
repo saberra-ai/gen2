@@ -1,0 +1,8 @@
+running 1 test
+test matrix::lookup_delivery ... budget 20ms, copy, LookupSelection { groups: 60, cancellation_groups: 60, width: None, fallback: Some(NoQualifiedWidth) }, batches [61], fallback None, accepted 0
+budget 20ms, edit, LookupSelection { groups: 60, cancellation_groups: 60, width: None, fallback: Some(NoQualifiedWidth) }, batches [64, 3], fallback None, accepted 0
+budget 18446744073709551615.999999999s, copy, LookupSelection { groups: 60, cancellation_groups: 60, width: Some(Four), fallback: None }, batches [61], fallback None, accepted 12
+budget 18446744073709551615.999999999s, edit, LookupSelection { groups: 60, cancellation_groups: 60, width: Some(Four), fallback: None }, batches [64, 3], fallback Some(Prefill), accepted 0
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 75.16s
