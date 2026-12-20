@@ -18,6 +18,8 @@ use std::{
 const HISTORY: usize = 2048;
 const ADDITION: usize = 32;
 
+#[path = "warm_history/cache.rs"]
+mod cache;
 #[path = "warm_history/forecast.rs"]
 mod forecast;
 #[path = "warm_history/growing.rs"]
