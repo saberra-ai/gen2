@@ -445,6 +445,41 @@ pub struct ReplyForecast {
     pub cancellations: usize,
 }
 
+/// Successful replies at or below each deadline. The first two counts
+/// include replies that met both deadlines.
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeadlineHits {
+    pub first_visible: usize,
+    pub completion: usize,
+    pub both: usize,
+}
+
+impl DeadlineHits {
+    fn count(&mut self, first: bool, complete: bool) {
+        self.first_visible += usize::from(first);
+        self.completion += usize::from(complete);
+        self.both += usize::from(first && complete);
+    }
+}
+
+/// Observed deadline counts on one profile. Both clocks include queueing.
+/// Failures and cancellations contribute no hits.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeadlineReport {
+    pub first_visible_target: Duration,
+    pub completion_target: Duration,
+    pub with_setup: DeadlineHits,
+    pub from_dispatch: DeadlineHits,
+    /// Replies where the time after first text, including validation,
+    /// already exceeded the whole completion target.
+    pub after_first_over_budget: usize,
+    pub successes: usize,
+    pub failures: usize,
+    pub cancellations: usize,
+}
+
 #[derive(Default)]
 struct Samples {
     rows: Vec<CostSample>,
@@ -749,6 +784,46 @@ impl Calibration {
             cost.setup_us = 0;
         }
         samples.forecast()
+    }
+
+    /// Count hits on the same replies used for [Self::reply_forecast] and
+    /// [Self::turn_forecast]. Requires 30 successes. Check `both` when the
+    /// application needs fast first text and a fast finished answer together.
+    pub fn deadline_report(
+        &self,
+        key: CalibrationKey,
+        first_visible_target: Duration,
+        completion_target: Duration,
+    ) -> Option<DeadlineReport> {
+        let samples = self.samples(key)?;
+        if samples.rows.len() < WINDOW {
+            return None;
+        }
+        let mut with_setup = DeadlineHits::default();
+        let mut from_dispatch = DeadlineHits::default();
+        let mut after_first_over_budget = 0;
+        for cost in &samples.rows {
+            let first = Duration::from_micros(cost.visible()?);
+            let after = Duration::from_micros(cost.after_first()?);
+            let done = first + after;
+            let setup = Duration::from_micros(cost.setup_us);
+            with_setup.count(first <= first_visible_target, done <= completion_target);
+            from_dispatch.count(
+                first - setup <= first_visible_target,
+                done - setup <= completion_target,
+            );
+            after_first_over_budget += usize::from(after > completion_target);
+        }
+        Some(DeadlineReport {
+            first_visible_target,
+            completion_target,
+            with_setup,
+            from_dispatch,
+            after_first_over_budget,
+            successes: samples.rows.len(),
+            failures: samples.failures,
+            cancellations: samples.cancellations,
+        })
     }
 
     pub(super) fn first_visible_p95(&self, key: CalibrationKey) -> Option<Duration> {

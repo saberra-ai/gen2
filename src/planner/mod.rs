@@ -28,9 +28,9 @@ pub use calibration::RetainedForecast;
 pub(crate) use calibration::RetainedWatch;
 pub use calibration::{
     Calibration, CalibrationEvidence, CalibrationKey, CalibrationReview, CalibrationWindow,
-    CostChange, CostSample, Estimate, ForecastMiss, GenerationContext, GenerationForecast,
-    Measurement, MemoryPeaks, Recommendation, ReplyForecast, RetainedBoundary, RetainedInput,
-    WindowCosts,
+    CostChange, CostSample, DeadlineHits, DeadlineReport, Estimate, ForecastMiss,
+    GenerationContext, GenerationForecast, Measurement, MemoryPeaks, Recommendation, ReplyForecast,
+    RetainedBoundary, RetainedInput, WindowCosts,
 };
 pub(crate) use calibration::{CalibrationVariant, Pair};
 mod decode;

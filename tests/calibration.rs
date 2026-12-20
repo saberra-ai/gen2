@@ -358,6 +358,18 @@ fn prepared_writing_keeps_the_wait_after_first_text() {
         assert_eq!(measured.successes, 30);
         assert_eq!(measured.after_first_p50.as_micros(), median);
         assert_eq!(measured.after_first_p95.as_micros(), p95);
+        let counts = table
+            .deadline_report(
+                key,
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(100),
+            )
+            .unwrap();
+        let completed = if model == "qwen" { 30 } else { 0 };
+        assert_eq!(counts.from_dispatch.first_visible, 30);
+        assert_eq!(counts.from_dispatch.completion, completed);
+        assert_eq!(counts.from_dispatch.both, completed);
+        assert_eq!(counts.after_first_over_budget, 30 - completed);
         let json = serde_json::to_value(measured).unwrap();
         assert_eq!(json["after_first_p95"]["nanos"], (p95 * 1000) as u64);
     }
@@ -615,4 +627,63 @@ fn warm_cache_forecasts_keep_two_windows_per_precision_without_promoting() {
             Recommendation::UnmeasuredEnergy
         );
     }
+}
+
+#[test]
+fn deadlines_count_both_targets_on_the_same_reply() {
+    use std::time::Duration;
+    let mut table = Calibration::new(1);
+    let key = key(6);
+    let report = |table: &Calibration| {
+        table.deadline_report(key, Duration::from_micros(10), Duration::from_micros(100))
+    };
+    table.record(key, Measurement::Failed).unwrap();
+    table.record(key, Measurement::Cancelled).unwrap();
+    for i in 0..30 {
+        assert!(report(&table).is_none());
+        let (first_visible_us, remaining_decode_us) = match i {
+            0 => (9, 1),
+            1 => (8, 89),
+            _ => (8, 88),
+        };
+        table
+            .record(
+                key,
+                Measurement::Success(CostSample {
+                    setup_us: 1,
+                    queue_us: 2,
+                    first_visible_us,
+                    remaining_decode_us,
+                    decode_intervals: 1,
+                    validation_us: 2,
+                    peak_bytes: 0,
+                    energy_microjoules: None,
+                }),
+            )
+            .unwrap();
+    }
+    let result = report(&table).unwrap();
+    assert_eq!(
+        (result.successes, result.failures, result.cancellations),
+        (30, 1, 1)
+    );
+    let dispatch = result.from_dispatch;
+    assert_eq!(
+        (dispatch.first_visible, dispatch.completion, dispatch.both),
+        (29, 29, 28)
+    );
+    let setup = result.with_setup;
+    assert_eq!(
+        (setup.first_visible, setup.completion, setup.both),
+        (0, 1, 0)
+    );
+    assert_eq!(result.after_first_over_budget, 0);
+    assert_eq!(
+        report(&Calibration::import(&table.export().unwrap(), 1).unwrap()),
+        Some(result)
+    );
+    for _ in 0..31 {
+        table.record(key, Measurement::Failed).unwrap();
+    }
+    assert!(report(&table).is_none());
 }
