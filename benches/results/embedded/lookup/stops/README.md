@@ -1,6 +1,6 @@
 # Cancelling a prompt copy during generation
 
-On an Apple M4 Pro, prompt lookup cut median completion time on six new passages by about half. Every complete copy matched the source exactly. Lookup also increased the time to release a cancelled request. Both models stayed below 20 ms at p95 across the initial three launches. A [separate recheck](#recheck-after-the-scheduling-change) missed that target on Llama. This is a reason to keep lookup optional for applications with tight scheduling requirements.
+On an Apple M4 Pro, prompt lookup cut median completion time on six new passages by about half. Every complete copy matched the source exactly. Lookup also increased the time to release a cancelled request. Both models stayed below 20 ms at p95 across the initial three launches. A [separate recheck](#recheck-after-the-scheduling-change) missed that target on Llama. In a [follow-up with a soft block limit](budget/README.md), both models still had individual cancellations over 20 ms. Keep lookup optional for applications with tight scheduling requirements.
 
 ## What the caller saw
 

@@ -150,6 +150,22 @@ mod tests {
     }
 
     #[test]
+    fn lookup_budget_caps_proposals_and_resets_on_the_next_request() {
+        let mut lookup = PromptLookup::new(&[], LOOKUP_ROWS, 64);
+        let mut stats = DraftStats::default();
+        lookup.set_budget(16);
+        lookup.record_block(&mut stats, 4, 17);
+        assert_eq!(lookup.proposal_limit(10, 4), 2);
+        assert_eq!(lookup.proposal_limit(10, 62), 1);
+        assert_eq!(stats.lookup.unwrap().overruns, 1);
+        lookup.record_block(&mut stats, 2, 17);
+        assert_eq!(lookup.proposal_limit(10, 4), 0);
+        assert_eq!(stats.lookup.unwrap().overruns, 2);
+        let next = PromptLookup::new(&[], LOOKUP_ROWS, 64);
+        assert_eq!(next.proposal_limit(10, 4), 4);
+    }
+
+    #[test]
     fn lookup_matches_only_the_prompt_tail_and_observed_output() {
         let mut prompt = vec![LlamaToken(7), LlamaToken(8), LlamaToken(9)];
         prompt.extend(vec![LlamaToken(0); PROMPT_WINDOW - 3]);

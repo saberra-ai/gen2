@@ -175,6 +175,14 @@ fn run_with_budget(
     let stats = analysis.decode.unwrap();
     assert!(stats.first_sample.is_some());
     let d = stats.draft.unwrap_or_default();
+    if let Some(feedback) = d.lookup {
+        let display = analysis.to_string();
+        assert!(display.contains(&format!("Lookup block budget {} µs", budget_us.unwrap())));
+        assert!(display.contains(&format!(
+            "Lookup overruns {}   Next proposal limit {}",
+            feedback.overruns, feedback.proposal_limit
+        )));
+    }
     let execution = response.stats().execution();
     assert_eq!(d.proposed, u64::from(execution.spec_drafted));
     assert_eq!(d.accepted, u64::from(execution.spec_accepted));
@@ -287,6 +295,40 @@ fn pinned(slots: usize) -> (Model, Capture) {
         pairs: Vec::new(),
     };
     (loaded, capture)
+}
+
+#[test]
+#[ignore = "requires a pinned Metal GGUF"]
+fn lookup_backoff_preserves_edits() {
+    let (model, _) = pinned(1);
+    let (prompt, cap) = input(WORDS.len() + 1);
+    model
+        .generate(prompt.clone())
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(cap)
+        .prepare_context()
+        .unwrap();
+    let ordinary = run(&model, &prompt, cap, false);
+    assert_eq!(
+        ordinary.text,
+        PASSAGE.replace("north", "south").replace("noon", "sunset")
+    );
+    for us in [1, u64::MAX] {
+        let row = run_with_budget(&model, &prompt, cap, true, Some(us));
+        assert_eq!(row.text, ordinary.text);
+        assert_eq!(row.tokens, ordinary.tokens);
+        assert_eq!(row.length, ordinary.length);
+        let feedback = row.feedback.unwrap();
+        if us == 1 {
+            assert!(row.blocks <= 2 && row.blocks > 0);
+            assert_eq!(u64::from(feedback.overruns), row.blocks);
+            assert_eq!(feedback.proposal_limit, 0);
+        } else {
+            assert!(row.blocks > 2);
+            assert_eq!((feedback.overruns, feedback.proposal_limit), (0, 4));
+        }
+    }
 }
 
 #[test]

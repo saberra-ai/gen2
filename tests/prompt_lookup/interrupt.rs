@@ -313,10 +313,19 @@ fn replay_paired_stops() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("benches/results/embedded/lookup/stops");
     for (name, model) in [("qwen", "qwen3-0.6b"), ("llama", "llama-3.2-3b-instruct")] {
-        for (series, runs) in [("initial", 1..=3), ("recheck", 4..=4)] {
+        for (series, runs, budget) in [
+            ("initial", 1..=3, None),
+            ("recheck", 4..=4, None),
+            ("standard", 5..=7, None),
+            ("limited", 5..=7, Some(16_000)),
+        ] {
             let launches = runs
                 .map(|i| {
-                    let path = root.join(format!("{name}-{i}.json"));
+                    let path = if i < 5 {
+                        root.join(format!("{name}-{i}.json"))
+                    } else {
+                        root.join(format!("budget/{name}-{series}-{i}.json"))
+                    };
                     let batch: Batch = serde_json::from_reader(File::open(path).unwrap()).unwrap();
                     let capture = &batch.copies;
                     assert_eq!(capture.model, model);
@@ -326,7 +335,24 @@ fn replay_paired_stops() {
                         capture.device.contains("MTL") && capture.device.contains("Apple M4 Pro")
                     );
                     assert_eq!(batch.seed, 7829 + i);
+                    assert_eq!(batch.block_budget_us, budget);
                     batch.validate();
+                    let mut savings = batch
+                        .copies
+                        .pairs
+                        .iter()
+                        .map(|[a, b]| {
+                            let (ordinary, lookup) = if a.lookup { (b, a) } else { (a, b) };
+                            100.0 * (1.0 - lookup.complete_us as f64 / ordinary.complete_us as f64)
+                        })
+                        .collect::<Vec<_>>();
+                    savings.sort_by(f64::total_cmp);
+                    let mid = savings.len() / 2;
+                    println!(
+                        "{name} {series} seed={} median paired saving={:.2}%",
+                        batch.seed,
+                        (savings[mid - 1] + savings[mid]) / 2.0
+                    );
                     batch
                 })
                 .collect::<Vec<_>>();
@@ -363,19 +389,24 @@ fn replay_paired_stops() {
 #[test]
 #[ignore = "requires a pinned Metal GGUF"]
 fn lookup_yields_to_a_second_generation() {
-    use gen2::{Priority, planning::HostSignals};
-
     let (model, _) = pinned(2);
+    for budget_us in [None, Some(16_000)] {
+        check_competing_requests(&model, budget_us);
+    }
+}
+
+fn check_competing_requests(model: &Model, budget_us: Option<u64>) {
+    use gen2::{Priority, planning::HostSignals};
     let rt = model.runtime();
     let deadline = Instant::now() + Duration::from_secs(30);
     let copy = |i| {
-        model
+        let request = model
             .generate(prompt(i))
             .greedy()
             .reasoning(ThinkingMode::Off)
             .max_tokens(CAP)
-            .start_before(deadline)
-            .prompt_lookup()
+            .start_before(deadline);
+        configure(request, true, budget_us)
     };
     let peer = copy(0).priority(Priority::Background);
     let control = peer.priority_handle();
@@ -435,20 +466,21 @@ fn lookup_yields_to_a_second_generation() {
     assert_eq!(background.report.plan.priority, Priority::Background);
     let waits = background.yields.unwrap();
     assert!(waits.host_us > 0 && waits.other_turn_us > 0);
-    assert!(background.decode.unwrap().draft.unwrap().accepted > 0);
+    let draft = background.decode.unwrap().draft.unwrap();
+    assert!(draft.accepted > 0);
+    assert_eq!(draft.lookup.is_some(), budget_us.is_some());
     pause(false);
     let normal = copy(1).run().unwrap();
     assert_eq!(normal.text(), answer.text());
     assert_eq!(rt.stats().active_sessions, 0);
     let id = normal.execution_report().unwrap().request_id;
-    assert!(
-        rt.explain_analyze(id)
-            .unwrap()
-            .decode
-            .unwrap()
-            .draft
-            .unwrap()
-            .accepted
-            > 0
-    );
+    let draft = rt
+        .explain_analyze(id)
+        .unwrap()
+        .decode
+        .unwrap()
+        .draft
+        .unwrap();
+    assert!(draft.accepted > 0);
+    assert_eq!(draft.lookup.is_some(), budget_us.is_some());
 }
