@@ -180,11 +180,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check embedded workloads and reference recordings
         run: |
-          python3 -B -m unittest discover -s benches -p test_quality.py
-          python3 -B -m unittest discover -s benches -p test_sampled.py
-          python3 -B -m unittest discover -s benches -p test_controller.py
-          python3 -B -m unittest discover -s benches -p test_lookup.py
-          python3 -B -m unittest discover -s benches -p test_responsiveness.py
+          python3 -B -m unittest discover -s benches
           python3 -B benches/responsiveness.py benches/results/embedded/latency/*.jsonl
           python3 -B -m unittest discover -s tools/hosts -p test_paired.py
           python3 -B -m unittest discover -s benches/soak -p test_check.py
@@ -203,6 +199,7 @@ jobs:
       - run: cargo test --locked -p gen2-llama-cpp-2 --lib --features mtmd,llguidance
       - run: cargo test --locked --features resource-audit --test resource_audit --example embedded_soak
       - run: cargo test --locked --features llama-dflash2 --test dflash2_public --test draft_selection --test verified_calibration
+      - run: cargo test --locked --features llama-prompt-lookup --lib --test prompt_lookup
       - run: cargo test
       - run: cargo doc --no-deps
         env:
@@ -287,6 +284,9 @@ jobs:
       # unnoticed because every command that would have caught it used the
       # default feature set.
       - run: cargo test --no-default-features --features ${{ matrix.features }}
+      - name: Build the Apple silicon lookup probes and replay saved trials
+        if: matrix.features == 'metal'
+        run: cargo test --locked --no-default-features --features metal,llama-prompt-lookup --test prompt_lookup
 
   # The mobile lane has to actually compile for a mobile target.
   #

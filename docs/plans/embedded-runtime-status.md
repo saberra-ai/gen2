@@ -900,6 +900,10 @@ The [two-profile trial](../../benches/results/embedded/lookup/prefixes/README.md
 
 On the Qwen repeat with 20 ms limits, the shorter prefix failed the gap check while the prepared profile selected four proposals. Prepared completion p95 fell from 91.1 to 37.2 ms. Withdrawals used ordinary decoding with 20 ms limits and four proposals with 100 ms limits. Under the stricter policy, previewing the two profiles took 35.6 µs at p95 across 90 held-out requests. Neither the faster width nor the qualification of the shorter prefix was stable across launches. All 540 held-out pairs completed. Cancellation measurements cover calibration only.
 
+The [held-out interruption runs](../../benches/results/embedded/lookup/cancellation/README.md) paired ordinary and planner-selected decoding on a new input. Under the 20 ms policy, all 720 stops released their slots in under 20 ms across both models and both launches. The maximum was 17.924 ms. Qwen selected four proposals on both paths. Llama declined both widths because verification exceeded the block limit. These runs exercised decode after four to six visible events on one short copy. They leave prefill cancellation and general writing open.
+
+The repeats also measured complete replies with the same frozen decisions. On prepared Qwen, completion p95 fell from 85.03 to 36.56 ms and planner-arm cancellation to release was 8.08 ms at p95. Llama's prepared p95 was 225.48 ms at the same settings with lookup disabled. The [schedule](../embedded-runtime.md#explain-a-rejected-lookup-width) now preserves the separate streaming verdict for each width even if runtime conditions later veto the choice.
+
 ### Prompt lookup for independent replies
 
 The experimental [request policy](../embedded-runtime.md#speed-up-copying-and-small-edits) allows a resident llama.cpp controller to verify up to four continuations after the first token. The backend shares the DFlash2 verification loop. The runtime excludes lookup requests from ordinary calibration and checks live host and queue state before allowing more proposals.

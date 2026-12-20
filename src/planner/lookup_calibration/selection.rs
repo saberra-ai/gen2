@@ -33,6 +33,9 @@ pub struct LookupSelection {
     /// Required live prefix length for a retained conversation profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_retained_tokens: Option<usize>,
+    /// Frozen streaming verdicts before checking dispatch eligibility.
+    pub two_proposals: LookupDecision,
+    pub four_proposals: LookupDecision,
     pub width: Option<LookupWidth>,
     pub fallback: Option<LookupFallback>,
 }
@@ -71,6 +74,8 @@ impl LookupCalibration {
             selection: LookupSelection {
                 groups: review.groups,
                 cancellation_groups: review.delivery.unwrap().cancellation_groups,
+                two_proposals: review.comparisons[0].decision,
+                four_proposals: review.comparisons[1].decision,
                 expected_retained_tokens: self
                     .scope
                     .as_ref()
@@ -218,6 +223,8 @@ mod tests {
             selection: LookupSelection {
                 groups: 60,
                 cancellation_groups: 60,
+                two_proposals: LookupDecision::Qualified,
+                four_proposals: LookupDecision::Qualified,
                 expected_retained_tokens: (!plan.one_shot).then_some(retained),
                 width: Some(LookupWidth::Four),
                 fallback: None,

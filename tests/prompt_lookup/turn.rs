@@ -3,7 +3,7 @@ use gen2::{Session, planning::PromptStatus};
 use serde_json::{Value, json};
 use std::{io::Write, time::Duration};
 
-fn plain(model: &Model, chat: &mut Session, input: &str) -> Value {
+pub(super) fn plain(model: &Model, chat: &mut Session, input: &str) -> Value {
     let response = model
         .turn(chat)
         .user(input)

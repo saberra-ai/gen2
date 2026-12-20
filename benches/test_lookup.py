@@ -222,6 +222,92 @@ class TestLookupPrefixes(unittest.TestCase):
                 obj[key] = old
 
 
+class TestLookupCancellation(unittest.TestCase):
+    captures = ROOT.parent / "cancellation"
+
+    def test_replay_both_launches(self):
+        for model, pin in (("qwen", "qwen3-0.6b"), ("llama", "llama-3.2-3b-instruct")):
+            for suffix in ("", "-repeat"):
+                rows = read(model + suffix + ".jsonl", self.captures)
+                self.assertEqual(rows[0]["model"], pin)
+                self.assertIs(rows[0]["interrupt"], True)
+                self.assertEqual(rows[0].get("paired_completion", False), bool(suffix))
+                result = lookup.replay(rows)
+                for ms in (20, 100):
+                    for case, summary in result[ms]["cases"].items():
+                        self.assertEqual("completion" in summary, bool(suffix))
+                        for key in ("control", "challenger"):
+                            arm = summary[key]
+                            self.assertEqual(arm["meets_limit"], arm["release_p95_us"] < ms * 1000)
+                        if suffix and result[ms]["widths"][int(case == "prepared")] is None:
+                            self.assertFalse(summary["met_all_limits"])
+
+    def test_reject_false_release_and_corrupt_rebuild(self):
+        records = read("qwen.jsonl", self.captures)
+        measured, control = records[-2]["pairs"][0]
+        signal = measured["stop"]
+        for obj, key, value, reason in [
+            (measured["selection"][0], "two_proposals", "BlockLimit", "prefix selection"),
+            (measured["selection"][1], "four_proposals", "NoAcceptance", "prefix selection"),
+            (signal, "release_us", None, "held-out release"),
+            (signal, "release_us", measured["reading"]["elapsed_us"], "held-out release"),
+            (signal, "call_us", signal["terminal_us"] + 1, "stop clock"),
+            (signal, "seen", "The", "interrupted text"),
+            (signal, "decode_max_us", signal["native_max_us"] + 1, "native clocks"),
+            (control["stop"], "delay_us", 0, "unmatched stop"),
+            (measured["recovery"]["after"], "reuse", "WarmAppend", "history rebuild"),
+            (control["recovery"]["control"], "text", "wrong", "history rebuild"),
+        ]:
+            with self.subTest(field=key):
+                old, obj[key] = obj[key], value
+                with self.assertRaisesRegex(ValueError, reason):
+                    lookup.replay(records)
+                obj[key] = old
+
+    def test_committed_history_and_completion_belong_to_same_profile(self):
+        records = read("qwen-repeat.jsonl", self.captures)
+        measured = records[-2]["pairs"][0][0]
+        original = measured["stop"]["committed"]
+        measured["stop"]["committed"] = original + " extra"
+        with self.assertRaisesRegex(ValueError, "committed partial reply"):
+            lookup.replay(records)
+        measured["stop"]["committed"] = original
+        records[-2]["completions"][0][1]["selection"][0]["groups"] = 0
+        with self.assertRaisesRegex(ValueError, "prefix selection"):
+            lookup.replay(records)
+
+    def test_completed_race_never_counts_as_cancellation(self):
+        records = read("qwen.jsonl", self.captures)
+        baseline = lookup.replay(records)[100]
+        pairs = records[-1]["pairs"]
+        race = deepcopy(pairs[4])
+        control = next(r for r in race if not r["measured"])
+        control.update(tokens=16, events=16, decodes=16,
+                       text="The old bridge crosses the river north of the castle. At noon we left.")
+        control["stop"]["cancelled"] = False
+        for pair in pairs[4:]:
+            for row in pair:
+                row["id"] += 4
+        pairs.insert(4, race)
+        for release in (None, 1):
+            control["stop"]["release_us"] = release
+            result = lookup.replay(records)[100]
+            self.assertEqual(result["completion_races"], 1)
+            self.assertEqual(result["cases"], baseline["cases"])
+
+    def test_fast_completion_cannot_override_the_held_out_release_limit(self):
+        records = read("qwen-repeat.jsonl", self.captures)
+        for pair in records[-2]["pairs"][1::3][:2]:
+            row = next(r for r in pair if r["measured"])
+            row["reading"]["elapsed_us"] += 20_000
+            row["stop"]["release_us"] = 20_000
+        prepared = lookup.replay(records)[20]["cases"]["prepared"]
+        self.assertTrue(prepared["completion"]["meets_cost_goal"])
+        self.assertTrue(prepared["completion"]["within_delivery_limits"])
+        self.assertEqual(prepared["challenger"]["release_p95_us"], 20_000)
+        self.assertFalse(prepared["met_all_limits"])
+
+
 class TestRetainedLookup(unittest.TestCase):
     def test_cold_start_cannot_substitute_for_a_prepared_prefix(self):
         rows = read("llama.jsonl", ROOT.parent / "retained")

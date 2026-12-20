@@ -102,6 +102,12 @@ def choose(comparisons):
                                                for w in c["evidence"]["windows"]))["width"]
 
 
+def valid_release(release, elapsed, cancelled):
+    if release is None:
+        return not cancelled
+    return type(release) is int and 0 <= release <= elapsed
+
+
 def check_interrupt(row, after, delay):
     release = row["release_us"]
     require(type(row["cancelled"]) is bool and positive(row["text_events"])
@@ -111,8 +117,7 @@ def check_interrupt(row, after, delay):
             and row["pause_us"] >= delay and row["cancel_us"] <= row["terminal_us"]
             and positive(row["terminal_us"]), "cancellation clock")
     elapsed = row["reading"]["elapsed_us"] - row["first_us"] - row["pause_us"]
-    require(row["terminal_us"] <= elapsed and
-            ((not row["cancelled"] and release is None) or positive(release) and release <= elapsed),
+    require(row["terminal_us"] <= elapsed and valid_release(release, elapsed, row["cancelled"]),
             "release clock")
     require(all(row[k] == row["draft"][k] for k in ("accepted", "max_block_us")),
             "cancellation counters")
@@ -222,14 +227,15 @@ def retained_measurements(groups, ids, retained, batch, answer):
                             and (row["prompt"] == retained + batch or cancelled and row["prompt"] is None),
                             "retained prefix")
                     check_row(row, next(ids), [batch], "retained", cancelled)
+                    if interrupt:
+                        require(valid_release(row["release_us"], row["reading"]["elapsed_us"] - row["first_us"],
+                                              cancelled), "release clock")
                     if cancelled:
-                        require(positive(row["release_us"]) and row["release_us"] <=
-                                row["reading"]["elapsed_us"] - row["first_us"], "release clock")
                         require(after <= row["events"] <= 16 and row["text"]
                                 and answer.startswith(row["text"]), "partial copy")
                     else:
                         require(row["events"] == row["tokens"] == 16 and row["text"] == answer
-                                and row["release_us"] is None, "complete copy")
+                                and (interrupt or row["release_us"] is None), "complete copy")
                 if not interrupt or all(row["cancelled"] for row in rows):
                     for row in rows:
                         (stops if interrupt else arms)[row["arm"]].append(row)
@@ -252,6 +258,16 @@ def retained_task(meta):
     return retained, batch, prepared, cold, answer
 
 
+def selection(meta, retained, review):
+    width = review["preferred"]
+    result = dict(groups=60, cancellation_groups=60, expected_retained_tokens=retained,
+                  width=width, fallback=None if width else "NoQualifiedWidth")
+    if meta.get("width_decisions") is True:
+        two, four = review["comparisons"]
+        result.update(two_proposals=two["decision"], four_proposals=four["decision"])
+    return result
+
+
 def replay_retained(lines):
     retained, batch, prepared, cold, answer = retained_task(lines[0])
     arms, gaps, releases = retained_measurements(lines[1:-2], count(8, 2), retained, batch, answer)
@@ -262,8 +278,7 @@ def replay_retained(lines):
         review = delivery_review(arms, gaps, releases, limit, block=limit, cancellation=limit)
         require(record["ms"] == ms and record["review"] == review, "retained delivery review")
         width = review["preferred"]
-        choice = dict(groups=60, cancellation_groups=60, expected_retained_tokens=retained,
-                      width=width, fallback=None if width else "NoQualifiedWidth")
+        choice = selection(lines[0], retained, review)
         checks = record["checks"]
         shapes = {
             "matched": ({"WarmAppend": retained}, [batch], None),
@@ -298,9 +313,89 @@ def held_out_costs(arms, limit):
                 under_100=[sum(r["completion_us"] < FIRST_US for r in arm) for arm in arms])
 
 
+def check_stop(row, expected, first):
+    stop = row["stop"]
+    after, delay = stop["after"], stop["delay_us"]
+    require(type(after) is type(delay) is int and 4 <= after <= 6 and 0 <= delay <= 2500,
+            "held-out trigger")
+    require(type(stop["cancelled"]) is bool and after <= row["events"] <= 16
+            and stop["seen"] == " ".join(expected.split()[:after]) and row["text"].startswith(stop["seen"])
+            and expected.startswith(row["text"]), "interrupted text")
+    elapsed = row["reading"]["elapsed_us"]
+    require(all(type(stop[k]) is int and stop[k] >= 0 for k in ("pause_us", "call_us", "terminal_us"))
+            and stop["pause_us"] >= delay and stop["call_us"] <= stop["terminal_us"]
+            and positive(stop["terminal_us"]), "stop clock")
+    available = elapsed - row["first_us"] - stop["pause_us"]
+    release = stop["release_us"]
+    require(stop["terminal_us"] <= available and valid_release(release, available, stop["cancelled"]),
+            "held-out release")
+    require(positive(stop["decode_max_us"]) and positive(stop["native_max_us"])
+            and stop["decode_max_us"] <= stop["native_max_us"] <= elapsed, "native clocks")
+    require(("recovery" in row) == (first and stop["cancelled"]), "missing recovery or extra turn")
+    if "recovery" in row:
+        successor = row["recovery"]["after"]
+        require(successor == row["recovery"]["control"] and successor["reuse"] == "Cold"
+                and successor["text"] and successor["outcome"] in ("Stop", "Length")
+                and positive(successor["prompt"]) and positive(successor["tokens"]) and successor["tokens"] <= 8,
+                "history rebuild")
+
+
+def stop_costs(arms, limit):
+    def summary(rows):
+        def values(name):
+            return [r["stop"][name] for r in rows]
+        release = values("release_us")
+        return dict(call_p95_us=p95(values("call_us")), terminal_p95_us=p95(values("terminal_us")),
+                    release_p95_us=p95(release), release_max_us=max(release),
+                    native_max_us=max(values("native_max_us")), decode_max_us=max(values("decode_max_us")),
+                    longest_block_us=max(r["draft"]["max_block_us"] for r in rows),
+                    released_under_20_ms=sum(x < 20_000 for x in release),
+                    meets_limit=p95(release) < limit)
+    return dict(control=summary(arms[0]), challenger=summary(arms[1]))
+
+
+def prefix_pairs(record, check, interrupt, paired):
+    require(len(record["probes"]) == 3, "held-out probe count")
+    for row, case in zip(record["probes"], ("partial", "cold", "edited")):
+        check(row, case, True)
+    samples = {case: [[], []] for case in ("ordinary", "prepared", "withdrawn")}
+    complete = {case: [[], []] for case in samples}
+    require(len(record.get("completions", [])) == (90 if paired else 0), "completion sample count")
+    completions = iter(record.get("completions", []))
+    pairs = iter(record["pairs"])
+    for i in range(30):
+        for case, arms in samples.items():
+            if paired:
+                completion = next(completions)
+                require(len(completion) == 2, "matching completion")
+                for row, measured in zip(completion, (i % 2 == 1, i % 2 == 0)):
+                    check(row, case, measured)
+                    complete[case][int(measured)].append(row)
+            for _ in range(4):
+                pair = next(pairs, [])
+                require(len(pair) == 2, "held-out pair")
+                for row, measured in zip(pair, (i % 2 == 0, i % 2 == 1)):
+                    check(row, case, measured, i)
+                if not interrupt or all(r["stop"]["cancelled"] for r in pair):
+                    for row in pair:
+                        arms[int(row["measured"])].append(row)
+                    break
+            else:
+                raise ValueError("too many held-out completion races")
+    require(next(pairs, None) is None, "extra held-out pairs")
+    return samples, complete
+
+
 def replay_prefixes(lines):
     retained, batch, prepared, cold, answer = retained_task(lines[0])
     timed = lines[0].get("timed_preview", False)
+    interrupt = lines[0].get("interrupt", False)
+    paired = lines[0].get("paired_completion", False)
+    verify_commit = lines[0].get("verify_commit", False)
+    require(type(paired) is type(verify_commit) is bool and paired == verify_commit
+            and (not paired or interrupt), "paired trial settings")
+    require(type(interrupt) is bool and (not interrupt or timed and lines[0].get("width_decisions") is True),
+            "interruption settings")
     require(type(timed) is bool, "preview settings")
     prompt = retained + batch
     boundary = lines.index({"prepared": True})
@@ -311,17 +406,16 @@ def replay_prefixes(lines):
     longer = retained_measurements(lines[boundary + 1:-2], ids, prepared, prompt - prepared, answer)
     last = next(ids) - 2
     result = {}
+    triggers = {}
     for ms, record in zip((20, 100), lines[-2:]):
         limit = ms * 1000
         reviews = [delivery_review(*rows, limit, block=limit, cancellation=limit)
                    for rows in (shorter, longer)]
         require(record["ms"] == ms and record["reviews"] == reviews, "prefix reviews")
         widths = [review["preferred"] for review in reviews]
-        choices = [dict(groups=60, cancellation_groups=60, expected_retained_tokens=n,
-                        width=w, fallback=None if w else "NoQualifiedWidth")
-                   for n, w in zip((retained, prepared), widths)]
+        choices = [selection(lines[0], n, review) for n, review in zip((retained, prepared), reviews)]
 
-        def check(row, case, measured):
+        def check(row, case, measured, index=None):
             nonlocal last
             last += 1 if case == "cold" else 2
             require(row["case"] == case and row["measured"] is measured, "submission order")
@@ -341,32 +435,49 @@ def replay_prefixes(lines):
                 reason = "Prefill"
             elif case == "prepared":
                 kept = prepared
+            stopping = interrupt and index is not None
+            require(("stop" in row) == stopping, "missing stop or extra signal")
+            cancelled = stopping and row["stop"]["cancelled"]
             require(row["reuse"] == ({"WarmAppend": kept} if kept else "Cold")
-                    and row["prompt"] == total, "actual input")
+                    and (row["prompt"] == total or cancelled and row["prompt"] is None), "actual input")
             width = widths[int(case == "prepared")] if measured and not reason else None
             fallback = (reason or "NoQualifiedWidth") if measured and any(widths) and not width else None
             require(row["width"] == width and row["arm"] == WIDTHS.index(width)
                     and row["fallback"] == fallback, "matched width")
-            check_row(row, last, [total - kept], "retained")
-            require(row["tokens"] == row["events"] == 16
-                    and row["text"] == answer.replace("market", "castle"), "held-out copy")
+            check_row(row, last, [total - kept], "retained", cancelled)
+            expected = answer.replace("market", "castle")
+            if stopping:
+                check_stop(row, expected, index == 0)
+                require(("committed" in row["stop"]) == verify_commit and
+                        (not verify_commit or row["stop"]["committed"] == row["text"]),
+                        "committed partial reply")
+                trigger = (row["stop"]["after"], row["stop"]["delay_us"])
+                require(triggers.setdefault(index, trigger) == trigger, "unmatched stop")
+                if "recovery" in row:
+                    last += 2
+            if not cancelled:
+                require(row["tokens"] == row["events"] == 16 and row["text"] == expected,
+                        "held-out copy")
 
-        require(len(record["probes"]) == 3 and len(record["pairs"]) == 90, "held-out sample count")
-        for row, case in zip(record["probes"], ("partial", "cold", "edited")):
-            check(row, case, True)
-        samples = {case: [[], []] for case in ("ordinary", "prepared", "withdrawn")}
-        pairs = iter(record["pairs"])
-        for i in range(30):
-            for case, arms in samples.items():
-                pair = next(pairs)
-                require(len(pair) == 2, "held-out pair")
-                for row, measured in zip(pair, (i % 2 == 0, i % 2 == 1)):
-                    check(row, case, measured)
-                    arms[int(measured)].append(row)
+        samples, complete = prefix_pairs(record, check, interrupt, paired)
+        score = stop_costs if interrupt else held_out_costs
         result[ms] = dict(widths=widths, decisions=[[c["decision"] for c in r["comparisons"]]
                                                    for r in reviews],
-                          cases={case: held_out_costs(arms, limit)
+                          cases={case: score(arms, limit)
                                  for case, arms in samples.items()})
+        if interrupt:
+            result[ms]["completion_races"] = len(record["pairs"]) - 90
+        if paired:
+            for case, arms in complete.items():
+                outcome = result[ms]["cases"][case]
+                costs = held_out_costs(arms, limit)
+                outcome["completion"] = costs
+                outcome["met_all_limits"] = (
+                    widths[int(case == "prepared")] is not None
+                    and outcome["challenger"]["meets_limit"]
+                    and outcome["challenger"]["longest_block_us"] <= limit
+                    and costs["within_delivery_limits"] and costs["meets_cost_goal"]
+                )
         if timed:
             result[ms]["preview_p95_ns"] = [
                 p95([r["preview_ns"] for arms in samples.values() for r in arms[i]])

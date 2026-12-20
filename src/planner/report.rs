@@ -273,6 +273,11 @@ impl fmt::Display for ExecutionAnalysis {
                     if let Some(tokens) = selection.expected_retained_tokens {
                         writeln!(f, "Lookup requires {tokens} retained tokens")?;
                     }
+                    writeln!(
+                        f,
+                        "Lookup review   2 proposals {:?}   4 proposals {:?}",
+                        selection.two_proposals, selection.four_proposals
+                    )?;
                     if let Some(width) = selection.width {
                         writeln!(f, "Measured width {} proposals", width.proposals())?;
                     }

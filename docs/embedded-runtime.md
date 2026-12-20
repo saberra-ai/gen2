@@ -425,6 +425,12 @@ The call snapshots the comparison. It starts no hidden trials and leaves the nex
 
 These limits filter measurements. They cannot interrupt a running native call or guarantee a deadline. The application still decides whether another prompt belongs to the measured task. Use fresh evidence after a workload change. A request using the calibrated choice cannot count as a new comparison arm.
 
+### Explain a rejected lookup width
+
+Read `two_proposals` and `four_proposals` on each `LookupSelection`. These are the frozen results of the streaming review. For example, `DeliveryGapLimit` means an interval between visible text updates exceeded the permitted p95 in at least one window. `BlockLimit` means an individual verification block exceeded its limit. `MissingCancellations` means the window lacks paired interruptions. For a cost decision, inspect the corresponding comparison in `stream_review` for the two windows.
+
+If both candidates qualify, the planner prefers the lower worst-window completion p95 and breaks ties toward two proposals. A dispatch veto such as a host change clears the selection's `width` while preserving both verdicts. A late mismatch during prefill appears separately in `analysis.prefill`. The [held-out interruption check](../benches/results/embedded/lookup/cancellation/README.md) follows both verdicts through release and a new turn.
+
 ### Measure lookup on a retained conversation
 
 Use `LookupCalibration::for_turns(&model, 16)?` for a fixed 16-token task on a warm session. Enable `llama-prompt-lookup` and keep enough execution history for all three requests in each group. The [native trial](../tests/prompt_lookup/retained.rs) keeps six reports because it starts each arm with a separate seed turn.

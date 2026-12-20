@@ -488,6 +488,8 @@ For [prompt lookup trials](../embedded-runtime.md#compare-prompt-lookup-widths),
 
 For [retained conversations](../embedded-runtime.md#measure-lookup-on-a-retained-conversation), measure each arm after the same committed history. Require a live append with the same number of reused tokens and the same remaining prompt batches. For [two independently measured prefix lengths](../embedded-runtime.md#choose-lookup-after-prefix-preparation), freeze both recommendations and select by actual reuse after prefill. Compare each against ordinary decoding on prepared, unprepared and withdrawn inputs. Verify that an unmeasured prefix, cold session or different prefill disables proposals before decoding. Keep cleared-context measurements separate.
 
+Expose [each candidate's verdict](../embedded-runtime.md#explain-a-rejected-lookup-width) independently of dispatch and prefill vetoes. Freeze the choice on a new input. Pair each completed comparison with a [matched interruption](../../benches/results/embedded/lookup/cancellation/README.md) on the same profile. Record caller latency, terminal delivery, controller release, the longest instrumented native call and completion races. Verify the committed fragment and recovery from acknowledged history. Check latency, cost and cancellation together before considering promotion.
+
 ### 6.2 Decide when to use DFlash2
 
 Use the [historical 27B measurements](dflash2-inprocess.md) for a deterministic scoring test. With `N` output tokens, assume the first visible event contains one token and subsequent tokens arrive at a constant rate.
@@ -575,6 +577,8 @@ Run the existing checks below from a clean baseline with its native submodule in
 cargo test --locked --lib
 cargo test --locked --test fit --test local_admission --test request_schema --test grammar_ownership
 cargo test --locked --test dflash2_public
+cargo test --locked --features llama-prompt-lookup --lib --test prompt_lookup
+python3 -B -m unittest discover -s benches
 cargo test --locked --no-default-features --features backend-external-api,tokio,agent
 cargo test --locked --doc
 cargo clippy --locked --all-targets -- -D warnings

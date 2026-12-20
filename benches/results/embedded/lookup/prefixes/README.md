@@ -40,6 +40,8 @@ The group headings give the block, gap and cancellation limits. Both policies re
 | Llama | Prepared | 4 | 33.2 → 42.0 | 329.6 → 146.1 | -51.5% | 39.5 → 51.4 | 0 → 14 |
 | Llama | Withdrawn | 4 | 93.0 → 91.7 | 384.5 → 197.8 | -50.0% | 55.9 → 53.5 | 0 → 0 |
 
+The [interruption follow-up](../cancellation/README.md) pairs fresh stops with complete requests under the same frozen decisions. It checks what the caller received and what Gen2 kept for the next turn.
+
 ## Preview cost
 
 The Qwen repeat timed the builder's snapshot of both profiles and `explain_schedule()` before dispatch. The baseline called `explain_schedule()` without lookup. The respective p95s across 90 held-out requests per arm were 35.6 and 1.8 µs with 20 ms limits, and 35.5 and 2.1 µs with 100 ms limits. These measurements exclude session seeding, hint preparation, revocation and input construction. The native prefix check runs after dispatch and is included in the reply times.
