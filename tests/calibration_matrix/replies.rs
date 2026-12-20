@@ -38,12 +38,22 @@ fn measure(
     request: impl FnOnce() -> Request,
 ) -> (CalibrationKey, serde_json::Value) {
     let prompt = format!("Repeat exactly this sentence and nothing else: {expected}");
+    measure_case(rt, meter, (SCOPE, prompt, expected), target, request)
+}
+
+fn measure_case(
+    rt: &Runtime,
+    meter: &Meter,
+    (scope, prompt, expected): (CalibrationScope<'_>, String, &str),
+    target: &mut Calibration,
+    request: impl FnOnce() -> Request,
+) -> (CalibrationKey, serde_json::Value) {
     let mut session = Session::new();
     let mut peaks = MemoryPeaks::default();
     peaks.sample(rt).unwrap();
     let window = meter.start();
     let request = request();
-    let mut trial = request.calibration_trial(SCOPE).unwrap();
+    let mut trial = request.calibration_trial(scope).unwrap();
     let reply = trial
         .reply_turn(&mut session)
         .unwrap()
@@ -191,16 +201,13 @@ fn rank_whole_replies() {
     assert_eq!(decision.plan.selected(), Some(IDS[1]));
 }
 
-#[test]
-#[ignore = "requires both pinned GGUFs on Apple silicon and a fresh GEN2_CATALOG_MATRIX path"]
-fn review_catalog_replies() {
-    let mut out = File::create_new(env::var_os("GEN2_CATALOG_MATRIX").unwrap()).unwrap();
-    let meter = Meter::open();
+const CATALOG: [&str; 3] = [IDS[0], IDS[1], "qwen-q8"];
+
+fn catalog_variants() -> (Runtime, [super::Candidate; 3]) {
     let (rt, [a, b]) = fixtures();
-    let ids = [IDS[0], IDS[1], "qwen-q8"];
     let (var, digest) = super::FILES[1];
     let q8 = super::Candidate::verified_local(
-        ids[2],
+        CATALOG[2],
         env::var_os(var).unwrap(),
         hex::decode(digest).unwrap().try_into().unwrap(),
     )
@@ -210,15 +217,27 @@ fn review_catalog_replies() {
         b.quality(Task::Assistant, 90).kv_type(KvType::F16),
         q8.quality(Task::Assistant, 90).kv_type(KvType::Q8),
     ];
-    let request = || {
-        rt.auto()
-            .context(2048)
-            .gpu_layers(0)
-            .task(Task::Assistant)
-            .min_quality(90)
-            .expected_output_tokens(12)
-            .completion_target(Duration::from_millis(100))
-    };
+    (rt, catalog)
+}
+
+fn catalog_request(rt: &Runtime) -> Request {
+    rt.auto()
+        .context(2048)
+        .gpu_layers(0)
+        .task(Task::Assistant)
+        .min_quality(90)
+        .expected_output_tokens(12)
+        .completion_target(Duration::from_millis(100))
+}
+
+#[test]
+#[ignore = "requires both pinned GGUFs on Apple silicon and a fresh GEN2_CATALOG_MATRIX path"]
+fn review_catalog_replies() {
+    let mut out = File::create_new(env::var_os("GEN2_CATALOG_MATRIX").unwrap()).unwrap();
+    let meter = Meter::open();
+    let (rt, catalog) = catalog_variants();
+    let ids = CATALOG;
+    let request = || catalog_request(&rt);
     let single = |i: usize| request().candidates([catalog[i].clone()]);
     let models = [0, 1, 2].map(|i| single(i).load().unwrap());
     for (i, m) in models.iter().enumerate() {
@@ -309,4 +328,280 @@ fn review_catalog_replies() {
         "cap":CAP, "reverse":reverse, "review_ns":review_ns, "decision":decision})
     )
     .unwrap();
+}
+
+const HOLDOUT: CalibrationScope<'static> = CalibrationScope {
+    workload: "extract status field from a shipping record, fresh chat, greedy, reasoning off, v1",
+    ..SCOPE
+};
+
+fn qualification_dir() -> std::path::PathBuf {
+    env::var_os("GEN2_QUALIFICATION_DIR").unwrap().into()
+}
+
+fn shipping_record(i: usize) -> (String, String) {
+    let cargo = ["Paper", "Tea", "Coffee", "Silk", "Rice", "Glass"][i % 6];
+    let place = ["north", "south", "east", "west", "front"][i / 6 % 5];
+    let expected = format!("{cargo} crates are ready at the {place} desk.");
+    let prompt = format!(
+        "Extract only the Status value from this record. Keep the punctuation and omit the label.\nOrder: {}\nStatus: {expected}\nPriority: normal",
+        1000 + i
+    );
+    (prompt, expected)
+}
+
+#[test]
+#[ignore = "collect two fresh processes using GEN2_QUALIFICATION_DIR and GEN2_WINDOW=1 then 2"]
+fn collect_reply_window() {
+    let dir = qualification_dir();
+    let window: usize = env::var("GEN2_WINDOW").unwrap().parse().unwrap();
+    assert!((1..=2).contains(&window));
+    let mut out = File::create_new(dir.join(format!("window-{window}.jsonl"))).unwrap();
+    let meter = Meter::open();
+    let (rt, catalog) = catalog_variants();
+    let single = |i: usize| catalog_request(&rt).candidates([catalog[i].clone()]);
+    let models = [0, 1, 2].map(|i| single(i).load().unwrap());
+    let mut table = if window == 1 {
+        Calibration::new(6)
+    } else {
+        Calibration::import(&std::fs::read(dir.join("window-1.table")).unwrap(), 6).unwrap()
+    };
+    for round in 0..=30 {
+        let i = (window - 1) * 30 + round;
+        let mut order = [0, 1, 2];
+        order.rotate_left(i / 2 % 3);
+        if i.is_multiple_of(2) != (window == 1) {
+            order.reverse();
+        }
+        for arm in order {
+            let copy = sentence(i, ["red", "blue", "green"][i % 3]);
+            let (prompt, status) = shipping_record(i);
+            let mut cases = [
+                (
+                    SCOPE,
+                    format!("Repeat exactly this sentence and nothing else: {copy}"),
+                    copy,
+                ),
+                (HOLDOUT, prompt, status),
+            ];
+            if i.is_multiple_of(2) {
+                cases.reverse();
+            }
+            for (scope, prompt, expected) in cases {
+                let mut discard = Calibration::new(1);
+                let target = if round == 0 { &mut discard } else { &mut table };
+                let (key, mut row) =
+                    measure_case(&rt, &meter, (scope, prompt, &expected), target, || {
+                        single(arm)
+                    });
+                assert_eq!(
+                    key,
+                    single(arm)
+                        .calibration_key(scope, CATALOG[arm])
+                        .unwrap()
+                        .for_reply(CAP)
+                );
+                assert!(key.warm);
+                assert_eq!(models[arm].info().offload.unwrap().layers, 0);
+                assert_eq!(row["model"], CATALOG[arm]);
+                row["round"] = json!(round);
+                row["window"] = json!(window);
+                row["holdout"] = json!(scope.workload == HOLDOUT.workload);
+                writeln!(out, "{row}").unwrap();
+            }
+        }
+    }
+    File::create_new(dir.join(format!("window-{window}.table")))
+        .unwrap()
+        .write_all(&table.export().unwrap())
+        .unwrap();
+}
+
+const COPY: CalibrationScope<'static> = CalibrationScope {
+    workload: "exact library sentence, fresh chat, greedy, reasoning off, v1",
+    ..SCOPE
+};
+
+fn library(i: usize) -> (String, String) {
+    let color = ["orange", "purple", "pink", "brown", "gray", "silver"][i % 6];
+    let item = [
+        "book", "pen", "pencil", "box", "folder", "notebook", "bag", "cup", "key", "map",
+    ][i / 6 % 10];
+    let place = if i <= 60 { "library" } else { "school" };
+    let expected = format!("The {color} {item} is on the table in the {place}.");
+    (
+        format!("Repeat exactly this sentence and nothing else: {expected}"),
+        expected,
+    )
+}
+
+#[test]
+#[ignore = "after window 2, collect the narrower copy task with GEN2_WINDOW=1 then 2"]
+fn collect_library_window() {
+    let dir = qualification_dir();
+    let window: usize = env::var("GEN2_WINDOW").unwrap().parse().unwrap();
+    assert!((1..=2).contains(&window));
+    let mut out = File::create_new(dir.join(format!("library-{window}.jsonl"))).unwrap();
+    let meter = Meter::open();
+    let (rt, catalog) = catalog_variants();
+    let single = |i: usize| catalog_request(&rt).candidates([catalog[i].clone()]);
+    let models = [0, 1, 2].map(|i| single(i).load().unwrap());
+    let previous = if window == 1 {
+        "window-2.table"
+    } else {
+        "library-1.table"
+    };
+    let mut table = Calibration::import(&std::fs::read(dir.join(previous)).unwrap(), 8).unwrap();
+    let review = catalog_request(&rt)
+        .candidates(catalog.clone())
+        .review_verified_replies(&table, SCOPE, CAP)
+        .unwrap();
+    let winner = review.suggested_challenger.unwrap();
+    let index = CATALOG.iter().position(|&id| id == winner).unwrap();
+    for round in 0usize..=30 {
+        let mut order = [0, index];
+        if round.is_multiple_of(2) != (window == 1) {
+            order.reverse();
+        }
+        for arm in order {
+            let (prompt, expected) = library(30 * (window - 1) + round);
+            let mut discard = Calibration::new(1);
+            let target = if round == 0 { &mut discard } else { &mut table };
+            let (key, mut row) =
+                measure_case(&rt, &meter, (COPY, prompt, &expected), target, || {
+                    single(arm)
+                });
+            assert_eq!(
+                key,
+                single(arm)
+                    .calibration_key(COPY, CATALOG[arm])
+                    .unwrap()
+                    .for_reply(CAP)
+            );
+            assert!(key.warm);
+            assert_eq!(models[arm].info().offload.unwrap().layers, 0);
+            assert_eq!(row["model"], CATALOG[arm]);
+            row["round"] = json!(round);
+            row["window"] = json!(window);
+            writeln!(out, "{row}").unwrap();
+        }
+    }
+    File::create_new(dir.join(format!("library-{window}.table")))
+        .unwrap()
+        .write_all(&table.export().unwrap())
+        .unwrap();
+}
+
+#[test]
+#[ignore = "run after collect_reply_window in a third process with GEN2_QUALIFICATION_DIR"]
+fn apply_reply_qualification() {
+    compare_dispatch(
+        "window-2.table",
+        "decisions.jsonl",
+        HOLDOUT,
+        shipping_record,
+    );
+}
+
+#[test]
+#[ignore = "run after both collect_library_window launches"]
+fn apply_library_qualification() {
+    compare_dispatch("library-2.table", "copies.jsonl", COPY, library);
+}
+
+fn compare_dispatch(
+    profile: &str,
+    output: &str,
+    scope: CalibrationScope<'_>,
+    case: fn(usize) -> (String, String),
+) {
+    use gen2::planning::ReplyQualificationOutcome::{HoldoutRejected, Qualified};
+    let dir = qualification_dir();
+    let table = Calibration::import(&std::fs::read(dir.join(profile)).unwrap(), 8).unwrap();
+    let mut out = File::create_new(dir.join(output)).unwrap();
+    let meter = Meter::open();
+    let (rt, catalog) = catalog_variants();
+    let single = |i: usize| catalog_request(&rt).candidates([catalog[i].clone()]);
+    let models = [0, 1, 2].map(|i| single(i).load().unwrap());
+    let request = || catalog_request(&rt).candidates(catalog.clone());
+    let qualify = |r: &Request| {
+        r.plan_qualified_replies(&table, SCOPE, scope.workload, CAP)
+            .unwrap()
+    };
+    let frozen = request();
+    let review = frozen.review_verified_replies(&table, SCOPE, CAP).unwrap();
+    let preview = qualify(&frozen).explain_detailed();
+    let gate = preview.reply_qualification.as_ref().unwrap();
+    if gate.outcome == HoldoutRejected {
+        assert_eq!(preview.plan, review.baseline.plan);
+        assert_eq!(preview.completion, review.baseline.completion);
+    }
+    assert_eq!(frozen.explain_detailed().unwrap(), review.baseline);
+    assert_eq!(gate.comparisons, review.comparisons);
+    assert_eq!(gate.suggested_challenger, review.suggested_challenger);
+    assert!(matches!(gate.outcome, Qualified | HoldoutRejected));
+    let suggestion = gate.suggested_challenger.as_deref().unwrap();
+    let index = CATALOG.iter().position(|&id| id == suggestion).unwrap();
+    let times: Vec<_> = (0..100)
+        .map(|_| {
+            let start = Instant::now();
+            let plan = qualify(&frozen);
+            let ns = start.elapsed().as_nanos() as u64;
+            assert_eq!(plan.explain_detailed(), preview);
+            ns
+        })
+        .collect();
+    let info = json!({"native":env!("GEN2_LLAMA_REVISION"),"files":super::FILES.map(|(_,sha)|sha),
+        "decision":preview,"cap":CAP,"plan_ns":times});
+    writeln!(out, "{info}").unwrap();
+    for round in 0..=18 {
+        let mut order = ["static", "suggested", "qualified"];
+        order.rotate_left(round / 2 % 3);
+        if round.is_multiple_of(2) {
+            order.reverse();
+        }
+        for arm in order {
+            let (prompt, expected) = case(100 + round);
+            let mut session = Session::new();
+            let window = meter.start();
+            let (plan, expected_index) = match arm {
+                "suggested" => (single(index).plan().unwrap(), index),
+                "qualified" => (
+                    qualify(&request()),
+                    if gate.outcome == Qualified { index } else { 0 },
+                ),
+                _ => (request().plan().unwrap(), 0),
+            };
+            let load = rt.load_plan_report(&plan);
+            let model = load.result.unwrap();
+            let reply = model
+                .turn(&mut session)
+                .user(prompt)
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(CAP)
+                .run()
+                .unwrap();
+            let report = reply.execution_report().unwrap();
+            let correct = report.outcome == Outcome::Stop && reply.text().trim() == expected;
+            let reading = window.finish();
+            let detail = plan.explain_detailed();
+            let expected_gate = (arm == "qualified").then_some(gate);
+            assert_eq!(detail.reply_qualification.as_ref(), expected_gate);
+            assert_eq!(detail.plan.selected(), Some(CATALOG[expected_index]));
+            assert_eq!(model.id(), models[expected_index].id());
+            let saved = rt.explain_analyze(report.request_id).unwrap().load.unwrap();
+            assert_eq!(saved.attempts[0].explanation, detail.plan);
+            assert_eq!(saved.commits[0].reply_qualification.as_ref(), expected_gate);
+            assert_eq!(saved.commits[0].completion, detail.completion);
+            assert_eq!(
+                saved.commits[0].calibration_evidence,
+                detail.calibration_evidence
+            );
+            assert_eq!(load.commits[0].reply_qualification.as_ref(), expected_gate);
+            let row = json!({"arm":arm,"round":round,"model":detail.plan.selected(),
+                "correct":correct,"tokens":report.completion_tokens,"reading":reading});
+            writeln!(out, "{row}").unwrap();
+        }
+    }
 }

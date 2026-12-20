@@ -2009,6 +2009,51 @@ fn compare(
 
 The review loads no model and changes no dispatch settings. An applied comparison used measured costs inside that projection only. Test every option on held-out tasks before enabling any measured policy. The [three-configuration CPU comparison](../benches/results/embedded/energy/replies/catalog/README.md) illustrates why the median and p95 can favor different cache formats.
 
+### Require an independent check before switching models
+
+Use `plan_qualified_replies` for one fresh-session reply when you can supply trusted measurements for both the training workload and a separate workload on the same device. Keep separate policies for features with different acceptance criteria. The [CPU example](../benches/results/embedded/energy/replies/qualification/README.md) lets the faster model copy a sentence and keeps the static model for extracting a field.
+
+```rust
+use gen2::{Response, Runtime, Session, model::ThinkingMode,
+           planning::{Calibration, CalibrationScope, Task}};
+use std::time::Duration;
+
+fn copy_sentence(
+    runtime: &Runtime,
+    table: &Calibration,
+    training: CalibrationScope<'_>,
+    holdout_workload: &str,
+    sentence: &str,
+) -> gen2::Result<Response> {
+    let cap = 32;
+    let plan = runtime.auto()
+        .task(Task::Assistant)
+        .min_quality(90)
+        .context(2048)
+        .gpu_layers(0)
+        .expected_output_tokens(12)
+        .completion_target(Duration::from_millis(100))
+        .plan_qualified_replies(table, training, holdout_workload, cap)?;
+
+    println!("{}", plan.explain_detailed());
+    let model = runtime.load_plan_report(&plan).result?;
+    model.turn(&mut Session::new())
+        .user(format!("Repeat exactly this sentence and nothing else: {sentence}"))
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(cap)
+        .run()
+}
+```
+
+Use the same approved catalog and request settings as the calibration trials. Collect two windows of 30 completed, accepted tasks for each participating variant under each label. Record failures, cancellations, sampled memory and measured energy. Keep the table large enough for both workloads. A different label alone cannot establish independence. The host supplies distinct test inputs, verifies task success and decides when old profiles no longer apply.
+
+1. Gen2 compares the eligible options with the frozen static winner. Only the training suggestion can advance. The holdout never chooses a replacement candidate.
+2. On the holdout, that suggestion must pass the same cost and reliability checks and outrank the same control. A win binds the training pair and its estimates to the load plan. Missing or failed checks keep the original static plan. A measured memory violation for the control on either profile returns an error, even for a single model.
+3. Inspect `plan.explain_detailed().reply_qualification` for the comparisons, holdout and outcome. A successful commit records the same decision in `LoadCommit`. With history enabled, retrieve it through `explain_analyze` on the reply. Commit still checks admission and artifact identity.
+
+Planning runs no inference. It binds a model for this request. The caller must use the measured turn settings, a fresh session and the same cap, and still check each answer. Ordinary `plan`, `load` and `generate` calls keep their existing policy.
+
 ### Inspect a calibration decision
 
 Call `explain_detailed` on the calibrated request to inspect the same frozen preview as `explain`. Each window shows the control and challenger in that order. Both windows must show `MeetsGain` for the same metric. An `ExceedsLimit` on either metric in either window vetoes promotion. `WithinLimit` means the cost stayed within tolerance but missed the required gain.

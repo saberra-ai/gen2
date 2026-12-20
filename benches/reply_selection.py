@@ -52,6 +52,10 @@ def check_turn(row, candidate, i):
             "unexpected input")
     require(row["correct"] is True and row["tokens"] == (16 if row["long"] else 10),
             "wrong or clipped reply")
+    check_measurement(row, candidate)
+
+
+def check_measurement(row, candidate):
     snapshot = candidate["admission"]["snapshot"]
     limits = row["peaks"]
     require(0 < limits["managed_bytes"] <= snapshot["quota_mb"] * 2**20
@@ -59,6 +63,11 @@ def check_turn(row, candidate, i):
             "sampled memory")
     reading = row["reading"]
     require(positive(reading["energy_nj"]) and positive(reading["elapsed_us"]), "meter")
+    if row["correct"] is False:
+        require(row["measurement"] == "Failed", "unrecorded failure")
+        return
+    require(row["correct"] is True and isinstance(row["measurement"], dict)
+            and "Success" in row["measurement"], "missing success")
     sample = row["measurement"]["Success"]
     require(sample["energy_microjoules"] == (reading["energy_nj"] + 500)//1000, "energy")
     require(sample["decode_intervals"] == 0, "unexpected token rate")
@@ -138,6 +147,21 @@ def check_catalog(rows):
             check_turn(row, candidates[row["model"]], i)
         rounds.append({r["model"]: r for r in group})
     train, holdout = rounds[1:61], rounds[61:]
+    suggestion, pooled = compare_training(train, candidates, decision)
+    result = dict(suggestion=suggestion, review_median_ns=median(info["review_ns"]),
+                  review_p95_ns=p95(info["review_ns"]))
+    for name in CATALOG:
+        held = [r[name] for r in holdout]
+        elapsed = [r["reading"]["elapsed_us"] for r in held]
+        result[name] = dict(training=pooled[name], held_out=cost(held),
+                            caller_p95_us=p95(elapsed), caller_median_us=median(elapsed),
+                            under_100ms=sum(t < 100_000 for t in elapsed),
+                            peak_process_bytes=max(r["peaks"]["process_bytes"] for r in held),
+                            peak_managed_bytes=max(r["peaks"]["managed_bytes"] for r in held))
+    return result
+
+
+def compare_training(train, candidates, decision):
     pooled = {name: cost([r[name] for r in train]) for name in CATALOG}
 
     def rank(name):
@@ -162,17 +186,7 @@ def check_catalog(rows):
             winners.append(name)
     suggestion = min(winners, key=rank, default=None)
     require(decision["suggested_challenger"] == suggestion, "catalog ranking")
-    result = dict(suggestion=suggestion, review_median_ns=median(info["review_ns"]),
-                  review_p95_ns=p95(info["review_ns"]))
-    for name in CATALOG:
-        held = [r[name] for r in holdout]
-        elapsed = [r["reading"]["elapsed_us"] for r in held]
-        result[name] = dict(training=pooled[name], held_out=cost(held),
-                            caller_p95_us=p95(elapsed), caller_median_us=median(elapsed),
-                            under_100ms=sum(t < 100_000 for t in elapsed),
-                            peak_process_bytes=max(r["peaks"]["process_bytes"] for r in held),
-                            peak_managed_bytes=max(r["peaks"]["managed_bytes"] for r in held))
-    return result
+    return suggestion, pooled
 
 
 if __name__ == "__main__":

@@ -595,6 +595,8 @@ First compute recommendations without applying them. Compare the proposed choice
 
 Use the [advisory catalog review](../embedded-runtime.md#preview-every-eligible-model-for-a-complete-reply) to compare each eligible option with the same frozen static winner. Verify each projected result against the explicit pair API. Record the [three-way comparison](../../benches/results/embedded/energy/replies/catalog/README.md) separately from automatic deployment.
 
+For fresh replies, [qualify one proposed switch](../embedded-runtime.md#require-an-independent-check-before-switching-models) against a separate workload with the same device, variants and cap. Freeze the suggestion before evaluating the holdout. Keep a rejected decision in EXPLAIN and in the load trace. Replay both the [promotion and the veto](../../benches/results/embedded/energy/replies/qualification/README.md). Broader rollout still needs independent device profiles and representative application tasks.
+
 Enable learning per qualified device and workload only after repeated live runs show improvement without a quality or reliability regression. Keep the fixed policy for sparse or inconclusive cases. Require either a 10% reduction in p95 time to usable output or a 10% reduction in measured energy per successful task on the held-out profile. Require the other measured cost to stay within 5% of control. Treat these thresholds as provisional until M0 establishes measurement noise. Never run hidden calibration generations during interactive use. Expose the applied settings, evidence count, reason for a rejected alternative, and any fallback in the report.
 
 ## M7. Ship and qualify integrations

@@ -95,3 +95,51 @@ class ReplyCatalog(unittest.TestCase):
         rows[2], rows[1] = rows[1], rows[2]
         with self.assertRaisesRegex(ValueError, "trial order"):
             check_catalog(rows)
+
+
+class QualifiedReplies(unittest.TestCase):
+    def setUp(self):
+        import reply_qualification
+        self.data = reply_qualification.load(ROOT / "qualification")
+        self.check = reply_qualification.check
+
+    def test_measured_veto_and_promotion(self):
+        result = self.check(*self.data)
+        for task, winner in (("extraction", "llama"), ("copy", "qwen")):
+            self.assertEqual(result[task]["winner"], winner)
+            self.assertEqual(result[task]["dispatch"]["qualified"]["correct"], 18)
+
+    def test_repeated_dispatch(self):
+        from reply_qualification import load
+        root = ROOT / "qualification"
+        result = self.check(*load(root, root / "repeat"))
+        for task, winner in (("extraction", "llama"), ("copy", "qwen")):
+            self.assertEqual(result[task]["winner"], winner)
+            self.assertEqual(result[task]["dispatch"]["qualified"]["correct"], 18)
+
+    def test_reject_removed_failure(self):
+        row = next(r for r in self.data[0][0] if not r["correct"])
+        row["correct"] = True
+        with self.assertRaisesRegex(ValueError, "missing success"):
+            self.check(*self.data)
+
+    def test_reject_missing_holdout(self):
+        self.data[2][1].pop()
+        with self.assertRaisesRegex(ValueError, "library round"):
+            self.check(*self.data)
+
+    def test_reject_substituted_comparison(self):
+        self.data[1][0]["decision"]["reply_qualification"]["holdout"]["review"]["challenger_id"] = "qwen-q8"
+        with self.assertRaisesRegex(ValueError, "holdout comparison"):
+            self.check(*self.data)
+
+    def test_reject_changed_promotion(self):
+        self.data[3][0]["decision"]["calibration_evidence"]["windows"][0]["energy"] = "WithinLimit"
+        with self.assertRaisesRegex(ValueError, "promoted evidence"):
+            self.check(*self.data)
+
+    def test_reject_wrong_model_loaded(self):
+        row = next(r for r in self.data[3][1:] if r["arm"] == "qualified")
+        row["model"] = "llama"
+        with self.assertRaisesRegex(ValueError, "wrong dispatch"):
+            self.check(*self.data)
