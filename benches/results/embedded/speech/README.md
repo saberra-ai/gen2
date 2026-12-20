@@ -8,6 +8,8 @@ The [Bark test](../../../../tests/bark_native.rs) ran a 60-second silent recordi
 
 The [worker test](../../../../src/speech/worker.rs) held the activation lock while placing a job in the queue, published the emergency signal, then released the lock. Before the fix that job produced a transcript. It now fails before native execution. The [audio test](../../../../src/speech/audio.rs) gave a 320-sample clip storage for 2,000,000 samples. The clip now retains space for 320. At the 60-second limit the maximum queued and active PCM payload is 65 × 960,000 × 4 bytes. This fits the existing [speech allowance](../../../../tools/bark/README.md). These checks cover normalized inputs inside Gen2. They exclude copies held by the caller and preprocessing before submission.
 
+A separate [finalization test](../../../../src/api/runtime.rs) paused the worker after it dropped native sessions and before it dropped the actual speech reservation. While the worker was stopping, the runtime refused another 1 MiB even before the emergency signal. An emergency trim preserved the full 4,096 MiB charge. Releasing the gate and waiting for shutdown returned the ledger to zero. Emergency pressure continued to block new reservations. This test exercises Bark teardown. Whisper uses the same admission helper but its native finalization still needs its own artifacts.
+
 ## Shared runtime
 
 The [mixed test](../../../../tests/diarization_mixed_native.rs) loads chat and diarization in both orders, runs chat, then loads decisions and speech. These loads fill the budget and evict the idle chat model. The test verifies refusal to restore chat, runs each of the three remaining models and signals emergency pressure. After speech shutdown the other two reservations stay charged. A 1 MiB reservation still fails while the emergency is active. Once normal pressure and the recovery hold allow admission, chat reloads and returns the original text. The test shuts down the other models, reloads the diarizer, releases it and evicts chat. It restores chat alone, checks the text again, evicts it and drops the handles and runtime.
@@ -19,17 +21,18 @@ Each row covers four fresh release processes, two per load order. Managed amount
 | Laya English | 9,216 | 5,120 | 7,348 | 0 | 2,813.23 (2,812.31–2,817.12) |
 | Synthetic fixture | 5,121 | 1,025 | 3,253 | 0 | 1,350.14 (1,347.59–1,352.09) |
 
-The [Metal probe](../../../../tests/support/metal.rs) first verified a 4 MiB allocation and released it. Across all runs the default device reported 80 KiB before model loads, 873.58 MiB with chat resident and 720 KiB after either eviction and after dropping the runtime. These are checkpoints. They can miss peaks, and the device allocation can overlap process RSS. The repeated eviction showed no further increase at these checkpoints. The remaining 640 KiB needs attribution and longer observation. The test establishes neither 72-hour stability nor model accuracy.
+The [Metal probe](../../../../tests/support/metal.rs) first verified a 4 MiB allocation and released it. Across all runs the default device reported 80 KiB before model loads, 873.58 MiB with chat resident and 720 KiB after either eviction and after dropping the runtime. These are checkpoints. They can miss peaks, and the device allocation can overlap process RSS. The repeated eviction showed no further increase at these checkpoints. The direct backend control below reproduces the same remaining allocation. Its owner and long-run behavior remain open. The test establishes neither 72-hour stability nor model accuracy.
 
 ## Reproduce
 
-Run from the repository root. Set `GEN2_CHAT_GGUF`, `GEN2_NEMOTRON_ASSETS`, `GEN2_NEMO_LIBRARY`, `GEN2_BARK_BUNDLE`, `GEN2_ORT_LIBRARY` and `GEN2_LAYA_BUNDLE` to local paths. Use the [pinned CPU SDK](../../../../tools/nemotron-diarization/runtime.lock.json). An initial trial with a separate local pooled CPU build failed the native frame-count check. The recorded runs used the CPU library from revision `083861c241061562b8ec29eb06d7f6cdc3af8775` and kept the original check.
+Run from the repository root. Set `GEN2_CHAT_GGUF`, `GEN2_NEMOTRON_ASSETS`, `GEN2_NEMO_LIBRARY`, `GEN2_BARK_BUNDLE`, `GEN2_ORT_LIBRARY` and `GEN2_LAYA_BUNDLE` to local paths. Use the [pinned CPU SDK](../../../../tools/nemotron-diarization/runtime.lock.json). An initial trial with a separate local pooled CPU build failed the native frame-count check. The recorded runs used the CPU library found in the build directory of checkout `083861c241061562b8ec29eb06d7f6cdc3af8775`. The library digest below identifies the binary. Its source provenance has not been independently verified.
 
 ```bash
 set -euo pipefail
 base=(--release --locked --offline --no-default-features)
 cargo test "${base[@]}" --features asr-dynamic --lib -- --include-ignored --test-threads=1 \
-    short_recording_releases_unused_input_capacity queued_recording_rechecks_pressure_before_native_execution
+    short_recording_releases_unused_input_capacity queued_recording_rechecks_pressure_before_native_execution \
+    emergency_during_speech_finalization_keeps_the_charge_until_release
 cargo test "${base[@]}" --features asr-dynamic --test bark_native -- --ignored --test-threads=1 \
     emergency_preserves_active_speech_and_refuses_new_audio_until_recovery \
     real_worker_bounds_queue_cancellation_shutdown_and_admission
@@ -43,7 +46,12 @@ print(next(x["executable"] for x in map(json.loads,sys.stdin)
 cp "$exe" "$stage/mixed"
 for output in --nocapture --show-output
 do
-    for name in mixed_real_laya_chat_first mixed_chat_first mixed_real_laya_diarization_first mixed_diarization_first
+    names=(mixed_real_laya_chat_first mixed_chat_first mixed_real_laya_diarization_first mixed_diarization_first)
+    if [[ $output == --show-output ]]
+    then
+        names=(mixed_diarization_first mixed_real_laya_diarization_first mixed_chat_first mixed_real_laya_chat_first)
+    fi
+    for name in "${names[@]}"
     do
         /usr/bin/time -l "$stage/mixed" --ignored --test-threads=1 "$output" --exact "$name"
     done
@@ -60,3 +68,40 @@ The shared host was a 64 GiB Apple M4 Pro on macOS 26.3 with three CPU soak pilo
 | Nemotron Q8 | `08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1` |
 | NeMo C library | `acf2f41e39826f643ebb409c28ba7c831532a172ed344b60c96de8e931167ef2` |
 | ONNX Runtime 1.24.4 | `f958c8c8f50a787f64cd13aa5f07710b97075d9869c6983dc0001d2452100eaa` |
+
+## Metal allocation after unloading
+
+The [control](../../../../tests/metal_lifetime.rs) ran three cycles in each of [18 fresh processes](metal.jsonl). Each row below covers three processes. Every process started at 80 KiB after the 4 MiB probe. Direct llama.cpp initialization brought the reading to 464 KiB before loading weights. Every cycle within a row gave the same post-release reading.
+
+| Path | KV | After release | Increase over initial |
+| --- | --- | ---: | ---: |
+| Direct, 8 prompt tokens | F16 | 464 KiB | 384 KiB |
+| Direct, 32 prompt tokens | F16 | 720 KiB | 640 KiB |
+| Direct, 8 prompt tokens | Q8 | 720 KiB | 640 KiB |
+| Direct, 32 prompt tokens | Q8 | 720 KiB | 640 KiB |
+| Gen2, chat only | F16 | 720 KiB | 640 KiB |
+| Gen2, chat only | Q8 | 720 KiB | 640 KiB |
+
+The direct path requested a 512-token context and batch size 64, evaluated repeated “hello” tokens, then fed back seven greedy tokens. The extra 256 KiB appeared by the first single-token step with the longer F16 prompt. It was already present after the first prompt with Q8. Dropping the model and backend retained that allocation. Gen2 used a 512-token context and its own chat template, generated a nonempty answer, evicted the model and dropped the runtime. No speech or decision models ran in these controls. They compare lifetime boundaries only. The samples cannot identify a specific allocator, establish numerical equivalence or rule out later growth.
+
+Set `PIO_TEST_MODEL` to the same Qwen GGUF. Run each mode in a separate process on macOS. Use the Bash variables from the previous block.
+
+```bash
+export PIO_TEST_MODEL="$GEN2_CHAT_GGUF"
+for i in 1 2 3
+do
+    modes=(short runtime long)
+    if (( i == 2 ))
+    then
+        modes=(long runtime short)
+    fi
+    for kv in f16 q8
+    do
+        for mode in "${modes[@]}"
+        do
+            GEN2_METAL_PATH=$mode GEN2_METAL_KV=$kv cargo test "${base[@]}" --features "$features" \
+                --test metal_lifetime -- --ignored --test-threads=1 --nocapture
+        done
+    done
+done
+```

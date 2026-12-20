@@ -375,6 +375,29 @@ impl Runtime {
         models.retain(|m| m.upgrade().is_some());
         models.iter().filter_map(|m| m.upgrade()).collect()
     }
+    fn reserve_speech(
+        &self,
+        mb: u64,
+        refusal: impl FnOnce() -> String,
+    ) -> Result<SpeechReservation> {
+        let _admission = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
+        self.make_room(mb, None);
+        if !self.can_admit(mb) {
+            return Err(crate::speech::SpeechError::ResourceLimit(refusal()).into());
+        }
+        self.inner
+            .speech_reserved_mb
+            .fetch_add(mb, Ordering::SeqCst);
+        Ok(SpeechReservation {
+            inner: Arc::clone(&self.inner),
+            mb,
+        })
+    }
+
     /// Load the pinned offline Bark ONNX bundle on a bounded CPU worker.
     pub fn load_transcriber(
         &self,
@@ -391,27 +414,9 @@ impl Runtime {
         options.validate()?;
         let bundle = crate::speech::SpeechBundle::open(path)?;
         let mb = options.reservation_mb;
-        let reservation = {
-            let _admission = self
-                .inner
-                .admission
-                .lock()
-                .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-            self.make_room(mb, None);
-            if !self.can_admit(mb) {
-                return Err(SpeechError::ResourceLimit(format!(
-                    "cannot reserve {mb} MB alongside resident models"
-                ))
-                .into());
-            }
-            self.inner
-                .speech_reserved_mb
-                .fetch_add(mb, Ordering::SeqCst);
-            SpeechReservation {
-                inner: Arc::clone(&self.inner),
-                mb,
-            }
-        };
+        let reservation = self.reserve_speech(mb, || {
+            format!("cannot reserve {mb} MB alongside resident models")
+        })?;
         let model = crate::speech::spawn(
             bundle,
             options,
@@ -449,27 +454,9 @@ impl Runtime {
         options.validate()?;
         let bundle = crate::whisper::Bundle::open(path.as_ref(), profile)?;
         let mb = options.reservation_mb;
-        let reservation = {
-            let _admission = self
-                .inner
-                .admission
-                .lock()
-                .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-            self.make_room(mb, None);
-            if !self.can_admit(mb) {
-                return Err(crate::speech::SpeechError::ResourceLimit(format!(
-                    "cannot reserve {mb} MiB for local Whisper alongside resident models"
-                ))
-                .into());
-            }
-            self.inner
-                .speech_reserved_mb
-                .fetch_add(mb, Ordering::SeqCst);
-            SpeechReservation {
-                inner: Arc::clone(&self.inner),
-                mb,
-            }
-        };
+        let reservation = self.reserve_speech(mb, || {
+            format!("cannot reserve {mb} MiB for local Whisper alongside resident models")
+        })?;
         Ok(crate::whisper::Transcriber::load(
             bundle,
             options,
@@ -3067,6 +3054,76 @@ mod tests {
             .decision_reserved_mb
             .store(u64::MAX - 1, Ordering::SeqCst);
         assert!(!runtime.can_admit(2));
+    }
+
+    #[cfg(feature = "asr-dynamic")]
+    #[test]
+    #[ignore = "requires GEN2_BARK_BUNDLE and GEN2_ORT_LIBRARY"]
+    fn emergency_during_speech_finalization_keeps_the_charge_until_release() {
+        use crate::planning::{HostSignals, Pressure};
+        use crate::speech::{self, SpeechStatus};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct Finalize {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+            _reservation: SpeechReservation,
+        }
+        impl Drop for Finalize {
+            fn drop(&mut self) {
+                if self.entered.send(()).is_ok() {
+                    let _ = self.release.recv_timeout(Duration::from_secs(10));
+                }
+            }
+        }
+
+        let runtime = Runtime::builder()
+            .resident_memory_budget_mb(4096)
+            .build()
+            .unwrap();
+        let bundle =
+            speech::SpeechBundle::open(std::env::var_os("GEN2_BARK_BUNDLE").unwrap()).unwrap();
+        let options = speech::LoadOptions {
+            native_library: Some(std::env::var_os("GEN2_ORT_LIBRARY").unwrap().into()),
+            ..Default::default()
+        };
+        let (entered, ready) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        let guard = Finalize {
+            entered,
+            release,
+            _reservation: runtime
+                .reserve_speech(options.reservation_mb, || "speech budget exhausted".into())
+                .unwrap(),
+        };
+        let worker = speech::spawn(
+            bundle,
+            options,
+            Box::new(guard),
+            runtime.inner.scheduler.signals.clone(),
+        )
+        .unwrap();
+        worker
+            .transcribe(
+                speech::Audio::mono_16khz(vec![0.; 320]).unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+        worker.unload();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(worker.status(), SpeechStatus::Stopping);
+        assert!(runtime.reserve_working_memory(1).is_err());
+        let mut emergency = HostSignals::at(Instant::now());
+        emergency.pressure = Some(Pressure::Emergency);
+        assert!(runtime.update_host_signals(emergency));
+        assert_eq!(runtime.trim_idle().unwrap(), 0);
+        assert_eq!(runtime.admission_ledger().unwrap().total_mb, Some(4096));
+        resume.send(()).unwrap();
+        worker.shutdown();
+        assert_eq!(worker.status(), SpeechStatus::Unloaded);
+        assert_eq!(runtime.admission_ledger().unwrap().total_mb, Some(0));
+        assert!(runtime.reserve_working_memory(1).is_err());
     }
 
     #[test]
