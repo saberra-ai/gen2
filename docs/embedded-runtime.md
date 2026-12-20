@@ -40,6 +40,7 @@ Measure from submission to the first visible text and to the finished reply. A p
 | The user is still editing | With permission, [prepare the stable prefix](#prepare-text-while-the-input-grows) when idle. Submit immediately on confirmation. |
 | The exact message is ready before submission | [Prepare the complete message](#prepare-a-complete-message) and stream the real turn. Use the [live forecast](#refresh-the-forecast-during-a-live-turn) if the input changes. |
 | Most output repeats the input | [Measure prompt lookup](#compare-prompt-lookup-widths) and check cancellation through slot release. |
+| Embeddings and reranking compete with generation | [Compare GPU scheduling scopes](#inspect-shared-gpu-scheduling) and measure all three callers. |
 | The app needs a longer original answer | [Compare ordinary and draft decoding](#choose-whether-to-draft-on-a-loaded-pair) on the device at the expected length. Include load time, memory and the first-text target in the decision. |
 
 For [16-token writing on one M4 Pro](../benches/results/embedded/latency/resident/message/forecast/README.md), a prepared Qwen3 0.6B turn reached first text in 2.47 ms and completion in 72.9 ms at p95. Llama 3.2 3B took 1.58 ms and 230.2 ms. Preparation took 148 ms and 446 ms at p95 respectively. Those costs move off the submission path only when the app has enough lead time.
@@ -537,6 +538,22 @@ After a deferral or refusal, reconsider on a later pressure or capacity change. 
 
 Set `Runtime::builder().shared_gpu_permit(true)` to serialize turn dispatch and inference steps across participating GPU controllers in one runtime. Model loads, native checkpoints and unrelated GPU work are outside this policy. This policy is opt-in. CPU-only controllers can run independently.
 
+To include managed embeddings and reranking, select the wider scope explicitly.
+
+```rust
+use gen2::{Runtime, planning::GpuPermitScope};
+
+let runtime = Runtime::builder()
+    .gpu_permit_scope(GpuPermitScope::GenerationAndRetrieval)
+    .build()?;
+```
+
+`runtime.gpu_permit_scope()` returns the last setting. The default is `Off`. The boolean setter selects `Generation` for true and `Off` for false. Compare [first text, completion and retrieval latency](../benches/results/embedded/latency/retrieval/README.md) before choosing a scope. Sharing increased first-text p95 on the measured workload.
+
+Each participating retrieval worker requests background priority for one embedding batch or one reranking document. The worker releases the permit after reading the output. Single-sequence retries request their own grants. The worker can wait while its controller handles commands. Input preparation, context creation and final sorting run independently. Gen2 uses the backend's available GPU and requested offload layers to decide participation. This estimate cannot locate individual kernels.
+
+After a foreground step, queued retrieval workers allow up to 64 µs for the next foreground step. Each waiter's original 64 ms aging deadline caps these intervals. This controls eligibility between native calls. It cannot interrupt a call, bound elapsed wait time or pause an accepted retrieval request on a host signal.
+
 Each controller requests the permit at the highest priority of its ready work. A controller with foreground work goes ahead of background-only controllers until they have waited 64 ms. At that point they join the foreground class with their original queue positions. Within a class, the earliest waiter goes first. A new background request can run immediately on an idle device.
 
 When a foreground turn delivers end of sequence, background controllers already waiting for the GPU get a single 64 µs window for the host to react. Gen2 keeps the GPU free during this interval. The wait ends at the original 64 ms aging deadline if that comes first. Another reply cannot extend it. A foreground promotion can bypass it. This only affects controllers using the shared permit. The timer controls eligibility and OS scheduling can delay the next poll.
@@ -548,6 +565,7 @@ When a turn's `start_before` expires in the pending queue, the waiting controlle
 ```rust
 if let Some(stats) = runtime.gpu_permit_stats() {
     println!("{} grants, {} after waiting", stats.grants, stats.contended_grants);
+    println!("{} of those grants went to retrieval", stats.retrieval_grants);
     println!("{} waiting now, peak {}", stats.waiters, stats.peak_waiters);
     println!("longest hold {} µs", stats.max_held_us);
 }
