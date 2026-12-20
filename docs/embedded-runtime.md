@@ -1939,6 +1939,45 @@ Use `Calibration::compare_placement` to preview evidence when one variant is res
 
 The lower-level `compare` and `calibrate_pair` calls still require both profiles to have the same residency. A review of `KeepControl` leaves the catalog policy in effect. It can occur even if the alternative is faster, for example when its process energy exceeds the allowed increase.
 
+### Choose a model from complete replies
+
+When two models take different numbers of tokens to do the same job, compare their time to a finished answer. For each model, use `CalibrationTrial::reply_turn` with a fresh session, the same workload label, output limit and settings. Record whether each answer passed the task check, along with measured energy. Keep the same expected length on the trial and the request. It identifies the workload. Gen2 never multiplies it by a token rate for these replies.
+
+The following request assumes two verified catalog entries with task scores. Use the catalog's ordinary winner as the control. Set the same limit on the turn that you used during calibration.
+
+```rust
+use gen2::{Runtime, Session, model::ThinkingMode};
+use gen2::planning::{Calibration, CalibrationScope, Task};
+use std::time::Duration;
+
+fn answer(
+    runtime: &Runtime,
+    table: &Calibration,
+    scope: CalibrationScope<'_>,
+    input: &str,
+) -> gen2::Result<gen2::Response> {
+    let cap = 32;
+    let request = runtime.auto()
+        .task(Task::Assistant)
+        .context(2048)
+        .min_quality(90)
+        .expected_output_tokens(12)
+        .completion_target(Duration::from_millis(100))
+        .calibrate_verified_replies(table, scope, "control", "trial", cap)?;
+    let model = request.load()?;
+    model.turn(&mut Session::new())
+        .user(input)
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(cap)
+        .run()
+}
+```
+
+The [two-window gate](#evaluate-the-policy) still applies. When the comparison qualifies, `RankByReply` reports the output limit, successful trials per model, first-text and completion p95 over all 60 observations, and total energy. A first-text target takes precedence over a completion target. Power saving compares energy over equal numbers of replies. A score below the application floor or a measured memory overrun can still exclude a model.
+
+Changing the cap requires fresh evidence. A retained conversation, a prompt batch override, or a one-shot `Request::generate` uses a separate path. The loaded model can serve other turns, so keep the deployed settings and session state consistent with the workload you measured. See the [paired CPU check](../benches/results/embedded/energy/replies/README.md).
+
 ### Inspect a calibration decision
 
 Call `explain_detailed` on the calibrated request to inspect the same frozen preview as `explain`. Each window shows the control and challenger in that order. Both windows must show `MeetsGain` for the same metric. An `ExceedsLimit` on either metric in either window vetoes promotion. `WithinLimit` means the cost stayed within tolerance but missed the required gain.

@@ -497,3 +497,7 @@ fn validate_copy_against_the_same_ten_choices() {
         }
     }
 }
+
+#[cfg(all(feature = "validation", target_os = "macos", target_arch = "aarch64"))]
+#[path = "calibration_matrix/replies.rs"]
+mod replies;

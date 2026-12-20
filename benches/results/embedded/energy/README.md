@@ -4,6 +4,8 @@ For the same model on two backends, the [CPU and Metal placement experiment](pla
 
 See the [completion target comparison](deadlines/README.md) for two-model selection with different application targets and a workload change.
 
+For fresh text sessions, the [whole-reply comparison](replies/README.md) checks routing at a fixed limit when the answer length varies.
+
 ## Two models on CPU
 
 The static planner selected Qwen3 0.6B. After 60 paired observations the planner kept that choice in both launches. **The calibration data supports retaining the default for this fixture.** This comparison establishes no advantage for learned routing. It covers one shared Mac, two CPU configurations and a constrained task.

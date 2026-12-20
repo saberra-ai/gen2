@@ -1022,6 +1022,10 @@ The optional [completion target](../embedded-runtime.md#choose-a-model-for-a-com
 
 The [CPU extraction experiment](../../benches/results/embedded/energy/deadlines/README.md) checks actual routing, exact JSON answers and time through validation. A profile measured with a different prompt template missed the 600 ms target on 24 of 30 requests in one process. Keep per-template measurements separate. The application still supplies the workload label.
 
+### Measured replies with a fixed output cap
+
+[Fresh-session reply selection](../../benches/results/embedded/energy/replies/README.md) compared two CPU models at a 32-token limit with 10- and 16-token answers. Both launches chose Qwen over the static Llama choice. Caller p95 fell from 1,590 to 269 ms and from 1,916 to 331 ms. Each model passed 68 checks across six copying inputs withheld from calibration. Neither model completed one within 100 ms. The live test checked the text and committed load decisions. Offline replay verified the recorded outcomes, both comparison windows, pooled p95s and energy. Free-form answers and other devices remain unqualified.
+
 ## Calibrated placement through a complete reply
 
 At `b1604ff5`, a qualified balanced pair ranks by measured completion p95 for every matched output bucket after first-visible lateness and quality. [Verified planner tests](../../tests/verified_calibration.rs) cover a case where a linear estimate and p95 prefer different variants, a binding first-text target, quality, power saving and a changed output length. Qualification checks two windows separately, then the planner ranks using the pooled 60 observations. Static requests keep their supplied costs.
