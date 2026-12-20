@@ -7,7 +7,8 @@ links = "llama"
 include = [
     "wrapper.h",
     "native_package.py",
-    "lazy-metal.cmake",
+    "apple.cmake",
+    "macos-vocab.h",
     "native-revision",
     "LICENSE-MIT",
     "/llama.cpp/common/parsers/sources.cmake",

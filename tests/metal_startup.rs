@@ -29,6 +29,7 @@ impl<S: Subscriber> Layer<S> for Compilations {
 #[ignore = "requires the pinned Qwen GGUF, embedded Metal, CMake 3.19+ and a fresh process"]
 fn only_the_first_metal_load_compiles_the_library() {
     assert_eq!(option_env!("GEN2_LAZY_METAL"), Some("1"));
+    assert_eq!(option_env!("GEN2_MAPPED_VOCAB"), Some("1"));
     let hits = Compilations::default();
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(hits.clone()))
         .unwrap();

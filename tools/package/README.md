@@ -86,14 +86,19 @@ load and the retry path. They must share one library.
 set -eu
 device=$(find "$work/source/target/debug/build" -name gen2-metal-device.m -print -quit)
 test -n "$device"
-sh tools/package/test_metal.sh "$(dirname "$(dirname "$device")")"
+out=$(dirname "$(dirname "$device")")
+sh tools/package/test_metal.sh "$out"
+sh tools/package/test_vocab.sh "$out"
 cargo test --release --offline --locked --test metal_startup -- --ignored
 ```
 
 The [runtime test](../../tests/metal_startup.rs) needs a fresh process and
 the pinned Qwen file. It runs CPU and Metal twice in order and checks the
-actual offload and kernel library initialization count. The package identity
-covers the CMake hook. Regenerate older native packages after updating the
+actual offload and kernel library initialization count. The [vocabulary test](macos-vocab.cpp) reads both ends of released mappings
+at and above the threshold. It checks small and large GGUF string arrays
+through metadata copying, serialization and decoding. Two expected errors
+come from truncated inputs. The package identity covers the CMake hook
+and allocator header. Regenerate older native packages after updating the
 wrappers.
 
 Set `GEN2_LLAMA_PREBUILT` to that absolute directory in the host's Cargo

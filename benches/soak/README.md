@@ -143,6 +143,13 @@ The probe hashes the file before the first operation. It samples heap and alloca
 
 Compare the last cycle and teardown separately with cycle zero. The [recordings](../results/embedded/soak/reloads/README.md) include reversed launch order. No inference occurs. These logs cannot qualify a duration or substitute for the pressure workload.
 
+For the [macOS vocabulary comparison](../results/embedded/soak/reloads/mapped/README.md),
+use the managed path with eight reloads. Compare the absolute idle RSS
+after the eighth reload as well as its change from cycle zero. The mapped
+tables are outside the malloc statistics while live. Check RSS and the
+native release test separately. Keep the ordinary sustained growth checks
+enabled.
+
 ## Record a pinned process
 
 [qualify.py](qualify.py) runs one audited executable in a fresh directory.

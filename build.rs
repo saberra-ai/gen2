@@ -7,6 +7,9 @@ fn main() {
     {
         println!("cargo:rustc-env=GEN2_LLAMA_REVISION={revision}");
     }
+    if std::env::var("DEP_LLAMA_GEN2_MAPPED_VOCAB").as_deref() == Ok("1") {
+        println!("cargo:rustc-env=GEN2_MAPPED_VOCAB=1");
+    }
     if std::env::var("DEP_LLAMA_GEN2_LAZY_METAL").as_deref() == Ok("1") {
         println!("cargo:rustc-env=GEN2_LAZY_METAL=1");
     }

@@ -16,6 +16,42 @@ def data(mode):
 
 
 class ReloadEvidence(unittest.TestCase):
+    def test_mapped_vocabulary_releases_large_tables_on_both_models(self):
+        ids = set()
+        for name, model in (("qwen", "qwen3-0.6b"), ("llama", "llama-3.2-3b-instruct")):
+            final_rss = {"earlier": [], "candidate": []}
+            for arm in final_rss:
+                for run in (1, 2):
+                    path = RUNS / "mapped" / f"{name}-{arm}-{run}.jsonl"
+                    with self.subTest(path=path.name):
+                        rows = list(map(json.loads, path.read_text().splitlines()))
+                        ids.add(rows[0]["run_id"])
+                        report = replay(rows)
+                        self.assertEqual(report["mode"], "managed")
+                        self.assertEqual(report["cycles"], 8)
+                        self.assertEqual(report["model_sha256"], PINS[model]["sha256"])
+                        self.assertEqual(report["native"], "8642541b255bfb5dc39cd351a178be09013a55d6")
+                        if arm == "earlier":
+                            self.assertGreater(report["last"]["large_empty_kib"], 0)
+                        else:
+                            pages = {r["empty_regions"]["large_pages"] for r in rows[1:]}
+                            self.assertEqual(len(pages), 1)
+                        final_rss[arm].append(rows[-2]["rss_kib"])
+            self.assertLess(max(final_rss["candidate"]), min(final_rss["earlier"]))
+        self.assertEqual(len(ids), 8)
+
+    def test_mapped_vocabulary_smoke_cannot_qualify_the_release(self):
+        lines = (RUNS / "mapped/mixed.jsonl").read_text().splitlines()
+        report = check(lines, False, require_context_reuse=True, require_heap=True,
+                       require_regions=True, require_gpu_layers=0)
+        self.assertEqual(report["status"], "smoke")
+        self.assertGreaterEqual(report["elapsed_ms"], 90000)
+        self.assertEqual(report["pressure_trims"], report["cycles"])
+        self.assertEqual(report["analyzed"], 3 * report["cycles"])
+        for hours in (24, 72):
+            with self.assertRaisesRegex(ValueError, f"less than {hours} hours"):
+                check(lines, hours == 72, require_24h=hours == 24)
+
     def test_reload_arms_on_both_pins(self):
         ids = set()
         for name, model, size, vocab in (

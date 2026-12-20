@@ -474,6 +474,7 @@ fn main() {
         );
         native_package("consume", &directory);
         println!("cargo:gen2_lazy_metal=1");
+        println!("cargo:gen2_mapped_vocab=1");
         link_apple(&AppleVariant::MacOS);
         return;
     }
@@ -876,10 +877,19 @@ fn main() {
 
     if matches!(target_os, TargetOs::Apple(_)) {
         config.define("GGML_BLAS", "OFF");
-        println!("cargo:rerun-if-changed=lazy-metal.cmake");
+        println!("cargo:rerun-if-changed=apple.cmake");
+        println!("cargo:rerun-if-changed=macos-vocab.h");
+        config.define(
+            "GEN2_MACOS_VOCAB",
+            if matches!(target_os, TargetOs::Apple(AppleVariant::MacOS)) {
+                "ON"
+            } else {
+                "OFF"
+            },
+        );
         config.define(
             "CMAKE_PROJECT_llama.cpp_INCLUDE",
-            Path::new(&manifest_dir).join("lazy-metal.cmake"),
+            Path::new(&manifest_dir).join("apple.cmake"),
         );
     }
 
@@ -1184,6 +1194,12 @@ fn main() {
     if matches!(target_os, TargetOs::Apple(_)) {
         let cache = std::fs::read_to_string(out_dir.join("build/CMakeCache.txt"))
             .expect("cannot read the configured native build");
+        if cache
+            .lines()
+            .any(|line| line == "GEN2_MAPPED_VOCAB:INTERNAL=ON")
+        {
+            println!("cargo:gen2_mapped_vocab=1");
+        }
         if cache
             .lines()
             .any(|line| line == "GEN2_LAZY_METAL:INTERNAL=ON")
