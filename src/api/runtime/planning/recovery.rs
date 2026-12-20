@@ -2,7 +2,7 @@ use super::{Error, Explanation, LoadPlan, Model, Request, Result, Runtime, Specu
 use serde::Serialize;
 use std::{
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -277,6 +277,7 @@ impl Request {
         let observation = next.evaluate_catalog(Some((action, primary)))?;
         Ok(observation.selected.map(|selected| LoadPlan {
             calibration_evidence: None,
+            completion_target: self.completion_target,
             selected,
             origin: Arc::downgrade(&self.runtime.inner),
             explanation: observation.explanation,
@@ -313,17 +314,6 @@ impl Request {
         self.frozen.take();
         self.calibration = None;
         Arc::make_mut(&mut self.candidates).retain(eligible);
-    }
-
-    fn fresh_request(&self) -> Self {
-        Self {
-            runtime: self.runtime.clone(),
-            candidates: self.candidates.clone(),
-            pinned: self.pinned,
-            requirements: self.requirements.clone(),
-            frozen: OnceLock::new(),
-            calibration: None,
-        }
     }
 
     fn alternative(&self, action: Degradation, primary: &LoadPlan) -> Result<Option<LoadPlan>> {

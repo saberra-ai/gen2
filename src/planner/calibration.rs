@@ -1067,6 +1067,20 @@ pub struct CalibrationReview {
 }
 
 impl CalibrationReview {
+    pub(super) fn completion_p95(&self, id: &str) -> Option<Duration> {
+        if !self.applied {
+            return None;
+        }
+        let sample = if id == self.control_id {
+            self.control?
+        } else if id == self.challenger_id {
+            self.challenger?
+        } else {
+            return None;
+        };
+        Some(Duration::from_micros(sample.p95_us))
+    }
+
     pub(super) fn visible_p95(&self, id: &str) -> Option<Duration> {
         let Recommendation::RankByFirstVisible {
             control_p95,
@@ -1205,20 +1219,21 @@ impl Pair {
         })
     }
 
-    fn can_compare(&self, plan: &super::Explanation) -> bool {
+    fn can_compare(&self, plan: &super::Explanation, target: Option<Duration>) -> bool {
         let mut eligible = plan.candidates.iter().filter(|a| a.reasons.is_empty());
-        plan.selected() == Some(self.review.control_id.as_str())
+        plan.winner(target)
+            .is_some_and(|a| a.id == self.review.control_id)
             && eligible.clone().count() == 2
             && eligible.all(|a| self.matches_profile(a))
     }
 
-    pub(crate) fn evaluate(&self, plan: &mut super::Explanation) {
+    pub(crate) fn evaluate(&self, plan: &mut super::Explanation, target: Option<Duration>) {
         let mut review = self.review.clone();
         if !self.matches_request(plan) {
             review.recommendation = Recommendation::Incompatible;
         } else if let Some(limit) = self.memory_limit(plan) {
             review.recommendation = limit;
-        } else if !self.can_compare(plan) {
+        } else if !self.can_compare(plan, target) {
             review.recommendation = Recommendation::Incompatible;
         } else if matches!(
             review.recommendation,

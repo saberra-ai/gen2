@@ -557,6 +557,7 @@ mod tests {
             commits: vec![LoadCommit {
                 native: Default::default(),
                 calibration_evidence: None,
+                completion: None,
                 attempt: 1,
                 elapsed_us: 77,
                 admission,

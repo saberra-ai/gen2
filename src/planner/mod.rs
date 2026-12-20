@@ -98,8 +98,8 @@ pub use report::{
 pub(crate) use report::{History, Recording};
 pub(crate) use selection::TaskQuality;
 pub use selection::{
-    Alternative, Backend, ContextReservation, Costs, DetailedExplanation, Explanation, KvType,
-    Power, Preference, Requirements, Speculation, Task,
+    Alternative, Backend, CompletionEstimate, CompletionRanking, ContextReservation, Costs,
+    DetailedExplanation, Explanation, KvType, Power, Preference, Requirements, Speculation, Task,
 };
 
 /// Independent reasons a candidate cannot be admitted in the observed state.

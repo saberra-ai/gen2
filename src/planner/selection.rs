@@ -123,8 +123,25 @@ pub enum Preference {
 }
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum Lateness {
+    Known(Duration),
+    Unknown,
+}
+
+impl Lateness {
+    fn against(target: Option<Duration>, predicted: Option<Duration>) -> Self {
+        match (target, predicted) {
+            (None, _) => Self::Known(Duration::ZERO),
+            (Some(limit), Some(time)) => Self::Known(time.saturating_sub(limit)),
+            (Some(_), None) => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
 struct Rank<'a> {
-    late: Duration,
+    first_visible: Lateness,
+    completion: Lateness,
     quality: Reverse<Option<u8>>,
     cost: u128,
     cold: bool,
@@ -134,8 +151,10 @@ struct Rank<'a> {
 
 impl Rank<'_> {
     fn difference(&self, other: &Self, power: Power) -> Preference {
-        if self.late != other.late {
+        if self.first_visible != other.first_visible {
             Preference::FirstVisibleTarget
+        } else if self.completion != other.completion {
+            Preference::Duration
         } else if self.quality != other.quality {
             Preference::Quality
         } else if self.cost != other.cost {
@@ -158,29 +177,6 @@ impl Costs {
         self.first_visible
             .checked_add(self.per_token.checked_mul(tokens.saturating_sub(1))?)?
             .checked_add(validation)
-    }
-}
-
-impl Requirements {
-    fn ranked_completion_p95(
-        &self,
-        review: Option<&super::CalibrationReview>,
-        id: &str,
-    ) -> Option<Duration> {
-        let review = review?;
-        if !review.applied || self.power != Power::Balanced {
-            return None;
-        }
-        // Pair::evaluate checked the requested output bucket before applying
-        // these measurements. Rank the same whole-turn clock used to qualify it.
-        let estimate = if id == review.control_id {
-            review.control?
-        } else if id == review.challenger_id {
-            review.challenger?
-        } else {
-            return None;
-        };
-        Some(Duration::from_micros(estimate.p95_us))
     }
 }
 
@@ -238,37 +234,61 @@ impl Alternative {
         }
     }
 
-    pub(crate) fn compare_windows(&self, other: &Self, req: &Requirements) -> std::cmp::Ordering {
+    fn completion_estimate(
+        &self,
+        tokens: Option<u32>,
+        review: Option<&super::CalibrationReview>,
+    ) -> CompletionEstimate {
+        if let Some(p95) = review.and_then(|r| r.completion_p95(&self.id)) {
+            return CompletionEstimate::MeasuredP95(p95);
+        }
+        tokens
+            .filter(|&n| n > 0)
+            .and_then(|tokens| self.expected_duration(tokens))
+            .map_or(CompletionEstimate::Unknown, CompletionEstimate::Linear)
+    }
+
+    pub(crate) fn compare_windows(
+        &self,
+        other: &Self,
+        req: &Requirements,
+        target: Option<Duration>,
+    ) -> std::cmp::Ordering {
         let eligibility = |a: &Self| match a.reasons.as_slice() {
             [] => 0,
             [Reason::MemoryLimit] => 1,
             _ => 2,
         };
-        eligibility(self)
-            .cmp(&eligibility(other))
-            .then_with(|| self.rank(req, None).cmp(&other.rank(req, None)))
+        eligibility(self).cmp(&eligibility(other)).then_with(|| {
+            self.rank(req, None, target)
+                .cmp(&other.rank(req, None, target))
+        })
     }
 
-    fn rank(&self, req: &Requirements, review: Option<&super::CalibrationReview>) -> Rank<'_> {
-        let lateness = match req.first_visible_target {
-            None => Duration::ZERO,
-            Some(t) => review
-                .and_then(|r| r.visible_p95(&self.id))
-                .or_else(|| self.costs.map(|c| c.first_visible))
-                .map_or(Duration::MAX, |first| first.saturating_sub(t)),
+    fn rank(
+        &self,
+        req: &Requirements,
+        review: Option<&super::CalibrationReview>,
+        target: Option<Duration>,
+    ) -> Rank<'_> {
+        let first = review
+            .and_then(|r| r.visible_p95(&self.id))
+            .or_else(|| self.costs.map(|c| c.first_visible));
+        let tokens = match target {
+            Some(_) => req.expected_output_tokens,
+            None => Some(req.expected_output_tokens.unwrap_or(1).max(1)),
         };
+        let duration = self.completion_estimate(tokens, review).duration();
         let cost = match req.power {
-            Power::Balanced => req
-                .ranked_completion_p95(review, &self.id)
-                .or_else(|| self.expected_duration(req.expected_output_tokens.unwrap_or(1)))
-                .map(|t| t.as_nanos()),
+            Power::Balanced => duration.map(|t| t.as_nanos()),
             Power::Saving => self
                 .costs
                 .and_then(|c| c.energy_microjoules)
                 .map(u128::from),
         };
         Rank {
-            late: lateness,
+            first_visible: Lateness::against(req.first_visible_target, first),
+            completion: Lateness::against(target, duration),
             quality: Reverse(self.quality),
             cost: cost.unwrap_or(u128::MAX),
             cold: !self.resident,
@@ -288,6 +308,32 @@ pub struct Explanation {
     pub calibration: Option<super::CalibrationReview>,
 }
 
+/// Source of the duration compared with a requested completion target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum CompletionEstimate {
+    MeasuredP95(Duration),
+    Linear(Duration),
+    Unknown,
+}
+
+impl CompletionEstimate {
+    pub fn duration(self) -> Option<Duration> {
+        match self {
+            Self::MeasuredP95(d) | Self::Linear(d) => Some(d),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Only eligible candidates participate. Missing estimates rank after known times.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct CompletionRanking {
+    pub target: Duration,
+    pub estimates: BTreeMap<String, CompletionEstimate>,
+}
+
 /// A preview of the same frozen decision with optional paired cost evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
@@ -296,11 +342,28 @@ pub struct DetailedExplanation {
     pub plan: Explanation,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub calibration_evidence: Option<Box<super::CalibrationEvidence>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion: Option<CompletionRanking>,
+}
+
+impl DetailedExplanation {
+    pub(crate) fn new(
+        plan: Explanation,
+        calibration_evidence: Option<Box<super::CalibrationEvidence>>,
+        target: Option<Duration>,
+    ) -> Self {
+        let completion = plan.completion_ranking(target);
+        Self {
+            plan,
+            calibration_evidence,
+            completion,
+        }
+    }
 }
 
 impl fmt::Display for DetailedExplanation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.plan)?;
+        self.plan.format_preview(f, self.completion.as_ref())?;
         if let Some(evidence) = &self.calibration_evidence {
             write!(f, "{evidence}")?;
         }
@@ -332,48 +395,89 @@ impl Serialize for Explanation {
 }
 
 impl Explanation {
-    /// Whole-turn p95 used to rank a calibrated request in balanced mode.
-    pub fn ranked_completion_p95(&self, id: &str) -> Option<Duration> {
-        self.requirements
-            .ranked_completion_p95(self.calibration.as_ref(), id)
+    pub(crate) fn completion_ranking(&self, target: Option<Duration>) -> Option<CompletionRanking> {
+        target.map(|target| CompletionRanking {
+            target,
+            estimates: self
+                .eligible()
+                .map(|a| {
+                    (
+                        a.id.clone(),
+                        a.completion_estimate(
+                            self.requirements.expected_output_tokens,
+                            self.calibration.as_ref(),
+                        ),
+                    )
+                })
+                .collect(),
+        })
     }
 
-    pub(crate) fn explain_ranking(&mut self) {
-        let Some(best) = self.winner().cloned() else {
+    /// Whole-turn p95 used to rank a calibrated request in balanced mode.
+    pub fn ranked_completion_p95(&self, id: &str) -> Option<Duration> {
+        if self.requirements.power == Power::Saving {
+            return None;
+        }
+        self.calibration.as_ref()?.completion_p95(id)
+    }
+
+    pub(crate) fn explain_ranking(&mut self, target: Option<Duration>) {
+        let Some(best) = self.winner(target).cloned() else {
             return;
         };
         let req = &self.requirements;
         let review = self.calibration.as_ref();
+        let rank = best.rank(req, review, target);
         for candidate in &mut self.candidates {
             if candidate.id != best.id
                 && candidate.reasons.is_empty()
                 && candidate.admission.is_some()
             {
-                candidate.outranked_by = Some(
-                    best.rank(req, review)
-                        .difference(&candidate.rank(req, review), req.power),
-                );
+                candidate.outranked_by =
+                    Some(rank.difference(&candidate.rank(req, review, target), req.power));
             }
         }
     }
 
     pub fn selected(&self) -> Option<&str> {
-        self.winner().map(|a| a.id.as_str())
+        let mut eligible = self.eligible().filter(|a| a.outranked_by.is_none());
+        let best = eligible.next()?;
+        if eligible.next().is_none() {
+            return Some(&best.id);
+        }
+        self.winner(None).map(|a| a.id.as_str())
     }
 
-    fn winner(&self) -> Option<&Alternative> {
+    fn eligible(&self) -> impl Iterator<Item = &Alternative> {
         self.candidates
             .iter()
             .filter(|a| a.reasons.is_empty() && a.admission.is_some())
-            .min_by_key(|a| a.rank(&self.requirements, self.calibration.as_ref()))
+    }
+
+    pub(super) fn winner(&self, target: Option<Duration>) -> Option<&Alternative> {
+        self.eligible()
+            .min_by_key(|a| a.rank(&self.requirements, self.calibration.as_ref(), target))
     }
 }
 
 impl fmt::Display for Explanation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.format_preview(f, None)
+    }
+}
+
+impl Explanation {
+    pub(super) fn format_preview(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        completion: Option<&CompletionRanking>,
+    ) -> fmt::Result {
         writeln!(f, "Selected  {}", self.selected().unwrap_or("none"))?;
         if let Some(tokens) = self.requirements.expected_output_tokens {
             writeln!(f, "Expected output  {tokens} tokens")?;
+        }
+        if let Some(goal) = completion {
+            writeln!(f, "Completion target  {:?}", goal.target)?;
         }
         if let Some(review) = &self.calibration {
             writeln!(
@@ -422,9 +526,22 @@ impl fmt::Display for Explanation {
                     cost.first_visible, cost.per_token, cost.energy_microjoules
                 )?;
             }
-            if let Some(duration) = self.ranked_completion_p95(&a.id) {
+            if let Some(goal) = completion {
+                if let Some(estimate) = goal.estimates.get(&a.id) {
+                    match estimate {
+                        CompletionEstimate::MeasuredP95(d) => {
+                            writeln!(f, "Measured completion p95 {d:?}")?
+                        }
+                        CompletionEstimate::Linear(d) => writeln!(f, "Expected completion {d:?}")?,
+                        CompletionEstimate::Unknown => writeln!(f, "Completion unknown")?,
+                    }
+                    if let Some(d) = estimate.duration() {
+                        writeln!(f, "Completion late by {:?}", d.saturating_sub(goal.target))?;
+                    }
+                }
+            } else if let Some(duration) = self.ranked_completion_p95(&a.id) {
                 writeln!(f, "Measured completion p95 {duration:?}")?;
-            } else if let Some(tokens) = self.requirements.expected_output_tokens
+            } else if let Some(tokens) = self.requirements.expected_output_tokens.filter(|n| *n > 0)
                 && let Some(duration) = a.expected_duration(tokens)
             {
                 writeln!(f, "Expected completion {duration:?}")?;

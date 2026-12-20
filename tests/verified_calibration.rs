@@ -1342,6 +1342,38 @@ fn check_completion_rank(tokens: u32) {
             .outranked_by,
         Some(Preference::Quality)
     );
+    for power in [Power::Balanced, Power::Saving] {
+        let timed = |limit| {
+            request()
+                .candidates(variants(89))
+                .power(power)
+                .completion_target(Duration::from_millis(limit))
+        };
+        let target = timed(44)
+            .calibrate_verified_pair(&table, SCOPE, "a", "b")
+            .unwrap();
+        let detail = target.explain_detailed().unwrap();
+        assert_eq!(detail.plan.selected(), Some("b"));
+        assert_eq!(target.plan().unwrap().explain_detailed(), detail);
+        let estimates = &detail.completion.unwrap().estimates;
+        for (id, ms) in [("a", 74), ("b", 44)] {
+            assert_eq!(
+                estimates[id],
+                gen2::planning::CompletionEstimate::MeasuredP95(Duration::from_millis(ms))
+            );
+        }
+        assert_eq!(apply(timed(74)).selected(), Some("a"));
+        assert_eq!(
+            apply(timed(44).first_visible_target(Duration::from_millis(30))).selected(),
+            Some("a")
+        );
+        let changed = target
+            .completion_target(Duration::from_millis(43))
+            .explain()
+            .unwrap();
+        assert!(changed.calibration.is_none());
+        assert_eq!(changed.selected(), Some("a"));
+    }
     let below_floor = apply(request().candidates(variants(84)));
     assert_eq!(below_floor.selected(), Some("a"));
     assert_eq!(below_floor.ranked_completion_p95("b"), None);
@@ -1485,6 +1517,31 @@ fn verified_comparison_matches_residency_independently_and_detects_changes() {
             .calibrate_verified_pair(table, SCOPE, "cold", "warm")
             .unwrap()
     };
+    let deadline_request = request()
+        .completion_target(Duration::from_millis(100))
+        .calibrate_verified_pair(&table, SCOPE, "cold", "warm")
+        .unwrap();
+    let detailed = deadline_request.explain_detailed().unwrap();
+    assert_eq!(detailed.plan.selected(), Some("warm"));
+    let load = deadline_request.plan().unwrap();
+    assert_eq!(load.explain_detailed(), detailed);
+    let measured = load.load().unwrap();
+    assert_eq!(measured.id(), loaded.id());
+    let output = measured
+        .generate("Say hello")
+        .greedy()
+        .max_tokens(8)
+        .run()
+        .unwrap();
+    let observed = rt
+        .explain_analyze(output.execution_report().unwrap().request_id)
+        .unwrap();
+    assert!(observed.to_string().contains("Completion target  100ms"));
+    assert_eq!(
+        observed.load.unwrap().commits[0].completion,
+        detailed.completion
+    );
+    drop(measured);
     let qualified = compare(&table);
     let plan = qualified.explain().unwrap();
     assert_eq!(plan.selected(), Some("warm"));

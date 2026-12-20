@@ -117,6 +117,8 @@ pub struct LoadCommit {
     /// Paired comparison in the frozen preview for this attempt, when applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub calibration_evidence: Option<Box<super::CalibrationEvidence>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion: Option<super::CompletionRanking>,
 }
 
 /// Action taken on a local turn because of host emergency memory pressure.
@@ -190,8 +192,11 @@ fn format_load(
             )?;
         }
         writeln!(f, "Frozen preview")?;
-        write!(f, "{}", attempt.explanation)?;
-        if let Some(commit) = commits.iter().find(|c| c.attempt == attempt.attempt) {
+        let commit = commits.iter().find(|c| c.attempt == attempt.attempt);
+        attempt
+            .explanation
+            .format_preview(f, commit.and_then(|c| c.completion.as_ref()))?;
+        if let Some(commit) = commit {
             if let Some(evidence) = &commit.calibration_evidence {
                 write!(f, "{evidence}")?;
             }

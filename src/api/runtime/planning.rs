@@ -373,6 +373,7 @@ struct Observation {
 pub struct LoadPlan {
     origin: Weak<RuntimeInner>,
     explanation: Explanation,
+    completion_target: Option<Duration>,
     calibration_evidence: Option<Box<CalibrationEvidence>>,
     selected: Selection,
     action: Option<Degradation>,
@@ -391,6 +392,15 @@ impl LoadPlan {
     pub fn explanation(&self) -> &Explanation {
         &self.explanation
     }
+    /// Inspect the same targets and cost estimates frozen by the request.
+    pub fn explain_detailed(&self) -> DetailedExplanation {
+        DetailedExplanation::new(
+            self.explanation.clone(),
+            self.calibration_evidence.clone(),
+            self.completion_target,
+        )
+    }
+
     pub fn calibration_evidence(&self) -> Option<&CalibrationEvidence> {
         self.calibration_evidence.as_deref()
     }
@@ -417,6 +427,7 @@ pub struct Request {
     candidates: Arc<Vec<Candidate>>,
     pinned: bool,
     requirements: Requirements,
+    completion_target: Option<Duration>,
     frozen: OnceLock<Observation>,
     calibration: Option<crate::planning::Pair>,
 }
@@ -465,6 +476,7 @@ impl Runtime {
             candidates: self.inner.catalog.clone(),
             pinned: false,
             requirements: Requirements::default(),
+            completion_target: None,
             frozen: OnceLock::new(),
             calibration: None,
         }
@@ -545,6 +557,7 @@ impl Runtime {
                     .map(crate::planning::NativeRecorder::snapshot)
                     .unwrap_or_default(),
                 calibration_evidence: plan.calibration_evidence.clone(),
+                completion: plan.explanation.completion_ranking(plan.completion_target),
                 admission,
             });
         }
@@ -630,6 +643,18 @@ impl Runtime {
 }
 
 impl Request {
+    fn fresh_request(&self) -> Self {
+        Self {
+            runtime: self.runtime.clone(),
+            candidates: self.candidates.clone(),
+            pinned: self.pinned,
+            requirements: self.requirements.clone(),
+            completion_target: self.completion_target,
+            frozen: OnceLock::new(),
+            calibration: None,
+        }
+    }
+
     fn change(mut self, change: impl FnOnce(&mut Requirements)) -> Self {
         self.frozen.take();
         self.calibration = None;
@@ -710,6 +735,16 @@ impl Request {
     pub fn first_visible_target(self, d: Duration) -> Self {
         self.change(|r| r.first_visible_target = Some(d))
     }
+    /// Prefer an eligible model expected to finish by this soft target.
+    /// Set a positive expected output length for a forecast. The first-visible
+    /// target takes precedence. No request is cancelled by this setting.
+    pub fn completion_target(mut self, d: Duration) -> Self {
+        self.frozen.take();
+        self.calibration = None;
+        self.completion_target = Some(d);
+        self
+    }
+
     /// All planner requests operate offline.
     pub fn offline(self) -> Self {
         self
@@ -770,10 +805,12 @@ impl Request {
     /// Reuses the frozen catalog observation shared with explain() and plan().
     pub fn explain_detailed(&self) -> Result<DetailedExplanation> {
         let plan = self.explain()?;
-        Ok(DetailedExplanation {
-            calibration_evidence: self.evidence_for(&plan),
+        let evidence = self.evidence_for(&plan);
+        Ok(DetailedExplanation::new(
             plan,
-        })
+            evidence,
+            self.completion_target,
+        ))
     }
 
     pub fn plan(&self) -> Result<LoadPlan> {
@@ -787,6 +824,7 @@ impl Request {
         })?;
         Ok(LoadPlan {
             calibration_evidence: self.evidence_for(&observation.explanation),
+            completion_target: self.completion_target,
             origin: Arc::downgrade(&self.runtime.inner),
             explanation: observation.explanation.clone(),
             selected,
@@ -801,14 +839,8 @@ impl Request {
 
     /// Each invocation takes a new snapshot. Use load() to commit a prior preview.
     pub fn generate(&self, input: impl Into<crate::Input>) -> Result<crate::Response> {
-        let request = Self {
-            frozen: OnceLock::new(),
-            calibration: self.calibration.clone(),
-            runtime: self.runtime.clone(),
-            requirements: self.requirements.clone(),
-            candidates: self.candidates.clone(),
-            pinned: self.pinned,
-        };
+        let mut request = self.fresh_request();
+        request.calibration = self.calibration.clone();
         request.load()?.generate(input).run()
     }
 
@@ -944,7 +976,9 @@ impl Request {
                 best = scores
                     .range(req.context_at_least.unwrap_or(1)..)
                     .map(|(&size, _)| inspect(a.clone(), Some(size)))
-                    .min_by(|(left, _), (right, _)| left.compare_windows(right, req));
+                    .min_by(|(left, _), (right, _)| {
+                        left.compare_windows(right, req, self.completion_target)
+                    });
             }
             let (mut a, selection) = best.unwrap_or_else(|| inspect(a, context));
             if let Some(selection) = selection {
@@ -965,9 +999,9 @@ impl Request {
             calibration: None,
         };
         if let Some(pair) = &self.calibration {
-            pair.evaluate(&mut explanation);
+            pair.evaluate(&mut explanation, self.completion_target);
         }
-        explanation.explain_ranking();
+        explanation.explain_ranking(self.completion_target);
         let selected = explanation.selected().and_then(|id| selections.remove(id));
         Ok(Observation {
             explanation,

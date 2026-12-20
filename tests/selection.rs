@@ -770,7 +770,15 @@ fn context_recovery_requires_a_complete_bounded_reservation() {
             .memory_budget_mb(small)
     };
     assert!(bounded().plan().is_err());
-    let alternative = bounded().recovery_plan(&policy).unwrap().unwrap();
+    let target = std::time::Duration::from_millis(75);
+    let alternative = bounded()
+        .completion_target(target)
+        .recovery_plan(&policy)
+        .unwrap()
+        .unwrap();
+    let detail = alternative.explain_detailed();
+    assert!(detail.plan.pinned);
+    assert_eq!(detail.completion.unwrap().target, target);
     assert_eq!(alternative.explanation().requirements.context, Some(2048));
     assert!(
         bounded()
@@ -1518,4 +1526,150 @@ fn resident_only_costs_cannot_make_a_cold_load_look_fast() {
         plan.candidates.iter().map(|a| a.costs).collect::<Vec<_>>(),
         [None, Some(cost(50)), Some(cost(100))]
     );
+}
+
+#[test]
+fn completion_target_preserves_quality_within_budget_and_minimizes_misses() {
+    use gen2::planning::{Costs, Power, Preference};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(dir.path());
+    let ms = Duration::from_millis;
+    let variant = |id, quality, first, step, energy| {
+        Candidate::local(id, &path)
+            .quality(Task::Assistant, quality)
+            .costs(Costs {
+                first_visible: ms(first),
+                per_token: ms(step),
+                energy_microjoules: Some(energy),
+            })
+    };
+    let candidates = [
+        variant("strong", 96, 10, 10, 20),
+        variant("fast", 89, 20, 5, 80),
+        variant("below-floor", 79, 1, 1, 1),
+        Candidate::local("unknown", &path).quality(Task::Assistant, 99),
+    ];
+    let rt = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .build()
+        .unwrap();
+    for catalog in [candidates.clone(), {
+        let mut reverse = candidates;
+        reverse.reverse();
+        reverse
+    }] {
+        let request = || {
+            rt.auto()
+                .candidates(catalog.clone())
+                .task(Task::Assistant)
+                .min_quality(80)
+                .expected_output_tokens(11)
+        };
+        assert_eq!(request().explain().unwrap().selected(), Some("unknown"));
+        for (target, winner) in [(110, "strong"), (109, "fast"), (70, "fast"), (10, "fast")] {
+            let req = request().completion_target(ms(target));
+            let detail = req.explain_detailed().unwrap();
+            assert_eq!(detail.plan.selected(), Some(winner));
+            assert_eq!(req.explain().unwrap(), detail.plan);
+            let frozen = req.plan().unwrap();
+            assert_eq!(frozen.explanation(), &detail.plan);
+            assert_eq!(frozen.explain_detailed(), detail);
+            let json = serde_json::to_value(&detail).unwrap();
+            assert_eq!(json["selected"], winner);
+            let ranking = &json["completion"];
+            assert_eq!(ranking["target"], serde_json::to_value(ms(target)).unwrap());
+            assert_eq!(
+                ranking["estimates"]["fast"]["Linear"],
+                serde_json::to_value(ms(70)).unwrap()
+            );
+            assert_eq!(ranking["estimates"]["unknown"], "Unknown");
+            assert!(ranking["estimates"].get("below-floor").is_none());
+            assert!(detail.to_string().contains("Completion target"));
+            assert!(detail.to_string().contains("Completion unknown"));
+            assert!(
+                detail
+                    .plan
+                    .candidates
+                    .iter()
+                    .find(|c| c.id == "below-floor")
+                    .unwrap()
+                    .reasons
+                    .contains(&Reason::BelowQualityFloor)
+            );
+            if target == 109 {
+                assert_eq!(
+                    detail
+                        .plan
+                        .candidates
+                        .iter()
+                        .find(|c| c.id == "strong")
+                        .unwrap()
+                        .outranked_by,
+                    Some(Preference::Duration)
+                );
+            }
+        }
+        let fast = || request().power(Power::Saving).completion_target(ms(80));
+        assert_eq!(fast().explain().unwrap().selected(), Some("fast"));
+        assert_eq!(
+            fast()
+                .first_visible_target(ms(15))
+                .explain()
+                .unwrap()
+                .selected(),
+            Some("strong")
+        );
+        assert_eq!(
+            fast().min_quality(95).explain().unwrap().selected(),
+            Some("strong")
+        );
+        assert_eq!(
+            fast()
+                .expected_output_tokens(2)
+                .explain()
+                .unwrap()
+                .selected(),
+            Some("strong")
+        );
+    }
+    assert!(rt.models().is_empty());
+}
+
+#[test]
+fn completion_target_never_invents_an_output_length_or_wraps_a_cost() {
+    use gen2::planning::Costs;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(dir.path());
+    let variant = |id, quality, per_token| {
+        Candidate::local(id, &path)
+            .quality(Task::Assistant, quality)
+            .costs(Costs {
+                first_visible: Duration::from_millis(1),
+                per_token,
+                energy_microjoules: None,
+            })
+    };
+    let rt = Runtime::builder()
+        .resident_memory_budget_mb(4096)
+        .catalog([
+            variant("overflow", 95, Duration::MAX),
+            variant("known", 80, Duration::from_millis(5)),
+        ])
+        .build()
+        .unwrap();
+    let req = || {
+        rt.auto()
+            .task(Task::Assistant)
+            .completion_target(Duration::from_millis(20))
+    };
+    for request in [req(), req().expected_output_tokens(0)] {
+        let detail = request.explain_detailed().unwrap();
+        assert_eq!(detail.plan.selected(), Some("overflow"));
+        assert!(detail.to_string().contains("Completion unknown"));
+    }
+    let plan = req().expected_output_tokens(3).explain_detailed().unwrap();
+    assert_eq!(plan.plan.selected(), Some("known"));
+    assert!(plan.to_string().contains("Completion unknown"));
 }
