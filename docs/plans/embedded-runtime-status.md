@@ -335,6 +335,14 @@ With a 2,048-token seed and a 32-token user addition, Qwen retained 2,043 tokens
 
 The selected regression run passed 1,476 tests and ignored 48. Separate native runs passed seven library and 18 integration checks. All-target Clippy with the features below and a build without default features passed. The Metal measurements predate the v4 snapshot change and use no persistence.
 
+## Stopping a warm append
+
+[Four launches](../../benches/results/embedded/latency/stops/README.md) on a shared M4 Pro compared one ordinary batch with the [opt-in four-token limit](../embedded-runtime.md#stop-a-short-warm-request-sooner). Each used the same 2,048-token history and a 32-token addition. The first launch and repeat used different stop offsets. Qwen release p95 changed from 27.7 and 28.7 ms to 7.2 and 10.6 ms. First text p95 changed from 39.5 and 44.9 ms to 138.2 and 148.4 ms. Llama release p95 changed from 97.0 and 99.8 ms to 22.4 and 22.1 ms. First text p95 changed from 145.3 and 129.7 ms to 336.5 and 297.8 ms.
+
+All 240 measured stops cancelled and 24 follow-up replies matched a fresh reconstruction. On the first Llama launch five limited requests took at least 20 ms to release. The caller's cancel operation alone took only 8 µs at p95. Keep Responsive as the default. Neither policy qualifies both latency targets across the launches.
+
+Verified workload keys now include the runtime prefill policy. The [CPU generation test](../../tests/verified_calibration.rs) ran 30 Qwen turns per policy on a cleared context. The two forecasts each used 30 samples. FirstText had no forecast. The test checks isolation of the measured costs. No CPU performance target was evaluated.
+
 ## Preparing input on the current session
 
 For a [live text session](../embedded-runtime.md#prepare-input-on-a-live-conversation), the caller can queue an authorized draft and submit the full turn without waiting for the worker. The planner limits preparation to eight tokens per step. The controller uses the original idle slot, retains the last committed token sequence and validates the rendered prefix again on submission. There is no snapshot copy. The default request path does no speculative input work.

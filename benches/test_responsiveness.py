@@ -11,6 +11,46 @@ def records(name):
 
 
 class ResponsivenessTests(unittest.TestCase):
+    def test_retained_cancellations_keep_all_work_and_both_controls(self):
+        for model in ("qwen", "llama"):
+            for launch, seed in (("", 7462), ("-repeat", 4931)):
+                with self.subTest(model=model, launch=launch):
+                    rows = records(f"stops/{model}{launch}.jsonl")
+                    self.assertEqual(rows[0]["seed"], seed)
+                    self.assertTrue(rows[0]["profile"]["model"].startswith(model))
+                    metrics = responsiveness.retained_stops(rows)
+                    for group in metrics.values():
+                        self.assertEqual((group["completed"], group["cancelled"], group["races"]),
+                                         (30, 30, 0))
+                        self.assertEqual(group["recovery_checks"], 3)
+                        self.assertLess(group["before_submission"], group["cancelled"])
+                        self.assertGreater(group["release_p95_us"], group["call_p95_us"])
+
+    def test_retained_stop_replay_rejects_mixed_batches_and_unmatched_cancellation(self):
+        rows = records("stops/llama.jsonl")
+        done = rows[4]
+        stop = rows[6]
+        for obj, key, value, reason in (
+            (done["boundary"]["input"], "retained_tokens", 2047, "retained boundary"),
+            (done["prefill"], "max_limited_tokens", 8, "live batch limit"),
+            (done["native"]["prefill"], "submitted_tokens", 38, "native prompt"),
+            (done, "text", "Pear", "completed reply"),
+            (stop["stop"], "delay_us", 100, "stop timing"),
+            (stop["controller"], "cancel_to_release_us", None, "invalid cancellation"),
+            (stop["controller"], "cancel_to_release_us", 1, "invalid cancellation"),
+            (stop["native"]["prefill"], "max_us", 999999, "native timing"),
+            (stop, "text", "Apple", "invalid cancellation"),
+            (rows[42]["recovery"]["control"], "text", "Other", "cold recovery"),
+        ):
+            with self.subTest(key=key):
+                old = obj[key]
+                obj[key] = value
+                with self.assertRaisesRegex(ValueError, reason):
+                    responsiveness.retained_stops(rows)
+                obj[key] = old
+        with self.assertRaisesRegex(ValueError, "incomplete stop groups"):
+            responsiveness.retained_stops(rows[:-1])
+
     def test_label_replay_checks_answers_independently_of_schema_acceptance(self):
         rows = records("qwen-labels-2.jsonl")
         self.assertEqual(responsiveness.checked_labels(rows)["correct"], 60)

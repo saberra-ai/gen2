@@ -25,6 +25,8 @@ Prefill improved in all four comparisons. Qwen decode regressed in both. Llama m
 
 We tested synchronization alone before choosing B. In a separate four-trial probe with a 1,300-word input, median caller time to first text rose from 582 to 867 ms on Qwen and from 6.94 to 10.22 seconds on Llama. Adding a floor of eight tokens when the batch capacity permits reduced those medians to 551 ms and 3.03 seconds. Llama's median step count went from 432 to 629 to 170. Treat this small test as a diagnostic.
 
+The [warm cancellation comparison](stops/README.md) samples early stops immediately after a 2,048-token conversation. It measures the tradeoff between a single submission and small batches for the same 32-token user addition.
+
 ## History reuse
 
 We measured B with a resident model, three slots, a 4,096-token context and greedy decoding with thinking disabled. Each trial seeded exactly 2,048 tokens including the assistant's first reply, then added 32 repeated words calibrated by token count. The subsequent full prompt had 2,090 tokens including template overhead. The clock starts before constructing the turn and stops at the first nonempty text delta. Each reply had a four-token limit.

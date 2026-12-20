@@ -132,8 +132,7 @@ def history(rows, trials):
     return summary
 
 
-def profiled_history(rows, profile, summary):
-    """Verify the pinned 2K + 32 fixture and the caller's complete turn clock."""
+def history_profile(profile):
     pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
     require(profile["attention"] in ("auto", "disabled") and profile["history"] == 2048
             and profile["addition"] == 32, "wrong attention or history shape")
@@ -141,6 +140,125 @@ def profiled_history(rows, profile, summary):
             and profile["offload"]["backend"] == "MTL" and positive(profile["offload"]["layers"])
             and re.fullmatch("[0-9a-f]{40}", profile["native"]) and profile["debug"] is False,
             "expected pinned release Metal history")
+
+
+def retained_stops(rows):
+    trials = len(rows) // 4 - 1
+    require(trials >= 30 and len(rows) == 4 * (trials + 1), "incomplete stop groups")
+    profile, seed = rows[0]["profile"], rows[0]["seed"]
+    history_profile(profile)
+    require(profile["attention"] == "auto" and profile["offload"]["device"] == "Apple M4 Pro"
+            and profile["offload"]["layers"] == profile["offload"]["total"] == 29,
+            "unexpected warm stop device")
+    model = profile["model"]
+    require(model in ("qwen3-0.6b", "llama-3.2-3b-instruct"), "unexpected model")
+    retained, window = (2043, 16000) if model == "qwen3-0.6b" else (2048, 64000)
+    require(type(seed) is int and 0 <= seed < 2**32, "invalid stop seed")
+    policies = ("Responsive", "Interruptible")
+    rng, previous = seed, 0
+    for trial in range(trials + 1):
+        rng = (1664525 * rng + 1013904223) % 2**32
+        order = policies if trial % 2 == seed % 2 else policies[::-1]
+        for i, policy in enumerate(order * 2):
+            row = rows[4 * trial + i]
+            require(row["trial"] == trial and row["profile"] == profile and row["seed"] == seed
+                    and positive(row["request"]) and previous < row["request"], "mixed trial order")
+            previous = row["request"]
+            boundary = row["boundary"]
+            require(boundary["input"] == dict(prompt_tokens=2090, retained_tokens=retained,
+                    max_tokens=4, prefill_policy=policy), "wrong retained boundary")
+            ctrl = row["controller"]
+            require(0 <= ctrl["started_us"] <= boundary["observed_us"] < ctrl["slot_released_us"]
+                    and positive(row["caller_complete_us"]), "invalid dispatch clock")
+            _check_stop_work(row, 2090 - retained, policy == "Interruptible")
+            stop = row["stop"]
+            cancelled = row["outcome"] == "Cancelled"
+            require((stop is not None) == (i >= 2), "missing paired stop")
+            if stop is not None:
+                require(stop["delay_us"] == rng % window <= stop["wait_us"]
+                        and boundary["observed_us"] + stop["wait_us"] <= stop["sent_us"]
+                        and 0 <= stop["call_us"] <= stop["terminal_us"]
+                        and abs(stop["sent_us"] + stop["terminal_us"] - row["caller_complete_us"]) <= 1
+                        and 0 <= stop["steps_after_call"] <= ctrl["cooperative_steps"]
+                        and row["caller_visible_us"] is None, "incorrect stop timing")
+            if cancelled:
+                release = ctrl["cancel_to_release_us"]
+                require(stop is not None and positive(release)
+                        and boundary["observed_us"] + stop["wait_us"] - 1
+                        <= ctrl["slot_released_us"] - release <= stop["sent_us"] + stop["call_us"] + 1
+                        and row["visible_us"] is None and row["text"] == "", "invalid cancellation")
+                if row["reuse"] is not None:
+                    require(row["reuse"] == {"WarmAppend": retained}, "incorrect interrupted reuse")
+            else:
+                require(row["outcome"] == "Stop" and row["text"] == rows[0]["text"]
+                        and row["text"].strip().lower() == "apple"
+                        and row["reuse"] == {"WarmAppend": retained}
+                        and positive(row["visible_us"]), "wrong completed reply")
+                if stop is None:
+                    require(ctrl["cancel_to_release_us"] is None
+                            and row["visible_us"] <= row["caller_visible_us"] <= row["caller_complete_us"],
+                            "invalid caller timing")
+            check = row["recovery"]
+            if cancelled and trial % 10 == 0:
+                require(check and check["after"] == check["control"]
+                        and check["after"]["reuse"] == "Cold" and check["after"]["text"]
+                        and check["after"]["outcome"] in ("Stop", "Length")
+                        and positive(check["after"]["tokens"]) and check["after"]["prompt"] >= 2090,
+                        "missing or mismatched cold recovery")
+            else:
+                require(check is None, "unexpected recovery")
+    return {p: _stop_times([r for r in rows[4:] if r["boundary"]["input"]["prefill_policy"] == p])
+            for p in policies}
+
+
+def _check_stop_work(row, remaining, limited):
+    stats, native = row["prefill"], row["native"]
+    steps, done = stats["steps"], stats["adaptive_steps"]
+    batches = ([4] * (remaining // 4) + [remaining % 4]) if limited else [remaining]
+    calls = native.get("prefill", {}).get("calls", 0)
+    wait = native.get("prefill_wait", {}).get("calls", 0)
+    for op in native.values():
+        require(positive(op["calls"]) and 0 <= op["max_us"] <= op["total_us"] <= op["calls"] * op["max_us"],
+                "inconsistent native timing")
+    require(row["limit"] == (4 if limited else None)
+            and row["controller"]["cooperative_steps"] == steps
+            and 0 <= done <= calls <= steps <= len(batches) and steps - done <= 1
+            and stats["limited_requests"] == (steps if limited else 0)
+            and stats["limited_steps"] == (done if limited else 0)
+            and stats["first_text_requests"] == stats["measured_steps"] == 0
+            and stats.get("batch_tokens", []) == batches[:min(8, done)]
+            and stats["max_adaptive_tokens"] == max(batches[:done], default=0)
+            and stats["max_limited_tokens"] == (4 if limited and done else 0), "wrong live batch limit")
+    require("restore" not in native and "context_create" not in native
+            and native.get("prefill", {}).get("submitted_tokens", 0) == sum(batches[:calls])
+            and (min(len(batches), done + 1) <= wait <= min(len(batches), calls + 1)
+                 if limited and steps else wait == 0), "unexpected native prompt work")
+    if row["outcome"] == "Stop":
+        require(done == len(batches) and "sampling" in native and native["decode"]["submitted_tokens"] == 1,
+                "unfinished prompt on completed reply")
+
+
+def _stop_times(rows):
+    done = [row for row in rows if row["stop"] is None]
+    stops = [row for row in rows if row["outcome"] == "Cancelled"]
+    release = [r["controller"]["cancel_to_release_us"] for r in stops]
+    submitted = [r["controller"]["cancel_to_release_us"] for r in stops if "prefill" in r["native"]]
+    require(submitted, "no acknowledged cancellations after prompt submission")
+    return dict(completed=len(done), cancelled=len(stops), races=len(rows) - len(done) - len(stops),
+                first_p95_us=p95([r["caller_visible_us"] for r in done]),
+                complete_p95_us=p95([r["caller_complete_us"] for r in done]),
+                call_p95_us=p95([r["stop"]["call_us"] for r in stops]),
+                terminal_p95_us=p95([r["stop"]["terminal_us"] for r in stops]),
+                release_p95_us=p95(release), release_max_us=max(release),
+                below_20_ms=sum(t < 20000 for t in release),
+                before_submission=len(stops) - len(submitted), submitted_p95_us=p95(submitted),
+                longest_native_us=max(v["max_us"] for r in stops for v in r["native"].values()),
+                recovery_checks=sum(r["recovery"] is not None for r in stops))
+
+
+def profiled_history(rows, profile, summary):
+    """Verify the pinned 2K + 32 fixture and the caller's complete turn clock."""
+    history_profile(profile)
     split = any("first_sample" in r.get("decode", {}) for r in rows)
     for i, row in enumerate(rows):
         if i % 4 == 3:
@@ -1049,6 +1167,8 @@ def digit_completion(rows):
 def summarize(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     require(rows, "empty file")
+    if "boundary" in rows[0] and "stop" in rows[0]:
+        return dict(file=path.name, metrics=retained_stops(rows))
     if "meta" in rows[0] and "expected" in rows[0]:
         return dict(file=path.name, metrics=digit_completion(rows))
     if "selected" in rows[0] and "validation" in rows[0]:

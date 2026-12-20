@@ -351,6 +351,8 @@ Thread a request-scoped stop signal through `src/api/turn.rs`, `src/api/chat.rs`
 
 Invalidate partially mutated KV state on interruption. Leave caller history consistent with existing pre-dispatch, partial-reply, and stream-drop semantics. Rebuild from acknowledged history on the next turn. Keep strict requests cancellable without exposing a resumable partial strict session. Report [time blocked in weight loading, tokenization, grammar setup and individual native calls](../embedded-runtime.md#explain-a-completed-turn) separately. Compare [native operations](../../tests/native_phases.rs) with controller time and the caller’s delivery clock. The [grammar contention test](../../benches/results/embedded/grammar/README.md#cancellation-during-vocabulary-preparation) checks slot release while the worker still holds the vocabulary lock and reuse by a waiting request after withdrawal.
 
+On retained sessions, signal after the backend publishes the reuse boundary. Compare [ordinary and interruptible batches](../../benches/results/embedded/latency/stops/README.md) on the 2,048-token history fixture. Count stops before any new submission separately. Report the cost to first text and completion on matched uninterrupted turns. Retain the default until both responsiveness and delivery meet their targets.
+
 ### 3.2 Let the controller yield between batches
 
 Add an optional incremental preparation operation in `src/backend/traits.rs` and `src/backend/facade.rs`. Default other backends to their current synchronous behavior. Implement it first in `src/backend/llama/session.rs`. Store the token buffer, cursor, native context, and progress on the owning controller thread. Replace repeated front drains with indexed slices. Keep the last-token logits and position rules unchanged.
@@ -473,6 +475,8 @@ Inject every failure before and after first output. Verify one terminal outcome,
 ### 6.1 Learn costs locally
 
 Start with a fixed, explainable policy. Add an optional bounded table of observations keyed by device class, backend and native revision, artifact identity, quantization, context and output length buckets, cache state, and power mode. Store counts, latency distributions, throughput, peak footprint, and energy when measured. Keep failed and cancelled attempts separate. Persist only with host consent and support reset.
+
+Separate verified workloads by the runtime prefill default. For per-request overrides, bind execution costs and [one-shot forecasts](../embedded-runtime.md#forecast-independent-generations) to the dispatch policy. Test that a third unmeasured policy cannot borrow either forecast.
 
 For [independent generations](../embedded-runtime.md#forecast-independent-generations), separate native context creation and cleared allocation reuse from both conversation history and model residency. Bind each observation to the exact issued request. Preserve the base key for conversations and require native evidence before recording successful allocation costs.
 

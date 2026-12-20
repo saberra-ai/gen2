@@ -565,7 +565,7 @@ Use `gen2::model::RequestCapabilities::ADAPTIVE_PREFILL` with `require` during m
 
 ### Favor earlier text on a quiet device
 
-Keep the default `Responsive` policy when cancellation or other work needs frequent scheduling opportunities. For an app that can tolerate a longer wait for an in-flight prompt batch, opt in when building the runtime.
+The default `Responsive` policy adapts long prompt batches to the step target. A short warm request can still go to the GPU in one batch. For an app that can tolerate longer waits during prefill, opt into `FirstText` when building the runtime.
 
 ```rust
 use gen2::{Runtime, planning::PrefillPolicy};
@@ -583,6 +583,31 @@ On llama.cpp Metal, a lone foreground text turn can process up to 64 prompt toke
 CPU, fixed and aligned batches keep their existing sizing. The planner excludes grammar, active tools, media, microphone, full-context requirements and explicit draft or resume planning. Bigger batches may affect numerical results. This policy does not change the decode algorithm.
 
 Check `turn.explain_schedule().prefill_policy` for the preview. The recorded schedule captures dispatch advice. After slot release, compare `runtime.prefill_stats(id)` counters `first_text_requests`, `steps` and `max_adaptive_tokens` to distinguish requests from actual batch sizes. See the [paired measurements](../benches/results/embedded/latency/README.md#time-to-first-text) for the cancellation cost.
+
+### Stop a short warm request sooner
+
+When a request is likely to be interrupted, set `PrefillPolicy::Interruptible` on that turn. Both `model.turn()` and `model.generate()` can override the runtime default. The last prefill builder on a turn wins. Run this on a worker. The host can call `cancel()` on the registered handle from another thread.
+
+```rust
+use gen2::{Model, Session, event::Canceller, planning::PrefillPolicy};
+
+pub fn answer(
+    model: &Model,
+    chat: &mut Session,
+    register_stop: impl FnOnce(Canceller),
+) -> gen2::Result<String> {
+    let stream = model.turn(chat)
+        .user("Which document mentions the lighthouse?")
+        .prefill_policy(PrefillPolicy::Interruptible)
+        .stream()?;
+    register_stop(stream.canceller());
+    Ok(stream.finish()?.text())
+}
+```
+
+For eligible ordinary text this asks the adaptive backend for at most four prompt tokens per batch. The limit stays in effect under contention, demotion or pressure. On a live Metal append Gen2 waits for outstanding context work and checks cancellation before the next submission. Fixed and aligned batches retain their original boundaries. Neither a GPU call nor decoding has a time guarantee. A different batch split can change a greedy reply.
+
+Inspect `adaptive_prefill_limit` at dispatch. After release, check `limited_requests`, `limited_steps` and `max_limited_tokens`. A cancelled native call can count as a request without returning a batch size. Compare `controller.cancel_to_release_us` with first visible text on successful controls. The [paired warm stops](../benches/results/embedded/latency/stops/README.md) show what smaller batches cost. The two-arm `prefill_trial` comparison accepts only Responsive and FirstText.
 
 ### Measure warm inference before tuning
 
@@ -1326,7 +1351,7 @@ if let TrialOutcome::Recorded(_) = outcome {
 }
 ```
 
-Handle `Pending` and `Skipped` as [above](#record-a-verified-trial). Always derive a generation key from the **base** key. `trial.key()` stays unchanged. `trial.recorded_key()` is available only after a write. It equals the base for a conversation. Give the table room for each distinct profile, including cold and resident model loads. Each forecast needs 30 successful observations for that exact key.
+Handle `Pending` and `Skipped` as [above](#record-a-verified-trial). Always derive a generation key from the **base** key. `trial.key()` stays unchanged. `trial.recorded_key()` is available only after a write. It equals the base for an ordinary conversation that uses the runtime prefill default. An override that changes the dispatch policy selects a separate workload. Use the returned key for observations and `plan.generation_forecast(&table, base)` for a preview. Direct `base.for_generation(...)` queries cover the default policy. Give the table room for each distinct profile, including cold and resident model loads. Each forecast needs 30 successful observations for that exact key.
 
 For one-shot trials use ordinary visible text. `analysis.generation_context()` reports `Created`, `Reused` or `Unobserved` for an independent request. It returns `None` on a conversation or absent schedule. Use the final analysis after controller release. A successful cost needs an unambiguous native operation and cold KV. Ambiguous failures or cancellations can be counted separately under `Unobserved`. Grammar and validation measurements need the conversation path.
 
@@ -1360,7 +1385,7 @@ let decision = planned.explain()?;
 
 `calibration_key` uses the EXPLAIN snapshot. Gen2 includes the native revision, target and draft digests, draft width, placement, KV and batch settings, concurrency, context, residency, expected length, power mode and runtime sampling defaults. Catalog aliases with identical bytes and settings can share evidence. A replacement file under the same ID gets a different profile. An unverified file, missing task or length, empty scope label or conflicting host power signal returns an error.
 
-Verified workload fingerprints now include the effective built-in prompt setting. Older archives remain readable. Recollect verified samples because the previous keys could combine runs with and without the process override. Keep the environment fixed during planning and execution.
+Version 3 of the verified workload fingerprint includes the runtime prefill policy and the effective built-in prompt setting. Older archives remain readable. Recollect verified samples because the previous keys could combine different batch policies. Keep the environment fixed during planning and execution.
 
 The host supplies non-sensitive labels for information outside the plan. Update them for changes to the OS, driver, application and runtime builds, system prompt version, cache regime, workload, per-turn overrides and validation. Use a fresh request for each observation. Check the actual load commit and turn before recording a sample. If admission races with eviction or another load, discard a sample whose residency differs from the preview. Count setup once for the invocation that incurred it. Later turns on the same handle share its load trace.
 
