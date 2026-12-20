@@ -237,9 +237,6 @@ snapshot-compression = ["dep:lz4_flex"]
 # opts out and names what they do want:
 #
 #     gen2 = { version = "0.1", default-features = false, features = ["backend-external-api"] }
-#
-# On Apple silicon add `metal`; on NVIDIA add `cuda`. Without one of those,
-# llama.cpp runs on the CPU.
 default = ["backend-llamacpp", "hf", "agent"]
 
 # `hf:owner/repo[:QUANT|:file.gguf]` model references (see `gen2::hf`). On by

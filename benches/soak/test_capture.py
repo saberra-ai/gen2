@@ -38,6 +38,7 @@ class ArchivedCapture(unittest.TestCase):
 
     def test_diagnostic_has_three_samples_and_cannot_qualify(self):
         report = self.replay("regions", regions=True)
+        self.assertNotIn("offload", report)
         self.assertEqual(report["region_samples"], 3)
         self.assertEqual(report["empty_region_delta_kib"], 4368)
         self.assertEqual(report["teardown_rss_delta_kib"], 4496)
@@ -46,3 +47,8 @@ class ArchivedCapture(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, f"less than {hours} hours"):
                 check(lines, hours == 72, require_24h=hours == 24,
                       require_regions=True, require_context_reuse=True)
+
+    def test_followup_identifies_the_loaded_device(self):
+        report = self.replay("placement", regions=True)
+        self.assertEqual(report["offload"], dict(layers=29, total=29,
+                                                 backend="MTL", device="Apple M4 Pro"))

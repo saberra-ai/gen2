@@ -21,7 +21,9 @@ The [separate diagnostic](regions.jsonl) sampled the resident pages in empty lar
 
 ## Reproduce
 
-The runs used the CPU backend on a 64 GB M4 Pro running macOS 26.3 on AC power with Rust 1.98.0, llama.cpp `8642541` and Qwen3 0.6B Q4_K_M. The model SHA-256 was `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a`. Two earlier reliability runs and builds shared the host.
+The runs used the default llama.cpp placement on a 64 GB M4 Pro running macOS 26.3 on AC power with Rust 1.98.0, llama.cpp `8642541` and Qwen3 0.6B Q4_K_M. The seven traces omit the actual GPU layer count. The model SHA-256 was `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a`. Two earlier reliability runs and builds shared the host.
+
+A [follow-up trace](placement.jsonl) using the same build command recorded the loader’s placement after preload. Both measured cycles reported all 29 layers on Metal on the Apple M4 Pro. This run used the updated example with SHA-256 `7e6cec83909c0b68482c40bc4a004f5584e3ff3c0d015e4d0e66a8505949895b`. It is separate from the memory comparison. Keep the original placement unknown when replaying the earlier logs.
 
 Build each revision in a separate checkout with submodules initialized. Copy the resulting executable into a common scratch directory under the indicated name. The hashes identify the recorded local binaries.
 

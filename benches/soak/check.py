@@ -102,6 +102,21 @@ def reconcile(previous, row, *, baseline=False, teardown=False):
             raise ValueError(f"unexpected creation count for {name}")
 
 
+def validate_offload(value):
+    if value is None:
+        return
+    if not isinstance(value, dict) or set(value) != {"layers", "total", "backend", "device"}:
+        raise ValueError("invalid offload record")
+    layers, total = value["layers"], value["total"]
+    if type(layers) is not int or type(total) is not int or total <= 0 or not 0 <= layers <= total:
+        raise ValueError("invalid offload layers")
+    for label in (value["backend"], value["device"]):
+        if label is not None and (not isinstance(label, str) or not label.strip()):
+            raise ValueError("invalid offload label")
+    if bool(layers) != bool(value["backend"]) or (not layers and value["device"] is not None):
+        raise ValueError("inconsistent offload backend")
+
+
 class Audit:
     def __init__(self):
         self.last = {"cycle": 0, "elapsed_ms": 0}
@@ -124,6 +139,9 @@ class Audit:
             if type(row.get(field)) is not int or row[field] < 0:
                 raise ValueError(f"invalid {field}")
         cycle = self.last["cycle"] + 1
+        validate_offload(row.get("offload"))
+        if cycle > 1 and row.get("offload") != self.last.get("offload"):
+            raise ValueError("offload changed between cycles")
         for field in ("cycle", "cancelled", "recovered", "refused", "reloaded"):
             if row[field] != cycle:
                 raise ValueError(f"missed {field} at cycle {cycle}")
@@ -280,6 +298,8 @@ def check(lines, require_72h, *, require_24h=False, require_one_shot=False,
         if regions is not None:
             regions.observe(row, baseline or teardown)
     result = audit.finish(end, required_hours)
+    if "offload" in audit.last:
+        result["offload"] = audit.last["offload"]
     if regions is not None:
         if audit.baseline is None:
             raise ValueError("region comparison requires a warmed baseline")

@@ -323,6 +323,11 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
             model = next;
         }
         runtime.preload(&model)?;
+        let offload = if cfg!(feature = "resource-audit") && !warmup {
+            model.info().offload
+        } else {
+            None
+        };
         let resident = charge()?;
         assert!(resident > cache_mb);
         let work = runtime.reserve_working_memory(1)?;
@@ -446,7 +451,7 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
         sampled_window = Some(window);
         record(
             json!({
-                "run_id":run_id, "owners":owners(), "kv_bytes":kv_bytes,
+                "run_id":run_id, "owners":owners(), "kv_bytes":kv_bytes, "offload":offload,
                 "pressure_trims":pressure_trims, "cache_resumes":cache_resumes,
                 "kv_before_trim":kv_before_trim, "one_shot":one_shot,
                 "cycle":cycle, "elapsed_ms":elapsed.as_millis(), "cancelled":cycle,

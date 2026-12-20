@@ -30,6 +30,24 @@ class Qualification(unittest.TestCase):
                 checkpoint(2, audited=audited, final=True)]
         return [checkpoint(0)] + rows if audited else rows
 
+    def test_offload_is_reported_and_must_match_across_reloads(self):
+        self.assertNotIn("offload", run(self.fixture()))
+        cpu = dict(layers=0, total=29, backend=None, device=None)
+        gpu = dict(layers=17, total=29, backend="MTL", device="Apple M4 Pro")
+        for placement in (cpu, gpu, None):
+            rows = self.fixture()
+            rows[1]["offload"] = rows[2]["offload"] = placement
+            self.assertEqual(run(rows)["offload"], placement)
+            rows[2]["offload"] = gpu if placement != gpu else cpu
+            with self.assertRaisesRegex(ValueError, "offload changed"):
+                run(rows)
+        for bad in (dict(cpu, layers=True), dict(gpu, layers=30), dict(gpu, backend=None),
+                    dict(cpu, device="GPU"), dict(gpu, device=1), {}):
+            rows = self.fixture()
+            rows[1]["offload"] = rows[2]["offload"] = bad
+            with self.assertRaisesRegex(ValueError, "offload"):
+                run(rows)
+
     def region_fixture(self):
         rows = self.fixture()
         for index in (0, 1, 3):

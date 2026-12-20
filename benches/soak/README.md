@@ -21,6 +21,8 @@ analyses per cycle and rejects a mid-run change of mode. Older logs count
 as zero analyses. Without the variable the probe keeps the original load
 path with diagnostics disabled. Compare memory only within the same mode.
 
+With `resource-audit`, each timed cycle records `Model::info().offload` after preload. The checker reports the layer count, backend and device and rejects a change across reloads. A zero GPU layer count identifies CPU placement. A null value or a missing field in older logs leaves placement unknown. For llama.cpp this is the loader’s report based on its configuration and detected devices. It cannot show which processor executed every operation.
+
 Set `GEN2_SOAK_PRESSURE=1` to keep a 128 MiB scoped cache inside the same
 4,096 MiB budget. Use a model that supports session snapshots. Each cycle
 verifies that a snapshot exists, publishes a synthetic severe memory reading,
