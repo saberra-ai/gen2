@@ -150,6 +150,13 @@ tables are outside the malloc statistics while live. Check RSS and the
 native release test separately. Keep the ordinary sustained growth checks
 enabled.
 
+For the [index comparison](../results/embedded/soak/reloads/indexes/README.md),
+repeat the same managed test in both launch orders. Compare resident empty
+small pages at the last idle checkpoint in addition to the change from cycle
+zero. The two builds both map the large vectors. A low delta can hide
+substantial idle RSS already present at cycle zero. Replay the mixed
+pressure logs separately.
+
 ## Record a pinned process
 
 [qualify.py](qualify.py) runs one audited executable in a fresh directory.

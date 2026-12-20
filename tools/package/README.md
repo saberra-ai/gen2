@@ -116,13 +116,27 @@ cargo test --release --offline --locked --test metal_startup -- --ignored
 The [runtime test](../../tests/metal_startup.rs) needs a fresh process and
 the pinned Qwen file. It runs CPU and Metal twice in order and checks the
 actual offload and kernel library initialization count. The [vocabulary test](macos-vocab.cpp) reads both ends of released mappings
-at and above the threshold. It checks small and large GGUF string arrays
-through metadata copying, serialization and decoding. Two expected errors
+at and above the threshold. It checks aligned bucket allocations, token
+and merge lookups across blocks and release after both maps are destroyed.
+It also checks small and large GGUF string arrays through metadata copying,
+serialization and decoding. Two expected errors
 come from truncated inputs. The package identity covers the CMake hook
 and allocator header. Regenerate older native packages after updating the
 wrappers.
 
-Set `GEN2_LLAMA_PREBUILT` to that absolute directory in the host's Cargo
+To compare vocabularies across macOS builds, run the same command with
+each source build's output directory and the same local model paths.
+
+```sh
+tools/package/hash_tokenization.sh "$out" "$QWEN" "$LLAMA"
+```
+
+The [probe](tokenization.cpp) emits a native-width record for each token and
+tokenizes groups of concatenated token texts with special parsing on and off.
+Compare the digests on the same architecture. See the
+[reference results](../../benches/results/embedded/soak/reloads/indexes/README.md).
+
+Set `GEN2_LLAMA_PREBUILT` to the exported package directory in the host's Cargo
 environment. Unset it to compile from source. A mismatch stops the build.
 The package contains generated bindings, static archives with embedded Metal
 shaders, notices, and a manifest with SHA-256 checksums. Use only trusted

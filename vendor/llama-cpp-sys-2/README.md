@@ -28,10 +28,15 @@ and consuming a native package.
 On macOS, [macos-vocab.h](macos-vocab.h) uses private anonymous mappings
 for allocations of at least 2 MiB in GGUF string arrays and llama.cpp token
 and piece tables. Releasing the vector returns its mapping to the OS.
-Smaller allocations use the standard allocator. Individual string payloads
-and the host allocator are unchanged. GGUF transfers the string array from
-the reader into the metadata record. The underlying model file keeps its
-existing mapping policy.
+Smaller vectors use the standard allocator. The two vocabulary indexes for
+token IDs and BPE merge ranks share a separate set of mapped blocks. Each
+block holds at least 2 MiB. The indexes reserve buckets and insert nodes
+during loading. Erasing a node does not return space to the block. Destroying
+the vocabulary releases all blocks after both maps destroy their elements.
+
+Individual string payloads and the host allocator are unchanged. GGUF
+transfers the string array from the reader into the metadata record. The
+underlying model file keeps its existing mapping policy.
 
 Local macOS exports require both deferred embedded Metal and the mapped
 vocabulary build. Regenerate packages after updating either build input.

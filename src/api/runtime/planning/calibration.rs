@@ -135,7 +135,11 @@ impl Request {
         settings.system.dflash2 = None;
         Ok(CalibrationKey {
             environment: fingerprint((
-                "gen2.llama.environment.v4",
+                if option_env!("GEN2_MAPPED_VOCAB").is_some() {
+                    "gen2.llama.environment.v4.mapped_indexes"
+                } else {
+                    "gen2.llama.environment.v4"
+                },
                 option_env!("GEN2_LAZY_METAL").is_some(),
                 option_env!("GEN2_MAPPED_VOCAB").is_some(),
                 DECODER_FEATURES,
