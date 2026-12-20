@@ -71,6 +71,18 @@ def delivery(name):
 
 
 class TestDelivery(unittest.TestCase):
+    def test_interrupted_decode_can_lose_terminal_usage_but_keeps_visible_events(self):
+        lines = delivery("qwen-initial.jsonl")
+        row = lines[2]["rows"][0]
+        row["tokens"] = None
+        lookup.replay(lines)
+        row["tokens"] = row["text_events"] + 1
+        with self.assertRaisesRegex(ValueError, "cancelled lookup work"):
+            lookup.replay(lines)
+        row["tokens"] = row["text_events"] = None
+        with self.assertRaisesRegex(ValueError, "cancelled lookup work"):
+            lookup.replay(lines)
+
     def test_seeded_delivery_reviews_on_both_pins(self):
         for series, offset, seed in (("initial", 0, 9801), ("repeat", 3, 9802)):
             triggers = []
@@ -152,3 +164,45 @@ class TestDelivery(unittest.TestCase):
             self.assertEqual(review["comparisons"][1]["decision"], "CancellationLimit")
             gaps[i][1] += 1
             self.assertIsNone(lookup.delivery_review(arms, gaps, releases, 10_000)["preferred"])
+
+
+class TestRetainedLookup(unittest.TestCase):
+    def test_cold_start_cannot_substitute_for_a_prepared_prefix(self):
+        rows = read("llama.jsonl", ROOT.parent / "retained")
+        _, prepared, cold, _ = rows[-1]["checks"]
+        prepared["reuse"], cold["reuse"] = cold["reuse"], prepared["reuse"]
+        with self.assertRaisesRegex(ValueError, "held-out prefill"):
+            lookup.replay(rows)
+
+    def test_same_interruption_schedule_and_both_profiles(self):
+        triggers = []
+        for name in ("qwen", "llama", "llama-repeat", "qwen-repeat"):
+            rows = read(f"{name}.jsonl", ROOT.parent / "retained")
+            result = lookup.replay(rows)
+            self.assertEqual(set(result["reviews"]), {20, 100})
+            triggers.append([g["stop"] for g in rows[1:-2] if g["stop"] and g["attempt"] == 0])
+        for schedule in triggers[1:]:
+            self.assertEqual(triggers[0], schedule)
+
+    def test_qualified_width_requires_reuse_and_correct_output(self):
+        rows = read("qwen.jsonl", ROOT.parent / "retained")
+        complete = rows[1]["rows"][0]
+        partial = rows[2]["rows"][0]
+        decision = rows[-2]
+        for obj, key, replacement, message in [
+            (complete, "reuse", "Cold", "retained prefix"),
+            (partial, "batches", [41], "prefill shape"),
+            (partial, "text", "wrong", "partial copy"),
+            (partial, "release_us", None, "release clock"),
+            (complete, "text", "wrong", "complete copy"),
+            (decision["review"], "preferred", None, "review"),
+            (decision["checks"][1], "accepted", 4, "held-out lookup work"),
+            (decision["checks"][2], "fallback", None, "held-out lookup work"),
+            (decision["checks"][3], "batches", [42], "held-out prefill"),
+        ]:
+            with self.subTest(message=message):
+                old = obj[key]
+                obj[key] = replacement
+                with self.assertRaisesRegex(ValueError, message):
+                    lookup.replay(rows)
+                obj[key] = old

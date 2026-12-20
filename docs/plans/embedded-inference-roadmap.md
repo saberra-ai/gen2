@@ -484,6 +484,8 @@ For [adaptive Metal prefill](../embedded-runtime.md#choose-a-batch-size-from-mea
 
 For [prompt lookup trials](../embedded-runtime.md#compare-prompt-lookup-widths), compare ordinary decoding and both proposal widths against the same control. Freeze the recommendation before changing the input family. Include verification time, delivery gaps, cancellation and first visible latency in the release decision. Keep these profiles separate from paired-model drafting and ordinary generation forecasts. The [streaming comparison](../../benches/results/embedded/lookup/delivery/README.md) pairs every group with fresh interrupted requests. [Apply a measured width](../embedded-runtime.md#apply-a-measured-lookup-width) only on explicit opt-in for the same workload. Recheck actual context reuse and prompt batch sizes before proposing tokens. Keep ordinary decoding as the default until held-out quality and scheduling pass on the target device.
 
+For [retained conversations](../embedded-runtime.md#measure-lookup-on-a-retained-conversation), measure each arm after the same committed history. Require a live append with the same number of reused tokens and the same remaining prompt batches. Verify that a changed prefix, cold session or different prefill disables proposals before decoding. Keep cleared-context measurements separate.
+
 ### 6.2 Decide when to use DFlash2
 
 Use the [historical 27B measurements](dflash2-inprocess.md) for a deterministic scoring test. With `N` output tokens, assume the first visible event contains one token and subsequent tokens arrive at a constant rate.

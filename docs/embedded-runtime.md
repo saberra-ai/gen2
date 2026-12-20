@@ -360,7 +360,7 @@ println!("{:?}, {} tokens accepted", plan.prompt_lookup, response.stats().execut
 
 A normal completion can keep the live conversation warm. The next turn compares the actual token prefix as usual. If the receiver disconnects during decoding, Gen2 releases the abandoned session. Submit the next request against the committed messages. A dropped stream does not commit a partial assistant message. Use explicit cancellation and collect the result to keep a partial reply.
 
-You can combine lookup with [preparing a draft](#prepare-input-on-a-live-conversation) if the user has authorized local processing before submission. Submit immediately when the user is ready. See the [four-way comparison](../benches/results/embedded/lookup/turn/README.md) for the separate costs of preparing input and verifying output. The measured width profiles below apply only to independent generations.
+You can combine lookup with [preparing a draft](#prepare-input-on-a-live-conversation) if the user has authorized local processing before submission. Submit immediately when the user is ready. See the [four-way comparison](../benches/results/embedded/lookup/turn/README.md) for the separate costs of preparing input and verifying output. Use a [conversation profile](#measure-lookup-on-a-retained-conversation) to choose the proposal width from measured turns.
 
 ### Compare prompt lookup widths
 
@@ -424,6 +424,29 @@ fn copy(model: &Model, trials: &LookupCalibration, prompt: &str) -> gen2::Result
 The call snapshots the comparison. It starts no hidden trials and leaves the next request unchanged. A later lookup setter replaces it. Gen2 rechecks the runtime, model, residency, host state, foreground priority, output cap, prefill policy and expected cleared context at dispatch. Inspect `lookup_selection` for the group counts, chosen width or fallback. After prefill, a missing reused context or different prompt batch sizes disable lookup. Read `analysis.prefill` for that late `lookup_fallback` and `analysis.decode` for actual accepted tokens. New proposals yield to contention, a change in host state or a priority demotion.
 
 These limits filter measurements. They cannot interrupt a running native call or guarantee a deadline. The application still decides whether another prompt belongs to the measured task. Use fresh evidence after a workload change. A request using the calibrated choice cannot count as a new comparison arm.
+
+### Measure lookup on a retained conversation
+
+Use `LookupCalibration::for_turns(&model, 16)?` for a fixed 16-token task on a warm session. Enable `llama-prompt-lookup` and keep enough execution history for all three requests in each group. The [native trial](../tests/prompt_lookup/retained.rs) keeps six reports because it starts each arm with a separate seed turn.
+
+Repeat the [width comparison](#compare-prompt-lookup-widths) and [interruption checks](#apply-a-measured-lookup-width) using `model.turn(&mut chat)`. Build equivalent live conversations before each arm. Run one ordinary turn and one `.prompt_lookup_trial(width)` for each width. A successful group needs three correct replies that stop at the cap. Record the IDs before the next group evicts their reports. Check a held-out answer before applying the recommendation.
+
+```rust
+use gen2::{Model, Session, model::ThinkingMode, planning::{LookupCalibration, LookupLimits}};
+
+fn copy_turn(model: &Model, chat: &mut Session, input: &str,
+             profile: &LookupCalibration, limits: LookupLimits) -> gen2::Result<String> {
+    let request = model.turn(chat).user(input)
+        .greedy().reasoning(ThinkingMode::Off).max_tokens(16)
+        .calibrated_prompt_lookup(profile, limits);
+    eprintln!("{:?}", request.explain_schedule().lookup_selection);
+    request.run().map(|reply| reply.text())
+}
+```
+
+The first group fixes the retained token count and the sizes of the batches that processed the remaining input. A separate profile is needed for a different count, including a longer prefix prepared before submission. Independent generations and retained turns cannot borrow each other's trials. No prompt text goes into the profile. The caller still checks task identity and answer quality.
+
+In `lookup_selection`, compare `expected_retained_tokens` with the final report's `kv_reuse`. A cold start, restore or changed prefix length can invalidate a selected width after dispatch. Different batches can do the same. Gen2 keeps the prepared prompt, uses ordinary decoding and records the reason in `analysis.prefill.lookup_fallback`. See the [measured examples](../benches/results/embedded/lookup/retained/README.md).
 
 ## Handle resource changes
 

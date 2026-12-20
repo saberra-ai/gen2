@@ -256,6 +256,10 @@ const PAIRS: usize = WORDS.len() + 3 * PROMPTS.len();
 mod interrupt;
 
 fn pinned(slots: usize) -> (Model, Capture) {
+    pinned_with_history(slots, 4)
+}
+
+fn pinned_with_history(slots: usize, history: usize) -> (Model, Capture) {
     if cfg!(debug_assertions) {
         panic!("use --release");
     }
@@ -271,7 +275,7 @@ fn pinned(slots: usize) -> (Model, Capture) {
     .unwrap();
     let rt = Runtime::builder()
         .catalog([candidate])
-        .execution_history(4)
+        .execution_history(history)
         .max_active_sessions(slots)
         .resident_memory_budget_mb(4096)
         .include_meta(false)

@@ -79,26 +79,42 @@ pub use selection::{LookupFallback, LookupLimits, LookupSelection};
 struct Scope {
     policy: PrefillPolicy,
     batches: Vec<usize>,
+    retained: usize,
 }
 
-/// In-memory comparison of ordinary and two explicit lookup trials for one
-/// resident model, fixed output length and reused empty context. Never runs a turn.
+impl Scope {
+    fn matches_prefill(&self, stats: &super::PrefillStats, native: &super::NativeTimings) -> bool {
+        !self.batches.is_empty()
+            && stats.fallback.is_none()
+            && stats.batch_tokens() == self.batches
+            && stats.adaptive_steps == self.batches.len() as u64
+            && native
+                .get(&super::NativePhase::Prefill)
+                .and_then(|n| n.submitted_tokens)
+                == Some(self.batches.iter().sum::<usize>() as u64)
+    }
+}
+
+/// Compare ordinary decoding and two lookup widths on one resident model
+/// at a fixed output length. Recording and review never start inference.
 pub struct LookupCalibration {
     history: Weak<History>,
     model_id: u64,
     generation: u64,
     host: HostState,
     tokens: u32,
+    one_shot: bool,
     scope: Option<Scope>,
     last: Option<RequestId>,
     groups: VecDeque<[Observation; 3]>,
 }
 
 fn invalid() -> Error {
-    Error::InvalidRequest("expected three fresh, matched one-shot lookup trials".into())
+    Error::InvalidRequest("expected three fresh, matched lookup trials".into())
 }
 
 impl LookupCalibration {
+    /// Measure independent generations that reuse an empty allocation.
     pub fn new(model: &Model, tokens: u32) -> Result<Self> {
         if !(4..=4096).contains(&tokens) {
             return Err(Error::InvalidRequest(
@@ -114,9 +130,19 @@ impl LookupCalibration {
             generation: model.loaded().residency_generation(),
             host: model.runtime().host_state(),
             tokens,
+            one_shot: true,
             scope: None,
             last: None,
             groups: VecDeque::new(),
+        })
+    }
+
+    /// Measure retained turns. The first group fixes the number of tokens
+    /// kept from the live context, including any prepared user prefix.
+    pub fn for_turns(model: &Model, tokens: u32) -> Result<Self> {
+        Ok(Self {
+            one_shot: false,
+            ..Self::new(model, tokens)?
         })
     }
 
@@ -153,6 +179,7 @@ impl LookupCalibration {
         let scope = Scope {
             policy: a.schedule.ok_or_else(invalid)?.prefill_policy,
             batches: a.prefill.ok_or_else(invalid)?.batch_tokens().to_vec(),
+            retained: self.retained(&a)?,
         };
         if self.scope.as_ref().is_some_and(|prev| prev != &scope) {
             return Err(invalid());
@@ -242,8 +269,9 @@ impl LookupCalibration {
         let trials = [&a, &b, &c];
         if trials.iter().any(|t| {
             t.report.plan.model_id != self.model_id
-                || t.schedule
-                    .is_none_or(|s| s.residency_generation != self.generation)
+                || t.schedule.is_none_or(|s| {
+                    s.residency_generation != self.generation || s.one_shot != self.one_shot
+                })
         }) {
             return Err(invalid());
         }
@@ -276,6 +304,23 @@ impl LookupCalibration {
         })
     }
 
+    fn retained(&self, trial: &ExecutionAnalysis) -> Result<usize> {
+        match trial.report.kv_reuse {
+            Some(KvReuse::Cold)
+                if self.one_shot
+                    && trial.generation_context() == Some(GenerationContext::Reused) =>
+            {
+                Ok(0)
+            }
+            Some(KvReuse::WarmAppend(n))
+                if !self.one_shot && n > 0 && retained_context(&trial.native) =>
+            {
+                Ok(n)
+            }
+            _ => Err(invalid()),
+        }
+    }
+
     fn check_arm(
         &self,
         trial: &ExecutionAnalysis,
@@ -294,18 +339,11 @@ impl LookupCalibration {
             || plan.lookup_block_budget_us.is_some()
             || plan.prompt_lookup != width.map(|_| PromptLookupPolicy::TryLookup)
             || plan.prefill_policy != scope.policy
-            || prefill.batch_tokens() != scope.batches
-            || prefill.fallback.is_some()
-            || scope.batches.is_empty()
-            || r.prompt_tokens
-                .is_some_and(|n| n as usize != scope.batches.iter().sum::<usize>())
-            || trial
-                .native
-                .get(&super::NativePhase::Prefill)
-                .and_then(|n| n.submitted_tokens)
-                != Some(scope.batches.iter().sum::<usize>() as u64)
-            || trial.generation_context() != Some(GenerationContext::Reused)
-            || r.kv_reuse != Some(KvReuse::Cold)
+            || !scope.matches_prefill(&prefill, &trial.native)
+            || r.prompt_tokens.is_some_and(|n| {
+                (n as usize).checked_sub(scope.retained) != Some(scope.batches.iter().sum())
+            })
+            || self.retained(trial)? != scope.retained
             || r.plan.priority != Priority::Foreground
             || r.plan.max_tokens != Some(self.tokens as usize)
             || r.plan.requires_restore
@@ -356,6 +394,13 @@ impl LookupCalibration {
         result.check_delivery(&self.groups, gap_limit, cancellation_limit);
         result
     }
+}
+
+fn retained_context(native: &super::NativeTimings) -> bool {
+    use super::NativePhase::*;
+    [ContextCreate, ContextReuse, ContextReset, Restore]
+        .iter()
+        .all(|phase| !native.contains_key(phase))
 }
 
 fn review(

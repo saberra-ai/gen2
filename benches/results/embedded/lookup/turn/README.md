@@ -1,5 +1,7 @@
 # Copying text on a warm conversation
 
+See [measured proposal widths](../retained/README.md) for a fixed-length comparison that includes cancellation and a held-out copy.
+
 With no advance preparation, lookup reduced median completion from 94.9 to 47.8 ms on Qwen3 0.6B and from 304.5 to 165.4 ms on Llama 3.2 3B. The models copied 22 tokens from the prompt and kept the conversation for an ordinary follow-up. Each lookup reply needed six native decode calls. Ordinary replies needed 22. The target checked 20 proposed tokens across five blocks and accepted 16 in every lookup reply.
 
 ## Time from submission

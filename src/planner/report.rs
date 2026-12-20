@@ -256,6 +256,9 @@ impl fmt::Display for ExecutionAnalysis {
                         "Lookup calibration   {} groups   {} with cancellation",
                         selection.groups, selection.cancellation_groups
                     )?;
+                    if let Some(tokens) = selection.expected_retained_tokens {
+                        writeln!(f, "Lookup requires {tokens} retained tokens")?;
+                    }
                     if let Some(width) = selection.width {
                         writeln!(f, "Measured width {} proposals", width.proposals())?;
                     }

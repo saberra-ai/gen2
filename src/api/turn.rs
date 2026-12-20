@@ -277,8 +277,8 @@ impl GenerationOptions {
         }
         plan = plan.for_request(request, priority, prefill && ordinary, self.max_tokens);
         #[cfg(feature = "llama-prompt-lookup")]
-        if one_shot && let Some(PromptLookupRequest::Measured(profile)) = &self.prompt_lookup {
-            profile.apply(&mut plan, priority, self.max_tokens);
+        if let Some(PromptLookupRequest::Measured(profile)) = &self.prompt_lookup {
+            profile.apply(&mut plan, priority, self.max_tokens, requires_restore);
         }
         plan
     }
@@ -438,6 +438,27 @@ impl<'a> Turn<'a> {
     #[cfg(feature = "llama-prompt-lookup")]
     pub fn prompt_lookup(mut self) -> Self {
         self.options.prompt_lookup = Some(PromptLookupRequest::Default);
+        self
+    }
+
+    /// Set a proposal ceiling for one arm of a retained conversation comparison.
+    #[cfg(feature = "llama-prompt-lookup")]
+    pub fn prompt_lookup_trial(mut self, width: crate::planning::LookupWidth) -> Self {
+        self.options.prompt_lookup = Some(PromptLookupRequest::Trial(width));
+        self
+    }
+
+    /// Use a snapshot of [crate::planning::LookupCalibration::for_turns] for
+    /// one matching task. The controller checks actual prefix reuse after prefill.
+    #[cfg(feature = "llama-prompt-lookup")]
+    pub fn calibrated_prompt_lookup(
+        mut self,
+        trials: &crate::planning::LookupCalibration,
+        limits: crate::planning::LookupLimits,
+    ) -> Self {
+        self.options.prompt_lookup = Some(PromptLookupRequest::Measured(Arc::new(
+            trials.snapshot(self.model, limits),
+        )));
         self
     }
 

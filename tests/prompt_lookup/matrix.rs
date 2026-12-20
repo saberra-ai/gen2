@@ -3,6 +3,9 @@ use gen2::planning::{LookupCalibration, LookupWidth, RequestId};
 use serde_json::{Value, json};
 use std::{io::Write, time::Duration};
 
+#[path = "retained.rs"]
+mod retained;
+
 const WIDTHS: [Option<LookupWidth>; 3] = [None, Some(LookupWidth::Two), Some(LookupWidth::Four)];
 const CAP: usize = 16;
 const ORDERS: [[usize; 3]; 6] = [

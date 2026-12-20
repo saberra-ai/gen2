@@ -1052,7 +1052,7 @@ fn attach_user_turn(
         let lookup = chat
             .slot
             .as_mut()
-            .and_then(crate::planning::Slot::lookup_at_decode)
+            .and_then(|slot| slot.lookup_at_decode(|| chat.session.0.kv_reuse()))
             .copied()
             .filter(|_| {
                 use crate::planning::PromptLookupPolicy;

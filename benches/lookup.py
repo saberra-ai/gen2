@@ -36,7 +36,7 @@ def window(left, right):
                 energy=change(int(a["total_energy_microjoules"]), int(b["total_energy_microjoules"])))
 
 
-def compare(control, rows, width):
+def compare(control, rows, width, block_us=BLOCK_US):
     windows = [window(control[i:i+30], rows[i:i+30]) for i in (0, 30)]
     longest = max(r["draft"]["max_block_us"] for r in rows)
     if not any(all(w[gain] == "MeetsGain" and w[other] != "ExceedsLimit" for w in windows)
@@ -44,7 +44,7 @@ def compare(control, rows, width):
         decision = {"Costs": "KeepControl"}
     elif any(w["challenger"]["first_visible_p95_us"] > FIRST_US for w in windows):
         decision = "FirstVisibleLimit"
-    elif longest > BLOCK_US:
+    elif longest > block_us:
         decision = "BlockLimit"
     else:
         decision = "Qualified"
@@ -72,6 +72,7 @@ def check_row(row, expected_id, batches, case, cancelled=False):
     counts = (row["decodes"], work["accepted"], work["verified"], work["blocks"])
     expected = {
         "copy": [(15, 0, 0, 0), (6, 10, 10, 5), (4, 12, 12, 3)],
+        "retained": [(16, 0, 0, 0), (6, 10, 10, 5), (4, 12, 12, 3)],
         "edit": [(15, 0, 0, 0), (8, 8, 9, 5), (6, 10, 10, 3)],
     }.get(case, [(15, 0, 0, 0), (7, 8, 12, 6), (5, 11, 11, 4)])
     if cancelled:
@@ -79,11 +80,13 @@ def check_row(row, expected_id, batches, case, cancelled=False):
         width = arm * 2
         queued = width if blocks and decodes == blocks + 1 else 0
         advanced = decodes + accepted
-        require(0 < decodes <= expected[arm][0] and 0 <= blocks <= expected[arm][3]
+        visible = row["events"] if case == "retained" else row["text_events"]
+        require(positive(visible) and row["tokens"] in (None, visible)
+                and 0 < decodes <= expected[arm][0] and 0 <= blocks <= expected[arm][3]
                 and blocks < decodes and bool(blocks) == bool(arm)
                 and accepted == verified == blocks * width
-                and row["tokens"] - int(row["tokens"] == 16) <= advanced
-                <= min(16, row["tokens"] + queued + 1), "cancelled lookup work")
+                and visible - int(visible == 16 and case != "retained") <= advanced
+                <= min(16, visible + queued + 1), "cancelled lookup work")
     else:
         require(counts == expected[arm], "lookup work")
     require(work["proposed"] == work["verified"] and "lookup" not in work, "fixed trial")
@@ -101,9 +104,9 @@ def choose(comparisons):
 
 def check_interrupt(row, after, delay):
     release = row["release_us"]
-    require(type(row["cancelled"]) is bool and positive(row["tokens"])
-            and after <= row["tokens"] <= 16 and row["text_events"] == row["tokens"]
-            and (row["cancelled"] or row["tokens"] == 16), "cancellation outcome")
+    require(type(row["cancelled"]) is bool and positive(row["text_events"])
+            and after <= row["text_events"] <= 16
+            and (row["cancelled"] or row["tokens"] == row["text_events"] == 16), "cancellation outcome")
     require(all(type(row[k]) is int and row[k] >= 0 for k in ("pause_us", "cancel_us", "terminal_us"))
             and row["pause_us"] >= delay and row["cancel_us"] <= row["terminal_us"]
             and positive(row["terminal_us"]), "cancellation clock")
@@ -119,21 +122,21 @@ def window_p95(arms, key):
     return [[p95([row[key] for row in rows[i:i+30]]) for rows in arms] for i in (0, 30)]
 
 
-def delivery_review(arms, gaps, releases, limit):
+def delivery_review(arms, gaps, releases, limit, *, block=BLOCK_US, cancellation=20_000):
     def duration(us):
         return dict(secs=0, nanos=us * 1000)
 
-    comparisons = [compare(arms[0], arms[i], WIDTHS[i]) for i in (1, 2)]
+    comparisons = [compare(arms[0], arms[i], WIDTHS[i], block) for i in (1, 2)]
     for i, candidate in enumerate(comparisons, 1):
         if candidate["decision"] != "Qualified":
             continue
         if any(w[i] > limit for w in gaps):
             candidate["decision"] = "DeliveryGapLimit"
-        elif any(w[i] >= 20_000 for w in releases):
+        elif any(w[i] >= cancellation for w in releases):
             candidate["decision"] = "CancellationLimit"
-    return dict(groups=60, first_visible_limit=duration(FIRST_US), block_limit=duration(BLOCK_US),
+    return dict(groups=60, first_visible_limit=duration(FIRST_US), block_limit=duration(block),
                 comparisons=comparisons, preferred=choose(comparisons),
-                delivery=dict(gap_limit=duration(limit), cancellation_limit=duration(20_000),
+                delivery=dict(gap_limit=duration(limit), cancellation_limit=duration(cancellation),
                               cancellation_groups=60, gap_p95_us=gaps, release_p95_us=releases))
 
 
@@ -194,6 +197,86 @@ def replay_delivery(lines):
     return result
 
 
+def replay_retained(lines):
+    meta = lines[0]
+    require(meta["seed"] == 9217 and meta["offset"] == 0, "retained trial settings")
+    retained, batch, prepared, cold = {
+        "qwen3-0.6b": (13, 42, 45, 38),
+        "llama-3.2-3b-instruct": (42, 36, 72, 61),
+    }[meta["model"]]
+    answer = "The old bridge crosses the river north of the market. At noon we left."
+    records = iter(lines[1:-2])
+    ids = count(8, 2)
+    arms, stops = [[], [], []], [[], [], []]
+    for index in range(60):
+        for interrupt in (False, True):
+            trigger = None
+            for attempt in range(4):
+                group = next(records, {})
+                require(group.get("group") == index and group["attempt"] == attempt, "group identity")
+                rows = group["rows"]
+                require([r["arm"] for r in rows] == ORDERS[(index + int(interrupt)) % 6], "arm order")
+                if interrupt:
+                    after, offset = group["stop"]
+                    require(type(after) is type(offset) is int and 4 <= after <= 6
+                            and 0 <= offset <= 2500 and trigger in (None, group["stop"]), "trigger")
+                    trigger = group["stop"]
+                else:
+                    require(group["stop"] is None, "unexpected interrupt")
+                for row in rows:
+                    cancelled = row["cancelled"]
+                    require(type(cancelled) is bool and (interrupt or not cancelled), "outcome")
+                    require(row["reuse"] == {"WarmAppend": retained}
+                            and (row["prompt"] == retained + batch or cancelled and row["prompt"] is None),
+                            "retained prefix")
+                    check_row(row, next(ids), [batch], "retained", cancelled)
+                    if cancelled:
+                        require(positive(row["release_us"]) and row["release_us"] <=
+                                row["reading"]["elapsed_us"] - row["first_us"], "release clock")
+                        require(after <= row["events"] <= 16 and row["text"]
+                                and answer.startswith(row["text"]), "partial copy")
+                    else:
+                        require(row["events"] == row["tokens"] == 16 and row["text"] == answer
+                                and row["release_us"] is None, "complete copy")
+                if not interrupt or all(row["cancelled"] for row in rows):
+                    for row in rows:
+                        (stops if interrupt else arms)[row["arm"]].append(row)
+                    break
+            else:
+                raise ValueError("unmatched cancellation group")
+    require(next(records, None) is None, "extra group")
+    gaps = window_p95(arms, "longest_gap_us")
+    releases = window_p95(stops, "release_us")
+    result = dict(first_us=window_p95(arms, "first_us"), completion_us=window_p95(arms, "completion_us"),
+                  gap_us=gaps, release_us=releases, reviews={})
+    for ms, record in zip((20, 100), lines[-2:]):
+        limit = ms * 1000
+        review = delivery_review(arms, gaps, releases, limit, block=limit, cancellation=limit)
+        require(record["ms"] == ms and record["review"] == review, "retained delivery review")
+        width = review["preferred"]
+        choice = dict(groups=60, cancellation_groups=60, expected_retained_tokens=retained,
+                      width=width, fallback=None if width else "NoQualifiedWidth")
+        checks = record["checks"]
+        shapes = {
+            "matched": ({"WarmAppend": retained}, [batch], None),
+            "prepared": ({"WarmAppend": prepared}, [retained + batch - prepared], "Context"),
+            "cold": ("Cold", [cold], "Context"),
+            "edited": ({"WarmAppend": retained}, [batch + 1], "Prefill"),
+        }
+        require([c["case"] for c in checks] == list(shapes), "check order")
+        for check in checks:
+            reuse, batches, reason = shapes[check["case"]]
+            require(check["selection"] == choice and check["text"] == answer.replace("market", "castle"),
+                    "held-out answer or selection")
+            require(check["fallback"] == (reason if width else None)
+                    and check["accepted"] == (0 if reason else [0, 10, 12][WIDTHS.index(width)]),
+                    "held-out lookup work")
+            require(check["reuse"] == reuse and check["batches"] == batches, "held-out prefill")
+        result["reviews"][ms] = dict(preferred=width,
+                                    decisions=[c["decision"] for c in review["comparisons"]])
+    return result
+
+
 def replay(lines):
     require(lines, "expected complete series")
     meta = lines[0]
@@ -202,6 +285,8 @@ def replay(lines):
             and meta["native"] == "8642541b255bfb5dc39cd351a178be09013a55d6", "model or device")
     require(type(meta["offset"]) is int and 0 <= meta["offset"] < 6 and meta["cap"] == 16,
             "workload settings")
+    if meta.get("retained") is True:
+        return replay_retained(lines)
     if "seed" in meta:
         return replay_delivery(lines)
     require(len(lines) == 123, "expected two complete series")

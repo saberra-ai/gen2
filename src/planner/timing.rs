@@ -165,12 +165,15 @@ impl Slot {
     }
 
     #[cfg(feature = "llama-prompt-lookup")]
-    pub(crate) fn lookup_at_decode(&mut self) -> Option<&super::SchedulePlan> {
+    pub(crate) fn lookup_at_decode(
+        &mut self,
+        reuse: impl FnOnce() -> crate::kv::KvReuse,
+    ) -> Option<&super::SchedulePlan> {
         if self.lookup_plan()?.lookup_selection.is_some() {
             self.prefill.lookup_fallback =
                 match (self.clock.lookup_profile.get(), self.clock.native.get()) {
                     (Some(profile), Some(recorder)) => {
-                        profile.check_execution(&self.prefill, &recorder.snapshot())
+                        profile.check_execution(&self.prefill, &recorder.snapshot(), reuse())
                     }
                     _ => Some(super::LookupFallback::Context),
                 };
