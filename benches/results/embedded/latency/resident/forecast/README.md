@@ -32,6 +32,8 @@ On five held-out requests per launch, the host revoked an already prepared draft
 
 If the host knows it withdrew the draft, it can ask again using the previous ordinary input. In an **offline replay** substituting the frozen ordinary prediction for these ten requests per model, first-text and completion errors were 4.19% and 6.61% on Qwen and 4.00% and 3.69% on Llama. The live runs never applied that correction. An unexpected cache miss or edit can still invalidate a preview.
 
+The [streaming follow-up](live/README.md) tests that correction during generation on fresh requests. It also measures when the application obtained each forecast.
+
 ## Workload and checks
 
 The [fixture](../../../../../../tests/warm_history/forecast.rs) uses the [same story](../../../../../../tests/warm_history/growing.rs) as the [timing comparison](../growing/README.md). It changes the final character perspective, using three roles in training and five different roles in the holdout. Each fresh process alternates the order of the two paths in 30 training pairs, exports and reloads the table, then scores 15 new pairs. Each process produces 60 qualified training turns and 30 predictions. Each held-out role appears on three prepared, two ordinary and one withdrawn turn per process. The verifier checks the recorded role and the number of withdrawals per role.

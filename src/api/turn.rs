@@ -677,10 +677,22 @@ impl<'a> Turn<'a> {
         base: crate::planning::CalibrationKey,
         input: crate::planning::RetainedInput,
     ) -> Option<crate::planning::ReplyForecast> {
+        let (plan, schedule) = self.retained_scope(base)?;
+        if input.prompt_tokens > base.context_tokens || !input.matches(&plan, &schedule) {
+            return None;
+        }
+        table.turn_forecast(base.retained_key(Some(input)))
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    fn retained_scope(
+        &self,
+        base: crate::planning::CalibrationKey,
+    ) -> Option<(crate::planning::TurnPlan, crate::planning::SchedulePlan)> {
         let schedule = self.explain_schedule();
+        let plan = self.explain();
         if !base.warm
-            || input.prompt_tokens > base.context_tokens
-            || !input.matches(&self.explain(), &schedule)
+            || !crate::planning::RetainedInput::eligible(&plan, &schedule)
             || schedule
                 .host
                 .power_saving
@@ -695,7 +707,7 @@ impl<'a> Turn<'a> {
         {
             return None;
         }
-        table.turn_forecast(base.retained_key(Some(input)))
+        Some((plan, schedule))
     }
 
     /// Preview the request without restoring weights, staging input, or invoking the controller.
@@ -966,6 +978,32 @@ impl<'a> Turn<'a> {
     pub fn stream(self) -> Result<EventStream<'a>> {
         let (core, session) = self.begin()?;
         Ok(EventStream::new(core, SessionSlot::Borrowed(session)))
+    }
+
+    /// Stream normally and track a forecast using the prefix retained by this
+    /// request. Requires execution history and the original verified workload
+    /// key. Ineligible requests still run without a forecast handle.
+    #[cfg(feature = "backend-llamacpp")]
+    pub fn stream_with_retained_forecast<'t>(
+        self,
+        table: &'t crate::planning::Calibration,
+        base: crate::planning::CalibrationKey,
+    ) -> Result<(
+        EventStream<'a>,
+        Option<crate::planning::RetainedForecast<'t>>,
+    )> {
+        let forecast = self.observation.as_ref().and_then(|(_, clock)| {
+            let (plan, schedule) = self.retained_scope(base)?;
+            let watch = Arc::new(crate::planning::RetainedWatch {
+                host: schedule.host,
+                policy: schedule.prefill_policy,
+                max_tokens: plan.max_tokens?.try_into().ok()?,
+                boundary: Default::default(),
+            });
+            clock.retained.set(watch.clone()).ok()?;
+            Some(crate::planning::RetainedForecast { watch, table, base })
+        });
+        Ok((self.stream()?, forecast))
     }
 
     /// Start a turn that accepts microphone audio in chunks before replying.

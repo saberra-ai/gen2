@@ -242,6 +242,11 @@ pub trait BackendSession: std::fmt::Debug {
         self.prefill_step(cancel).map(|progress| (progress, None))
     }
 
+    /// Verified live prefix and pending input before the first append batch.
+    fn retained_prefill_window(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     /// Current position and remaining input for a synchronized adaptive
     /// Metal batch. Other paths cannot contribute evidence to that profile.
     fn measured_prefill_window(&self) -> Option<(usize, usize)> {

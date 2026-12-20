@@ -41,6 +41,8 @@ pub struct ControllerTiming {
 #[derive(Default, Debug)]
 #[doc(hidden)]
 pub struct ControllerClock {
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) retained: OnceLock<Arc<super::RetainedWatch>>,
     pub(crate) session_owner: OnceLock<std::sync::Weak<()>>,
     pub(crate) output_slots: OnceLock<Arc<AtomicUsize>>,
     #[cfg(feature = "validation")]
@@ -160,6 +162,38 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) fn observe_append(
+        &self,
+        window: impl FnOnce() -> Option<(usize, usize)>,
+    ) -> Option<()> {
+        let watch = self.clock.retained.get()?;
+        let plan = self.clock.schedule.get()?;
+        if plan.host != watch.host
+            || plan.prefill_policy != watch.policy
+            || self
+                .priority()
+                .is_some_and(|p| p != crate::Priority::Foreground)
+        {
+            return None;
+        }
+        let (retained, pending) = window()?;
+        if retained == 0 || pending == 0 {
+            return None;
+        }
+        let input = super::RetainedInput {
+            retained_tokens: retained.try_into().ok()?,
+            prompt_tokens: retained.checked_add(pending)?.try_into().ok()?,
+            max_tokens: watch.max_tokens,
+            prefill_policy: plan.prefill_policy,
+        };
+        let observed_us = micros(*self.clock.dispatch.get()?, Instant::now())?;
+        watch
+            .boundary
+            .set(super::RetainedBoundary { input, observed_us })
+            .ok()
+    }
+
     pub(crate) fn one_shot(&self) -> bool {
         self.clock.schedule.get().is_some_and(|plan| plan.one_shot)
     }
@@ -295,6 +329,65 @@ impl Drop for Slot {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn only_a_tracked_compatible_append_observes_the_native_input() {
+        use crate::{
+            Priority,
+            planning::{HostState, PrefillPolicy, PriorityHandle, RetainedWatch},
+        };
+        let clock = Arc::new(ControllerClock::default());
+        clock.dispatch.set(Instant::now()).unwrap();
+        let slot = clock.clone().acquire().unwrap();
+        assert!(slot.observe_append(|| panic!("untracked")).is_none());
+        let host = HostState::default();
+        let watch = Arc::new(RetainedWatch {
+            host,
+            policy: PrefillPolicy::Responsive,
+            max_tokens: 16,
+            boundary: OnceLock::new(),
+        });
+        clock.retained.set(watch.clone()).unwrap();
+        assert!(slot.observe_append(|| panic!("no schedule")).is_none());
+        clock.schedule.set(host.schedule()).unwrap();
+        let priority = PriorityHandle::new(Priority::Background);
+        clock.priority.set(priority.clone()).unwrap();
+        assert!(slot.observe_append(|| panic!("demoted")).is_none());
+        priority.set(Priority::Foreground);
+        for window in [None, Some((0, 12)), Some((90, 0)), Some((1, usize::MAX))] {
+            assert!(slot.observe_append(|| window).is_none());
+            assert!(watch.boundary.get().is_none());
+        }
+        slot.observe_append(|| Some((178, 12))).unwrap();
+        assert!(slot.observe_append(|| Some((90, 100))).is_none());
+        let input = watch.boundary.get().unwrap().input;
+        assert_eq!(
+            (input.retained_tokens, input.prompt_tokens, input.max_tokens),
+            (178, 190, 16)
+        );
+
+        for mut schedule in [
+            host.schedule(),
+            host.schedule()
+                .for_prefill(PrefillPolicy::FirstText, Priority::Foreground),
+        ] {
+            if schedule.prefill_policy == PrefillPolicy::Responsive {
+                schedule.host.paused = true;
+            }
+            let clock = Arc::new(ControllerClock::default());
+            clock.dispatch.set(Instant::now()).unwrap();
+            clock.schedule.set(schedule).unwrap();
+            clock.retained.set(watch.clone()).unwrap();
+            assert!(
+                clock
+                    .acquire()
+                    .unwrap()
+                    .observe_append(|| panic!("stale"))
+                    .is_none()
+            );
+        }
+    }
 
     #[cfg(feature = "backend-llamacpp")]
     #[test]

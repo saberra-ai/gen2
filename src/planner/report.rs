@@ -134,6 +134,9 @@ pub struct ExecutionAnalysis {
     /// Only handles obtained through the load planner have a parent trace.
     pub load: Option<LoadTrace>,
     pub controller: super::ControllerTiming,
+    #[cfg(feature = "backend-llamacpp")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained_boundary: Option<super::RetainedBoundary>,
     /// Operations during this invocation, including any on-demand reload.
     #[serde(skip_serializing_if = "super::NativeTimings::is_empty")]
     pub native: super::NativeTimings,
@@ -213,6 +216,14 @@ impl fmt::Display for super::LoadReport {
 impl fmt::Display for ExecutionAnalysis {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "{}", self.report)?;
+        #[cfg(feature = "backend-llamacpp")]
+        if let Some(boundary) = self.retained_boundary {
+            writeln!(
+                f,
+                "Live prefix   {} of {} tokens at {} µs",
+                boundary.input.retained_tokens, boundary.input.prompt_tokens, boundary.observed_us
+            )?;
+        }
         if let Some(code) = self.failure_code {
             writeln!(f, "Failure {code}")?;
         }
@@ -509,6 +520,8 @@ impl History {
             failure_code,
             load: load.as_deref().cloned(),
             controller: clock.snapshot(),
+            #[cfg(feature = "backend-llamacpp")]
+            retained_boundary: clock.retained.get().and_then(|w| w.boundary.get()).copied(),
             native: clock
                 .native
                 .get()

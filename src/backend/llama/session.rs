@@ -2531,6 +2531,17 @@ impl BackendSession for Session {
     ) -> Result<(Poll<()>, Option<usize>), ExecError> {
         self.advance_prefill(cancel, Batch::Responsive(limit), false)
     }
+    fn retained_prefill_window(&self) -> Option<(usize, usize)> {
+        let KvReuse::WarmAppend(retained) = self.kv_reuse() else {
+            return None;
+        };
+        let guard = self.state.lock();
+        let state = guard.as_ref()?;
+        let pending = state.prefill.as_ref()?;
+        (pending.cursor == 0 && usize::try_from(state.cur_pos).ok()? == retained)
+            .then_some((retained, pending.tokens.len()))
+    }
+
     fn measured_prefill_window(&self) -> Option<(usize, usize)> {
         let reuse = self.kv_reuse();
         let guard = self.state.lock();

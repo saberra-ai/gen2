@@ -1239,6 +1239,32 @@ Call `trial.record` as above. After release, obtain the observed input from `run
 
 The forecast requires 30 successful observations of a matching shape. It includes the queue, input processing and generation from dispatch. The host already paid for the load and any draft preparation. No work is reserved and the preview does not tokenize the new text. See the [held-out writing comparison](../benches/results/embedded/latency/resident/forecast/README.md) for the cost of a stale prediction.
 
+### Refresh the forecast during a live turn
+
+Use `stream_with_retained_forecast` when an edit or withdrawal can invalidate the preview. With execution history enabled, the controller publishes the number of tokens it actually kept and the number left to process before it queues the first batch. The caller can look up a forecast without guessing those counts or blocking generation.
+
+```rust
+use gen2::{EventStream, Session, model::ThinkingMode, planning::{
+    Calibration, CalibrationTrial, RetainedForecast,
+}};
+
+fn start<'s, 't>(
+    trial: &'s mut CalibrationTrial,
+    chat: &'s mut Session,
+    text: &str,
+    table: &'t Calibration,
+) -> gen2::Result<(EventStream<'s>, Option<RetainedForecast<'t>>)> {
+    let base = trial.key();
+    trial.retained_turn(chat)?.user(text)
+        .greedy().reasoning(ThinkingMode::Off).max_tokens(16)
+        .stream_with_retained_forecast(table, base)
+}
+```
+
+Consume the stream immediately. On a UI update, call `watch.as_ref().and_then(|w| w.get())` on the optional handle. The returned times run from dispatch and include time already spent. Cache the first estimate for this turn. Finish using the handle before recording a new sample into the same table.
+
+The host still supplies a verified key for a comparable workload. An ineligible turn can run without a handle. A handle can stay empty if the backend starts cold or the request is cancelled before prefill. A published `boundary()` with no estimate can mean an edit produced a new input size with fewer than 30 matching observations. Keep streaming in all three cases. After release, inspect `ExecutionAnalysis::retained_boundary` for the observed counts and time. The [live comparison](../benches/results/embedded/latency/resident/forecast/live/README.md) measures both the application read and the actual inference time.
+
 ### Forecast independent generations
 
 Two requests can both have resident weights and cold KV, yet only one pays to create a native context. A verified generation records which path it took. The [paired forecast experiment](../benches/results/embedded/generation/README.md) shows how pooling the paths affected short-response estimates.

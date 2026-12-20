@@ -18,6 +18,16 @@ fn forecast(f: ReplyForecast, expected: usize) -> [u64; 2] {
 #[test]
 #[ignore = "requires a pinned Metal GGUF and fresh GEN2_LATENCY_OUTPUT"]
 fn writing() {
+    compare(false);
+}
+
+#[test]
+#[ignore = "requires a pinned Metal GGUF and fresh GEN2_LATENCY_OUTPUT"]
+fn live_writing() {
+    compare(true);
+}
+
+fn compare(live: bool) {
     if cfg!(debug_assertions) {
         panic!("run this test with --release");
     }
@@ -122,7 +132,37 @@ fn writing() {
             if revoke {
                 hint.as_ref().unwrap().revoke();
             }
-            let response = turn.run().unwrap();
+            let mut tracked = None;
+            let response = if live {
+                let started = Instant::now();
+                let (stream, watch) = turn.stream_with_retained_forecast(&table, base).unwrap();
+                let watch = watch.expect("eligible live text");
+                let (response, observation) = std::thread::scope(|scope| {
+                    let observer = scope.spawn(|| {
+                        let boundary = loop {
+                            if let Some(boundary) = watch.boundary() {
+                                break boundary;
+                            }
+                            if started.elapsed() > Duration::from_secs(5) {
+                                return None;
+                            }
+                            std::thread::sleep(Duration::from_micros(100));
+                        };
+                        let estimate = watch.get();
+                        let read_us = started.elapsed().as_micros() as u64;
+                        Some((boundary, estimate, read_us))
+                    });
+                    let response = stream.finish().unwrap();
+                    (response, observer.join().unwrap())
+                });
+                let (boundary, estimate, read_us) = observation.expect("no retained boundary");
+                assert_eq!(watch.get(), estimate);
+                assert_eq!(estimate.is_some(), pair >= TRAIN);
+                tracked = Some((boundary, estimate.map(|f| forecast(f, TRAIN)), read_us));
+                response
+            } else {
+                turn.run().unwrap()
+            };
             let report = response.execution_report().unwrap();
             assert_eq!(report.outcome, Outcome::Length);
             assert_eq!(report.completion_tokens, Some(CAP as u32));
@@ -161,13 +201,71 @@ fn writing() {
             if pair < TRAIN {
                 pooled.record(base, Measurement::Success(cost)).unwrap();
             }
-            let row = json!({"pair":pair,"role":role,"prepared":prepared,"revoked":revoke,"input":input,
+            let mut row = json!({"pair":pair,"role":role,"prepared":prepared,"revoked":revoke,"input":input,
                 "profile":profile,"cost":cost,"prediction":prediction,"request_id":report.request_id,
                 "submitted":analysis.native[&NativePhase::Prefill].submitted_tokens,
                 "reused":report.kv_reuse,"workload":hex::encode(key.workload),"digest":digest});
+            if let Some((boundary, estimate, read_us)) = tracked {
+                assert_eq!(analysis.retained_boundary, Some(boundary));
+                assert_eq!(boundary.input, input);
+                assert!(boundary.observed_us < report.first_visible_us.unwrap());
+                assert!(analysis.to_string().contains("Live prefix"));
+                row["live"] = json!({"boundary":boundary,"prediction":estimate,"read_us":read_us});
+            } else {
+                assert!(analysis.retained_boundary.is_none());
+            }
             writeln!(output, "{row}").unwrap();
         }
         assert_ne!(keys[0], keys[1]);
     }
     assert!(table.reply_forecast(base).is_none());
+    if live {
+        let mut chat = history(&model, 32).0;
+        let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
+        let prepared = hint.prepare_user_prefix(&chat, &later);
+        assert_eq!(prepared.status, PromptStatus::Prepared);
+        let edited = later.replacen("a blue light", "a red light", 1);
+        assert_ne!(edited, later);
+        let turn = model
+            .turn(&mut chat)
+            .user(format!("{edited} the cook."))
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(CAP);
+        for known in inputs.into_iter().flatten() {
+            assert!(turn.retained_forecast(&table, base, known).is_some());
+        }
+        let (stream, watch) = turn.stream_with_retained_forecast(&table, base).unwrap();
+        let reply = stream.finish().unwrap();
+        assert!(!reply.text().is_empty());
+        let handle = watch.unwrap();
+        let input = handle.boundary().unwrap().input;
+        let kept = input.retained_tokens as usize;
+        assert_eq!(input.prompt_tokens, inputs[0].unwrap().prompt_tokens);
+        assert!(hint.restored_tokens() < kept && kept < prepared.tokens);
+        assert_eq!(
+            reply.execution_report().unwrap().kv_reuse,
+            Some(KvReuse::WarmAppend(kept))
+        );
+        assert!(handle.get().is_none());
+        println!("edited input {input:?} with no qualified profile");
+
+        let mut chat = history(&model, 32).0;
+        let turn = model
+            .turn(&mut chat)
+            .user(format!("{later} the cook."))
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(CAP);
+        turn.canceller().cancel();
+        let (stream, watch) = turn.stream_with_retained_forecast(&table, base).unwrap();
+        let reply = stream.finish().unwrap();
+        assert_eq!(
+            reply.execution_report().unwrap().outcome,
+            Outcome::Cancelled
+        );
+        let watch = watch.unwrap();
+        assert!(watch.boundary().is_none());
+        assert!(watch.get().is_none());
+    }
 }

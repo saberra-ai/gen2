@@ -399,6 +399,8 @@ mod tests {
                 slot_released_us: Some(3100),
                 ..Default::default()
             },
+            #[cfg(feature = "backend-llamacpp")]
+            retained_boundary: None,
             schedule: Some(schedule),
             prefill: Some(PrefillStats {
                 steps,

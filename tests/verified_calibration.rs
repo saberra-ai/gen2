@@ -511,21 +511,31 @@ fn native_retained_trial_distinguishes_live_kv_from_loaded_weights() {
         for live in [false, true] {
             let mut turn = trial();
             assert!(turn.key().warm);
-            let reply = turn
+            let base = turn.key();
+            let (stream, watch) = turn
                 .retained_turn(&mut session)
                 .unwrap()
                 .user("Name a fruit in one word.")
                 .greedy()
                 .reasoning(ThinkingMode::Off)
                 .max_tokens(1)
-                .run()
+                .stream_with_retained_forecast(&table, base)
                 .unwrap();
+            let reply = stream.finish().unwrap();
+            assert_eq!(watch.is_some(), live);
+            let boundary = watch.and_then(|handle| {
+                assert!(handle.get().is_none());
+                handle.boundary()
+            });
             assert!(!reply.text().trim().is_empty());
             let id = reply.execution_report().unwrap().request_id;
             assert!(turn.generate("duplicate").is_err());
             let outcome =
                 finish_trial(&mut turn, &mut table, !live || accepted, Default::default());
-            let observed = rt.explain_analyze(id).unwrap().retained_input();
+            let analysis = rt.explain_analyze(id).unwrap();
+            let observed = analysis.retained_input();
+            assert_eq!(boundary, analysis.retained_boundary);
+            assert_eq!(boundary.map(|b| b.input), observed);
             if live {
                 assert!(observed.is_some());
                 if accepted {

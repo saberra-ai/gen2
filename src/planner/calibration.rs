@@ -4,7 +4,11 @@ mod retained;
 use super::{Costs, ExecutionReport, Outcome};
 use crate::{Error, Result};
 pub use evidence::{CalibrationEvidence, CalibrationWindow, CostChange, WindowCosts};
-pub use retained::RetainedInput;
+#[cfg(feature = "backend-llamacpp")]
+pub use retained::RetainedForecast;
+#[cfg(feature = "backend-llamacpp")]
+pub(crate) use retained::RetainedWatch;
+pub use retained::{RetainedBoundary, RetainedInput};
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, time::Duration};
 

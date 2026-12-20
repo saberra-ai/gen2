@@ -1491,6 +1491,12 @@ fn handle_chat_command(
                     .begin_append(new_messages, &chat.cancel, cooperative, spec.max_tokens)
                     .and_then(|dropped| {
                         if chat.session.has_pending_prefill() {
+                            #[cfg(feature = "backend-llamacpp")]
+                            if dropped == 0
+                                && let Some(slot) = &slot
+                            {
+                                slot.observe_append(|| chat.session.0.retained_prefill_window());
+                            }
                             chat.last_gen_spec = spec;
                             chat.queue_prefill(Some(appended), dropped, None);
                             return Ok(None);
