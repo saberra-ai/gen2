@@ -32,7 +32,7 @@ pub use calibration::{
     GenerationContext, GenerationForecast, Measurement, MemoryPeaks, Recommendation, ReplyForecast,
     RetainedBoundary, RetainedInput, WindowCosts,
 };
-pub(crate) use calibration::{CalibrationVariant, Pair};
+pub(crate) use calibration::{CalibrationVariant, Pair, PairMode};
 mod decode;
 #[cfg(feature = "llama-prompt-lookup")]
 pub use decode::LookupFeedback;

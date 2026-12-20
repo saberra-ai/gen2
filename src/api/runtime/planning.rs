@@ -10,7 +10,8 @@ use super::{
 use crate::model::RequestCapabilities as Caps;
 use crate::planning::{
     Alternative, Backend, CalibrationEvidence, ContextScore, Costs, Decision, DetailedExplanation,
-    Explanation, KvType, LoadSnapshot, Power, Reason, Requirements, Speculation, Task, TaskQuality,
+    Explanation, KvType, LoadSnapshot, PairMode, Power, Reason, Requirements, Speculation, Task,
+    TaskQuality,
 };
 use crate::residency_policy::ModelMemoryPlan;
 pub use calibration::{CalibrationScope, CalibrationTrial, TrialOutcome, TrialSkip};
@@ -828,12 +829,7 @@ impl Request {
         control: (&str, crate::planning::CalibrationKey),
         challenger: (&str, crate::planning::CalibrationKey),
     ) -> Self {
-        self.attach_calibration(
-            table,
-            control,
-            challenger,
-            table.matched_evidence(control.1, challenger.1),
-        )
+        self.attach_calibration(table, control, challenger, PairMode::Matched)
     }
 
     fn attach_calibration(
@@ -841,7 +837,7 @@ impl Request {
         table: &crate::planning::Calibration,
         control: (&str, crate::planning::CalibrationKey),
         challenger: (&str, crate::planning::CalibrationKey),
-        assessment: std::result::Result<CalibrationEvidence, crate::planning::Recommendation>,
+        mode: PairMode,
     ) -> Self {
         self.frozen.take();
         let known = |(id, key)| {
@@ -857,7 +853,7 @@ impl Request {
             known(control),
             known(challenger),
             self.requirements.first_visible_target,
-            assessment,
+            mode,
         ));
         self
     }
@@ -909,7 +905,11 @@ impl Request {
     /// Each invocation takes a new snapshot. Use load() to commit a prior preview.
     pub fn generate(&self, input: impl Into<crate::Input>) -> Result<crate::Response> {
         let mut request = self.fresh_request();
-        request.calibration = self.calibration.clone();
+        request.calibration = self
+            .calibration
+            .as_ref()
+            .filter(|pair| pair.supports_generation())
+            .cloned();
         request.load()?.generate(input).run()
     }
 

@@ -320,9 +320,9 @@ impl PrefillCalibration {
                 }
                 Recommendation::UnmeasuredEnergy => PrefillRecommendation::UnmeasuredEnergy,
                 Recommendation::KeepControl => PrefillRecommendation::KeepControl,
-                Recommendation::Candidate | Recommendation::RankByFirstVisible { .. } => {
-                    PrefillRecommendation::Candidate
-                }
+                Recommendation::Candidate
+                | Recommendation::RankByFirstVisible { .. }
+                | Recommendation::RankByReply { .. } => PrefillRecommendation::Candidate,
             },
             power_saving: self.power_saving,
             prompt_tokens: self.workload.map_or(0, |w| w.prompt),

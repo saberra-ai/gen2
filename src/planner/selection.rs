@@ -330,10 +330,14 @@ impl Alternative {
         let duration = self.completion_estimate(tokens, review).duration();
         let cost = match req.power {
             Power::Balanced => duration.map(|t| t.as_nanos()),
-            Power::Saving => self
-                .costs
-                .and_then(|c| c.energy_microjoules)
-                .map(u128::from),
+            Power::Saving => review
+                .and_then(|r| r.reply_costs(&self.id))
+                .map(|reply| reply.total_energy_microjoules)
+                .or_else(|| {
+                    self.costs
+                        .and_then(|c| c.energy_microjoules)
+                        .map(u128::from)
+                }),
         };
         Rank {
             first_visible: Lateness::against(req.first_visible_target, first),
@@ -532,15 +536,36 @@ impl Explanation {
             writeln!(f, "Completion target  {:?}", goal.target)?;
         }
         if let Some(review) = &self.calibration {
+            if let super::Recommendation::RankByReply {
+                max_tokens,
+                samples_per_variant,
+                ..
+            } = review.recommendation
+            {
+                write!(
+                    f,
+                    "Calibration RankByReply, cap {max_tokens} tokens, applied {}, successful trials {samples_per_variant} / {samples_per_variant}",
+                    review.applied
+                )?;
+            } else {
+                write!(
+                    f,
+                    "Calibration {:?}, applied {}",
+                    review.recommendation, review.applied
+                )?;
+                if review.control.is_some() || review.challenger.is_some() {
+                    write!(
+                        f,
+                        ", successful trials {} / {}",
+                        review.control.map_or(0, |e| e.successes),
+                        review.challenger.map_or(0, |e| e.successes)
+                    )?;
+                }
+            }
             writeln!(
                 f,
-                "Calibration {:?}, applied {}, successful trials {} / {} (control {} -> challenger {})",
-                review.recommendation,
-                review.applied,
-                review.control.map_or(0, |e| e.successes),
-                review.challenger.map_or(0, |e| e.successes),
-                review.control_id,
-                review.challenger_id
+                " (control {} -> challenger {})",
+                review.control_id, review.challenger_id
             )?;
         }
         for a in &self.candidates {
@@ -571,7 +596,15 @@ impl Explanation {
             if let Some(field) = a.outranked_by {
                 writeln!(f, "Outranked on {field:?}")?;
             }
-            if let Some(cost) = a.costs {
+            let reply = self.calibration.as_ref().and_then(|r| r.reply_costs(&a.id));
+            if let Some(reply) = reply {
+                writeln!(
+                    f,
+                    "Measured first visible p95 {:?}, total energy {} µJ",
+                    Duration::from_micros(reply.first_visible_p95_us),
+                    reply.total_energy_microjoules
+                )?;
+            } else if let Some(cost) = a.costs {
                 writeln!(
                     f,
                     "First visible {:?}, per token {:?}, energy (µJ) {:?}",
@@ -591,7 +624,10 @@ impl Explanation {
                         writeln!(f, "Completion late by {:?}", d.saturating_sub(goal.target))?;
                     }
                 }
-            } else if let Some(duration) = self.ranked_completion_p95(&a.id) {
+            } else if let Some(duration) = reply
+                .map(|r| Duration::from_micros(r.completion_p95_us))
+                .or_else(|| self.ranked_completion_p95(&a.id))
+            {
                 writeln!(f, "Measured completion p95 {duration:?}")?;
             } else if let Some(tokens) = self.requirements.expected_output_tokens.filter(|n| *n > 0)
                 && let Some(duration) = a.expected_duration(tokens)

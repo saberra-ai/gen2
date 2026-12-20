@@ -562,6 +562,13 @@ pub enum Recommendation {
         process_limit_mb: u64,
     },
     Candidate,
+    /// Qualified cold-KV replies pooled across both comparison windows.
+    RankByReply {
+        max_tokens: usize,
+        samples_per_variant: usize,
+        control: WindowCosts,
+        challenger: WindowCosts,
+    },
     /// Qualified paired costs. Rank by p95 lateness first, then use the
     /// ordinary quality and completion or energy criteria to break ties.
     RankByFirstVisible {
@@ -925,6 +932,25 @@ impl Calibration {
         self.placement_evidence(control, candidate)
     }
 
+    fn reply_evidence(
+        &self,
+        control: CalibrationKey,
+        challenger: CalibrationKey,
+    ) -> std::result::Result<CalibrationEvidence, Recommendation> {
+        for key in [control, challenger] {
+            for row in self.observations(key).into_iter().flatten() {
+                if !matches!(
+                    row,
+                    Record::Reply { .. }
+                        | Record::Plain(Measurement::Failed | Measurement::Cancelled)
+                ) {
+                    return Err(Recommendation::Incompatible);
+                }
+            }
+        }
+        self.placement_evidence(control, challenger)
+    }
+
     /// Compare distinct configurations at their respective load states. When
     /// one is resident, every successful cold trial must include its measured
     /// load cost. This only recommends a comparison. The request still checks
@@ -1087,44 +1113,67 @@ pub struct CalibrationReview {
 }
 
 impl CalibrationReview {
-    pub(super) fn completion_p95(&self, id: &str) -> Option<Duration> {
-        if !self.applied {
-            return None;
-        }
-        let sample = if id == self.control_id {
-            self.control?
-        } else if id == self.challenger_id {
-            self.challenger?
-        } else {
-            return None;
-        };
-        Some(Duration::from_micros(sample.p95_us))
-    }
-
-    pub(super) fn visible_p95(&self, id: &str) -> Option<Duration> {
-        let Recommendation::RankByFirstVisible {
-            control_p95,
-            challenger_p95,
-            ..
-        } = self.recommendation
-        else {
-            return None;
-        };
+    fn applied_side<T>(&self, id: &str, control: T, challenger: T) -> Option<T> {
         if !self.applied {
             return None;
         }
         if id == self.control_id {
-            Some(control_p95)
+            Some(control)
         } else if id == self.challenger_id {
-            Some(challenger_p95)
+            Some(challenger)
         } else {
             None
         }
     }
+
+    /// Pooled whole-reply measurements used to rank this variant.
+    pub fn reply_costs(&self, id: &str) -> Option<WindowCosts> {
+        match self.recommendation {
+            Recommendation::RankByReply {
+                control,
+                challenger,
+                ..
+            } => self.applied_side(id, control, challenger),
+            _ => None,
+        }
+    }
+
+    pub(super) fn completion_p95(&self, id: &str) -> Option<Duration> {
+        let micros = match self.reply_costs(id) {
+            Some(reply) => reply.completion_p95_us,
+            None => {
+                self.applied_side(id, self.control.as_ref(), self.challenger.as_ref())
+                    .flatten()?
+                    .p95_us
+            }
+        };
+        Some(Duration::from_micros(micros))
+    }
+
+    pub(super) fn visible_p95(&self, id: &str) -> Option<Duration> {
+        match self.recommendation {
+            Recommendation::RankByFirstVisible {
+                control_p95,
+                challenger_p95,
+                ..
+            } => self.applied_side(id, control_p95, challenger_p95),
+            _ => Some(Duration::from_micros(
+                self.reply_costs(id)?.first_visible_p95_us,
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PairMode {
+    Matched,
+    Placement,
+    Replies { max_tokens: usize },
 }
 
 #[derive(Clone)]
 pub(crate) struct Pair {
+    mode: PairMode,
     control_key: CalibrationKey,
     challenger_warm: bool,
     control_peaks: Option<MemoryPeaks>,
@@ -1139,13 +1188,31 @@ impl Pair {
         (control_id, control): (&str, CalibrationKey),
         (challenger_id, challenger): (&str, CalibrationKey),
         target: Option<Duration>,
-        assessment: std::result::Result<CalibrationEvidence, Recommendation>,
+        mode: PairMode,
     ) -> Self {
+        let assessment = match mode {
+            PairMode::Matched => table.matched_evidence(control, challenger),
+            PairMode::Placement => table.placement_evidence(control, challenger),
+            PairMode::Replies { .. } => table.reply_evidence(control, challenger),
+        };
         let (mut recommendation, evidence) = match assessment {
             Ok(data) => (data.recommendation(), Some(Box::new(data))),
             Err(reason) => (reason, None),
         };
         if recommendation == Recommendation::Candidate
+            && let PairMode::Replies { max_tokens } = mode
+        {
+            let pooled = |key| WindowCosts::measure(&table.samples(key)?.rows);
+            recommendation = match (pooled(control), pooled(challenger)) {
+                (Some(control), Some(challenger)) => Recommendation::RankByReply {
+                    max_tokens,
+                    samples_per_variant: HISTORY,
+                    control,
+                    challenger,
+                },
+                _ => Recommendation::UnmeasuredEnergy,
+            };
+        } else if recommendation == Recommendation::Candidate
             && let Some(target) = target
             && let Some((control_p95, challenger_p95)) = table
                 .first_visible_p95(control)
@@ -1157,8 +1224,13 @@ impl Pair {
                 challenger_p95,
             };
         }
+        let [left, right] = match mode {
+            PairMode::Replies { .. } => [None, None],
+            _ => [control, challenger].map(|key| table.estimate(key)),
+        };
         Self {
             evidence,
+            mode,
             control_key: control,
             challenger_warm: challenger.warm,
             control_peaks: table.memory_peaks(control),
@@ -1166,12 +1238,16 @@ impl Pair {
             review: CalibrationReview {
                 control_id: control_id.into(),
                 challenger_id: challenger_id.into(),
-                control: table.estimate(control),
-                challenger: table.estimate(challenger),
+                control: left,
+                challenger: right,
                 recommendation,
                 applied: false,
             },
         }
+    }
+
+    pub(crate) fn supports_generation(&self) -> bool {
+        !matches!(self.mode, PairMode::Replies { .. })
     }
 
     pub(crate) fn evidence_for(
@@ -1181,6 +1257,7 @@ impl Pair {
         match plan.calibration.as_ref()?.recommendation {
             Recommendation::KeepControl
             | Recommendation::Candidate
+            | Recommendation::RankByReply { .. }
             | Recommendation::RankByFirstVisible { .. } => self.evidence.clone(),
             _ => None,
         }
@@ -1255,6 +1332,11 @@ impl Pair {
             review.recommendation = limit;
         } else if !self.can_compare(plan, target) {
             review.recommendation = Recommendation::Incompatible;
+        } else if matches!(review.recommendation, Recommendation::RankByReply { .. }) {
+            for variant in plan.candidates.iter_mut().filter(|a| a.reasons.is_empty()) {
+                variant.costs = None;
+            }
+            review.applied = true;
         } else if matches!(
             review.recommendation,
             Recommendation::Candidate | Recommendation::RankByFirstVisible { .. }

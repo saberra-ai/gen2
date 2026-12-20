@@ -194,7 +194,46 @@ impl Request {
             table,
             (control, left),
             (challenger, right),
-            table.placement_evidence(left, right),
+            super::PairMode::Placement,
+        ))
+    }
+
+    /// Rank verified models for a fresh session with cold KV, even when weights
+    /// are resident. Use the same scope and positive generation limit as
+    /// [CalibrationTrial::reply_turn]. The expected visible length still
+    /// identifies the workload. It never scales a measured reply.
+    ///
+    /// Configure the quality floor and other requirements first. Load the
+    /// selected model and set this limit on the new turn. [Self::generate]
+    /// uses a separate one-shot workload and ignores this comparison.
+    pub fn calibrate_verified_replies(
+        self,
+        table: &Calibration,
+        scope: CalibrationScope<'_>,
+        control: &str,
+        challenger: &str,
+        max_tokens: usize,
+    ) -> Result<Self> {
+        let left = self.calibration_key(scope, control)?.for_reply(max_tokens);
+        let right = self
+            .calibration_key(scope, challenger)?
+            .for_reply(max_tokens);
+        if max_tokens == 0
+            || max_tokens >= left.context_tokens.min(right.context_tokens) as usize
+            || self
+                .requirements
+                .reservation
+                .is_some_and(|r| max_tokens > r.output_tokens as usize)
+        {
+            return Err(Error::InvalidRequest(
+                "reply limit must fit the reserved output and leave room for input".into(),
+            ));
+        }
+        Ok(self.attach_calibration(
+            table,
+            (control, left),
+            (challenger, right),
+            super::PairMode::Replies { max_tokens },
         ))
     }
 }
@@ -538,8 +577,7 @@ mod tests {
     };
     use std::sync::Arc;
 
-    fn ready() -> CalibrationTrial {
-        let dir = tempfile::tempdir().unwrap();
+    fn verified_file(dir: &tempfile::TempDir) -> (std::path::PathBuf, [u8; 32]) {
         let path = hybrid_header(dir.path());
         std::fs::OpenOptions::new()
             .write(true)
@@ -548,6 +586,193 @@ mod tests {
             .set_len(4096)
             .unwrap();
         let hash = crate::planning::artifact_digest(&path).unwrap();
+        (path, hash)
+    }
+
+    #[test]
+    fn verified_replies_rank_whole_turns_without_a_token_rate() {
+        use crate::planning::{CostSample, KvType, Recommendation};
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let (path, digest) = verified_file(&dir);
+        let variant = |id, kv| {
+            Candidate::verified_local(id, &path, digest)
+                .unwrap()
+                .gpu_layers(0)
+                .kv_type(kv)
+                .quality(Task::Assistant, 90)
+        };
+        let rt = Runtime::builder()
+            .catalog([variant("a", KvType::F16), variant("b", KvType::Q8)])
+            .build()
+            .unwrap();
+        let scope = CalibrationScope {
+            device: "lab",
+            workload: "reply",
+        };
+        let us = Duration::from_micros;
+        let request = || {
+            rt.auto()
+                .context(2048)
+                .task(Task::Assistant)
+                .min_quality(85)
+                .expected_output_tokens(8)
+        };
+        let baseline = request().explain().unwrap();
+        let a = baseline.selected().unwrap();
+        let b = if a == "a" { "b" } else { "a" };
+        let key = |req: &Request, id| req.calibration_key(scope, id).unwrap().for_reply(32);
+        let trained = |power, energy, plain| {
+            let mut table = Calibration::new(2);
+            for (id, first, remaining) in [(a, 7, 90), (b, 27, 10)] {
+                let key = key(&request().power(power), id);
+                for i in 0..60 {
+                    let cost = CostSample {
+                        setup_us: 1,
+                        queue_us: 2,
+                        first_visible_us: first,
+                        remaining_decode_us: remaining + if i == 0 { 100 } else { 0 },
+                        decode_intervals: 0,
+                        validation_us: 0,
+                        peak_bytes: 0,
+                        energy_microjoules: if id == a { Some(100) } else { energy },
+                    };
+                    if plain && i == 0 {
+                        table.record(key, Measurement::Success(cost)).unwrap();
+                    } else {
+                        table
+                            .record_reply(key, cost, MemoryPeaks::default())
+                            .unwrap();
+                    }
+                }
+            }
+            Calibration::import(&table.export().unwrap(), 2).unwrap()
+        };
+        let table = trained(Power::Balanced, Some(105), false);
+        let review = |r: Request, table: &Calibration| {
+            r.calibrate_verified_replies(table, scope, a, b, 32)
+                .unwrap()
+        };
+        let planned = review(request().completion_target(us(50)), &table);
+        let explanation = planned.explain().unwrap();
+        assert_eq!(explanation.selected(), Some(b));
+        assert_eq!(explanation.ranked_completion_p95(a), Some(us(100)));
+        assert_eq!(explanation.ranked_completion_p95(b), Some(us(40)));
+        assert_eq!(
+            planned.plan().unwrap().explain_detailed(),
+            planned.explain_detailed().unwrap()
+        );
+        assert!(
+            explanation
+                .candidates
+                .iter()
+                .all(|c| c.expected_duration(8).is_none())
+        );
+        assert!(explanation.to_string().contains("60 / 60"));
+        assert!(table.estimate(key(&request(), b)).is_none());
+        assert!(table.expected_visible_tokens(key(&request(), b)).is_none());
+        let guarded = review(
+            request()
+                .first_visible_target(us(20))
+                .completion_target(us(50)),
+            &table,
+        )
+        .explain()
+        .unwrap();
+        assert_eq!(guarded.selected(), Some(a));
+        assert!(guarded.calibration.unwrap().applied);
+        assert!(
+            planned
+                .context(1024)
+                .explain()
+                .unwrap()
+                .calibration
+                .is_none()
+        );
+        for cap in [0, 2048, usize::MAX] {
+            assert!(
+                request()
+                    .calibrate_verified_replies(&table, scope, a, b, cap)
+                    .is_err()
+            );
+        }
+        assert!(
+            request()
+                .context_window(2048, 64, 31)
+                .calibrate_verified_replies(&table, scope, a, b, 32)
+                .is_err()
+        );
+        let wrong_cap = request()
+            .calibrate_verified_replies(&table, scope, a, b, 31)
+            .unwrap();
+        let regular = request()
+            .calibrate_verified_pair(&table, scope, a, b)
+            .unwrap();
+        for mismatched in [
+            wrong_cap,
+            regular,
+            review(request().expected_output_tokens(7), &table),
+            review(request().context(1024), &table),
+        ] {
+            let result = mismatched.explain().unwrap();
+            assert!(!result.calibration.unwrap().applied);
+        }
+        for (energy, plain) in [(None, false), (Some(106), false), (Some(90), true)] {
+            let other = trained(Power::Balanced, energy, plain);
+            let plan = review(request(), &other).explain().unwrap();
+            assert_eq!(plan.selected(), Some(a));
+            assert!(!plan.calibration.unwrap().applied);
+        }
+        let saving = trained(Power::Saving, Some(105), false);
+        let plan = review(request().power(Power::Saving), &saving)
+            .explain()
+            .unwrap();
+        assert!(plan.calibration.as_ref().unwrap().applied);
+        assert_eq!(plan.selected(), Some(a));
+        let mut peaks = trained(Power::Balanced, Some(100), false);
+        let cost = CostSample {
+            setup_us: 1,
+            queue_us: 2,
+            first_visible_us: 27,
+            remaining_decode_us: 10,
+            decode_intervals: 0,
+            validation_us: 0,
+            peak_bytes: 0,
+            energy_microjoules: Some(100),
+        };
+        peaks
+            .record_reply(
+                key(&request(), b),
+                cost,
+                MemoryPeaks {
+                    managed_bytes: Some(u64::MAX),
+                    process_bytes: None,
+                },
+            )
+            .unwrap();
+        let limited = review(request(), &peaks).explain().unwrap();
+        assert_eq!(limited.selected(), Some(a));
+        assert!(matches!(
+            limited.calibration.unwrap().recommendation,
+            Recommendation::MemoryLimit {
+                challenger: Some(_),
+                ..
+            }
+        ));
+        let mut unreliable = table;
+        unreliable
+            .record(key(&request(), b), Measurement::Failed)
+            .unwrap();
+        let plan = review(request(), &unreliable).explain().unwrap();
+        assert_eq!(
+            plan.calibration.unwrap().recommendation,
+            Recommendation::Unreliable
+        );
+    }
+
+    fn ready() -> CalibrationTrial {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, hash) = verified_file(&dir);
         let rt = Runtime::builder()
             .catalog([Candidate::verified_local("test", &path, hash).unwrap()])
             .execution_history(1)

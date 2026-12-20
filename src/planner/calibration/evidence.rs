@@ -43,7 +43,7 @@ fn decimal<S: serde::Serializer>(value: &u128, serializer: S) -> Result<S::Ok, S
 }
 
 impl WindowCosts {
-    fn measure(rows: &[CostSample]) -> Option<Self> {
+    pub(super) fn measure(rows: &[CostSample]) -> Option<Self> {
         Some(Self {
             total_energy_microjoules: total_energy(rows)?,
             first_visible_p95_us: percentile(rows, |s| s.visible().unwrap(), 95),
