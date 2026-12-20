@@ -142,6 +142,8 @@ pub(super) enum ChatRunState {
         delivered: Option<usize>,
         dropped: usize,
         disk_miss: Option<crate::kv::KvMiss>,
+        #[cfg(feature = "backend-llamacpp")]
+        retained: Option<Box<prompt::Retained>>,
     },
     CapturingMicrophone,
     Generating {
@@ -1244,6 +1246,8 @@ impl ChatRuntime {
             delivered,
             dropped,
             disk_miss,
+            #[cfg(feature = "backend-llamacpp")]
+            retained: None,
         };
     }
 }
@@ -1260,12 +1264,11 @@ fn refresh_active_turns(state: &mut ControllerState, _queued: bool) {
         if matches!(chat.state, ChatRunState::Preparing { .. })
             && let Some(request) = chat.prompt()
         {
-            if prompt::finished(request, true) {
-                return true;
-            }
             if _queued {
                 request.finish(crate::kv::PromptStatus::Busy);
-                return true;
+            }
+            if prompt::finished(request, true) {
+                return !chat.restore_resident();
             }
         }
         if let Some(priority) = chat.slot.as_ref().and_then(crate::planning::Slot::priority) {

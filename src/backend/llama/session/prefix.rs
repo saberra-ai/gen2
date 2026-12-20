@@ -68,6 +68,133 @@ fn boundaries(mut power: usize, mut prepared: Option<usize>) -> impl Iterator<It
 }
 
 impl Session {
+    fn stable_boundary(
+        &self,
+        messages: Vec<super::Message>,
+        tokens_full: &[super::LlamaToken],
+        user_prefix: bool,
+    ) -> Result<usize, PromptStatus> {
+        let mut available = tokens_full.len().saturating_sub(1);
+        let render = |input| {
+            let history = self
+                .chat_template
+                .apply_with_options(input, None, Some(self.enable_thinking), false)
+                .map_err(|_| PromptStatus::Ineligible)?;
+            super::tokenize_chat_prompt(&self.bundle.model, &history)
+                .map_err(|_| PromptStatus::Ineligible)
+        };
+        let history = render(messages.clone())?;
+        let common = |tokens: &[super::LlamaToken]| {
+            tokens_full
+                .iter()
+                .zip(tokens)
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        available = available.min(common(&history));
+        if user_prefix {
+            let mut extended = messages;
+            let Some(last) = extended.last_mut().filter(|m| m.role == "user") else {
+                return Err(PromptStatus::Ineligible);
+            };
+            let super::MessageBody::Content {
+                content: super::MessageContent::SingleText(text),
+            } = &mut last.body
+            else {
+                return Err(PromptStatus::Ineligible);
+            };
+            text.push('x');
+            let more = render(extended)?;
+            if more == history {
+                return Err(PromptStatus::Ineligible);
+            }
+            available = available.min(common(&more));
+        }
+        Ok(available)
+    }
+
+    pub(super) fn stage_resident_prefix(
+        &self,
+        messages: Vec<super::Message>,
+        clock: &Arc<crate::planning::ControllerClock>,
+    ) -> Result<(), PromptStatus> {
+        use PromptStatus::Ineligible;
+        let request = clock
+            .prompt
+            .get()
+            .filter(|r| r.resident)
+            .ok_or(Ineligible)?;
+        let prompt = self.text_prompt.as_ref().ok_or(Ineligible)?;
+        if request.user_prefix.get().is_none()
+            || self.as_kv_snapshot().is_none()
+            || self.initial_messages_dropped != 0
+            || self.enabled_tool_names.is_some()
+            || self.settings.system.dflash2.is_some()
+            || prompt.tools.is_some()
+            || self.bundle.mtmd_ctx.is_some()
+        {
+            return Err(Ineligible);
+        }
+        let mut history = self.messages.read().clone();
+        history.extend(messages);
+        let messages = history;
+        let rendered = self
+            .chat_template
+            .apply(messages.clone(), None, Some(self.enable_thinking))
+            .map_err(|_| Ineligible)?;
+        let mut tokens =
+            super::tokenize_chat_prompt(&self.bundle.model, &rendered).map_err(|_| Ineligible)?;
+        if tokens.len() >= self.ctx_size as usize {
+            return Err(Ineligible);
+        }
+        let boundary = self.stable_boundary(messages, &tokens, true)?;
+        let mut guard = self.state.lock();
+        let state = guard.as_mut().ok_or(Ineligible)?;
+        if state.microphone.is_some()
+            || state
+                .staged
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|owner| {
+                    owner.prompt.get().is_some_and(|hint| {
+                        hint.status() == PromptStatus::Eligible
+                            && hint
+                                .report()
+                                .is_some_and(|r| r.status == PromptStatus::Prepared)
+                    })
+                })
+            || state.prefill.is_some()
+            || state.cur_pos <= 0
+        {
+            return Err(Ineligible);
+        }
+        let kept = super::TextPrompt::matching_prefix(
+            &prompt.prefilled.lock(),
+            &state.generated,
+            state.cur_pos as usize,
+            &tokens,
+        );
+        if kept == 0 || kept >= boundary || request.status() != PromptStatus::Eligible {
+            return Err(Ineligible);
+        }
+        tokens.truncate(boundary);
+        let suffix = prompt.retain_prefix(state, tokens);
+        let restored = state.cur_pos as usize;
+        prompt.prefilled.lock().truncate(restored);
+        request.stage(restored, suffix.iter().map(|t| t.0).collect());
+        state.staged = Some(Arc::downgrade(clock));
+        state.queue_text(
+            self.id,
+            &self.hooks,
+            suffix,
+            self.settings
+                .system
+                .batch_size
+                .unwrap_or(super::DEFAULT_BATCH_SIZE),
+        );
+        Ok(())
+    }
+
     pub(crate) fn prepare_shared_prompt(
         &self,
         cache: PromptCache,
@@ -130,44 +257,11 @@ impl Session {
         cache.identity.update(sha2::Sha256::digest(identity));
         let mut available = prompt.tokens.len() - 1;
         if let Some(request) = request {
-            let render = |input| {
-                let history = self
-                    .chat_template
-                    .apply_with_options(input, None, Some(self.enable_thinking), false)
-                    .map_err(|_| PromptStatus::Ineligible)?;
-                super::tokenize_chat_prompt(&self.bundle.model, &history)
-                    .map_err(|_| PromptStatus::Ineligible)
-            };
-            let history = render(messages.clone())?;
-            let common = |tokens: &[super::LlamaToken]| {
-                prompt
-                    .tokens
-                    .iter()
-                    .zip(tokens)
-                    .take_while(|(a, b)| a == b)
-                    .count()
-            };
-            available = available.min(common(&history));
-            if request.user_prefix.get().is_some() {
-                // Probe the open user edge without sending the probe to the model.
-                // The real turn independently hashes its actual rendered tokens.
-                let mut extended = messages.clone();
-                let Some(last) = extended.last_mut().filter(|m| m.role == "user") else {
-                    return Err(PromptStatus::Ineligible);
-                };
-                let super::MessageBody::Content {
-                    content: super::MessageContent::SingleText(text),
-                } = &mut last.body
-                else {
-                    return Err(PromptStatus::Ineligible);
-                };
-                text.push('x');
-                let more = render(extended)?;
-                if more == history {
-                    return Err(PromptStatus::Ineligible);
-                }
-                available = available.min(common(&more));
-            }
+            available = self.stable_boundary(
+                messages.clone(),
+                &prompt.tokens,
+                request.user_prefix.get().is_some(),
+            )?;
             if available < MIN {
                 return Err(PromptStatus::Ineligible);
             }

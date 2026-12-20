@@ -16,9 +16,32 @@ impl ControllerCmd {
     }
 }
 
+pub(crate) struct Retained {
+    tx: std::sync::mpsc::SyncSender<super::ControllerEvent>,
+    workload: WorkloadKind,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
 impl ChatRuntime {
     pub(super) fn prompt(&self) -> Option<&Arc<PromptRequest>> {
         self.slot.as_ref()?.prompt()
+    }
+
+    pub(super) fn restore_resident(&mut self) -> bool {
+        let ChatRunState::Preparing { retained, .. } = &mut self.state else {
+            return false;
+        };
+        let Some(old) = retained.take() else {
+            return false;
+        };
+        self.session.0.withdraw_prefix();
+        self.state = ChatRunState::Completed(super::CompletionReason::Eos);
+        self.receiver = None;
+        self.cancel = old.cancel;
+        self.workload = old.workload;
+        self.slot = None;
+        self.tx = old.tx;
+        true
     }
 }
 
@@ -56,8 +79,8 @@ pub(super) fn start(state: &mut ControllerState, cmd: ControllerCmd, request: Ar
     if finished(&request, true) {
         return;
     }
-    if state.chats.len() >= state.max_active_chats()
-        || state.chats.contains_key(&chat_id)
+    if (!request.resident
+        && (state.chats.len() >= state.max_active_chats() || state.chats.contains_key(&chat_id)))
         || state.chats.values().any(|chat| chat.state.is_in_flight())
     {
         request.finish(PromptStatus::Busy);
@@ -65,6 +88,48 @@ pub(super) fn start(state: &mut ControllerState, cmd: ControllerCmd, request: Ar
     }
     if !state.engine.is_model_loaded() || !state.engine.can_yield_prefill(&gen_spec, &messages) {
         request.finish(PromptStatus::Ineligible);
+        return;
+    }
+    if request.resident {
+        let Some(chat) = state.chats.get_mut(&chat_id) else {
+            request.finish(PromptStatus::Ineligible);
+            return;
+        };
+        let same_owner = chat
+            .session_owner
+            .as_ref()
+            .zip(clock.session_owner.get())
+            .is_some_and(|(a, b)| a.strong_count() > 0 && a.ptr_eq(b));
+        if !same_owner
+            || !matches!(
+                chat.state,
+                ChatRunState::Completed(super::CompletionReason::Eos)
+            )
+        {
+            request.finish(PromptStatus::Ineligible);
+            return;
+        }
+        let Some(slot) = clock.clone().acquire() else {
+            request.finish(PromptStatus::Failed);
+            return;
+        };
+        if !chat.session.0.stage_prefix(messages, &clock) {
+            request.finish(PromptStatus::Ineligible);
+            return;
+        }
+        chat.slot = Some(slot);
+        chat.receiver = Some(receiver);
+        chat.output = None;
+        chat.queue_prefill(None, 0, None);
+        if let ChatRunState::Preparing { retained, .. } = &mut chat.state {
+            *retained = Some(Box::new(Retained {
+                tx: std::mem::replace(&mut chat.tx, tx),
+                workload: std::mem::replace(&mut chat.workload, WorkloadKind::BackgroundChat),
+                // Observe hint revocation between batches. Aborting native decode
+                // would invalidate the conversation's committed context too.
+                cancel: std::mem::take(&mut chat.cancel),
+            }));
+        }
         return;
     }
     let Some(cache) = state

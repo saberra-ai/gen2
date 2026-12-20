@@ -1190,6 +1190,23 @@ impl Session {
         out
     }
 
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) fn can_prepare_on(
+        &self,
+        engine: &super::engine::Engine,
+        thinking: crate::generation::ThinkingMode,
+    ) -> bool {
+        let held = engine.sent_through(self.id().as_str());
+        self.opened
+            && self.shed == 0
+            && self.lifetime.is_some()
+            && self.bound_engine == Some(engine.id())
+            && self.model_generation == Some(engine.model_generation())
+            && self.thinking == Some(thinking)
+            && self.prefix_still_held(held, 0)
+            && self.tail_is_appendable(held)
+    }
+
     fn transcript_len(&self) -> usize {
         self.projection.len() + usize::from(self.system.is_some())
     }

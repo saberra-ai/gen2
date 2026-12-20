@@ -3,11 +3,11 @@
 use gen2::{
     Event, Model, Priority, Runtime, Session,
     advanced::generation::Settings,
-    advanced::runtime::KvReuse,
+    advanced::runtime::{KvCachePolicy, KvReuse},
     model::ThinkingMode,
-    planning::{Candidate, Outcome, Task},
+    planning::{Candidate, Outcome, PromptStatus, Task},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     env,
     fs::File,
@@ -34,13 +34,16 @@ fn history(model: &Model, repeats: usize) -> (Session, usize) {
     (session, reply.usage().total_tokens() as usize)
 }
 
-fn measure(
-    model: &Model,
-    session: &mut Session,
-    trial: usize,
-    case: &str,
-    output: &mut File,
-) -> ((String, u32), u64) {
+struct Measurement {
+    text: String,
+    prompt: u32,
+    completion: u32,
+    visible: u64,
+    reuse: Option<KvReuse>,
+    sample: Value,
+}
+
+fn foreground(model: &Model, session: &mut Session, trial: usize, case: &str) -> Measurement {
     let input = " apple".repeat(ADDITION);
     let start = Instant::now();
     let mut stream = model
@@ -85,31 +88,49 @@ fn measure(
         "decode":decode,
         "correct":text.trim().trim_end_matches('.').eq_ignore_ascii_case("apple"),
     });
-    writeln!(output, "{sample}").unwrap();
+    Measurement {
+        text,
+        prompt: response.usage().prompt_tokens,
+        completion: response.usage().completion_tokens,
+        visible,
+        reuse: report.kv_reuse,
+        sample,
+    }
+}
+
+fn measure(
+    model: &Model,
+    session: &mut Session,
+    trial: usize,
+    case: &str,
+    output: &mut File,
+) -> ((String, u32), u64) {
+    let result = foreground(model, session, trial, case);
+    writeln!(output, "{}", result.sample).unwrap();
     if case == "rebuilt" {
-        assert_eq!(report.kv_reuse, Some(KvReuse::Cold));
+        assert_eq!(result.reuse, Some(KvReuse::Cold));
     } else {
         assert!(
-            matches!(report.kv_reuse,
+            matches!(result.reuse,
                     Some(KvReuse::WarmAppend(n)) if (HISTORY - ADDITION..=HISTORY).contains(&n)
             ),
             "{:?}",
-            report.kv_reuse
+            result.reuse
         );
     }
-    ((text, response.usage().prompt_tokens), visible)
+    ((result.text, result.prompt), result.visible)
 }
 
-#[test]
-#[ignore = "requires a local GGUF and a new GEN2_LATENCY_OUTPUT file"]
-fn retained_history() {
-    let mut output = File::create_new(env::var_os("GEN2_LATENCY_OUTPUT").unwrap()).unwrap();
-    let trials: usize = env::var("PIO_SCHEDULER_TRIALS").map_or(20, |n| n.parse().unwrap());
-    assert!((1..=1000).contains(&trials));
+fn warm_model(slots: usize) -> (Model, Option<Value>, usize) {
     let path = env::var_os("PIO_TEST_MODEL").unwrap();
     let builder = Runtime::builder()
         .execution_history(8)
-        .max_active_sessions(3);
+        .max_active_sessions(slots);
+    let builder = if slots == 1 {
+        builder.kv_cache(KvCachePolicy::disabled())
+    } else {
+        builder
+    };
     let (model, profile) = if let Ok(attention) = env::var("GEN2_WARM_ATTENTION") {
         let mut settings = Settings::default();
         settings.system.flash_attn = match attention.as_str() {
@@ -140,6 +161,7 @@ fn retained_history() {
             "attention":attention,"history":HISTORY,"addition":ADDITION});
         (model, Some(profile))
     } else {
+        assert_ne!(slots, 1, "resident_prefix requires GEN2_WARM_ATTENTION");
         (
             builder
                 .build()
@@ -154,6 +176,16 @@ fn retained_history() {
     let single = history(&model, 1).1;
     assert_eq!(history(&model, ADDITION).1 - single, ADDITION - 1);
     let repeats = HISTORY - (single - 1);
+    (model, profile, repeats)
+}
+
+#[test]
+#[ignore = "requires a local GGUF and a new GEN2_LATENCY_OUTPUT file"]
+fn retained_history() {
+    let mut output = File::create_new(env::var_os("GEN2_LATENCY_OUTPUT").unwrap()).unwrap();
+    let trials: usize = env::var("PIO_SCHEDULER_TRIALS").map_or(20, |n| n.parse().unwrap());
+    assert!((1..=1000).contains(&trials));
+    let (model, profile, repeats) = warm_model(3);
     let mut samples = [vec![], vec![], vec![]];
     let mut matches = [0, 0];
     for trial in 0..=trials {
@@ -231,4 +263,89 @@ fn retained_history() {
         );
     }
     assert_eq!(matches, [trials, trials]);
+}
+
+#[test]
+#[ignore = "requires a pinned local Metal GGUF and a new GEN2_LATENCY_OUTPUT file"]
+fn resident_prefix() {
+    let mut output = File::create_new(env::var_os("GEN2_LATENCY_OUTPUT").unwrap()).unwrap();
+    let trials: usize = env::var("PIO_SCHEDULER_TRIALS").map_or(20, |n| n.parse().unwrap());
+    assert!(trials > 0);
+    let (model, profile, repeats) = warm_model(1);
+    let draft = " apple".repeat(30);
+    let edit = " apple".repeat(12) + &" orange".repeat(18);
+    let mut cases = ["ordinary", "prepared", "revoked", "edited"];
+    for trial in 0..=trials {
+        let mut reference = None;
+        let mut original = None;
+        for case in cases {
+            let (mut chat, tokens) = history(&model, repeats);
+            assert_eq!(tokens, HISTORY);
+            let before = serde_json::to_vec(&chat).unwrap();
+            let mut worker_us = 0;
+            let mut revoke_us = 0;
+            let mut prepared = 0;
+            let mut restored = 0;
+            let mut timing = Value::Null;
+            let hint = (case != "ordinary").then(|| {
+                let prefix = if case == "edited" { &edit } else { &draft };
+                let start = Instant::now();
+                let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
+                assert_eq!(
+                    hint.explain_user_prefix(&chat, prefix),
+                    PromptStatus::Eligible
+                );
+                let result = hint.prepare_user_prefix(&chat, prefix);
+                worker_us = start.elapsed().as_micros();
+                assert_eq!(result.status, PromptStatus::Prepared, "{result:?}");
+                assert_eq!(result.bytes, 0);
+                prepared = result.tokens;
+                restored = hint.restored_tokens();
+                timing = json!(hint.timing());
+                assert!((HISTORY - ADDITION..=HISTORY).contains(&restored));
+                assert!(prepared > restored);
+                if case == "revoked" {
+                    let start = Instant::now();
+                    hint.revoke();
+                    revoke_us = start.elapsed().as_micros();
+                }
+                hint
+            });
+            assert_eq!(serde_json::to_vec(&chat).unwrap(), before);
+            let mut result = foreground(&model, &mut chat, trial, case);
+            drop(hint);
+            let sample = &mut result.sample;
+            sample["profile"] = json!(profile);
+            sample["answer"] = json!(result.text);
+            assert_eq!(sample["correct"], true);
+            sample["worker_us"] = json!(worker_us);
+            sample["worker_timing"] = timing;
+            sample["revoke_us"] = json!(revoke_us);
+            sample["prepared_tokens"] = json!(prepared);
+            sample["restored_tokens"] = json!(restored);
+            sample["prompt_tokens"] = json!(result.prompt);
+            sample["completion_tokens"] = json!(result.completion);
+            writeln!(output, "{sample}").unwrap();
+            let Some(KvReuse::WarmAppend(n)) = result.reuse else {
+                panic!("{case} expected warm append, got {:?}", result.reuse);
+            };
+            assert!(n < result.prompt as usize);
+            let baseline = if case == "ordinary" { n } else { restored };
+            assert_eq!(*original.get_or_insert(baseline), baseline, "{case}");
+            match case {
+                "ordinary" => assert!((HISTORY - ADDITION..=HISTORY).contains(&n)),
+                "prepared" => assert_eq!(n, prepared),
+                "revoked" => assert_eq!(n, restored),
+                "edited" => assert!(restored < n && n < prepared),
+                _ => unreachable!(),
+            }
+            let answer = (result.text, result.prompt, result.completion);
+            if let Some(expected) = &reference {
+                assert_eq!(expected, &answer, "trial {trial} case {case}");
+            } else {
+                reference = Some(answer);
+            }
+        }
+        cases.rotate_left(1);
+    }
 }

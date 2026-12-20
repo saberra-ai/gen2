@@ -190,6 +190,21 @@ pub trait BackendSession: std::fmt::Debug {
         self.append_messages_cancellable(messages, cancel)
     }
 
+    /// Stage only the verified input prefix on an idle retained session.
+    #[cfg(feature = "backend-llamacpp")]
+    #[doc(hidden)]
+    fn stage_prefix(
+        &self,
+        _messages: Vec<Message>,
+        _clock: &Arc<crate::planning::ControllerClock>,
+    ) -> bool {
+        false
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[doc(hidden)]
+    fn withdraw_prefix(&self) {}
+
     /// Actual reuse recorded by the most recent preparation.
     fn kv_reuse(&self) -> crate::kv::KvReuse {
         crate::kv::KvReuse::Miss(crate::kv::KvMiss::Unsupported)

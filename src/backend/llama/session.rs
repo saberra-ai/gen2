@@ -421,6 +421,11 @@ impl TextPrompt {
 
     fn retain_prefix(&self, state: &mut DecodeState, tokens: Vec<LlamaToken>) -> Vec<LlamaToken> {
         let mut previous = self.prefilled.lock();
+        if let Some(owner) = state.staged.take().and_then(|owner| owner.upgrade())
+            && let Some(tokens) = owner.prompt.get().and_then(|request| request.take_suffix())
+        {
+            previous.extend(tokens.into_iter().map(LlamaToken));
+        }
         let limit = Self::matching_prefix(
             &previous,
             &state.generated,
@@ -544,6 +549,7 @@ pub(crate) struct DecodeState {
     pub(super) generated: Vec<LlamaToken>,
     pub logits_i: i32,
     microphone: Option<MicrophoneCapture>,
+    staged: Option<std::sync::Weak<crate::planning::ControllerClock>>,
     prefill: Option<TextPrefill>,
     /// Timestamp (ggml_time_us) when prefill started, for accurate TTFT.
     pub prefill_start_us: u64,
@@ -563,6 +569,7 @@ impl DecodeState {
             prefill_start_us,
             generated: Vec::new(),
             microphone: None,
+            staged: None,
             prefill: None,
         }
     }
@@ -751,6 +758,7 @@ impl Session {
             || (batch != Batch::Fixed && !prompt.aligned_batches))
             && state.ctx_cell.borrow_owner().offload.backend.as_deref() == Some("MTL");
         let batch = batch.resolve(prompt.aligned_batches, metal);
+        let measure = measure || state.staged.is_some();
         let count = match prompt.step(
             &mut state.ctx_cell,
             state.cur_pos,
@@ -905,6 +913,11 @@ impl Session {
         {
             return Err(ExecError::InvalidArg(
                 "commit microphone input before generation",
+            ));
+        }
+        if guard.as_ref().is_some_and(|state| state.staged.is_some()) {
+            return Err(ExecError::InvalidArg(
+                "submit the user message before generation",
             ));
         }
         let state = guard
@@ -1102,6 +1115,9 @@ impl Session {
         let state = guard
             .as_ref()
             .ok_or(ExecError::InvalidArg("session already consumed"))?;
+        if state.staged.is_some() {
+            return Err(ExecError::FeatureUnsupported("unsubmitted prompt snapshot"));
+        }
         if state.microphone.is_some() {
             return Err(ExecError::FeatureUnsupported(
                 "uncommitted microphone KV cache",
@@ -1186,6 +1202,9 @@ impl Session {
         let state = guard
             .as_mut()
             .ok_or(ExecError::InvalidArg("session already consumed"))?;
+        if state.staged.is_some() {
+            return Err(ExecError::FeatureUnsupported("unsubmitted prompt snapshot"));
+        }
         if state.microphone.is_some() {
             return Err(ExecError::FeatureUnsupported(
                 "uncommitted microphone KV cache",
@@ -2185,7 +2204,13 @@ impl Session {
         if self.strict_request.is_some() {
             return Err(ExecError::FeatureUnsupported("strict session append"));
         }
-        if new_messages.is_empty() {
+        if new_messages.is_empty()
+            && !self
+                .state
+                .lock()
+                .as_ref()
+                .is_some_and(|st| st.staged.is_some())
+        {
             return Ok(0);
         }
 
@@ -2241,6 +2266,7 @@ impl Session {
             st.ctx_cell
                 .with_dependent_mut(|_, ctx| ctx.clear_kv_cache());
             st.cur_pos = 0;
+            st.staged = None;
             st.generated.clear();
 
             let mut msgs = self.messages.write();
@@ -2284,7 +2310,7 @@ impl Session {
         }
 
         if let Some(prompt) = &self.text_prompt
-            && new_messages.iter().any(|m| m.role != "assistant")
+            && (st.staged.is_some() || new_messages.iter().any(|m| m.role != "assistant"))
         {
             let suffix = prompt.retain_prefix(st, full_tokens);
             if st.cur_pos > 0 {
@@ -2396,6 +2422,22 @@ impl BackendSession for Session {
     ) -> Result<usize, ExecError> {
         self.queue_append(messages, cancel, None)
     }
+    fn stage_prefix(
+        &self,
+        messages: Vec<Message>,
+        clock: &Arc<crate::planning::ControllerClock>,
+    ) -> bool {
+        self.stage_resident_prefix(messages, clock).is_ok()
+    }
+
+    fn withdraw_prefix(&self) {
+        if let Some(state) = self.state.lock().as_mut()
+            && state.staged.is_some()
+        {
+            state.prefill = None;
+        }
+    }
+
     fn kv_reuse(&self) -> KvReuse {
         *self.reuse.lock()
     }
@@ -2410,7 +2452,7 @@ impl BackendSession for Session {
         }
         let guard = self.state.lock();
         let state = guard.as_ref()?;
-        if state.microphone.is_some() || state.prefill.is_some() {
+        if state.staged.is_some() || state.microphone.is_some() || state.prefill.is_some() {
             return None;
         }
         state

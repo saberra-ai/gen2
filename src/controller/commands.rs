@@ -2124,7 +2124,12 @@ pub(super) fn tick_active_chats(
                 });
                 #[cfg(feature = "backend-llamacpp")]
                 if let Some(request) = chat.prompt() {
-                    if super::prompt::finished(request, matches!(step, Ok(false))) {
+                    if request.resident && matches!(step, Ok(true)) {
+                        request.publish_resident();
+                    }
+                    if super::prompt::finished(request, matches!(step, Ok(false)))
+                        && (step.is_err() || !chat.restore_resident())
+                    {
                         to_remove.push(id);
                     }
                     continue;

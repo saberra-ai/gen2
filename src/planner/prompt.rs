@@ -22,17 +22,28 @@ pub struct PromptHint {
 }
 
 impl Model {
+    /// Prepare part of the next user message on this session's idle text
+    /// context. Use prepare_user_prefix on a worker and keep the hint until
+    /// submission. The hint cannot be shared, saved or extended.
+    pub fn resident_prompt_hint(&self) -> PromptHint {
+        self.new_hint(true)
+    }
+
     /// Plan background prompt processing for a resident local model.
     /// Requires a scoped KV cache with shared prompts enabled. Creating a hint
     /// does not render input or start controller work.
     pub fn prompt_hint(&self) -> PromptHint {
+        self.new_hint(false)
+    }
+
+    fn new_hint(&self, resident: bool) -> PromptHint {
         let cache = self.loaded().session_cache.clone().unwrap_or_default();
         PromptHint {
             model: self.clone(),
             thinking: ThinkingMode::default(),
             deadline: None,
             clock: Arc::default(),
-            request: cache.prompt_request(),
+            request: cache.new_prompt_request(resident),
             result: OnceLock::new(),
         }
     }
@@ -79,7 +90,7 @@ impl PromptHint {
         }
     }
 
-    /// Tokens restored from the parent, even if later preparation failed.
+    /// Tokens restored from the parent or reused from the resident session.
     /// This counts worker reuse. The real turn reports its own KV reuse.
     pub fn restored_tokens(&self) -> usize {
         self.request.restored()
@@ -115,6 +126,13 @@ impl PromptHint {
             || crate::session_rt::media_util::media_parts(session.messages().iter())
                 .next()
                 .is_some()
+        {
+            return Ineligible;
+        }
+        if self.request.resident
+            && (text.is_none()
+                || self.request.extending()
+                || !session.can_prepare_on(self.model.engine(), self.thinking))
         {
             return Ineligible;
         }
@@ -168,11 +186,24 @@ impl PromptHint {
                 self.model.loaded().residency_generation(),
             ));
         }
-        let mut messages = session.transcript();
+        let mut messages = if self.request.resident {
+            session.pending(self.model.engine().sent_through(session.id().as_str()))
+        } else {
+            session.transcript()
+        };
         if let Some(text) = text {
             messages.push(Message::user(text));
             let _ = self.request.user_prefix.set(());
         }
+        let chat_id = if self.request.resident {
+            let Some(owner) = &session.lifetime else {
+                return Ineligible;
+            };
+            let _ = self.clock.session_owner.set(Arc::downgrade(owner));
+            session.id().to_string()
+        } else {
+            Session::new().id().to_string()
+        };
         let _ = self.clock.prompt.set(self.request.clone());
         let (tx, rx) = mpsc::sync_channel(1);
         let lifetime = Arc::new(OnceLock::new());
@@ -181,7 +212,7 @@ impl PromptHint {
             start_before: None,
             clock: Some(self.clock.clone()),
             receiver: Arc::downgrade(&lifetime),
-            chat_id: Session::new().id().to_string(),
+            chat_id,
             messages,
             transcript: None,
             gen_spec: Default::default(),

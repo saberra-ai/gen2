@@ -65,6 +65,8 @@ pub(crate) struct PromptRequest {
     generation: u64,
     started_at: u64,
     revoked: Arc<AtomicBool>,
+    pub(crate) resident: bool,
+    suffix: parking_lot::Mutex<Option<Vec<i32>>>,
     parent: Option<Arc<AtomicBool>>,
     restored: OnceLock<usize>,
     pub(crate) user_prefix: OnceLock<()>,
@@ -73,13 +75,20 @@ pub(crate) struct PromptRequest {
 }
 
 impl Cache {
+    #[cfg(test)]
     pub(crate) fn prompt_request(&self) -> Arc<PromptRequest> {
+        self.new_prompt_request(false)
+    }
+
+    pub(crate) fn new_prompt_request(&self, resident: bool) -> Arc<PromptRequest> {
         let state = self.state.lock();
         Arc::new(PromptRequest {
             cache: self.clone(),
             generation: state.generation,
             started_at: self.interrupts.load(Ordering::Acquire),
             revoked: Arc::default(),
+            resident,
+            suffix: Default::default(),
             parent: None,
             restored: OnceLock::new(),
             user_prefix: OnceLock::new(),
@@ -96,6 +105,8 @@ impl PromptRequest {
             generation: self.generation,
             started_at: self.started_at,
             revoked: Arc::default(),
+            resident: self.resident,
+            suffix: Default::default(),
             parent: Some(self.cancel()),
             restored: OnceLock::new(),
             user_prefix: OnceLock::new(),
@@ -119,6 +130,7 @@ impl PromptRequest {
     pub(crate) fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
         self.finish(PromptStatus::Revoked);
+        self.suffix.lock().take();
         if let Some(mut state) = self.cache.state.try_lock()
             && state
                 .prepared
@@ -131,6 +143,37 @@ impl PromptRequest {
 
     pub(crate) fn report(&self) -> Option<PromptReport> {
         self.report.get().copied()
+    }
+
+    pub(crate) fn stage(&self, restored: usize, tokens: Vec<i32>) {
+        let _ = self.restored.set(restored);
+        let mut suffix = self.suffix.lock();
+        if !self.revoked.load(Ordering::Acquire) {
+            *suffix = Some(tokens);
+        }
+    }
+
+    pub(crate) fn take_suffix(&self) -> Option<Vec<i32>> {
+        let tokens = self.suffix.lock().take()?;
+        (self.report()?.status == PromptStatus::Prepared && self.status() == PromptStatus::Eligible)
+            .then_some(tokens)
+    }
+
+    pub(crate) fn publish_resident(&self) {
+        let status = self.status();
+        if status != PromptStatus::Eligible {
+            self.finish(status);
+            return;
+        }
+        let Some(length) = self.suffix.lock().as_ref().map(Vec::len) else {
+            self.finish(PromptStatus::Failed);
+            return;
+        };
+        let _ = self.report.set(PromptReport {
+            status: PromptStatus::Prepared,
+            tokens: self.restored() + length,
+            bytes: 0,
+        });
     }
 
     pub(crate) fn finish(&self, status: PromptStatus) {
@@ -159,8 +202,17 @@ impl PromptRequest {
         {
             return Revoked;
         }
-        if self.deadline.get().is_some_and(|d| Instant::now() >= d.at) {
+        if self.report.get().is_none()
+            && self.deadline.get().is_some_and(|d| Instant::now() >= d.at)
+        {
             return DeadlineExceeded;
+        }
+        if self.resident {
+            return if state.signals.schedule().prewarm_allowed {
+                Eligible
+            } else {
+                HostBusy
+            };
         }
         let Some(policy) = state.shared_prompts() else {
             return Disabled;
