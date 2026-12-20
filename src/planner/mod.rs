@@ -100,7 +100,8 @@ pub use report::{
 pub(crate) use report::{History, Recording};
 pub use selection::{
     Alternative, Backend, CompletionEstimate, CompletionRanking, ContextReservation, Costs,
-    DetailedExplanation, Explanation, KvType, Power, Preference, Requirements, Speculation, Task,
+    DetailedExplanation, Explanation, KvType, Power, Preference, ReplyCatalogReview,
+    ReplyComparison, Requirements, Speculation, Task,
 };
 pub(crate) use selection::{ContextScore, TaskQuality};
 

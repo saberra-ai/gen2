@@ -1,7 +1,7 @@
 use super::{Error, Model, Power, Request, Result};
 use crate::planning::{
     Calibration, CalibrationKey, ExecutionAnalysis, GenerationContext, Measurement, MemoryPeaks,
-    RequestId,
+    ReplyCatalogReview, RequestId,
 };
 use sha2::{Digest, Sha256};
 
@@ -105,11 +105,11 @@ impl Request {
             ));
         }
         let unavailable = || Error::InvalidRequest("calibration needs a verified GGUF plan".into());
-        let a = preview
+        let index = preview
             .candidates
-            .iter()
-            .find(|a| a.id == id)
-            .ok_or_else(unavailable)?;
+            .binary_search_by(|a| a.id.as_str().cmp(id))
+            .map_err(|_| unavailable())?;
+        let a = &preview.candidates[index];
         let memory = &a
             .admission
             .as_ref()
@@ -118,8 +118,8 @@ impl Request {
             .memory;
         let candidate = self
             .candidates
-            .iter()
-            .find(|c| c.id == id)
+            .get(index)
+            .filter(|candidate| candidate.id == id)
             .ok_or_else(unavailable)?;
         let target = candidate.digest.ok_or_else(unavailable)?;
         let draft = match a.draft_width {
@@ -218,8 +218,18 @@ impl Request {
         let right = self
             .calibration_key(scope, challenger)?
             .for_reply(max_tokens);
+        self.check_reply_limit(max_tokens, left.context_tokens.min(right.context_tokens))?;
+        Ok(self.attach_calibration(
+            table,
+            (control, left),
+            (challenger, right),
+            super::PairMode::Replies { max_tokens },
+        ))
+    }
+
+    fn check_reply_limit(&self, max_tokens: usize, context_tokens: u32) -> Result<()> {
         if max_tokens == 0
-            || max_tokens >= left.context_tokens.min(right.context_tokens) as usize
+            || max_tokens >= context_tokens as usize
             || self
                 .requirements
                 .reservation
@@ -229,12 +239,34 @@ impl Request {
                 "reply limit must fit the reserved output and leave room for input".into(),
             ));
         }
-        Ok(self.attach_calibration(
+        Ok(())
+    }
+
+    /// Compare each eligible challenger to the static winner of this frozen request.
+    /// Uses fresh-session reply measurements for the given limit and scope. Requires
+    /// a quality floor and a verified winner. The review never changes the load plan.
+    pub fn review_verified_replies(
+        &self,
+        table: &Calibration,
+        scope: CalibrationScope<'_>,
+        max_tokens: usize,
+    ) -> Result<ReplyCatalogReview> {
+        if self.calibration.is_some() || self.requirements.min_quality.is_none() {
+            return Err(Error::InvalidRequest(
+                "reply review needs an uncalibrated request with a quality floor".into(),
+            ));
+        }
+        ReplyCatalogReview::new(
+            self.explain_detailed()?,
             table,
-            (control, left),
-            (challenger, right),
-            super::PairMode::Replies { max_tokens },
-        ))
+            max_tokens,
+            self.completion_target,
+            |id| {
+                let key = self.calibration_key(scope, id)?;
+                self.check_reply_limit(max_tokens, key.context_tokens)?;
+                Ok(key.for_reply(max_tokens))
+            },
+        )
     }
 }
 

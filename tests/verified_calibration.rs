@@ -1965,3 +1965,170 @@ fn checked_identifier_profile() {
         writeln!(trace, "{row}").unwrap();
     }
 }
+
+#[test]
+fn catalog_reply_advice_compares_each_eligible_variant_on_the_frozen_baseline() {
+    use gen2::planning::Request;
+    use serde_json::json;
+    use std::time::Duration;
+    let folder = tempfile::tempdir().unwrap();
+    let candidate = |id: &str, score, bytes| {
+        let dir = folder.path().join(id);
+        std::fs::create_dir(&dir).unwrap();
+        let (path, digest) = artifact(&dir, bytes);
+        let entry = if id == "unchecked" {
+            Candidate::local(id, path)
+        } else {
+            Candidate::verified_local(id, path, digest).unwrap()
+        };
+        entry.quality(Task::Assistant, score)
+    };
+    let catalog = [
+        candidate("fast", 90, 4100),
+        candidate("unseen", 90, 4200),
+        candidate("control", 95, 4300),
+        candidate("early", 90, 4400),
+        candidate("excluded", 75, 4500),
+        candidate("unchecked", 90, 4600),
+    ];
+    let rt = Runtime::builder().catalog(catalog.clone()).build().unwrap();
+    let us = Duration::from_micros;
+    let base = || {
+        rt.auto()
+            .task(Task::Assistant)
+            .context(2048)
+            .expected_output_tokens(8)
+    };
+    let request = || base().min_quality(85).completion_target(us(10));
+    let data = |r: &Request, over: &str, fast_energy: u64| {
+        let entries = [
+            ("control", 4, 100, 100),
+            ("early", 1, 40, 82),
+            ("fast", 8, 10, fast_energy),
+        ]
+        .map(|(id, first, remaining, energy)| {
+            let key = r.calibration_key(SCOPE, id).unwrap().for_reply(32);
+            let sample = CostSample {
+                setup_us: 1,
+                queue_us: 1,
+                first_visible_us: first,
+                remaining_decode_us: remaining,
+                decode_intervals: 0,
+                validation_us: 0,
+                peak_bytes: 0,
+                energy_microjoules: Some(energy),
+            };
+            let peaks = (id == over).then_some(u64::MAX);
+            let row = json!({"reply":sample,"peaks":{"managed_bytes":peaks,"process_bytes":null}});
+            json!({"key":key,"observations":vec![row;60]})
+        });
+        let archive = json!({"version":3,"entries":entries});
+        Calibration::import(&serde_json::to_vec(&archive).unwrap(), 3).unwrap()
+    };
+    let r = request();
+    let baseline = r.explain_detailed().unwrap();
+    assert_eq!(baseline.plan.selected(), Some("control"));
+    let table = data(&r, "", 98);
+    let review = r.review_verified_replies(&table, SCOPE, 32).unwrap();
+    assert_eq!(review.baseline, baseline);
+    assert_eq!(review.suggested_challenger.as_deref(), Some("fast"));
+    assert_eq!(
+        review
+            .comparisons
+            .iter()
+            .map(|row| row.review.challenger_id.as_str())
+            .collect::<Vec<_>>(),
+        ["early", "fast", "unchecked", "unseen"]
+    );
+    for row in &review.comparisons[..2] {
+        assert!(row.review.applied);
+        assert_eq!(row.selected.as_ref(), Some(&row.review.challenger_id));
+        assert_eq!(row.evidence.unwrap().samples_per_window, 30);
+    }
+    assert_eq!(
+        review.comparisons[2].review.recommendation,
+        Recommendation::Incompatible
+    );
+    assert_eq!(review.comparisons[2].selected, None);
+    assert_eq!(
+        review.comparisons[3].review.recommendation,
+        Recommendation::InsufficientEvidence
+    );
+    assert_eq!(review.comparisons[3].selected.as_deref(), Some("control"));
+    let json = serde_json::to_string(&review).unwrap();
+    for private in [
+        SCOPE.device,
+        SCOPE.workload,
+        folder.path().to_str().unwrap(),
+        "\"environment\"",
+        "\"variant\"",
+    ] {
+        assert!(!json.contains(private));
+    }
+    let advice = |req: Request, t: &Calibration| {
+        req.review_verified_replies(t, SCOPE, 32)
+            .unwrap()
+            .suggested_challenger
+    };
+    assert_eq!(
+        advice(request().first_visible_target(us(5)), &table).as_deref(),
+        Some("early")
+    );
+    assert_eq!(
+        advice(request(), &data(&r, "", 106)).as_deref(),
+        Some("early")
+    );
+    assert_eq!(
+        advice(request(), &data(&r, "fast", 98)).as_deref(),
+        Some("early")
+    );
+    assert_eq!(advice(request(), &data(&r, "control", 98)), None);
+    let saving = || request().power(Power::Saving).completion_target(us(50));
+    let energy = data(&saving(), "", 98);
+    assert_eq!(advice(saving().completion_target(us(1000)), &energy), None);
+    assert_eq!(advice(saving(), &energy).as_deref(), Some("early"));
+    assert_eq!(advice(saving(), &table), None);
+    assert_eq!(
+        r.review_verified_replies(&table, SCOPE, 31)
+            .unwrap()
+            .suggested_challenger,
+        None
+    );
+    assert!(base().review_verified_replies(&table, SCOPE, 32).is_err());
+    for cap in [0, 2048, usize::MAX] {
+        assert!(r.review_verified_replies(&table, SCOPE, cap).is_err());
+    }
+    assert!(
+        request()
+            .calibrate_verified_replies(&table, SCOPE, "control", "fast", 32)
+            .unwrap()
+            .review_verified_replies(&table, SCOPE, 32)
+            .is_err()
+    );
+    assert_eq!(r.plan().unwrap().explain_detailed(), baseline);
+    let single = |index: usize| request().candidates([catalog[index].clone()]);
+    assert!(
+        single(5)
+            .review_verified_replies(&table, SCOPE, 32)
+            .is_err()
+    );
+    let only = single(2)
+        .review_verified_replies(&table, SCOPE, 32)
+        .unwrap();
+    assert_eq!(only.baseline.plan.selected(), Some("control"));
+    assert!(only.comparisons.is_empty());
+    assert!(only.suggested_challenger.is_none());
+    let mut host = gen2::planning::HostSignals::at(std::time::Instant::now());
+    host.power_saving = Some(true);
+    assert!(rt.update_host_signals(host));
+    assert_eq!(
+        r.review_verified_replies(&table, SCOPE, 32).unwrap(),
+        review
+    );
+    assert!(
+        request()
+            .review_verified_replies(&table, SCOPE, 32)
+            .is_err()
+    );
+    assert_eq!(rt.residency().resident_mb(), 0);
+}

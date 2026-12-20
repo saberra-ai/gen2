@@ -1,4 +1,7 @@
-use super::{Decision, LoadPreview, Reason};
+use super::{
+    Calibration, CalibrationEvidence, CalibrationKey, CalibrationReview, Decision, LoadPreview,
+    Pair, PairMode, Reason, Recommendation,
+};
 use serde::Serialize;
 use std::{cmp::Reverse, collections::BTreeMap, fmt, time::Duration};
 
@@ -421,6 +424,121 @@ impl fmt::Display for DetailedExplanation {
             write!(f, "{evidence}")?;
         }
         Ok(())
+    }
+}
+
+/// Advisory comparisons against the same static winner, in baseline candidate order.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct ReplyCatalogReview {
+    /// Frozen request, including all rejected candidates and their reasons.
+    pub baseline: DetailedExplanation,
+    pub max_tokens: usize,
+    pub comparisons: Vec<ReplyComparison>,
+    /// Best qualified challenger that beat the control. None means no evidence
+    /// for switching. Check memory refusals even when there is no suggestion.
+    pub suggested_challenger: Option<String>,
+}
+
+/// One eligible challenger's result against the baseline winner.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct ReplyComparison {
+    /// Applied means the comparison ranked the pair by measured costs.
+    /// The original request keeps its static plan.
+    pub review: CalibrationReview,
+    pub evidence: Option<CalibrationEvidence>,
+    /// Projected pair winner after memory checks. None if neither fits or the
+    /// challenger lacks a usable key for this limit.
+    pub selected: Option<String>,
+}
+
+impl ReplyCatalogReview {
+    pub(crate) fn new(
+        baseline: DetailedExplanation,
+        table: &Calibration,
+        max_tokens: usize,
+        target: Option<Duration>,
+        key: impl Fn(&str) -> crate::Result<CalibrationKey>,
+    ) -> crate::Result<Self> {
+        let plan = &baseline.plan;
+        let control = plan.winner(target).ok_or_else(|| {
+            crate::Error::InvalidRequest("reply review needs an eligible control".into())
+        })?;
+        let control_key = key(&control.id)?;
+        let mut comparisons = Vec::new();
+        let mut best = None;
+        for challenger in plan.eligible().filter(|a| a.id != control.id) {
+            let comparison = match key(&challenger.id) {
+                Ok(challenger_key) => {
+                    let pair = Pair::new(
+                        table,
+                        (&control.id, control_key),
+                        (&challenger.id, challenger_key),
+                        plan.requirements.first_visible_target,
+                        PairMode::Replies { max_tokens },
+                    );
+                    ReplyComparison::project(pair, plan, control, challenger, target)
+                }
+                Err(_) => ReplyComparison::incompatible(control, challenger),
+            };
+            if comparison.review.applied
+                && comparison.selected.as_deref() == Some(challenger.id.as_str())
+            {
+                let rank = challenger.rank(&plan.requirements, Some(&comparison.review), target);
+                if best.as_ref().is_none_or(|prior| rank < *prior) {
+                    best = Some(rank);
+                }
+            }
+            comparisons.push(comparison);
+        }
+        let suggested_challenger = best.map(|rank| rank.id.to_owned());
+        Ok(Self {
+            baseline,
+            max_tokens,
+            comparisons,
+            suggested_challenger,
+        })
+    }
+}
+
+impl ReplyComparison {
+    fn project(
+        pair: Pair,
+        baseline: &Explanation,
+        control: &Alternative,
+        challenger: &Alternative,
+        target: Option<Duration>,
+    ) -> Self {
+        let mut plan = Explanation {
+            version: baseline.version,
+            pinned: baseline.pinned,
+            host: baseline.host,
+            requirements: baseline.requirements.clone(),
+            candidates: vec![control.clone(), challenger.clone()],
+            calibration: None,
+        };
+        pair.evaluate(&mut plan, target);
+        Self {
+            selected: plan.winner(target).map(|winner| winner.id.clone()),
+            evidence: pair.evidence_for(&plan).map(|e| *e),
+            review: plan.calibration.expect("pair evaluation records a review"),
+        }
+    }
+
+    fn incompatible(control: &Alternative, challenger: &Alternative) -> Self {
+        Self {
+            review: CalibrationReview {
+                control_id: control.id.clone(),
+                challenger_id: challenger.id.clone(),
+                control: None,
+                challenger: None,
+                recommendation: Recommendation::Incompatible,
+                applied: false,
+            },
+            evidence: None,
+            selected: None,
+        }
     }
 }
 
