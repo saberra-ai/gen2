@@ -30,6 +30,20 @@ cargo run --locked --example embedded_runtime -- "$GEN2_DEFAULT_MODEL" "$data" "
 GEN2_CANCEL_AFTER_TEXT=1 cargo run --locked --example embedded_runtime -- "$GEN2_DEFAULT_MODEL" "$data" "Count to 100."
 ```
 
+## Reduce time to first text and completion
+
+Measure from submission to the first visible text and to the finished reply. A prepared prompt can make the first interval a few milliseconds while the rest of the reply still takes hundreds. Keep separate measurements for background preparation, cache misses and cancellations.
+
+| What the app knows | What to try |
+| --- | --- |
+| A request is likely, but the input is unknown | Keep the approved model resident within budget. For independent requests, [prepare a cleared context](#prepare-an-empty-context-before-the-first-request). |
+| The user is still editing | With permission, [prepare the stable prefix](#prepare-text-while-the-input-grows) when idle. Submit immediately on confirmation. |
+| The exact message is ready before submission | [Prepare the complete message](#prepare-a-complete-message) and stream the real turn. Use the [live forecast](#refresh-the-forecast-during-a-live-turn) if the input changes. |
+| Most output repeats the input | [Measure prompt lookup](#compare-prompt-lookup-widths) and check cancellation through slot release. |
+| The app needs a longer original answer | [Compare ordinary and draft decoding](#choose-whether-to-draft-on-a-loaded-pair) on the device at the expected length. Include load time, memory and the first-text target in the decision. |
+
+For [16-token writing on one M4 Pro](../benches/results/embedded/latency/resident/message/forecast/README.md), a prepared Qwen3 0.6B turn reached first text in 2.47 ms and completion in 72.9 ms at p95. Llama 3.2 3B took 1.58 ms and 230.2 ms. Preparation took 148 ms and 446 ms at p95 respectively. Those costs move off the submission path only when the app has enough lead time.
+
 ## Choose the application's prompt context
 
 For local llama.cpp, use `Runtime::builder().include_meta(false).build()?` if the host supplies its own identity and context. This omits the built-in Pio Chat identity, device and date. Host instructions, personas and the model's own template remain in effect. When using advanced settings, call `include_meta` after `settings`. The default remains enabled for compatibility. The legacy `PIO_DISABLE_META_PROMPT=1` process override still takes precedence.
@@ -1335,6 +1349,8 @@ The preview compares the model variant, session owner, conversation fingerprint 
 
 An unfinished task, revoked or consumed hint, edit, extra message, incompatible model or insufficient evidence returns `None`. Submit promptly even if no estimate is available. If the hint changes after a preview, [refresh the forecast on the stream](#refresh-the-forecast-during-a-live-turn). The [held-out comparison](../benches/results/embedded/latency/resident/message/forecast/README.md) scores both estimates on the same requests.
 
+The preview checks the loaded model's verified fingerprint and context size. Switching weight files or KV precision can invalidate a forecast even when the rendered token count stays the same. The [variant test](../benches/results/embedded/generation/variants/README.md) exercises this check before submission and again when attaching a live observer.
+
 ### Refresh the forecast during a live turn
 
 Use `stream_with_retained_forecast` when an edit or withdrawal can invalidate the preview. With execution history enabled, the controller publishes the retained and full prompt counts before it queues the first batch or starts sampling. Equal counts indicate a verified complete message with zero prompt tokens left to process. A withdrawn hint cannot use the forecast for that full match. The caller can look up a forecast without guessing those counts or blocking generation.
@@ -1362,6 +1378,8 @@ Consume the stream immediately. On a UI update, call `watch.as_ref().and_then(|w
 The host still supplies a verified key for a comparable workload. An ineligible turn can run without a handle. A handle can stay empty if the backend starts cold or the request is cancelled before prefill. A published `boundary()` with no estimate can mean an edit produced a new input size with fewer than 30 matching observations. Keep streaming in all three cases. After release, inspect `ExecutionAnalysis::retained_boundary` for the observed counts and time. The [live comparison](../benches/results/embedded/latency/resident/forecast/live/README.md) measures both the application read and the actual inference time.
 
 ### Forecast independent generations
+
+Use the key for the model that will answer. With a verified ordinary load, the schedule checks the artifact and execution settings, including KV precision and context size. A fully trained profile for a different variant returns `None`. This leaves the request runnable. The host still supplies the device, workload, length and residency information. For loads without a verified fingerprint the host must also ensure variant compatibility. A direct table lookup has no loaded model to check.
 
 Two requests can both have resident weights and cold KV, yet only one pays to create a native context. A verified generation records which path it took. The [paired forecast experiment](../benches/results/embedded/generation/README.md) shows how pooling the paths affected short-response estimates.
 

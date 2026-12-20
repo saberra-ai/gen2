@@ -892,6 +892,10 @@ The [complete-message forecast](../../benches/results/embedded/latency/resident/
 
 Two preliminary Qwen runs gave different text between ordinary and prepared execution. The separate diagnostic also observed differing ordinary replies with no preparation. The tested fixed batch limit requires explicit runtime opt-in. The evidence covers a single writing family and excludes worker time from dispatch latency.
 
+## Forecasts across model configurations
+
+The [verified variant matrix](../../benches/results/embedded/generation/variants/README.md) reproduced a one-shot forecast from the wrong KV precision. The planner now checks the fingerprint and context from the verified load. Two Metal runs each trained nine profiles, returned all nine matching predictions and withheld all 18 mismatches. All prepared streams completed, including the six per run without a forecast. The Q8 weight file was re-encoded from Q4 solely to exercise artifact identity. Quality and speed comparisons between these files remain untested.
+
 ## One-token completion
 
 The [whole-turn forecast](../embedded-runtime.md#forecast-a-complete-reply) includes work after a one-token answer. For a qualified pair in balanced mode, the planner ranks one-token completion by measured p95 after first-visible lateness and quality. A [verified catalog test](../../tests/verified_calibration.rs) checks the selected plan, the first-text override, power saving and EXPLAIN using synthetic measurements.
