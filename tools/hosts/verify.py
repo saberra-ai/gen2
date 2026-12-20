@@ -93,7 +93,8 @@ def install_lease(pio, negotiated):
         run(pio, "git", "apply", HERE / "negotiate_lease.patch")
 
 
-def verify(pio, engine, smoke, sockets=False, loss=False, lease=False, negotiated=False):
+def verify(pio, engine, smoke, sockets=False, loss=False, lease=False, negotiated=False,
+           *, mixed_loss=False, require_lease=False):
     native = pio / "native"
     target = next(line.split()[1] for line in run(native, "rustc", "-vV", capture=True).splitlines()
                   if line.startswith("host:"))
@@ -139,10 +140,13 @@ def verify(pio, engine, smoke, sockets=False, loss=False, lease=False, negotiate
             raise RuntimeError("smoke did not run with the pinned host and engine")
     if sockets:
         paired.replay(native, hashlib.sha256(pin).hexdigest(), FLOCK)
-    if loss:
-        process_loss.replay(native, hashlib.sha256(pin).hexdigest(), FLOCK, legacy)
-    if (smoke or sockets or loss) and inventory(engine) != pin:
-        raise RuntimeError("candidate changed during verification")
+    try:
+        if loss:
+            process_loss.replay(native, hashlib.sha256(pin).hexdigest(), FLOCK, legacy,
+                                mixed_loss=mixed_loss, require_lease=require_lease)
+    finally:
+        if (smoke or sockets or loss) and inventory(engine) != pin:
+            raise RuntimeError("candidate changed during verification")
 
 
 def main():
@@ -159,7 +163,16 @@ def main():
                       help="use a separate heartbeat service in the disposable paired hosts")
     mode.add_argument("--negotiate-lease", action="store_true",
                       help="opt in on v1 and check both mixed pairs with --process-loss")
+    mode.add_argument("--mixed-loss", action="store_true",
+                      help="test negotiated v1 and terminate each endpoint in both mixed pairs")
+    mode.add_argument("--require-lease", action="store_true",
+                      help="decline mixed generation and verify upgraded v1 loss handling")
     args = parser.parse_args()
+    if (args.mixed_loss or args.require_lease) and not args.process_loss:
+        parser.error("mixed-version checks require --process-loss")
+    os.environ.pop("GEN2_REQUIRE_PEER_LEASE", None)
+    if args.require_lease:
+        os.environ["GEN2_REQUIRE_PEER_LEASE"] = "1"
     if (args.peer_lease or args.negotiate_lease) and not (args.process_loss or args.paired):
         parser.error("heartbeat modes require --process-loss or --paired")
     engine = args.engine.resolve(strict=True)
@@ -187,7 +200,8 @@ def main():
             dest.mkdir()
             shutil.copyfile(process_loss.FIXTURE, dest / "process_loss.rs")
         verify(pio, engine, args.smoke, args.paired, args.process_loss,
-               args.peer_lease, args.negotiate_lease)
+               args.peer_lease, args.negotiate_lease or args.mixed_loss or args.require_lease,
+               mixed_loss=args.mixed_loss, require_lease=args.require_lease)
 
 
 if __name__ == "__main__":

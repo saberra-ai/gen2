@@ -43,7 +43,13 @@ async def shutdown(proc):
         raise RuntimeError("unexpected output or failure after shutdown")
 
 
-async def exchange(origin, compute, engine, flock, victim):
+class MissedCancellation(RuntimeError):
+    def __init__(self, receipt):
+        super().__init__(f"compute settled without native cancellation after {receipt['observation_us']} us")
+        self.receipt = receipt
+
+
+async def exchange(origin, compute, engine, flock, victim, *, expect_decline=False):
     ids = []
     for role, proc in (("origin", origin), ("compute", compute)):
         await read(proc, "role", role)
@@ -62,6 +68,15 @@ async def exchange(origin, compute, engine, flock, victim):
     await read(origin, "denied", "ok")
     await send(compute, "grant")
     await read(compute, "granted", "ok")
+    if expect_decline:
+        await send(origin, "lookup", "expect_decline")
+        await read(origin, "declined", "ok")
+        await send(compute, "arm", "expect_decline")
+        await read(compute, "idle", "ok")
+        await shutdown(origin)
+        await shutdown(compute)
+        return dict(lost="neither", before_grant="denied", control="model_verified",
+                    outcome="lease_required", generations_started=0, shutdown="ok")
     await send(origin, "lookup")
     await read(origin, "bound", "ok")
     await send(compute, "arm")
@@ -101,26 +116,35 @@ async def exchange(origin, compute, engine, flock, victim):
         await read(survivor, outcome, "ok")
     elapsed_us = (monotonic_ns() - start) // 1000
     await shutdown(survivor)
+    receipt = dict(lost=victim, before_grant="denied", control="bound", partial=True,
+                   pending=True, outcome=outcome, observation_us=elapsed_us, shutdown="ok")
     if outcome == "settled_without_cancellation":
-        raise RuntimeError(f"compute settled without native cancellation after {elapsed_us} us")
-    return dict(lost=victim, before_grant="denied", control="bound", partial=True,
-                pending=True, outcome=outcome, observation_us=elapsed_us, shutdown="ok")
+        raise MissedCancellation(receipt)
+    return receipt
 
 
-async def launch(binary, native, engine, flock, victim, *, compute_binary=None):
+async def launch(binary, native, engine, flock, victim, *, compute_binary=None, require_lease=False):
+    mixed = compute_binary is not None and compute_binary != binary
+    if mixed and require_lease and victim != "neither":
+        raise ValueError("a declined generation cannot exercise live peer loss")
     children = []
     with tempfile.TemporaryDirectory(prefix="gen2-pair-") as root:
         try:
             for role, executable in (("origin", binary), ("compute", compute_binary or binary)):
                 directory = Path(root) / role
                 directory.mkdir(mode=0o700)
+                env = dict(os.environ, TMPDIR=str(directory))
+                env.pop("GEN2_REQUIRE_PEER_LEASE", None)
+                if require_lease:
+                    env["GEN2_REQUIRE_PEER_LEASE"] = "1"
                 proc = await asyncio.create_subprocess_exec(
                     "/usr/bin/sandbox-exec", "-f", paired.SANDBOX, executable, "--process-loss",
-                    role, os.environ["PIO_MODEL"], cwd=native, env=dict(os.environ, TMPDIR=str(directory)),
+                    role, os.environ["PIO_MODEL"], cwd=native, env=env,
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL)
                 children.append(proc)
-            return await asyncio.wait_for(exchange(*children, engine, flock, victim), timeout=300)
+            run = exchange(*children, engine, flock, victim, expect_decline=mixed and require_lease)
+            return await asyncio.wait_for(run, timeout=300)
         finally:
             for proc in children:
                 if proc.returncode is None:
@@ -139,7 +163,9 @@ def check_lease_timing(outcome):
         raise RuntimeError("peer loss exceeded the two-second observation limit")
 
 
-def replay(native, engine, flock, legacy=None):
+def replay(native, engine, flock, legacy=None, *, mixed_loss=False, require_lease=False):
+    if mixed_loss and require_lease or (mixed_loss or require_lease) and legacy is None:
+        raise ValueError("select one mixed-version policy with a standard executable")
     binary = paired.build(native)
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     print("process_fixture_sha256=" + digest, flush=True)
@@ -148,14 +174,26 @@ def replay(native, engine, flock, legacy=None):
         if standard == digest:
             raise RuntimeError("mixed pairs require two distinct binaries")
         print("standard_fixture_sha256=" + standard, flush=True)
-        for role, origin, compute in (("origin", legacy, binary), ("compute", binary, legacy)):
-            outcome = asyncio.run(launch(origin, native, engine, flock, "neither",
-                                         compute_binary=compute))
+    mixed = [("origin", legacy, binary), ("compute", binary, legacy)] if legacy else []
+    cases = [(role, origin, compute, "neither") for role, origin, compute in mixed]
+    cases.extend((None, binary, binary, victim) for victim in ("neither", "compute", "origin"))
+    if mixed_loss:
+        cases.extend((role, origin, compute, victim) for role, origin, compute in mixed
+                     for victim in ("compute", "origin"))
+    misses = []
+    for role, origin, compute, victim in cases:
+        try:
+            outcome = asyncio.run(launch(origin, native, engine, flock, victim,
+                                         compute_binary=compute, require_lease=require_lease))
+        except MissedCancellation as error:
+            if not mixed_loss or role is None:
+                raise
+            outcome = error.receipt
+            misses.append(f"standard {role}, lost {victim}")
+        if role is not None:
             outcome["standard_endpoint"] = role
-            print(json.dumps(outcome, sort_keys=True), flush=True)
-            check_lease_timing(outcome)
-    for victim in ("neither", "compute", "origin"):
-        outcome = asyncio.run(launch(binary, native, engine, flock, victim))
         print(json.dumps(outcome, sort_keys=True), flush=True)
-        if legacy is not None:
+        if legacy is not None and (role is None or (victim == "neither" and not require_lease)):
             check_lease_timing(outcome)
+    if misses:
+        raise RuntimeError("missing native cancellation in " + " and ".join(misses))

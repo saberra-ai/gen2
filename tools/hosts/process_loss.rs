@@ -74,7 +74,13 @@ async fn service(h: &HostHandle, g: Decimal, peer: &str, path: PathBuf) -> Resul
         .recv_timeout(Duration::from_secs(10))??;
     grant(h, peer, PeerService::ChatInference, 0, true)?;
     send("granted", "ok")?;
-    receive("arm")?;
+    if receive("arm")? == "expect_decline" {
+        assert_eq!(pio_flock::peer_start_count(), 0);
+        assert_eq!(peer_partial_count(), 0);
+        assert_eq!(peer_cancel_count(), 0);
+        assert_eq!(peer_settled_count(), 0);
+        return send("idle", "ok");
+    }
     let before = peer_partial_count();
     assert!(before <= 1 && peer_cancel_count() == 0 && peer_settled_count() == 1);
     send("armed", "ok")?;
@@ -126,7 +132,7 @@ async fn origin(h: &HostHandle, g: Decimal, peer: &str) -> Result<()> {
         }
     }
     send("denied", "ok")?;
-    receive("lookup")?;
+    let expect_decline = receive("lookup")? == "expect_decline";
     let started = Instant::now();
     let model = loop {
         match router.model(peer) {
@@ -164,7 +170,14 @@ async fn origin(h: &HostHandle, g: Decimal, peer: &str) -> Result<()> {
         max_tokens: 128,
         max_output_bytes: 8192,
     };
-    let control = completed(&mut router.generate(peer, request.clone())?).await?;
+    let control = completed(&mut router.generate(peer, request.clone())?).await;
+    if expect_decline {
+        let denial = control.unwrap_err();
+        assert_eq!(denial.code, ErrorCode::Denied);
+        assert_eq!(denial.message, "Peer generation requires heartbeat support");
+        return send("declined", "ok");
+    }
+    let control = control?;
     assert!(
         control.attempt_id == request.attempt_id
             && control.step_id == request.step_id

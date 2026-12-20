@@ -135,7 +135,7 @@ to **one of its own children** and verifies the exit signal. Losing the
 compute process must give the origin `Interrupted`. Losing the origin
 must advance the compute worker's native cancellation counter. The
 survivor must close normally. Cleanup stops remaining test children
-even on failure. Only the successful path emits an outcome receipt.
+even on failure. The default check stops on a missed cancellation.
 
 `observation_us` spans the supervisor's kill request, process exit and
 receipt from the survivor. It includes transport detection and pipe
@@ -198,3 +198,39 @@ from the kill request through the survivor's receipt, including the
 one-second expiry and time to report the result. An overrun prints the
 observation and fails the command. This limit applies only to this
 loopback experiment. Mixed pairs retain the original disconnect behavior.
+
+### Check loss during a rolling upgrade
+
+The following two commands test different host policies. Each uses the
+same granted model, fresh profiles and two instrumented builds of Pio.
+Keep the macOS setup and approved model from the process loss check.
+
+```sh
+nice -n 14 python3 -B tools/hosts/verify.py /path/to/pio --process-loss --mixed-loss
+nice -n 14 python3 -B tools/hosts/verify.py /path/to/pio --process-loss --require-lease
+```
+
+Use `--mixed-loss` to find failures while supporting ordinary v1 generation.
+It runs the five negotiation checks, then terminates each endpoint in
+each upgrade order. A mixed pair still has to interrupt the caller or
+cancel the native generation. Only the upgraded pair uses the two-second
+deadline. A missed mixed-pair cancellation emits a
+`settled_without_cancellation` receipt after clean shutdown. The verifier
+collects the other direction and exits with an error. Missing receipts,
+pairing failures and other protocol errors still stop the check immediately.
+
+Use `--require-lease` when accepting an unmonitored job would be worse than
+declining the request. This sets `GEN2_REQUIRE_PEER_LEASE=1` in the disposable
+[negotiated host](negotiate_lease.patch). An upgraded origin declines before
+sending to a standard compute peer. An upgraded compute peer checks the
+grant before declining a standard origin. The request returns `Denied`
+with an explicit heartbeat requirement. Neither side retries generation.
+The check requires verified model lookup, that exact denial and zero
+started, settled, partial or cancelled generations at the worker. Both
+upgraded endpoints must still deliver a healthy reply and pass both loss
+tests. Model lookup and dictation keep their original protocol.
+
+This switch belongs to the isolated Pio fixture. It does not change the
+Gen2 library, deployed hosts or Flock's service permissions. Run
+`python3 -B -m unittest discover -s tools/hosts` for the supervisor tests
+and archived results on any platform.

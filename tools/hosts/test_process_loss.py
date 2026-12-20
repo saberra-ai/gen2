@@ -84,6 +84,39 @@ class ProcessLossTests(unittest.IsolatedAsyncioTestCase):
             await process_loss.exchange(origin, compute, "gen2", "pin", "origin")
         compute.wait.assert_awaited_once()
 
+    async def test_strict_mixed_pair_requires_verified_decline_and_idle_compute(self):
+        for reply, state in (("declined", "idle"), ("denied", "idle"), ("declined", "armed")):
+            origin = endpoint("origin", ["paired", "denied", reply, "shutdown"])
+            compute = endpoint("compute", ["paired", "granted", state, "shutdown"])
+            check = process_loss.exchange(origin, compute, "gen2", "pin", "neither", expect_decline=True)
+            if reply == "declined" and state == "idle":
+                result = await check
+                self.assertEqual(result["generations_started"], 0)
+                self.assertEqual(result["outcome"], "lease_required")
+                for proc in (origin, compute):
+                    proc.kill.assert_not_called()
+                    proc.wait.assert_awaited_once()
+                    self.assertIn(b"expect_decline", proc.stdin.write.call_args.args[0])
+            else:
+                with self.assertRaisesRegex(RuntimeError, "invalid process receipt"):
+                    await check
+
+    async def test_explicit_policy_overrides_process_environment(self):
+        for required in (True, False):
+            children = [endpoint("origin", []), endpoint("compute", [])]
+            with patch.dict("os.environ", PIO_MODEL="/unused", GEN2_REQUIRE_PEER_LEASE="1"), patch(
+                "asyncio.create_subprocess_exec", side_effect=children
+            ) as spawn, patch.object(process_loss, "exchange", new_callable=AsyncMock) as exchange:
+                await process_loss.launch("old", ".", "gen2", "pin", "neither",
+                                          compute_binary="new", require_lease=required)
+                self.assertEqual(exchange.await_args.kwargs["expect_decline"], required)
+                for call in spawn.call_args_list:
+                    self.assertEqual(call.kwargs["env"].get("GEN2_REQUIRE_PEER_LEASE"),
+                                     "1" if required else None)
+        with self.assertRaisesRegex(ValueError, "declined generation"):
+            await process_loss.launch("old", ".", "gen2", "pin", "origin",
+                                      compute_binary="new", require_lease=True)
+
     async def test_pairing_failure_cleans_up_both_children_without_disclosing_inputs(self):
         origin = endpoint("origin", self.origin)
         compute = endpoint("compute", self.compute, words="different private comparison")
@@ -112,7 +145,8 @@ class NegotiationTests(unittest.TestCase):
             new.write_bytes(b"negotiated")
             runs = []
 
-            async def simulate(binary, native, engine, flock, victim, *, compute_binary=None):
+            async def simulate(binary, native, engine, flock, victim, *, compute_binary=None, require_lease=False):
+                self.assertFalse(require_lease)
                 runs.append((binary, compute_binary or binary, victim))
                 return dict(lost=victim, observation_us=6_000_000 if victim == "neither" else 950_000)
 
@@ -131,6 +165,33 @@ class NegotiationTests(unittest.TestCase):
             self.assertEqual([row.get("standard_endpoint") for row in rows],
                              ["origin", "compute", None, None, None])
 
+    def test_mixed_loss_collects_both_misses_then_fails(self):
+        with tempfile.TemporaryDirectory() as root:
+            old, new = Path(root) / "old", Path(root) / "new"
+            old.write_bytes(b"standard")
+            new.write_bytes(b"negotiated")
+
+            async def simulate(origin, native, engine, flock, victim, *, compute_binary, require_lease):
+                self.assertFalse(require_lease)
+                mixed = origin != compute_binary
+                if mixed and victim == "origin":
+                    raise process_loss.MissedCancellation(dict(
+                        lost=victim, outcome="settled_without_cancellation", observation_us=7_000_000))
+                return dict(lost=victim, observation_us=30_000_000 if mixed or victim == "neither" else 900_000)
+
+            log = io.StringIO()
+            with patch.object(process_loss.paired, "build", return_value=new), \
+                    patch.object(process_loss, "launch", simulate), redirect_stdout(log):
+                with self.assertRaisesRegex(RuntimeError, "standard origin.*standard compute"):
+                    process_loss.replay(root, "gen2", "pin", old, mixed_loss=True)
+            rows = [json.loads(line) for line in log.getvalue().splitlines() if line.startswith("{")]
+            self.assertEqual(len(rows), 9)
+            self.assertEqual([(r["standard_endpoint"], r["lost"]) for r in rows[5:]],
+                             [("origin", "compute"), ("origin", "origin"),
+                              ("compute", "compute"), ("compute", "origin")])
+            for row in (rows[6], rows[8]):
+                self.assertEqual(row["outcome"], "settled_without_cancellation")
+
     def test_brief_controls_and_slow_disconnects_cannot_qualify(self):
         for lost, elapsed in (("neither", 1_000_000), ("compute", 2_000_001), ("origin", 2_000_001)):
             with self.subTest(lost=lost), self.assertRaises(RuntimeError):
@@ -138,6 +199,41 @@ class NegotiationTests(unittest.TestCase):
 
 
 class ArchivedLossTests(unittest.TestCase):
+    def test_rolling_upgrade_records_failures_and_strict_denials_separately(self):
+        record = json.loads((process_loss.HERE / "mixed-loss-record.json").read_text())
+        self.assertFalse(record["gen2_dirty"])
+        mixed, strict = record["mixed_loss"], record["require_lease"]
+        self.assertEqual(mixed["result"], "failed_native_cancellation")
+        self.assertEqual(strict["result"], "passed")
+        process_loss.paired.check_receipts("\n".join(mixed["paired"]),
+                                          record["gen2_inventory"], record["flock"])
+        for policy in (mixed, strict):
+            self.assertNotEqual(policy["standard_fixture_sha256"], policy["process_fixture_sha256"])
+            expected = {(None, "neither"): "delivered", (None, "compute"): "interrupted",
+                        (None, "origin"): "native_cancelled"}
+            for role in ("origin", "compute"):
+                if policy is strict:
+                    expected[role, "neither"] = "lease_required"
+                else:
+                    expected[role, "neither"] = "delivered"
+                    expected[role, "compute"] = "interrupted"
+                    expected[role, "origin"] = "settled_without_cancellation"
+            for row in policy["attempts"]:
+                role = row.get("standard_endpoint")
+                self.assertEqual(row["outcome"], expected.pop((role, row["lost"])))
+                self.assertEqual((row["before_grant"], row["shutdown"]), ("denied", "ok"))
+                if row["outcome"] == "lease_required":
+                    self.assertEqual(row["control"], "model_verified")
+                    self.assertEqual(row["generations_started"], 0)
+                    self.assertNotIn("observation_us", row)
+                else:
+                    self.assertEqual(row["control"], "bound")
+                    self.assertTrue(row["partial"] and row["pending"])
+                    self.assertGreater(row["observation_us"], 0)
+                    if role is None or row["lost"] == "neither":
+                        process_loss.check_lease_timing(row)
+            self.assertFalse(expected)
+
     def test_negotiated_v1_in_both_upgrade_orders_and_both_loss_directions(self):
         record = json.loads((process_loss.HERE / "negotiated-loss-record.json").read_text())
         self.assertFalse(record["gen2_dirty"])

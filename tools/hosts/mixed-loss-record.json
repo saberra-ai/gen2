@@ -1,0 +1,214 @@
+{
+  "paired_fixture": {
+    "paired.patch": "da2c9a41acd0fe7046207323cbe0adf2ba9fdf041eb475c20dca64e3e3714b77",
+    "loopback.sb": "ce7d9926903acfb42e03cfaf587c79201ff8acb4f61c8396f1a0fe8d43159182",
+    "paired.py": "de9af873430f7a6ce7bf1dfa9ca98fe4686f1be12fd2300f1718093ed5b4d921"
+  },
+  "loss_fixture": {
+    "process_loss.patch": "2e14071106f3e49dda7370fddd76e5eed093911150efa1b1af7f875ee73e5879",
+    "process_loss.rs": "250bf9fc3ebdfde67129a6ca2d27743ea77ce843c319af4a807de3d96341ac71",
+    "process_loss.py": "d12b7c840545985ecb5e61b478cc7208a370ea2ad3d6e94b19373eb1f31ceb84"
+  },
+  "peer_lease": {
+    "peer_lease.patch": "3f9fb4938a94bdc9040da510e9f6f92790f984e0686f35e15afd81a2c0edc7e1",
+    "peer_lease.rs": "4ccd4ada989de689687d7e3ea43611591cd02e23afc5e7802a93a816341d91f5",
+    "negotiate_lease.patch": "ea126c99e948bd8bd8787982f86e8c0d428ee0e36fc26446ab96883b5db1dcfb"
+  },
+  "pio": "adfabed13c6106df5240f2e90e729bac8c173308",
+  "flock": "4c086272fe40ff6de7afc34cbbe3c8ebbd1d4946",
+  "gen2_head": "4f7591aea63717d3ca7a65ef336c8abf9f6775ee",
+  "gen2_dirty": false,
+  "gen2_inventory": "e59c44b767323a7faffd8c3bacd39033ed973205e3210a2947137b7905c0170d",
+  "gen2_features": [
+    "asr-dynamic",
+    "backend-asr-onnx",
+    "backend-llamacpp",
+    "onnx-dynamic"
+  ],
+  "host_lock": "4dba0e3729a6051aeae703643b7ef3ac52723a48348fe2daa5a42476fef1cbbb",
+  "target": "aarch64-apple-darwin",
+  "host_patch": "a51a5c72d965b3c1f610dfd0ebdb3f1f234d5cd0dd038566e7f80e17dceabaeb",
+  "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
+  "host": "Apple M4 Pro 64 GB, macOS 26.3 arm64",
+  "rustc": "1.95.0",
+  "model": "LFM2.5-1.2B-Instruct Q4_K_M",
+  "model_sha256": "856aeee6d85ac684b1db8dee48795b44fc06731ecda03aee36ece682413a9b9a",
+  "speech_manifest_sha256": "8cd94f24f677b74f9e92306039491f23e3e22863205e59a5bdda322026f98f8c",
+  "onnx_runtime_sha256": "f958c8c8f50a787f64cd13aa5f07710b97075d9869c6983dc0001d2452100eaa",
+  "wav_sha256": "796da0040d50887b05a7a5217b5b29cc0876d2e817a53e19e8bdeb5bcae71c41",
+  "supervisor_sha256": "ce2e5d99cf7ab65a1944700d741c5029d8cf451c71301b10f52cb157f0ba7891",
+  "mixed_loss": {
+    "standard_fixture_sha256": "f29a1106efc03f790398df83a7973872a9a136d530658eaccbabae59e3122975",
+    "process_fixture_sha256": "340e1d17cf91f1f3843f54e2e34c82cfe966449bc34f8dc3d12ad55f2ee4c61a",
+    "attempts": [
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "neither",
+        "observation_us": 10008033,
+        "outcome": "delivered",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok",
+        "standard_endpoint": "origin"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "neither",
+        "observation_us": 9431431,
+        "outcome": "delivered",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok",
+        "standard_endpoint": "compute"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "neither",
+        "observation_us": 8593980,
+        "outcome": "delivered",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "compute",
+        "observation_us": 918297,
+        "outcome": "interrupted",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "origin",
+        "observation_us": 968542,
+        "outcome": "native_cancelled",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "compute",
+        "observation_us": 30038099,
+        "outcome": "interrupted",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok",
+        "standard_endpoint": "origin"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "origin",
+        "observation_us": 8275036,
+        "outcome": "settled_without_cancellation",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok",
+        "standard_endpoint": "origin"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "compute",
+        "observation_us": 30048261,
+        "outcome": "interrupted",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok",
+        "standard_endpoint": "compute"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "origin",
+        "observation_us": 7519208,
+        "outcome": "settled_without_cancellation",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok",
+        "standard_endpoint": "compute"
+      }
+    ],
+    "paired": [
+      "paired=true flock=4c086272fe40ff6de7afc34cbbe3c8ebbd1d4946",
+      "before_grant=denied",
+      "grants=chat_and_dictation",
+      "engine=local.e59c44b767323a7faffd8c3bacd39033ed973205e3210a2947137b7905c0170d model=approved",
+      "chat=bound nonce=matched",
+      "overflow=context_limit",
+      "competing_chat=busy",
+      "foreground=ok dictation=ok peer=pending",
+      "cancel=native_cancelled_after_partial",
+      "receiver_drop=native_cancelled_after_partial",
+      "revoke=native_cancelled_after_partial",
+      "after_revoke=denied",
+      "origin_stop=native_cancelled_after_partial",
+      "paired_shutdown=ok"
+    ],
+    "result": "failed_native_cancellation"
+  },
+  "require_lease": {
+    "standard_fixture_sha256": "37bca154ec8ec903c1ad225398e4392033929c25a041578d19d76d18aff813e2",
+    "process_fixture_sha256": "0ea55c709ec674e6c92bd4005fe31fa59cb6136c695fb88d3080999651e0107f",
+    "attempts": [
+      {
+        "before_grant": "denied",
+        "control": "model_verified",
+        "generations_started": 0,
+        "lost": "neither",
+        "outcome": "lease_required",
+        "shutdown": "ok",
+        "standard_endpoint": "origin"
+      },
+      {
+        "before_grant": "denied",
+        "control": "model_verified",
+        "generations_started": 0,
+        "lost": "neither",
+        "outcome": "lease_required",
+        "shutdown": "ok",
+        "standard_endpoint": "compute"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "neither",
+        "observation_us": 10442542,
+        "outcome": "delivered",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "compute",
+        "observation_us": 915990,
+        "outcome": "interrupted",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "origin",
+        "observation_us": 941705,
+        "outcome": "native_cancelled",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok"
+      }
+    ],
+    "result": "passed"
+  }
+}

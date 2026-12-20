@@ -619,6 +619,8 @@ Point an isolated Pio build at the candidate Gen2 commit. Verify Cargo resolutio
 
 Map local chat and authorized peer work to separate priorities. Propagate peer disconnect and cancellation to the active turn. Keep peer authentication, service limits, and tool execution policy in the host. Test Pio chat, peer generation, and dictation together. Verify cancellation and error mapping through the host's actual stream, including partial replies.
 
+Exercise [both upgrade orders](../../tools/hosts/README.md#check-loss-during-a-rolling-upgrade) on the same service. Check healthy delivery before terminating each endpoint during generation. A clean worker shutdown alone cannot establish native cancellation. Test a host policy that requires negotiated heartbeats separately. Verify that an unsupported call returns a specific denial before starting work and that two upgraded peers still deliver replies and detect loss. Keep refusal and successful cancellation as separate outcomes.
+
 ### 7.4 Time an independent developer integration
 
 Give a developer unfamiliar with Gen2 an existing Rust app and the public guide. Start with the documented Rust toolchain, an empty Gen2 cache, and no installed model. Start the timer when the developer opens the guide. Include dependencies, any native prerequisites, approved model acquisition, compilation, and application changes. Disable the network and restart the app. Stop when its new feature returns a correct local result.

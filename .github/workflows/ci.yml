@@ -182,7 +182,7 @@ jobs:
         run: |
           python3 -B -m unittest discover -s benches
           python3 -B benches/responsiveness.py benches/results/embedded/latency/*.jsonl
-          python3 -B -m unittest discover -s tools/hosts -p test_paired.py
+          python3 -B -m unittest discover -s tools/hosts
           python3 -B -m unittest discover -s benches/soak -p test_check.py
           for record in benches/results/embedded/soak/*.jsonl; do
             python3 -B benches/soak/check.py "$record"

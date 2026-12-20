@@ -169,3 +169,43 @@ The upgraded host also passed all 14 paired checks with chat and dictation
 in one process. This is a disposable host patch. Deployed Pio, mixed-pair
 loss detection, network stalls, suspended apps and cross-device behavior
 remain unqualified.
+
+## Abrupt loss during a rolling upgrade
+
+A healthy mixed pair can deliver a reply and still miss native
+cancellation when the caller disappears. Both upgrade orders failed
+that check. The [strict opt-in](README.md#check-loss-during-a-rolling-upgrade)
+declined both mixed calls after verifying the approved model. Neither
+worker returned a generation handle. Both endpoints shut down normally.
+Requiring heartbeats therefore removes mixed-version generation until
+the second endpoint upgrades.
+
+The [record](mixed-loss-record.json) covers one observation per case on
+a shared M4 Pro with Gen2 `4f7591ae`, Pio `adfabed1`, Flock `4c086272`
+and the approved LFM2.5 1.2B Q4_K_M. Times in seconds run from a pending
+request to delivery for healthy pairs and from the supervisor's kill
+request to the survivor's receipt for the other two columns.
+
+| Policy and peers | Healthy | Compute lost, caller interrupted | Caller lost, compute settled |
+| --- | ---: | ---: | ---: |
+| Compatible, standard caller | 10.008 | 30.038 | 8.275, no cancellation confirmed |
+| Compatible, standard compute | 9.431 | 30.048 | 7.519, no cancellation confirmed |
+| Compatible, both upgraded | 8.594 | 0.918 | 0.969, cancelled |
+| Required, both upgraded | 10.443 | 0.916 | 0.942, cancelled |
+
+Each loss case used a fresh pair. The supervisor waited for partial
+native output and a pending caller before terminating its own child.
+An unconfirmed cancellation counts as a failure even when the surviving
+worker closes cleanly. The compatibility check exits with an error
+after collecting both misses. Only fully upgraded pairs use the two-second
+loss threshold. The observations include transport detection and reporting.
+They do not measure native slot release latency.
+
+The strict test used the command-line verifier. The compatibility test
+called the same verifier from Python in a detached test checkout with a
+warmed Cargo build directory. The source inventory and lockfile matched
+across builds. The record keeps separate executable digests. The
+compatibility build also passed 14 checks in a separate two-profile
+process, including foreground chat, dictation and revocation. This remains
+a host experiment on loopback. Deployed Pio, physical peers, stalls,
+sleep and energy costs remain open.

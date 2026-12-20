@@ -10,15 +10,30 @@
  const REQUEST_LIMIT: u32 = 8 * 1024 * 1024;
  const RESPONSE_LIMIT: u32 = 512 * 1024;
  #[derive(Serialize, Deserialize)]
-@@ -23,6 +24,7 @@
+@@ -23,8 +24,22 @@
  enum Query {
      Model {},
      Generate { request: Request },
 +    LeasedGenerate { request: Request },
      Transcribe { id: Id, samples: Vec<i16> },
  }
++impl Query {
++    fn check_lease_policy(&self) -> Result<()> {
++        if matches!(self, Self::Generate { .. })
++            && std::env::var("GEN2_REQUIRE_PEER_LEASE").as_deref() == Ok("1")
++        {
++            return Err(error(
++                ErrorCode::Denied,
++                "Peer generation requires heartbeat support",
++            ));
++        }
++        Ok(())
++    }
++}
  #[derive(Serialize, Deserialize)]
-@@ -38,7 +40,7 @@
+ #[serde(tag = "type", content = "value", rename_all = "snake_case")]
+ enum Response {
+@@ -38,7 +53,7 @@
      stopped: watch::Receiver<bool>,
  ) -> flock::Result<flock::ServiceHandle> {
      let slots = Arc::new(Semaphore::new(2));
@@ -27,7 +42,7 @@
          let slot=slots.clone().try_acquire_owned().ok();let host=host.clone();let mut stopped=stopped.clone();
          async move {
              let Some(slot)=slot else{return Ok(());};if *stopped.borrow(){return Ok(());}
-@@ -112,7 +114,7 @@
+@@ -116,7 +131,7 @@
      };
      let query: Query = serde_json::from_slice(&bytes)
          .map_err(|_| flock::Error::Codec("Invalid bounded compute request".into()))?;
@@ -36,7 +51,18 @@
      let task = if matches!(query, Query::Transcribe { .. }) {
          PeerService::DictationInference
      } else {
-@@ -152,7 +154,7 @@
+@@ -143,6 +158,10 @@
+         }
+         Ok(permit) => permit,
+     };
++    if let Err(denial) = query.check_lease_policy() {
++        tx.send(&Err::<Response, _>(denial)).await?;
++        return tx.close().await;
++    }
+     let generation = host.profile_status().generation;
+     let cancel = Arc::new(AtomicBool::new(false));
+     let token = cancel.clone();
+@@ -156,7 +175,7 @@
              Query::Model {} => host
                  .local_inference_model(&job_permit, generation)
                  .map(Response::Model),
@@ -45,7 +71,7 @@
                  request.validate()?;
                  let run = host.start_peer_generation(&job_permit, request, generation)?;
                  settle_peer(run, &token).map(Response::Generated)
-@@ -307,12 +309,18 @@
+@@ -311,12 +330,19 @@
          };
          self.runtime.block_on(async {
              let remote=service.node.find(SERVICE).best_by(|s|(s.version()==1&&s.peer_id().to_hex()==peer).then_some(0)).ok_or_else(||error(ErrorCode::Busy,"Selected inference Pio is offline or does not offer compute"))?;
@@ -55,6 +81,7 @@
 +                }
 +                other => other,
 +            };
++            query.check_lease_policy()?;
              let request=serde_json::to_vec(&query).map_err(|_|error(ErrorCode::Invalid,"Invalid compute request"))?;
              if request.len()>REQUEST_LIMIT as usize{return Err(error(ErrorCode::Invalid,"Compute request exceeds bounds"));}
              tokio::select!{biased;_=stopped.changed()=>Err(error(ErrorCode::Interrupted,"Instance connections stopped")),_=async{loop{if cancel.load(Ordering::Acquire)||!service.node.peers().iter().any(|p|p.id().to_hex()==peer){break;}tokio::time::sleep(Duration::from_millis(50)).await;}}=>Err(error(ErrorCode::Interrupted,"Inference cancelled or selected Pio removed")),result=tokio::time::timeout(deadline,async{
