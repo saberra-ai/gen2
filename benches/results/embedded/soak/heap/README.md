@@ -79,3 +79,32 @@ All 9,225 tracked llama contexts and 12,915 backend sessions had matching releas
 Use the [heap and placement instructions](../../../../soak/README.md#compare-live-heap-and-rss-at-a-known-placement) with `nice -n 12` before the executable. Set the requested and required layer counts to 29 for Metal and 0 for CPU. The runs used Rust 1.98.0, native revision `8642541` and the source of `abf0ca9e`, built before commit on `e07bd42e` with the example changes. Model SHA-256 was `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a`. Executable SHA-256 was `974d994a5c93f965b7ad3fab2599e714f0eaf3af519dae1b75e430cdbaf07dd6`.
 
 Run `python3 -B -m unittest discover -s benches/soak` from the repository root to replay the warning, cooldown comparisons, placement and duration checks without a model.
+
+## Completed day on the original context reuse build
+
+The [complete Qwen log](f879cec0-failed.jsonl.gz) **failed** the growth check. The process completed 13,239 timed cycles over 86,404,559 ms and exited successfully. Both the checker from `f879cec0` and the current checker returned exit code 2. The first four rising hourly idle RSS minima were 164,176, 191,456, 194,272 and 196,144 KiB during hours 1 through 4, counting from zero. The fifth hour boundary exposed the warning. All 13,239 pressure trims, 13,238 cache readmissions and 39,717 analyzed turns remained in the log.
+
+| Observation | Warm baseline | After shutdown |
+| --- | ---: | ---: |
+| RSS in KiB | 174,880 | 158,112 |
+| Threads | 6 | 5 |
+| File descriptors | 8 | 8 |
+
+The highest managed charge at a checkpoint was 1,461 MiB against a 4,096 MiB budget. All instrumented owners balanced at shutdown, including 66,200 native contexts and 105,920 token pullers across warmup and timed work. Those counters do not capture all native allocations. The [token buffer investigation](../../../../../docs/plans/embedded-runtime-status.md#token-buffer-ownership) found a leak during this run. The final decrease in RSS cannot establish leak freedom. Later fixes need separate observations.
+
+This shared Apple M4 Pro had 64 GiB RAM and macOS 26.3. The release example used Rust 1.98.0, default features and `resource-audit` at `f879cec06566fd54599ceae12e1da56b3975d7f3`, with native revision `8642541b255bfb5dc39cd351a178be09013a55d6`. The run began on December 19, 2026 at 22:28 UTC with analysis, context reuse and pressure checks enabled. This build did not record layer placement.
+
+| File | SHA-256 |
+| --- | --- |
+| Qwen3 0.6B Q4_K_M | `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a` |
+| Release executable | `0860bc9cea6120d8a1b4c78bd7b5c00265c9c253f0811738a46592fcd50b09e2` |
+| Original uncompressed log | `a0721c8614de848332436f183b6ad39b773358eb3fe4afdc4e63f6bfda149352` |
+
+Replay from the repository root. The test expects the rejection. The direct checker command below it should fail with the four RSS minima.
+
+```sh
+python3 -B -m unittest discover -s benches/soak -p test_heap.py
+log=$(mktemp)
+gzip -dc benches/results/embedded/soak/heap/f879cec0-failed.jsonl.gz > "$log"
+python3 -B benches/soak/check.py --require-24h --require-context-reuse --require-pressure --require-analysis "$log"
+```

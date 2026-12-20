@@ -10,6 +10,22 @@ HEAP = Path(__file__).resolve().parents[1] / "results/embedded/soak/heap"
 
 
 class HeapEvidence(unittest.TestCase):
+    def test_full_day_fails_even_when_shutdown_rss_is_below_baseline(self):
+        with gzip.open(HEAP / "f879cec0-failed.jsonl.gz", "rt") as stream:
+            audit, end, *_ = read_checkpoints(
+                stream, require_one_shot=True, require_context_reuse=True,
+                require_pressure=True, require_analysis=True,
+            )
+        self.assertGreaterEqual(audit.last["elapsed_ms"], 86_400_000)
+        self.assertEqual(audit.last["cycle"], 13239)
+        self.assertEqual(audit.last["analyzed"], 3 * audit.last["cycle"])
+        self.assertEqual(audit.last["pressure_trims"], audit.last["cycle"])
+        self.assertEqual(audit.last["cache_resumes"], audit.last["cycle"] - 1)
+        self.assertEqual(audit.growth, {"rss_kib": (1, (164176, 191456, 194272, 196144))})
+        self.assertEqual(end["rss_kib"] - audit.baseline["rss_kib"], -16768)
+        with self.assertRaisesRegex(ValueError, "increasing hourly idle minima.*rss_kib hours 1-4"):
+            audit.finish(end, 24)
+
     def test_first_growth_warning_before_teardown(self):
         with gzip.open(HEAP / "9b1dba66-prefix.jsonl.gz", "rt") as stream:
             with self.assertRaisesRegex(ValueError, "incomplete run"):

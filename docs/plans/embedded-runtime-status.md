@@ -29,7 +29,7 @@ Qwen on Metal with a cleared context finished 24 of 30 calls in under 100 ms. Ll
 
 On [open-ended title writing](../../benches/results/embedded/energy/replies/independent/titles/README.md), the ordinary and adjusted forecasts both met the error target on four of eight profiles. The adjustment improved three profiles, worsened two and left three unchanged. Qwen on Metal with a cleared context returned 27 of 30 single-line answers within 100 ms. Llama returned none within that time. All 240 held-out calls passed the format check. This does not measure relevance or originality.
 
-One greedy Llama Metal title changed across allocation paths. In three follow-up launches, the same two answers occurred on both fresh and cleared contexts after full prompt processing. The [control](../../benches/results/embedded/energy/replies/independent/titles/README.md#can-the-same-prompt-give-different-answers) confirms variation between fresh allocations after the same prompt. Its cause remains open.
+One greedy Llama Metal title changed across allocation paths. In three follow-up launches, fresh allocations produced both answers in each launch. Cleared allocations produced both in two launches. All 144 requests submitted the full 59-token prompt. The [control](../../benches/results/embedded/energy/replies/independent/titles/README.md#can-the-same-prompt-give-different-answers) confirms variation between fresh allocations after the same prompt. Its cause remains open.
 
 ## Checked one-shot inference
 
@@ -580,7 +580,9 @@ The 24-hour pilot on this same executable tripped the [growth check](../../bench
 | 3–4 | 534 | 194,272 | 207,264 | 209,616 |
 | 4–5 | 542 | 196,144 | 196,184 | 208,496 |
 
-The minimum thread count stayed at six, the minimum descriptor count at eight and every idle charge at zero. The prefix includes the baseline through the first checkpoint past five hours, SHA-256 `8e12a1458680c77e8b6e7f260339d33752245f707e90e16210afc2abead97a40`. The last checkpoint closes the previous interval. This is a partial observation without teardown.
+The minimum thread count stayed at six, the minimum descriptor count at eight and every idle charge at zero. The prefix includes the baseline through the first checkpoint past five hours, SHA-256 `8e12a1458680c77e8b6e7f260339d33752245f707e90e16210afc2abead97a40`. The last checkpoint closes the previous interval. The table covers the first five hours.
+
+The [completed 24-hour log](../../benches/results/embedded/soak/heap/README.md#completed-day-on-the-original-context-reuse-build) still failed this check. All tracked owners balanced after 13,239 timed cycles. RSS at shutdown was 16,768 KiB below the warmed baseline. Neither observation clears the earlier warning or the native leak found on this older build.
 
 After the warning, four consecutive macOS heap samples taken during cooldown grew by seven 16-byte allocations per cycle. During cooldown after checkpoint 2,795, `leaks --noContent` reported 19,579 unreachable allocations totaling 313,264 bytes. This matches seven per cycle including warmup and the cycle in progress. That volume alone cannot explain the rise in hourly RSS minima. The runtime's owner counts reconciled at the checkpoints.
 
