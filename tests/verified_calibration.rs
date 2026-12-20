@@ -1805,3 +1805,162 @@ fn verified_reload_checks_forecasts_on_a_previously_unverified_handle() {
         }
     }
 }
+
+#[cfg(feature = "validation")]
+#[test]
+#[ignore = "requires pinned Qwen in PIO_TEST_MODEL and GEN2_PROFILE_DIR"]
+fn checked_identifier_profile() {
+    use gen2::{
+        RequestSchema, Session,
+        model::ThinkingMode,
+        planning::{CalibrationKey, ForecastMiss, NativePhase, TrialOutcome},
+    };
+    use serde_json::{Value, json};
+    use std::{env, fs, io::Write, path::PathBuf};
+    const IDS: [&str; 3] = [
+        "green-2026-0042-18",
+        "blue-2026-0051-22",
+        "red-2026-0077-31",
+    ];
+    let dir = PathBuf::from(env::var_os("GEN2_PROFILE_DIR").unwrap());
+    let pins: Value =
+        serde_json::from_str(include_str!("../benches/fixtures/embedded/models.json")).unwrap();
+    let sha = pins["qwen3-0.6b"]["sha256"].as_str().unwrap();
+    let candidate = Candidate::verified_local(
+        "qwen",
+        env::var_os("PIO_TEST_MODEL").unwrap(),
+        hex::decode(sha).unwrap().try_into().unwrap(),
+    )
+    .unwrap();
+    let rt = Runtime::builder()
+        .execution_history(8)
+        .include_meta(false)
+        .catalog([candidate])
+        .build()
+        .unwrap();
+    let request = || {
+        rt.auto()
+            .task(Task::Extraction)
+            .context(2048)
+            .expected_output_tokens(16)
+    };
+    let scope = CalibrationScope {
+        device: "same host and version",
+        workload: "checked JSON ID, greedy, fresh session",
+    };
+    let model = request().load().unwrap();
+    let key = request().calibration_key(scope, "qwen").unwrap();
+    assert!(key.warm);
+    if dir.join("table").exists() {
+        let plan = model.generate("test").explain_schedule();
+        let table = Calibration::import(&fs::read(dir.join("table")).unwrap(), 2).unwrap();
+        let saved: CalibrationKey =
+            serde_json::from_slice(&fs::read(dir.join("key")).unwrap()).unwrap();
+        assert!(table.turn_forecast(saved).is_some());
+        assert!(
+            table.turn_forecast(key).is_none(),
+            "borrowed a different decoder's forecast"
+        );
+        assert_eq!(
+            CalibrationKey {
+                environment: saved.environment,
+                variant: saved.variant,
+                ..key
+            },
+            saved
+        );
+        assert_ne!(key.environment, saved.environment);
+        assert_ne!(key.variant, saved.variant);
+        assert_eq!(
+            table.compare_placement(key, saved),
+            Recommendation::Incompatible
+        );
+        assert_eq!(
+            plan.explain_generation_forecast(&table, saved).outcome,
+            Err(ForecastMiss::VariantMismatch)
+        );
+        return;
+    }
+    let mut trace = fs::File::create_new(dir.join("rows.jsonl")).unwrap();
+    let save = |name: &str, bytes: &[u8]| {
+        fs::File::create_new(dir.join(name))
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    };
+    save("key", &serde_json::to_vec(&key).unwrap());
+    let header = json!({
+        "model": sha, "native": env!("GEN2_LLAMA_REVISION"),
+        "lookahead": cfg!(feature="llama-grammar-lookahead"),
+        "direct": cfg!(feature="llama-direct-greedy"),
+        "offload": model.info().offload, "debug": cfg!(debug_assertions)
+    });
+    writeln!(trace, "{header}").unwrap();
+    let schema = RequestSchema::<String>::new()
+        .unwrap()
+        .string_enum_at("", IDS)
+        .unwrap();
+    let mut table = Calibration::new(2);
+    for i in 0..64 {
+        if i == 34 {
+            let forecast = table.turn_forecast(key).unwrap();
+            assert_eq!(forecast.successes, 30);
+            let prediction = json!({
+                "forecast_us": forecast.completion_p50.as_micros(),
+                "p95_us": forecast.completion_p95.as_micros()
+            });
+            writeln!(trace, "{prediction}").unwrap();
+            let bytes = table.export().unwrap();
+            let restored = Calibration::import(&bytes, 2).unwrap();
+            assert_eq!(restored.turn_forecast(key), Some(forecast));
+            save("table", &bytes);
+        }
+        let expected = IDS[if i < 34 { i % 2 } else { 2 }];
+        let prompt = format!(
+            "Return the repeated value as a JSON string. {expected} {expected} {expected} {expected}"
+        );
+        let mut trial = request().calibration_trial(scope).unwrap();
+        assert_eq!(trial.key(), key);
+        let mut session = Session::new();
+        let turn = trial
+            .turn(&mut session)
+            .unwrap()
+            .user(prompt)
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(48);
+        let id = turn.request_id().unwrap();
+        let reply = turn.validated_request(&schema).unwrap();
+        assert_eq!(reply.value(), expected);
+        let mut discard = Calibration::new(1);
+        let dest = if (4..34).contains(&i) {
+            &mut table
+        } else {
+            &mut discard
+        };
+        let result = finish_trial(&mut trial, dest, true, Default::default());
+        let TrialOutcome::Recorded(Measurement::Success(cost)) = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(trial.recorded_key(), Some(key));
+        let analysis = rt.explain_analyze(id).unwrap();
+        let report = &analysis.report;
+        let us = report.elapsed_us + cost.validation_us;
+        assert_eq!(
+            us,
+            cost.queue_us + cost.first_visible_us + cost.remaining_decode_us + cost.validation_us
+        );
+        assert_eq!(report.completion_tokens, Some(16));
+        let advances = analysis.native[&NativePhase::Decode]
+            .submitted_tokens
+            .unwrap();
+        let lookahead = cfg!(feature = "llama-grammar-lookahead");
+        assert_eq!(advances, if lookahead { 1 } else { 15 });
+        let row = json!({
+            "i": i, "id": expected, "prompt": report.prompt_tokens,
+            "tokens": report.completion_tokens, "advances": advances,
+            "turn_us": us, "first_us": report.first_visible_us
+        });
+        writeln!(trace, "{row}").unwrap();
+    }
+}
