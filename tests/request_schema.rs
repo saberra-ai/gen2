@@ -625,7 +625,17 @@ fn forced_json_end_preserves_the_limit_and_only_skips_greedy_work() {
             assert!(tokens > 1);
         }
         let analysis = released_analysis(&runtime, id);
-        let advances = tokens - usize::from(temperature == 0.0);
+        let greedy = temperature == 0.0;
+        let preview = greedy && cfg!(feature = "llama-grammar-lookahead");
+        let advances = tokens - usize::from(greedy) - usize::from(preview);
+        #[cfg(feature = "llama-grammar-lookahead")]
+        assert_eq!(
+            analysis
+                .native
+                .get(&NativePhase::ForcedToken)
+                .map_or(0, |s| s.calls),
+            u64::from(preview)
+        );
         assert_eq!(
             analysis.native[&NativePhase::Decode].calls as usize,
             advances
@@ -671,4 +681,88 @@ fn one_token_grammar_finishes_from_prompt_logits() {
     assert_eq!(analysis.native[&NativePhase::Sampling].calls, 1);
     assert!(!analysis.native.contains_key(&NativePhase::Decode));
     assert_eq!(analysis.decode.unwrap().pulls, 2);
+}
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires pinned Qwen or Llama PIO_TEST_MODEL with single digit and dash tokens"]
+fn strict_choice_after_a_long_forced_run_preserves_the_context() {
+    use gen2::{
+        Runtime, Session, advanced::generation::GrammarSpec, model::ThinkingMode,
+        output::FinishReason, planning::NativePhase,
+    };
+    let runtime = Runtime::builder().execution_history(3).build().unwrap();
+    let model = runtime
+        .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
+        .gpu_layers(0)
+        .context(2048)
+        .load()
+        .unwrap();
+    let prefix = "1-".repeat(12);
+    let suffix = "-2".repeat(6);
+    let pattern = format!("{prefix}[0-9]{suffix}");
+    let generate = |limit| {
+        let mut session = Session::new();
+        let reply = model
+            .turn(&mut session)
+            .user("Write the permitted number with 7 in the middle.")
+            .grammar(GrammarSpec::Regex(pattern.clone()))
+            .unwrap()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(limit)
+            .greedy()
+            .run()
+            .unwrap();
+        let report = reply.execution_report().unwrap();
+        let analysis = released_analysis(&runtime, report.request_id);
+        assert_eq!(
+            report.completion_tokens.unwrap() as usize,
+            reply.text().len()
+        );
+        (reply.text(), reply.finish_reason().clone(), analysis)
+    };
+    let (text, finish, full) = generate(64);
+    assert_eq!(finish, FinishReason::Stop);
+    let choice = text
+        .strip_prefix(&prefix)
+        .unwrap()
+        .strip_suffix(&suffix)
+        .unwrap();
+    assert_eq!(choice.len(), 1);
+    assert!(choice.as_bytes()[0].is_ascii_digit());
+    let (cut, finish, truncated) = generate(prefix.len() + 2);
+    assert_eq!(finish, FinishReason::Length);
+    assert_eq!(cut, text[..prefix.len() + 2]);
+    assert_eq!(
+        truncated.native[&NativePhase::Decode].submitted_tokens,
+        Some((prefix.len() + 2) as u64)
+    );
+    let optimized = cfg!(feature = "llama-grammar-lookahead");
+    let expected = if optimized {
+        prefix.len()
+    } else {
+        text.len() - 1
+    };
+    assert_eq!(
+        full.native[&NativePhase::Decode].submitted_tokens,
+        Some(expected as u64)
+    );
+    assert_eq!(
+        full.native[&NativePhase::Sampling].calls,
+        if optimized { 2 } else { text.len() as u64 }
+    );
+    #[cfg(feature = "llama-grammar-lookahead")]
+    {
+        assert_eq!(
+            full.native[&NativePhase::ForcedToken].calls,
+            text.len() as u64 - 2
+        );
+        assert_eq!(
+            truncated.native[&NativePhase::ForcedToken].calls,
+            cut.len() as u64 - 2
+        );
+        assert!(full.native.contains_key(&NativePhase::GrammarPreview));
+        assert!(full.to_string().contains("Native forced_token"));
+    }
+    println!("branch output {text}");
 }

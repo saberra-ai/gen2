@@ -30,6 +30,10 @@ pub enum NativePhase {
     PrefillCleanup,
     /// Waiting for logits, selecting a token and advancing sampler state.
     Sampling,
+    #[cfg(feature = "llama-grammar-lookahead")]
+    GrammarPreview,
+    #[cfg(feature = "llama-grammar-lookahead")]
+    ForcedToken,
     /// Submitting a token or verification batch to the context.
     Decode,
     Draft,
@@ -52,6 +56,10 @@ impl NativePhase {
             Self::PrefillWait => "prefill_wait",
             Self::PrefillCleanup => "prefill_cleanup",
             Self::Sampling => "sampling",
+            #[cfg(feature = "llama-grammar-lookahead")]
+            Self::GrammarPreview => "grammar_preview",
+            #[cfg(feature = "llama-grammar-lookahead")]
+            Self::ForcedToken => "forced_token",
             Self::Decode => "decode",
             Self::Draft => "draft",
             Self::DraftInjection => "draft_injection",

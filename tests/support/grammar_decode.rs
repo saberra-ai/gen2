@@ -120,6 +120,14 @@ pub fn run(schedule: impl Iterator<Item = (usize, bool, &'static str)>) {
             "samples":analysis.native[&NativePhase::Sampling].calls,
             "advances":decode.calls,"submitted":decode.submitted_tokens,
         });
+        #[cfg(feature = "llama-grammar-lookahead")]
+        let record = {
+            let mut record = record;
+            for phase in [NativePhase::GrammarPreview, NativePhase::ForcedToken] {
+                record[phase.as_str()] = json!(analysis.native.get(&phase).map_or(0, |s| s.calls));
+            }
+            record
+        };
         writeln!(file, "{record}").unwrap();
     }
 }

@@ -127,6 +127,20 @@ mod lookup;
 mod paired;
 pub(super) use grammar::grammar_candidates;
 
+fn strict_mask_error() -> ExecError {
+    ExecError::Coded {
+        code: "strict_grammar_mask_failed".into(),
+        message: "strict grammar mask failed".into(),
+    }
+}
+
+fn strict_consumption_error() -> ExecError {
+    ExecError::Coded {
+        code: "strict_grammar_consumption_failed".into(),
+        message: "strict grammar consumption failed".into(),
+    }
+}
+
 pub(crate) enum Sampler {
     Greedy,
     Native(LlamaSampler),
@@ -134,6 +148,8 @@ pub(crate) enum Sampler {
         sampler: LlamaSampler,
         grammar: Box<GrammarMatcher>,
         compact: bool,
+        #[cfg(feature = "llama-grammar-lookahead")]
+        forced: Option<VecDeque<Result<LlamaToken, ExecError>>>,
     },
 }
 
@@ -271,6 +287,12 @@ impl TokenPuller {
     }
 
     pub(crate) fn set_request_context(&mut self, context: Option<crate::types::RequestContext>) {
+        #[cfg(all(test, feature = "validation", feature = "llama-grammar-lookahead"))]
+        if paired::CONTROL.load(Ordering::Relaxed)
+            && let Some(Sampler::Grammar { forced, .. }) = &mut self.sampler
+        {
+            *forced = None;
+        }
         self.request_context = context;
     }
 
@@ -362,16 +384,14 @@ impl TokenPuller {
                 sampler,
                 grammar,
                 compact,
+                ..
             } => {
                 let token = ctx_ref.with_dependent(|_, ctx| -> Result<LlamaToken, ExecError> {
                     let mut data =
                         grammar_candidates(grammar, ctx.get_logits_ith(logits_i), *compact)
                             .map_err(|error| {
                                 if self.request_context.is_some() {
-                                    ExecError::Coded {
-                                        code: "strict_grammar_mask_failed".into(),
-                                        message: "strict grammar mask failed".into(),
-                                    }
+                                    strict_mask_error()
                                 } else {
                                     ExecError::Other(error)
                                 }
@@ -387,10 +407,7 @@ impl TokenPuller {
                 if let Err(e) = grammar.observe(token.0 as u32) {
                     if self.request_context.is_some() {
                         if !(accepting && self.bundle.model.is_eog_token(token)) {
-                            return Err(ExecError::Coded {
-                                code: "strict_grammar_consumption_failed".into(),
-                                message: "strict grammar consumption failed".into(),
-                            });
+                            return Err(strict_consumption_error());
                         }
                     } else {
                         tracing::debug!(?e, "grammar observe failed (accepting/exhausted)");
@@ -708,31 +725,114 @@ impl TokenPuller {
             && self.plain_context_has_room()
     }
 
-    fn can_skip_final_grammar_advance(&mut self) -> bool {
+    fn skip_grammar_advance(&mut self) -> Result<bool, ExecError> {
+        #[cfg(all(test, feature = "validation", not(feature = "llama-grammar-lookahead")))]
+        if paired::CONTROL.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         let Some(budget) = &self.request_context else {
-            return false;
+            return Ok(false);
         };
         let Some(Sampler::Grammar {
             compact: true,
             grammar,
+            #[cfg(feature = "llama-grammar-lookahead")]
+            forced,
             ..
         }) = &mut self.sampler
         else {
-            return false;
+            return Ok(false);
         };
-        #[cfg(all(test, feature = "validation"))]
-        if paired::CONTROL.load(Ordering::Relaxed) {
-            return false;
+        #[cfg(feature = "llama-grammar-lookahead")]
+        if let Some(queue) = forced
+            && let ReplyDecoder::Text { extra_end } = self.reply_decoder
+            && self.logits_i >= 0
+            && self.cur_pos >= 0
+            && !grammar.requires_eos()
+        {
+            let room = self.ctx_cell.as_ref().map_or(0, |cell| {
+                cell.with_dependent(|_, ctx| {
+                    if matches!(ctx, super::session::DepCtx::Plain { .. }) {
+                        ctx.n_ctx()
+                            .min(budget.capacity_tokens)
+                            .saturating_sub(self.cur_pos as u32) as usize
+                    } else {
+                        0
+                    }
+                })
+            });
+            let remaining = self
+                .max_tokens
+                .unwrap_or(usize::MAX)
+                .saturating_sub(self.produced);
+            let model = &self.bundle.model;
+            super::timed(NativePhase::GrammarPreview, || {
+                Self::preview_suffix(
+                    grammar,
+                    queue,
+                    room.min(remaining).saturating_sub(1),
+                    model.n_vocab() as usize,
+                    |token| extra_end == Some(token) || model.is_eog_token(token),
+                    &self.cancel,
+                )
+            })?;
         }
         if !grammar.requires_eos() {
-            return false;
+            return Ok(false);
         }
+        #[cfg(feature = "llama-grammar-lookahead")]
+        let drained = forced.as_ref().is_none_or(VecDeque::is_empty);
+        #[cfg(not(feature = "llama-grammar-lookahead"))]
+        let drained = true;
         let model = &self.bundle.model;
         let eos = model.token_eos();
-        (0..model.n_vocab()).contains(&eos.0)
+        if (0..model.n_vocab()).contains(&eos.0)
             && model.is_eog_token(eos)
             && (self.cur_pos as u32) < budget.capacity_tokens
             && self.plain_context_has_room()
+        {
+            self.grammar_eos_pending = drained;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[cfg(feature = "llama-grammar-lookahead")]
+    fn preview_suffix(
+        grammar: &mut GrammarMatcher,
+        queue: &mut VecDeque<Result<LlamaToken, ExecError>>,
+        remaining: usize,
+        vocab: usize,
+        is_end: impl Fn(LlamaToken) -> bool,
+        cancel: &AtomicBool,
+    ) -> Result<(), ExecError> {
+        const LIMIT: usize = 16;
+        if queue.back().is_some_and(Result::is_err) {
+            return Ok(());
+        }
+        for _ in queue.len()..LIMIT.min(remaining) {
+            ExecError::check_cancelled(cancel)?;
+            let token = match grammar.peek_singleton(vocab) {
+                Ok(Some(id)) => LlamaToken(id as i32),
+                Ok(None) => break,
+                Err(_) => {
+                    queue.push_back(Err(strict_mask_error()));
+                    break;
+                }
+            };
+            if is_end(token) {
+                break;
+            }
+            if grammar.observe(token.0 as u32).is_err() {
+                queue.push_back(Err(strict_consumption_error()));
+                break;
+            }
+            queue.push_back(Ok(token));
+            if grammar.requires_eos() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn next_token(
@@ -772,14 +872,27 @@ impl TokenPuller {
         let timing = first
             .filter(|slot| self.produced == 0 && slot.is_none())
             .map(|slot| (slot, std::time::Instant::now()));
+        #[cfg(feature = "llama-grammar-lookahead")]
+        let token = if let Some(Sampler::Grammar {
+            sampler,
+            forced: Some(queue),
+            ..
+        }) = &mut self.sampler
+            && let Some(next) = queue.pop_front()
+        {
+            let token = next?;
+            super::timed(NativePhase::ForcedToken, || sampler.accept(token));
+            token
+        } else {
+            self.sample_one()?
+        };
+        #[cfg(not(feature = "llama-grammar-lookahead"))]
         let token = self.sample_one()?;
         let measured = timing.map(|(slot, start)| (slot, start.elapsed().as_micros() as u64));
         let mut advance_us = None;
         if !self.is_text_end(token) {
-            let grammar_eos = self.can_skip_final_grammar_advance();
-            if grammar_eos || self.can_skip_advance() {
+            if self.skip_grammar_advance()? || self.can_skip_advance() {
                 ExecError::check_cancelled(&self.cancel)?;
-                self.grammar_eos_pending = grammar_eos;
                 self.disable_session_restore();
             } else {
                 let start = measured.as_ref().map(|_| std::time::Instant::now());

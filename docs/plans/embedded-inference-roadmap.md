@@ -252,6 +252,8 @@ Preserve `full_context()` as a cold, frozen, exact text path. Keep the positive 
 
 For strict greedy text, [check the final model pass](../../benches/results/embedded/grammar/terminal/README.md) against the ordinary decoder. Require the grammar to accept the answer and forbid every continuation before skipping the pass. Compare native work, output bytes, terminal status and independent validation. Test a valid prefix that can grow, cancellation and a valid answer at the exact output limit.
 
+[Preview forced tokens](../embedded-runtime.md#preview-forced-tokens-in-a-strict-reply) only when the live matcher allows a single token ID. Keep the preview bounded. Compare a forced suffix against a prefix that leads to a real choice. Verify native submissions, sampler history, cancellation and length stops. Report preview work separately from sampling and compare the first visible event and validated completion on more than one tokenizer.
+
 ### 1.3 Verify tool proposals
 
 Use `src/backend/common/tool_calls.rs`, `src/api/tool_defs.rs`, and `src/api/stream.rs`. Assemble streamed fragments once. Check call IDs, declared names, argument schemas, and the requested tool choice. For a validated required or named call, reject plain text and invalid arguments. Expose incomplete deltas as provisional. The host receives a validated proposal and decides whether to run it.

@@ -1,5 +1,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(not(feature = "llama-grammar-lookahead"))]
+const ARMS: [&str; 2] = ["control", "terminal"];
+#[cfg(feature = "llama-grammar-lookahead")]
+const ARMS: [&str; 2] = ["terminal", "lookahead"];
+
 pub(super) static CONTROL: AtomicBool = AtomicBool::new(false);
 
 mod workload {
@@ -21,7 +26,7 @@ fn alternating_grammar_end() {
             (0..2).map(move |side| {
                 let control = (side == 0) == control_first;
                 CONTROL.store(control, Ordering::Relaxed);
-                (trial, long, if control { "control" } else { "terminal" })
+                (trial, long, ARMS[usize::from(!control)])
             })
         })
     });

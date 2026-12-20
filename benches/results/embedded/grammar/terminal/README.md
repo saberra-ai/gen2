@@ -2,6 +2,8 @@
 
 When a strict greedy answer is complete and the grammar permits no extension, Gen2 delivers its final text and ends on the next pull. A three-token label takes two single-token decode calls after prompt processing. The previous implementation submitted the third token to the model to predict the only legal next token, EOS.
 
+The optional [forced token preview](lookahead/README.md) extends the final skip to a proven sequence of up to 16 more token IDs. Its control includes the single-pass optimization measured here.
+
 A valid prefix alone cannot trigger this path. For example, after reading `a` under `ab?`, the model can still choose `b`. The [matcher tests](../../../../../src/backend/common/grammar.rs) cover this ambiguity and a failed match. The [native tests](../../../../../tests/request_schema.rs) check token limits, interruption, checked streaming and non-greedy requests. Reaching the output limit still reports a length stop even when the bytes form valid JSON.
 
 ## What the experiment measures

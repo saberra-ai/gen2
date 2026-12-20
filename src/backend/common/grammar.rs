@@ -258,6 +258,8 @@ impl GrammarOwner {
 /// wide vocabs — mask computation touches the full token trie.
 pub struct GrammarMatcher {
     matcher: Matcher,
+    #[cfg(feature = "llama-grammar-lookahead")]
+    pending_mask: Option<GrammarMask>,
     vocab_size: usize,
     // Parser/matcher drops before its guards, then the vocabulary owner.
     _matcher_lifetime: MatcherLifetime,
@@ -317,6 +319,8 @@ impl GrammarMatcher {
         tracker.0.lock().active_matchers += 1;
         Ok(Self {
             matcher,
+            #[cfg(feature = "llama-grammar-lookahead")]
+            pending_mask: None,
             vocab_size,
             _matcher_lifetime: MatcherLifetime(tracker),
             _vocabulary: vocabulary,
@@ -338,7 +342,25 @@ impl GrammarMatcher {
         Ok(())
     }
 
+    #[cfg(feature = "llama-grammar-lookahead")]
+    pub(crate) fn peek_singleton(&mut self, len: usize) -> Result<Option<u32>> {
+        if self.pending_mask.is_some() {
+            return Ok(None);
+        }
+        let mask = self.compute_mask()?;
+        let mut token = None;
+        if let Some((allowed, 1)) = mask.allowed_for_row(len) {
+            allowed.iter_set_entries(|id| token = Some(id as u32));
+        }
+        self.pending_mask = Some(mask);
+        Ok(token)
+    }
+
     pub(crate) fn compute_mask(&mut self) -> Result<GrammarMask> {
+        #[cfg(feature = "llama-grammar-lookahead")]
+        if let Some(mask) = self.pending_mask.take() {
+            return Ok(mask);
+        }
         // `compute_mask_or_eos` (vs plain `compute_mask`) is the canonical
         // llguidance call: when the grammar has just *completed* (parser
         // stopped) it returns an EOS-only mask instead of erroring, so the
@@ -358,6 +380,10 @@ impl GrammarMatcher {
     /// exactly once per accepted token (after sampling + any post-
     /// sampling filters).
     pub fn observe(&mut self, token_id: u32) -> Result<()> {
+        #[cfg(feature = "llama-grammar-lookahead")]
+        {
+            self.pending_mask = None;
+        }
         self.matcher
             .consume_token(token_id)
             .context("consume grammar token")
@@ -372,6 +398,10 @@ impl GrammarMatcher {
 
     #[cfg(any(test, feature = "backend-llamacpp"))]
     pub(crate) fn requires_eos(&mut self) -> bool {
+        #[cfg(feature = "llama-grammar-lookahead")]
+        if self.pending_mask.is_some() {
+            return false;
+        }
         self.matcher.stop_reason() == llguidance::api::StopReason::NoExtension
             && self.is_accepting()
     }
@@ -786,6 +816,27 @@ mod tests {
             matcher.is_accepting(),
             "the grammar is satisfied and the caller may stop"
         );
+    }
+
+    #[cfg(feature = "llama-grammar-lookahead")]
+    #[test]
+    fn peek_preserves_the_first_choice_for_sampling() {
+        let vocab = byte_vocab();
+        let mut matcher =
+            GrammarMatcher::from_vocab(&vocab, GrammarSpec::Regex("a[bc]".into())).unwrap();
+        let len = vocab.words.len();
+        assert_eq!(
+            matcher.peek_singleton(len).unwrap(),
+            Some(token('a') as u32)
+        );
+        matcher.observe(token('a') as u32).unwrap();
+        assert_eq!(matcher.peek_singleton(len).unwrap(), None);
+        assert_eq!(matcher.peek_singleton(len).unwrap(), None);
+        let mut logits = vec![0.; len];
+        matcher.apply_mask(&mut logits).unwrap();
+        assert!(logits[token('b')].is_finite());
+        assert!(logits[token('c')].is_finite());
+        assert_eq!(logits.iter().filter(|x| x.is_finite()).count(), 2);
     }
 
     #[test]

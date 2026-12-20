@@ -1127,11 +1127,21 @@ impl Session {
                 // penalty here: grammar-constrained JSON legitimately repeats
                 // content ids and a count-proportional penalty poisons them
                 // (see GRAMMAR_ANTILOOP_PENALTIES).
-                let sampler = Self::sampler_from_settings_antiloop(settings, bundle);
+                let bias =
+                    Self::architecture_logit_bias(bundle, crate::generation::OutputMode::Text);
+                #[cfg(feature = "llama-grammar-lookahead")]
+                let forced = (bias.is_none()
+                    && gen_spec.require_full_context
+                    && gen_spec.output_mode == crate::generation::OutputMode::Text
+                    && bundle.mtmd_ctx.is_none())
+                .then(std::collections::VecDeque::new);
+                let sampler = Self::sampler_from_settings_antiloop(settings, bundle, bias);
                 Ok(Sampler::Grammar {
                     sampler,
                     grammar: Box::new(matcher),
                     compact: Self::compact_grammar_candidates(settings),
+                    #[cfg(feature = "llama-grammar-lookahead")]
+                    forced,
                 })
             }
             Err(e) if matches!(e.downcast_ref::<ExecError>(), Some(ExecError::Cancelled)) => {
@@ -1192,13 +1202,17 @@ impl Session {
     /// grammar path; unconstrained generation keeps the user's exact chain.
     /// Parameters (and the no-frequency-penalty constraint) live in
     /// [`Self::GRAMMAR_ANTILOOP_PENALTIES`].
-    fn sampler_from_settings_antiloop(settings: &Settings, bundle: &ModelBundle) -> LlamaSampler {
+    fn sampler_from_settings_antiloop(
+        settings: &Settings,
+        bundle: &ModelBundle,
+        bias: Option<LlamaSampler>,
+    ) -> LlamaSampler {
         let (last_n, repeat, freq, present) = Self::GRAMMAR_ANTILOOP_PENALTIES;
         let antiloop =
             LlamaSampler::penalties(bundle.model.n_vocab(), last_n, repeat, freq, present);
         LlamaSampler::chain_simple(vec![
             antiloop,
-            Self::sampler_from_settings(settings, bundle, crate::generation::OutputMode::Text),
+            Self::native_sampler(settings, Self::modifiers_with_bias(settings, bundle, bias)),
         ])
     }
 
@@ -1476,6 +1490,18 @@ impl Session {
         bundle: &ModelBundle,
         output_mode: crate::generation::OutputMode,
     ) -> Vec<LlamaSampler> {
+        Self::modifiers_with_bias(
+            settings,
+            bundle,
+            Self::architecture_logit_bias(bundle, output_mode),
+        )
+    }
+
+    fn modifiers_with_bias(
+        settings: &Settings,
+        bundle: &ModelBundle,
+        bias: Option<LlamaSampler>,
+    ) -> Vec<LlamaSampler> {
         // Order: penalties → arch_bias → top_k → min_p → top_p → temp → dist
         let mut chain = Vec::new();
 
@@ -1483,7 +1509,7 @@ impl Session {
             tracing::debug!("Sampling penalties: {:?}", penalties);
             chain.push(penalties);
         }
-        if let Some(bias) = Self::architecture_logit_bias(bundle, output_mode) {
+        if let Some(bias) = bias {
             chain.push(bias);
         }
 

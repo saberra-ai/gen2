@@ -307,7 +307,8 @@ fn paired_grammar_candidates() {
     let logits = state
         .ctx_cell
         .with_dependent(|_, ctx| ctx.get_logits_ith(state.logits_i).to_vec());
-    let mut chain = Session::sampler_from_settings_antiloop(&settings, bundle);
+    let bias = Session::architecture_logit_bias(bundle, crate::generation::OutputMode::Text);
+    let mut chain = Session::sampler_from_settings_antiloop(&settings, bundle, bias);
     let mut dense = || {
         let mut copy = black_box(&logits).clone();
         reference.apply_mask(&mut copy).unwrap();

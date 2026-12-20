@@ -316,6 +316,16 @@ For repeated classification, keep the model loaded and pass the allowed labels f
 
 Strict greedy text requests on llama.cpp can skip the last model pass when the grammar accepts the answer and allows no continuation. The next pull still checks cancellation and the output limit. Leave room for a normal stop and call `finish()` to validate the answer. In [paired label and identifier tests](../benches/results/embedded/grammar/terminal/README.md), every eligible answer used one fewer native decode call. The gain comes at the end of the reply.
 
+### Preview forced tokens in a strict reply
+
+For repeated identifiers and other short constrained responses, try the experimental Cargo feature `llama-grammar-lookahead` with `validation`. The application can keep using `turn.greedy().prepare_request(&schema)?.run()?`. The feature applies to strict greedy text with a plain llama.cpp context. Sampling at a positive temperature, an active architecture token ban, or a model with a multimodal projector keeps the ordinary path. The single final pass optimization works independently of this feature.
+
+Gen2 asks the grammar which token IDs can come next. When exactly one is legal it can prepare that token and repeat, up to 16 positions ahead. If multiple ways of tokenizing the same string are legal, the model must choose among them. Until the grammar has proved that no extension is possible, Gen2 still feeds each emitted token to the model to preserve the context for later choices. Once the remaining sequence is fixed and terminal, it can skip those model calls. The stream still delivers the original tokens in order, checks cancellation and the output cap, applies stop patterns and validates the completed output.
+
+Use this feature only with a model and penalty settings that produce finite scores for allowed tokens. Native greedy selection can behave differently on a row containing only invalid scores. Preview skips the score computation for a forced choice. It also moves some mask work earlier in the stream. Test the effect on both first text and completion with the intended schema and tokenizer.
+
+With execution history enabled, `runtime.explain_analyze(id)` reports `grammar_preview` for preview attempts and `forced_token` for queued tokens accepted by the sampler. The latter measures acceptance time. Preview time includes computing the masks. Compare `sampling` calls and `decode` submitted tokens to see how much native work remained. The [paired measurements](../benches/results/embedded/grammar/terminal/lookahead/README.md) show how the same identifier can require different work on two tokenizers.
+
 ### Limit the fields in a structured reply
 
 If the application accepts exactly one field, include that constraint in the type used to build the schema. By default, a derived schema can permit additional fields. A successful typed decode can then hide work spent generating fields the application discards.
