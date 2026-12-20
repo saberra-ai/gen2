@@ -530,6 +530,8 @@ Count [first-text and completion hits on the same turn](../embedded-runtime.md#c
 
 Separate verified workloads by the runtime prefill default. For per-request overrides, bind execution costs and [one-shot forecasts](../embedded-runtime.md#forecast-independent-generations) to the dispatch policy. Test that a third unmeasured policy cannot borrow either forecast.
 
+For [naturally stopping one-shot generations](../embedded-runtime.md#forecast-a-naturally-stopping-one-shot-reply), distinguish a newly allocated context from a cleared one. Derive the profile from actual backend work even if the expected allocation changes before dispatch. Verify [CPU and Metal trials](../../benches/results/embedded/energy/replies/independent/README.md) at a fixed output cap, then change the cap and require new evidence. Report whole-reply prediction error separately for each allocation and backend.
+
 Compare [complete replies from two verified models](../embedded-runtime.md#choose-a-model-from-complete-replies) at a fixed output cap. Vary the natural answer length independently of the cap. Check the two energy and latency windows, the selection in the load report and the [held-out answers](../../benches/results/embedded/energy/replies/README.md). Keep one-shot generation and retained sessions separate.
 
 Check [decoder builds](../../benches/results/embedded/grammar/terminal/lookahead/forecast/README.md) on the same verified model and host. Hold the prompt family and output length fixed. Freeze a forecast in each build, then import its table into the other. Reject both automatic reuse and a stale key supplied directly to a verified model. Score each build on a held-out answer.

@@ -605,3 +605,186 @@ fn compare_dispatch(
         }
     }
 }
+
+fn withdraw_context(rt: &Runtime) {
+    use gen2::planning::{HostSignals, Thermal};
+    for thermal in [Some(Thermal::Fair), None] {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut sample = HostSignals::at(Instant::now());
+            sample.thermal = thermal;
+            if rt.update_host_signals(sample) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs both pinned GGUFs, GEN2_REPLY_MODEL and a new GEN2_ALLOCATION_FILE"]
+fn forecast_independent_replies() {
+    use gen2::planning::{
+        ForecastMiss,
+        GenerationContext::{Created, Reused},
+        NativePhase, PrefillPolicy,
+    };
+    let name = env::var("GEN2_REPLY_MODEL").unwrap();
+    let index = IDS.iter().position(|&id| id == name).unwrap();
+    let mut file = File::create_new(env::var_os("GEN2_ALLOCATION_FILE").unwrap()).unwrap();
+    let meter = Meter::open();
+    let (rt, catalog) = super::runtime_for_matrix(IDS, super::FILES, true);
+    let candidate = catalog[index]
+        .clone()
+        .quality(Task::Assistant, 90)
+        .kv_type(KvType::F16);
+    let metal = env::var("GEN2_REPLY_METAL").as_deref() == Ok("1");
+    let request = || {
+        catalog_request(&rt)
+            .gpu_layers(if metal { 29 } else { 0 })
+            .candidates([candidate.clone()])
+    };
+    let model = request().load().unwrap();
+    let offload = model.info().offload.unwrap();
+    if metal {
+        assert_eq!(offload.backend.as_deref(), Some("MTL"));
+        assert_eq!((offload.layers, offload.total), (29, 29));
+    } else {
+        assert_eq!(offload.layers, 0);
+    }
+    let scope = CalibrationScope {
+        workload: "independent sentence copies, greedy, reasoning off, v1",
+        device: if metal {
+            "local macOS arm64 Metal, full offload"
+        } else {
+            SCOPE.device
+        },
+    };
+    let base = request().calibration_key(scope, &name).unwrap();
+    assert!(base.warm);
+    let mut table = Calibration::new(2);
+    let mut holdout = Calibration::new(2);
+    let mut all_correct = true;
+    let generation = || {
+        model
+            .generate("Preview only")
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+    };
+    assert!(generation().max_tokens(CAP).prepare_context().unwrap());
+    assert!(matches!(
+        generation().explain_reply_forecast(&table, base).outcome,
+        Err(ForecastMiss::OutputLimit)
+    ));
+    let mut freeze = None;
+    for round in 0usize..=60 {
+        let expected = if round <= 30 {
+            sentence(round, ["red", "blue", "green"][round % 3])
+        } else {
+            library(round).1
+        };
+        let prompt = format!("Repeat exactly this sentence and nothing else: {expected}");
+        let mut order = [Created, Reused];
+        if (round / 2 + index).is_multiple_of(2) {
+            order.reverse();
+        }
+        for context in order {
+            if context == Created {
+                withdraw_context(&rt);
+            }
+            let mut peaks = MemoryPeaks::default();
+            peaks.sample(&rt).unwrap();
+            let window = meter.start();
+            let mut trial = request().calibration_trial(scope).unwrap();
+            assert_eq!(trial.key(), base);
+            let turn = trial
+                .generate_reply(prompt.clone())
+                .unwrap()
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(CAP);
+            let forecast = turn.explain_reply_forecast(&table, base);
+            let reply = turn.run().unwrap();
+            let report = reply.execution_report().unwrap();
+            let correct = report.outcome == Outcome::Stop && reply.text().trim() == expected;
+            let reading = window.finish();
+            all_correct &= correct;
+            peaks.sample(&rt).unwrap();
+            assert!(forecast.verified_load);
+            assert_eq!(forecast.expected_context, Some(context));
+            assert_eq!(forecast.max_tokens, Some(CAP));
+            let key = base.for_generation(context).for_reply(CAP);
+            assert_eq!(forecast.outcome.ok(), table.reply_forecast(key));
+            let mut discard = Calibration::new(1);
+            let target = match round {
+                0 => &mut discard,
+                1..=30 => &mut table,
+                _ => &mut holdout,
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let measurement = loop {
+                match trial
+                    .record(target, correct, reading.microjoules(), peaks)
+                    .unwrap()
+                {
+                    TrialOutcome::Pending if Instant::now() < deadline => std::thread::yield_now(),
+                    TrialOutcome::Recorded(m) => break m,
+                    other => panic!("missing independent turn {other:?}"),
+                }
+            };
+            assert_eq!(trial.recorded_key(), Some(key));
+            assert!(trial.generate("again").is_err());
+            let analysis = rt.explain_analyze(report.request_id).unwrap();
+            assert_eq!(analysis.generation_context(), Some(context));
+            assert_eq!(analysis.schedule.unwrap().expected_context, Some(context));
+            let native = &analysis.native;
+            let row = json!({"round":round,"model":name,"context":context,"correct":correct,
+                "tokens":report.completion_tokens,"kv":report.kv_reuse,"reading":reading,"measurement":measurement,
+                "peaks":peaks,"forecast":forecast,"create":native.get(&NativePhase::ContextCreate),
+                "reuse":native.get(&NativePhase::ContextReuse),"prefill":native.get(&NativePhase::Prefill)});
+            writeln!(file, "{row}").unwrap();
+        }
+        if round == 30 {
+            let data = table.export().unwrap();
+            table = Calibration::import(&data, 2).unwrap();
+            freeze = Some(data);
+        }
+    }
+    assert_eq!(table.export().unwrap(), freeze.unwrap());
+    for context in [Created, Reused] {
+        if context == Created {
+            withdraw_context(&rt);
+        } else {
+            generation().max_tokens(CAP).prepare_context().unwrap();
+        }
+        let key = base.for_generation(context).for_reply(CAP);
+        let preview = || generation().max_tokens(CAP);
+        let schedule = preview().explain_schedule();
+        assert_eq!(schedule.expected_context, Some(context));
+        assert!(schedule.generation_forecast(&table, base).is_none());
+        assert_eq!(
+            preview().explain_reply_forecast(&table, base).outcome.ok(),
+            table.reply_forecast(key)
+        );
+        for changed in [
+            generation().max_tokens(CAP - 1),
+            preview().prefill_policy(PrefillPolicy::Interruptible),
+        ] {
+            assert!(matches!(
+                changed.explain_reply_forecast(&table, base).outcome,
+                Err(ForecastMiss::InsufficientEvidence { successes: 0, .. })
+            ));
+        }
+        assert!(table.reply_forecast(base.for_reply(CAP)).is_none());
+        assert!(table.estimate(key).is_none());
+        assert!(table.expected_visible_tokens(key).is_none());
+    }
+    let mut meta = json!({"native":env!("GEN2_LLAMA_REVISION"),"file":super::FILES[index].1,
+        "model":name,"cap":CAP,"expected":base.output_tokens,"context_tokens":base.context_tokens});
+    if metal {
+        meta["offload"] = json!(offload);
+    }
+    writeln!(file, "{meta}").unwrap();
+    assert!(all_correct);
+}

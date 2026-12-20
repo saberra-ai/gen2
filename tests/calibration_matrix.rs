@@ -139,6 +139,14 @@ fn fixtures() -> (Runtime, [Candidate; 2]) {
 }
 
 fn pinned_fixtures(ids: [&str; 2], files: [(&str, &str); 2]) -> (Runtime, [Candidate; 2]) {
+    runtime_for_matrix(ids, files, false)
+}
+
+fn runtime_for_matrix(
+    ids: [&str; 2],
+    files: [(&str, &str); 2],
+    reuse: bool,
+) -> (Runtime, [Candidate; 2]) {
     let candidates = [0, 1].map(|i| {
         let (var, digest) = files[i];
         Candidate::verified_local(
@@ -154,6 +162,7 @@ fn pinned_fixtures(ids: [&str; 2], files: [(&str, &str); 2]) -> (Runtime, [Candi
     settings.prompt.include_meta = Some(false);
     let rt = Runtime::builder()
         .settings(settings)
+        .reuse_one_shot_contexts(reuse)
         .execution_history(4)
         .resident_memory_budget_mb(8192)
         .max_active_sessions(1)

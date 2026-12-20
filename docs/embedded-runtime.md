@@ -1903,6 +1903,38 @@ fn inspect(plan: &SchedulePlan, costs: &Calibration, key: CalibrationKey) {
 
 A preview reserves nothing. Another caller can take the spare and a host signal can revoke it. Dispatch samples availability again. Compare the dispatched schedule in `explain_analyze` with `generation_context()` after release. The trial trains on the observed operation. Keep both estimates for decisions where a miss is costly. The runtime does not promote a placement from a predicted hit. Keep the same device, model, workload and effective sampling and batching settings when comparing these estimates.
 
+### Forecast a naturally stopping one-shot reply
+
+If an independent request can end early or deliver several tokens together, measure the elapsed time to the finished answer. Enable `reuse_one_shot_contexts(true)` and execution history on the runtime. Start a [verified trial](#record-a-verified-trial) with a task and expected length. Use a workload label that identifies the prompt family, decoding settings and acceptance check.
+
+```rust
+use gen2::{Response, model::ThinkingMode,
+           planning::{Calibration, CalibrationTrial, GenerationForecast}};
+
+fn independent_reply(
+    trial: &mut CalibrationTrial,
+    table: &Calibration,
+    input: &str,
+) -> gen2::Result<(GenerationForecast, Response)> {
+    let base = trial.key();
+    let reply = trial.generate_reply(input)?
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .max_tokens(32);
+    let forecast = reply.explain_reply_forecast(table, base);
+    Ok((forecast, reply.run()?))
+}
+```
+
+After checking the answer, call `trial.record` and handle `Pending` and `Skipped` as for other verified trials. For normal traffic, use `model.generate(input)` with the same options and call `explain_reply_forecast` with the base key from the matching verified request. A forecast includes the sampled load commit and queue time. For dispatch-only timing, use `table.turn_forecast` with the recorded key.
+
+- `max_tokens` is the explicit cap. Missing or zero limits give `OutputLimit`. Changing the cap requires separate observations. Successful whole replies never supply a token rate.
+- The forecast uses the schedule's expected context. Eligible greedy text with `TryReuse` can predict either creation or reuse. Without that prediction, the default runtime reports `NoContextPlan`. The reply can still run.
+- Recording follows the actual allocation. If pressure withdraws the spare between preview and dispatch, the earlier preview stays unchanged and the new sample goes to the creation profile. Both paths evaluate the full prompt with cold KV.
+- Each profile needs 30 successes. Use `trial.recorded_key()` to include the observed allocation, prefill override and cap. Keep training separate from the requests used to evaluate forecasts.
+
+The [CPU and Metal comparison](../benches/results/embedded/energy/replies/independent/README.md) includes both fast completions and prediction misses after a change in answer lengths.
+
 ### Bind a comparison to approved files
 
 Register both models with `Candidate::verified_local` or `verified_hub`. Use `verified_dflash2` for each paired draft. Give both candidates task scores from a separate qualification set. Use the same scope for collection and comparison.

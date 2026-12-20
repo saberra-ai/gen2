@@ -61,6 +61,10 @@ def check_measurement(row, candidate):
     require(0 < limits["managed_bytes"] <= snapshot["quota_mb"] * 2**20
             and 0 < limits["process_bytes"] < snapshot["process_limit_mb"] * 2**20,
             "sampled memory")
+    check_cost(row)
+
+
+def check_cost(row):
     reading = row["reading"]
     require(positive(reading["energy_nj"]) and positive(reading["elapsed_us"]), "meter")
     if row["correct"] is False:
