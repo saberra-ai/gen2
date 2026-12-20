@@ -1,0 +1,109 @@
+Qwen3 Embedding 0.6B Q8_0, eight 384-word documents. Same small directory for both versions.
+
+qwen-confirm-1-original
+
+running 1 test
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=883 min_cosine=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.79s
+
+        1.80 real         0.20 user         0.11 sys
+          1276018688  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              114302  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   6  voluntary context switches
+                 740  involuntary context switches
+          3929036266  instructions retired
+          1236156728  cycles elapsed
+           684164872  peak memory footprint
+
+qwen-confirm-1-final
+
+running 1 test
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=634 min_cosine=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.42s
+
+        1.43 real         0.18 user         0.09 sys
+          1095729152  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              103332  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   1  voluntary context switches
+                 726  involuntary context switches
+          3789066303  instructions retired
+          1089441472  cycles elapsed
+           503907912  peak memory footprint
+
+qwen-confirm-2-final
+
+running 1 test
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=610 min_cosine=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.40s
+
+        1.41 real         0.17 user         0.09 sys
+          1095598080  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              103143  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                 642  involuntary context switches
+          3790752619  instructions retired
+          1066402978  cycles elapsed
+           503809656  peak memory footprint
+
+qwen-confirm-2-original
+
+running 1 test
+test packed_documents_match_independent_embeddings ... documents=8 width=768 packed_ms=636 min_cosine=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.45s
+
+        1.46 real         0.18 user         0.10 sys
+          1276067840  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              114494  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                 706  involuntary context switches
+          3954696071  instructions retired
+          1137246845  cycles elapsed
+           684181208  peak memory footprint

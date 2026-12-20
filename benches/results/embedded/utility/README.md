@@ -27,9 +27,13 @@ The first and third pairs ran the original implementation first. The second pair
 | Limited | `edab2243aeca0cdb5689af5b8dd1dad345f7504ca06f682c9bc99fd8ea19e797` |
 | Final | `d17e2013fab66538e5dc9fcb8fe8d6474f65eb0a13a33ce947fc7bb8ba49c472` |
 
+### Check the final build
+
+Two further pairs per model compared the original and final binaries in the same small directory. The second pair reversed the order. Both [Qwen](qwen-final.txt) and [Gemma](placement.txt) had lower maximum RSS with the cap in both pairs. The separate measurements above retain their original binaries.
+
 ### Control the launch directory on macOS
 
-Use a small executable directory to match these runs. Two [additional Gemma pairs](placement.txt) with the original and final binaries in the same directory reproduced the reduction. Running the byte-identical final binary directly from this checkout's large `target/debug/deps` instead raised peak RSS to about 737 MiB. The test harness alone used about 11 MiB in either location. A separate two-second sample during model load found Metal device initialization reading directory entries through the main bundle. This connects the directory to startup work. The stack does not attribute individual allocations.
+Use a small executable directory to match these runs. Running the byte-identical final binary directly from this checkout's large `target/debug/deps` instead raised peak RSS to about 737 MiB. The test harness alone used about 11 MiB in either location. A separate two-second sample during model load found Metal device initialization reading directory entries through the main bundle. This connects the directory to startup work. The stack does not attribute individual allocations.
 
 From the repository root, set `GEN2_TEST_EMBEDDER` to either local GGUF. Run the test executable directly to exclude Cargo from the peak.
 
