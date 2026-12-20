@@ -697,7 +697,7 @@ fn interactive_runtime() -> gen2::Result<Runtime> {
 
 On llama.cpp Metal, a lone foreground text turn can process up to 64 prompt tokens per adaptive batch. The controller checks for queued work, other active turns, shared GPU waiters, host pressure and priority changes at each boundary. It can return to responsive sizing on the next batch. Other runtimes using the device are outside this check. The 16 ms step target still counts overruns. A running Metal batch can delay cancellation well beyond 20 ms.
 
-CPU, fixed and aligned batches keep their existing sizing. The planner excludes grammar, active tools, media, microphone, full-context requirements and explicit draft or resume planning. Bigger batches may affect numerical results. This policy does not change the decode algorithm.
+A fixed FirstText preference leaves CPU batch sizing unchanged. To try larger CPU batches use [measured turns](#choose-a-batch-size-from-measured-turns). Fixed and aligned batches keep their existing sizing. The planner excludes grammar, active tools, media, microphone, full-context requirements and explicit draft or resume planning. Bigger batches may affect numerical results. This policy does not change the decode algorithm.
 
 Check `turn.explain_schedule().prefill_policy` for the preview. The recorded schedule captures dispatch advice. After slot release, compare `runtime.prefill_stats(id)` counters `first_text_requests`, `steps` and `max_adaptive_tokens` to distinguish requests from actual batch sizes. See the [paired measurements](../benches/results/embedded/latency/README.md#time-to-first-text) for the cancellation cost.
 
@@ -734,7 +734,7 @@ For a hard response deadline, measure the full output at the required length. Th
 
 ### Choose a batch size from measured turns
 
-A 64-token batch can shorten the wait for text and delay cancellation. With a measured profile, the planner can decline that tradeoff on a slow device. This option applies to ordinary foreground llama.cpp Metal text. Keep the default scheduling policy for other workloads.
+A 64-token batch can shorten the wait for text and delay cancellation. With a measured profile, the planner can decline that tradeoff on a slow device. This option applies to ordinary foreground llama.cpp text on Metal and CPU-only placements. Keep the default scheduling policy for other workloads.
 
 A delivery can contain text from several tokens. Both arms still need matching completion counts and stop reasons. The planner compares the actual first visible text and terminal times. Reasoning and tool calls remain outside this prefill comparison.
 
@@ -769,6 +769,8 @@ Gen2 checks two consecutive windows of 30 valid pairs. In each window the same m
 This choice controls [prompt batching](../benches/results/embedded/latency/README.md#choosing-prompt-batches-for-complete-replies) only. The longest measured candidate batch must fit the supplied budget. A different load, power mode or output cap can veto the recommendation. Create a new profile after a reload.
 
 At each boundary the controller checks the actual prefix depth and remaining tokens, contention and pressure. An unexpected shape or a measured overrun makes subsequent batches responsive for the rest of that turn. A running native call can still exceed the budget. Fixed and aligned batches keep their existing behavior. A fresh 33–64 token prompt can qualify if Responsive used multiple batches and FirstText used one full batch. See the [short prompt measurements](../benches/results/embedded/latency/README.md#short-prompts-in-one-batch).
+
+On CPU, only an explicit FirstText trial or an accepted calibration can request the larger batch. Check `measured_on_cpu` in the profile review and prefill statistics. The planner rejects mixed CPU and Metal evidence. CPU trials use the same single-batch comparison for fresh and warm 33–64 token inputs. A stop can interrupt CPU graph work while another waiting request still needs a scheduling boundary. Set the step budget according to how long other work can wait. See the [CPU results](../benches/results/embedded/latency/cpu-prefill/README.md).
 
 For a warm Metal turn with 33–48 new tokens **after** template rendering and prefix reuse, a FirstText trial tests 32 tokens followed by the remainder. The Responsive trial must process the whole append in one batch. Check `prefill.batch_tokens()` in execution analysis. Gen2 rejects a pair if either shape differs or a step lacks timing. Only a qualified profile can select this split on a subsequent turn. Fixed FirstText and ordinary turns keep their previous batch sizes. See the [paired warm measurements](../benches/results/embedded/latency/resident/tiles/README.md).
 

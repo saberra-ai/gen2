@@ -34,6 +34,9 @@ def metal(offload):
     return re.match(r'GpuOffload \{ layers: [1-9]\d*,.*backend: Some\("MTL"\)', offload)
 
 
+CPU_OFFLOAD = "GpuOffload { layers: 0, total: 29, backend: None, device: None }"
+
+
 def cancellation(rows, trials):
     result = {}
     remaining = iter(rows)
@@ -56,11 +59,19 @@ def cancellation(rows, trials):
                         and stats.get("first_text_requests") == (row["steps"] if policy == "FirstText" else 0),
                         "missing live cancellation policy")
                 if policy == "FirstText":
-                    require(row["offload"] == rows[0]["offload"] and metal(row["offload"].removeprefix("Some("))
+                    cpu = row["offload"] == f"Some({CPU_OFFLOAD})"
+                    if cpu:
+                        require(stats.get("measured_on_cpu") is True
+                                and stats.get("measured_steps") == stats["adaptive_steps"],
+                                "missing CPU first text measurement")
+                    else:
+                        require("measured_on_cpu" not in stats and metal(row["offload"].removeprefix("Some(")),
+                                "expected Metal first text batch")
+                    require(row["offload"] == rows[0]["offload"]
                             and 0 < stats["adaptive_steps"] <= row["steps"]
                             and 0 < stats["max_adaptive_tokens"] <= 64
                             and (phase == "decode" or stats["max_adaptive_tokens"] == 64),
-                            "missing Metal first text batch")
+                            f"missing {'CPU' if cpu else 'Metal'} first text batch")
             if phase == "prefill":
                 require(row["steps"] >= row["after"], "prefill cancelled too soon")
             require(phase in row["peak_us"], "missing native call")
@@ -887,6 +898,11 @@ def prefill_holdout(rows, fast, reason, verify):
                           one_word=sum(s["one_word"] for s in group),
                           process_mj=mean(s["reading"]["energy_nj"] for s in group) / 1e6,
                           live_veto=sum("fallback" in s["stats"] for s in group))
+        if "completion_us" in group[0]:
+            complete = [s["completion_us"] for s in group]
+            times[arm].update(first_p95_us=p95([s["first_us"] for s in group]),
+                              completion_p50_us=median(complete), completion_p95_us=p95(complete),
+                              completed_under_100ms=sum(t < 100_000 for t in complete))
     delta = [r["planned"]["reading"]["elapsed_us"] - r["default"]["reading"]["elapsed_us"]
              for r in pairs[1:]]
     if cancellations:
@@ -944,12 +960,20 @@ def measured_prefill(rows):
     timed = "objective" in first["review"]
     require(timed == ("completion_us" in first["responsive"]), "missing prefill objective")
     pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
-    require(first["sha256"] == pins[first["model"]]["sha256"] and metal(first["offload"])
+    cpu = first["offload"] == CPU_OFFLOAD
+    require(first["sha256"] == pins[first["model"]]["sha256"]
+            and ((cpu and short and timed) or metal(first["offload"]))
             and first["debug"] is False and re.fullmatch("[0-9a-f]{40}", first["native"]),
-            "expected pinned release Metal build")
+            "expected pinned release Metal or short CPU build")
     prompt = first["responsive"]["prompt"]
     version = checks.get("warm_comparison_version", 1)
     require(version in (1, 2), "unknown warm comparison version")
+
+    def verify_cpu_marker(record, measured):
+        if cpu and measured:
+            require(record.get("measured_on_cpu") is True, "missing CPU measurement")
+        else:
+            require("measured_on_cpu" not in record, "unexpected CPU measurement")
 
     def verify(s, policy, total, skipped=0, measured=True, held=False):
         if copying:
@@ -959,6 +983,9 @@ def measured_prefill(rows):
                     "wrong copy output")
         elif not held or short:
             require(s["tokens"] == 1 and s.get("one_word", not holdout) is True, "wrong calibration reply")
+            if cpu:
+                expected = b"blue" if held else b"apple"
+                require(s.get("output_sha256") == hashlib.sha256(expected).hexdigest(), "wrong CPU output")
         require(s["policy"] == policy and s["prompt"] == total
                 and s["outcome"] == ("Length" if copying else "Stop")
                 and s["reuse"] == ({"WarmAppend": skipped} if skipped else "Cold"),
@@ -971,6 +998,7 @@ def measured_prefill(rows):
                 and 0 < s["managed_mb"] <= 4096 and 0 < meter["lifetime_peak_bytes"] < 4096 << 20
                 and positive(meter["energy_nj"]), "invalid time, memory or energy")
         stats = s["stats"]
+        verify_cpu_marker(stats, measured)
         remaining = total - skipped
         if short:
             require("batch_tokens" in stats, "missing batch sizes")
@@ -992,10 +1020,10 @@ def measured_prefill(rows):
             return
         if measured:
             require(stats.get("fallback") is None, "unexpected live veto")
-            adaptive_steps(stats, 0)
+            adaptive_steps({k: v for k, v in stats.items() if k != "measured_on_cpu"}, 0)
             require(s["dispatch_fallback"] is None and stats["steps"] == stats["measured_steps"]
                     and stats["measured_tokens"] == remaining, "incomplete synchronized prefill")
-            if version == 2 and skipped and 33 <= remaining <= 48:
+            if not cpu and version == 2 and skipped and 33 <= remaining <= 48:
                 split = policy == "FirstText"
                 expected = [32, remaining - 32] if split else [remaining]
                 require(stats.get("batch_tokens") == expected
@@ -1022,6 +1050,7 @@ def measured_prefill(rows):
         if i:
             maximum = max(maximum, b["stats"]["max_step_us"])
         review = row["review"]
+        verify_cpu_marker(review, i > 0)
         require(review.get("objective") == first["review"].get("objective")
                 and (i == 60 or row.get("evidence") is None), "mixed objective or premature evidence")
         require(review["pairs"] == i and review["max_step_us"] == maximum
@@ -1076,12 +1105,17 @@ def measured_prefill(rows):
     for key, policy in zip(arms, ("Responsive", "FirstText")):
         sample = checks["warm_" + key]
         verify(sample, policy, warm["prompt"], skipped)
-        if short and (version == 1 or not 33 <= warm["prompt"] - skipped <= 48):
+        if cpu:
+            remaining = warm["prompt"] - skipped
+            require(remaining <= 64 and (sample["stats"]["steps"] > 1) ==
+                    (policy == "Responsive" and remaining > 32), "wrong CPU warm batches")
+        elif short and (version == 1 or not 33 <= warm["prompt"] - skipped <= 48):
             require(sample["stats"]["steps"] == 1, "expected one warm batch")
     if holdout:
         require("interactive" in checks, "missing interactive gate")
         budget = holdout[0].get("step_budget_us", 20_000)
-        require((budget == 20_000 or (copying and budget == 100_000))
+        allowed = (250_000,) if cpu else (20_000, 100_000) if copying else (20_000,)
+        require(budget in allowed
                 and all(r.get("step_budget_us") == holdout[0].get("step_budget_us") for r in holdout[:35]),
                 "inconsistent holdout budget")
         planned = choice == "Candidate" and maximum <= budget

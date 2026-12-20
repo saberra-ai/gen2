@@ -179,6 +179,51 @@ class ResponsivenessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing batch sizes"):
             responsiveness.measured_prefill(rows)
 
+    def test_cpu_prefill_replays_short_prompts_and_checks_measurement_provenance(self):
+        for model in ("qwen", "llama"):
+            rows = records(f"cpu-prefill/{model}.jsonl")
+            report = responsiveness.measured_prefill(rows)
+            self.assertEqual(report["holdout"]["step_budget_us"], 250_000)
+            self.assertEqual(report["holdout"]["planned"]["one_word"], 34)
+            planned = report["holdout"]["planned"]
+            self.assertEqual(planned["completed_under_100ms"], 18 if model == "qwen" else 0)
+            self.assertEqual(planned["completion_p95_us"], 145014 if model == "qwen" else 1079144)
+            self.assertEqual(report["holdout"]["policy"], "FirstText" if model == "qwen" else "Responsive")
+            self.assertEqual(report["first_text"]["steps_median"], 1)
+            self.assertGreater(report["responsive"]["steps_median"], 1)
+            for obj, key, value in (
+                (rows[0], "offload", rows[0]["offload"].replace("29", "28")),
+                (rows[0]["review"], "measured_on_cpu", True),
+                (rows[1]["review"], "measured_on_cpu", False),
+                (rows[3]["responsive"]["stats"], "measured_on_cpu", 1),
+                (rows[61]["edited"]["stats"], "measured_on_cpu", False),
+                (rows[62]["default"]["stats"], "measured_on_cpu", True),
+                (rows[4]["first_text"], "output_sha256", rows[62]["planned"]["output_sha256"]),
+                (rows[63]["default"], "output_sha256", rows[4]["responsive"]["output_sha256"]),
+            ):
+                with self.subTest(model=model, key=key):
+                    original = obj.copy()
+                    obj[key] = value
+                    try:
+                        with self.assertRaises(ValueError):
+                            responsiveness.measured_prefill(rows)
+                    finally:
+                        obj.clear()
+                        obj.update(original)
+            for row in rows[62:]:
+                row["step_budget_us"] = 20_000
+            with self.assertRaisesRegex(ValueError, "holdout budget"):
+                responsiveness.measured_prefill(rows)
+
+    def test_cpu_prefill_rejects_metal_warm_batches(self):
+        rows = records("cpu-prefill/qwen.jsonl")
+        warm = rows[61]["warm_responsive"]["stats"]
+        tokens = warm["measured_tokens"]
+        warm.update(batch_tokens=[tokens], steps=1, adaptive_steps=1, measured_steps=1,
+                    max_adaptive_tokens=tokens, over_target_steps=int(warm["max_step_us"] > 16_000))
+        with self.assertRaisesRegex(ValueError, "CPU warm batches"):
+            responsiveness.measured_prefill(rows)
+
     def test_short_warm_split_requires_the_recorded_version_and_exact_tail(self):
         rows = records("llama-short-prefill-1.jsonl")
         checks = rows[61]
@@ -442,6 +487,24 @@ class ResponsivenessTests(unittest.TestCase):
             rows[-1]["output"][0] += 1
             with self.assertRaisesRegex(ValueError, "greedy output"):
                 responsiveness.cpu_polling(rows)
+
+    def test_cpu_first_text_stops_require_live_measurements(self):
+        for model in ("qwen", "llama"):
+            rows = records(f"cpu-prefill/stop-{model}.jsonl")
+            responsiveness.cancellation(rows, 30)
+            row = rows[1]
+            for obj, key, value in (
+                (row, "offload", rows[0]["offload"].replace("29", "28")),
+                (row["prefill"], "measured_on_cpu", False),
+                (row["prefill"], "measured_steps", 0),
+                (row["prefill"], "max_adaptive_tokens", 8),
+            ):
+                with self.subTest(model=model, key=key):
+                    saved = obj[key]
+                    obj[key] = value
+                    with self.assertRaises(ValueError):
+                        responsiveness.cancellation(rows, 30)
+                    obj[key] = saved
 
     def test_cancel_requires_policy_and_observed_metal_work(self):
         rows = records("qwen-cancel-first-text.jsonl")

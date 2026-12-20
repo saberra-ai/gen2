@@ -62,7 +62,9 @@ The [verified reload test](../../tests/verified_calibration.rs) reproduced a mis
 
 ## Measured foreground prompt batches
 
-The [per-turn API](../embedded-runtime.md#choose-a-batch-size-from-measured-turns) compares responsive and larger Metal batches on one resident model and workload. Explicit evaluation uses the existing two-window latency and energy check. A 20 ms step budget selected larger batches on Qwen and kept responsive sizing on Llama in the [repeat](../../benches/results/embedded/latency/README.md#measured-prefill). Both prefill and draft evidence expire on weight reload. Pressure, contention or an unexpected prompt shape can still stop larger batches at a boundary.
+The [per-turn API](../embedded-runtime.md#choose-a-batch-size-from-measured-turns) compares responsive and larger batches on one resident model and workload. CPU and Metal profiles are separate. Explicit evaluation uses the existing two-window latency and energy check. A 20 ms step budget selected larger batches on Qwen and kept responsive sizing on Llama in the [repeat](../../benches/results/embedded/latency/README.md#measured-prefill). Both prefill and draft evidence expire on weight reload. Pressure, contention or an unexpected prompt shape can still stop larger batches at a boundary.
+
+In the [CPU-only trial](../../benches/results/embedded/latency/cpu-prefill/README.md) the planner chose a single Qwen batch for a 41-token prompt under a 250 ms step budget. Median completion on a separate one-word prompt fell from 114.2 to 97.6 ms. P95 remained 145.0 ms. Llama's 529.1 ms peak step ruled out the larger batch. Both models kept responsive sizing at 20 ms.
 
 [Short prompt calibration](../../benches/results/embedded/latency/README.md#short-prompts-in-one-batch) now compares a single complete FirstText batch with multiple measured Responsive batches. Across two launches the median paired saving on Qwen was 9.1 ms through slot release. Llama's single batch exceeded the 20 ms step budget. In those runs the two warm arms used identical single batches, so neither comparison qualified.
 

@@ -4,7 +4,7 @@ These are exploratory release builds on a shared M4 Pro with 64 GB, macOS 26.3, 
 
 ## Cancellation
 
-For zero GPU layers see the [CPU graph cancellation comparison](cpu/README.md). These Metal runs use a separate path.
+For zero GPU layers see the [CPU graph cancellation comparison](cpu/README.md) and [measured CPU prompt batches](cpu-prefill/README.md). These Metal runs use a separate path.
 
 We ran four launches per model in order A, B, B, A. We reversed model order for launches 3 and 4. A used the runtime at `8e8d346f` with the new probe. B included the prefix correction at `6a79ca75` and the Metal changes in `9c3740d0`. Both used the same timing instrumentation. The tests ran fresh sessions without persistence. Files ending in 1 and 4 are A. Files ending in 2 and 3 are B.
 
