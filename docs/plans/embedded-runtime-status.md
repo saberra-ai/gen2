@@ -482,6 +482,12 @@ All 10,975 tracked contexts, 15,365 native sessions and 4,390 native models had 
 
 During cooldown after cycle 2,230, macOS `leaks --noContent` reported zero leaked bytes. Four successive `vmmap -summary` readings showed 57.7 MiB resident in `MALLOC_LARGE (empty)` and 52.9–56.9 MiB in `MALLOC_SMALL (empty)`. These samples show which regions were resident after the increase. They cannot establish what grew over the preceding four hours. Capture comparable region samples from warmup through teardown on the next diagnostic run.
 
+### Saving a conversation in one buffer
+
+On both CPU fixtures, [the restore test](../../tests/kv_cache.rs) recovered the exact saved prefix and matched the live greedy reply. Qwen restored 58 tokens with a 7,407,823-byte cache budget and Llama restored 78 with 9,013,638 bytes. Both budgets were smaller than two copies of the payload.
+
+In [three Qwen comparisons](../../benches/results/embedded/soak/capture/README.md), the maximum idle RSS after two pressure trims fell by 44–49 MiB. The [new diagnostic](../../benches/soak/README.md#trace-allocator-regions-on-macos) sampled resident empty allocator pages from warmup to teardown in a separate short run. The 24-hour pilot at `9b1dba66` started on December 20 at 08:03 UTC on a shared host. The four-hour growth check still applies. The 24-hour pilot and 72-hour release check remain open.
+
 ## Temporary requests before eviction
 
 The [mixed soak](../../benches/soak/README.md#check-temporary-requests-before-eviction) held one conversation open with two available session slots in total. Before evicting anything, it checked three temporary calls. One hit a one-token limit, one was cancelled after visible text and one lost its reader after visible text. At each checkpoint only the conversation's session and context remained. The continuation reused 73 tokens on Qwen and 90 on Llama. The probe allows five seconds for asynchronous cleanup. These counts cannot establish how quickly cancellation released compute.
