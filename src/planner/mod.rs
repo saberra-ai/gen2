@@ -66,12 +66,12 @@ pub use lookup_calibration::{
     LookupCalibration, LookupComparison, LookupDecision, LookupDelivery, LookupFallback,
     LookupLimits, LookupReview, LookupSelection,
 };
+#[cfg(feature = "backend-llamacpp")]
+pub(crate) use schedule::PROBE_TOKENS;
 pub use schedule::{
     ContextPolicy, GpuPermitScope, PrefillPolicy, PrefillStats, PriorityHandle, SchedulePlan,
 };
-pub(crate) use schedule::{FIRST_TEXT_BATCH, PrefillRequest};
-#[cfg(feature = "backend-llamacpp")]
-pub(crate) use schedule::{PREFILL_TARGET_US, PROBE_TOKENS};
+pub(crate) use schedule::{FIRST_TEXT_BATCH, PREFILL_TARGET_US, PrefillRequest};
 mod resume;
 pub use resume::{ResumeChoice, ResumeCosts, ResumePlan};
 pub(crate) use resume::{ResumeRequest, Snapshot};

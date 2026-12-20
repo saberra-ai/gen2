@@ -668,7 +668,7 @@ impl Runtime {
             .lock()
             .map_err(|_| Error::Load("admission lock poisoned".into()))?;
         if !model.is_resident() {
-            if !self.host_state().schedule().prewarm_allowed {
+            if !self.host_schedule().prewarm_allowed {
                 return Err(Error::Busy);
             }
             self.make_room(model.entry.plan.total_mb, Some(model.id));
@@ -1436,8 +1436,7 @@ impl Runtime {
             return verify_request();
         }
         loaded.set_resident(false);
-        if matches!(reason, RestoreReason::Preload) && !self.host_state().schedule().prewarm_allowed
-        {
+        if matches!(reason, RestoreReason::Preload) && !self.host_schedule().prewarm_allowed {
             return Err(Error::Busy);
         }
         if let Some(key) = &loaded.binding {

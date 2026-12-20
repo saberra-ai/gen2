@@ -2279,6 +2279,34 @@ mod tests {
     }
 
     #[test]
+    fn advance_notice_is_visible_at_dispatch_without_pausing_foreground_work() {
+        use std::time::{Duration, Instant};
+        let rt = Runtime::builder().execution_history(1).build().unwrap();
+        let script = Script::new().turns([vec![Step::token("visible"), Step::eos()]]);
+        let model = rt.scripted_in(script, 1);
+        let start = Instant::now() + Duration::from_secs(10);
+        assert!(rt.defer_background_between(start, start + Duration::from_secs(1)));
+        let turn = model.generate("prompt");
+        let preview = turn.explain_schedule();
+        assert!(preview.background_allowed && !preview.background_deferred);
+        assert_eq!(preview.next_deferral, Some(start));
+        let reply = turn.run().unwrap();
+        assert_eq!(reply.text(), "visible");
+        let analysis = rt
+            .explain_analyze(reply.execution_report().unwrap().request_id)
+            .unwrap();
+        let frozen = analysis.schedule.unwrap();
+        assert!(frozen.background_window_us.unwrap() <= preview.background_window_us.unwrap());
+        assert!(analysis.to_string().contains("Next timed host deferral"));
+        let json = serde_json::to_value(frozen).unwrap();
+        assert!(json.get("next_deferral").is_none());
+        assert_eq!(
+            json["background_window_us"],
+            frozen.background_window_us.unwrap()
+        );
+    }
+
+    #[test]
     fn timed_deferral_resumes_an_active_peer_and_preserves_the_frozen_schedule() {
         use crate::{Priority, planning::HostSignals};
         use std::time::{Duration, Instant};

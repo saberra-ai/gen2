@@ -11,6 +11,61 @@ def records(name):
 
 
 class ResponsivenessTests(unittest.TestCase):
+    def test_advance_notice_tracks_publication_and_observation_separately(self):
+        for name in ("qwen", "llama"):
+            rows = records(f"periodic/advance/{name}.jsonl")
+            data = responsiveness.periodic_deferrals(rows)
+            self.assertEqual(data["reactive"]["early"], 0)
+            self.assertGreater(data["advance"]["early"], 0)
+            for arm in ("reactive", "advance"):
+                self.assertEqual(data[arm]["requested_us"], data[arm]["accepted"] * 8000)
+                self.assertGreater(data[arm]["overlap_us"], 0)
+                self.assertLess(data[arm]["overlap_pct"], 100)
+            self.assertLess(data["advance"]["overlap_pct"], data["reactive"]["overlap_pct"])
+            self.assertGreater(data["advance"]["release_us"], data["reactive"]["release_us"])
+
+    def test_advance_rejects_clock_skew_mixed_modes_and_lost_reservations(self):
+        for mutate in (
+            lambda r: r.pop("advance"),
+            lambda r: r.update(defer=False),
+            lambda r: r["windows"][0].pop(),
+            lambda r: r["windows"][0].__setitem__(6, -1),
+            lambda r: r["windows"][0].__setitem__(0, -17000),
+            lambda r: r["windows"][0].__setitem__(1, 18000),
+            lambda r: r.pop("terminal_reservation"),
+            lambda r: r.update(terminal_reservation=[9000, 9001, True]),
+            lambda r: r["prefill"].update(limited_steps=0),
+            lambda r: r["decode"].update(deferral_overlap_us=10**9),
+        ):
+            rows = records("periodic/advance/qwen.jsonl")
+            mutate(rows[0]["runs"][1])
+            with self.assertRaises(ValueError):
+                responsiveness.periodic_deferrals(rows)
+
+    def test_prepared_writing_with_a_peer_measures_both_clocks(self):
+        for name in ("qwen", "llama"):
+            rows = records(f"periodic/advance/{name}-writing.jsonl")
+            data = responsiveness.writing_with_peer(rows)
+            for arm in ("reactive", "advance"):
+                self.assertLess(data[arm]["visible_us"], data[arm]["complete_us"])
+                self.assertLessEqual(data[arm]["under_100ms"], 20)
+                self.assertGreater(data[arm]["worker_plus_completion_us"], data[arm]["complete_us"])
+                self.assertEqual(data[arm]["combined_under_100ms"], 0)
+            self.assertLess(data["advance"]["visible_us"], data["reactive"]["visible_us"])
+        for mutate in (
+            lambda r: r.update(advance=True),
+            lambda r: r.update(visible_us=r["complete_us"] + 1),
+            lambda r: r.update(reuse={"WarmAppend": 100}),
+            lambda r: r.update(steps=1),
+            lambda r: r.update(limited=2),
+            lambda r: r.update(tokens=15),
+            lambda r: r.update(lag_us=500000),
+        ):
+            rows = records("periodic/advance/qwen-writing.jsonl")
+            mutate(rows[0]["runs"][0])
+            with self.assertRaises(ValueError):
+                responsiveness.writing_with_peer(rows)
+
     def test_periodic_holds_count_elapsed_calls_separately_from_waits(self):
         for name in ("qwen", "llama"):
             for policy in ("responsive", "interruptible"):

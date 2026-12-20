@@ -6,7 +6,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// GPU work serialized within one runtime. A grant covers one native step.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -260,6 +260,11 @@ pub struct SchedulePlan {
     /// A timed request from the host defers background work in this snapshot.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub background_deferred: bool,
+    /// Time until the next announced pause at the time of this snapshot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_window_us: Option<u64>,
+    #[serde(skip)]
+    pub(crate) next_deferral: Option<Instant>,
     /// Advisory for adaptive prompt batches. Fixed and aligned batches keep
     /// their existing shape. None leaves batch sizing to the backend.
     pub adaptive_prefill_limit: Option<NonZeroUsize>,
@@ -311,6 +316,8 @@ impl HostState {
             prewarm_allowed,
             background_allowed,
             background_deferred: false,
+            background_window_us: None,
+            next_deferral: None,
             adaptive_prefill_limit: if prewarm_allowed {
                 None
             } else {
@@ -333,6 +340,43 @@ impl HostState {
 }
 
 impl SchedulePlan {
+    pub(crate) fn final_background_window(&self) -> Option<Instant> {
+        self.next_deferral.filter(|_| {
+            self.background_window_us
+                .is_some_and(|us| us <= PREFILL_TARGET_US)
+        })
+    }
+
+    pub(crate) fn for_controller(mut self, spent: Option<Instant>) -> Self {
+        if let (Some(previous), Some(next)) = (spent, self.final_background_window())
+            && next <= previous
+        {
+            self.background_allowed = false;
+        }
+        self
+    }
+
+    pub(crate) fn for_background_step(mut self, sample: Option<(usize, u64)>) -> Self {
+        let Some(remaining) = self
+            .background_window_us
+            .filter(|us| *us <= PREFILL_TARGET_US)
+        else {
+            return self;
+        };
+        let estimate = match sample {
+            Some((count, elapsed)) if count > 0 && elapsed > 0 => {
+                (count as u128 * remaining as u128 / elapsed as u128)
+                    .clamp(1, count.saturating_mul(2) as u128) as usize
+            }
+            _ => PROBE_TOKENS,
+        };
+        let limit = NonZeroUsize::new(estimate).unwrap();
+        self.adaptive_prefill_limit =
+            Some(self.adaptive_prefill_limit.map_or(limit, |n| n.min(limit)));
+        self.target_step_us = remaining;
+        self
+    }
+
     pub(crate) fn needs_controller_slot(&self) -> bool {
         self.one_shot || self.lookup_requested()
     }
@@ -874,4 +918,43 @@ mod measured {
         assert_eq!(busy.prefill_fallback, Some(PrefillFallback::Contention));
         assert_eq!(busy.prefill_policy, PrefillPolicy::Responsive);
     }
+}
+
+#[test]
+fn upcoming_pause_only_limits_the_final_background_step() {
+    let now = std::time::Instant::now();
+    let next = now + Duration::from_millis(8);
+    let mut plan = HostState::default().schedule();
+    assert_eq!(plan.for_background_step(None), plan);
+    plan.next_deferral = Some(next);
+    plan.background_window_us = Some(PREFILL_TARGET_US + 1);
+    assert_eq!(plan.for_background_step(None), plan);
+    assert!(plan.for_controller(Some(next)).background_allowed);
+    plan.background_window_us = Some(8_000);
+    assert!(plan.for_controller(None).background_allowed);
+    assert!(plan.for_controller(Some(now)).background_allowed);
+    assert!(!plan.for_controller(Some(next)).background_allowed);
+    let merged = next + Duration::from_millis(1);
+    assert!(!plan.for_controller(Some(merged)).background_allowed);
+    let size = |sample| {
+        plan.for_background_step(sample)
+            .adaptive_prefill_limit
+            .unwrap()
+            .get()
+    };
+    assert_eq!(size(None), PROBE_TOKENS);
+    assert_eq!(size(Some((8, 16_000))), 4);
+    assert_eq!(size(Some((8, 160_000))), 1);
+    assert_eq!(size(Some((8, 1))), 16);
+    let short = plan.for_prefill(PrefillPolicy::Interruptible, Priority::Background);
+    assert_eq!(
+        short
+            .for_background_step(Some((8, 100)))
+            .adaptive_prefill_limit
+            .unwrap()
+            .get(),
+        4
+    );
+    assert!(!plan.background_deferred);
+    assert!(plan.adaptive_prefill_limit.is_none());
 }

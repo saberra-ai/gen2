@@ -2112,8 +2112,10 @@ pub(super) fn tick_active_chats(
             let background = !matches!(chat.workload, WorkloadKind::PrimaryChat);
             if background {
                 state.last_background_start = primary_ready.then_some(chat.last_used);
+                state.spent_deferral = plan.final_background_window();
             }
             if let ChatRunState::Preparing {
+                window_sample,
                 delivered,
                 dropped,
                 disk_miss,
@@ -2136,13 +2138,17 @@ pub(super) fn tick_active_chats(
                             chat.session.0.measured_prefill_window()
                         })
                     });
-                    let start = chat
-                        .slot
-                        .as_ref()
-                        .filter(|slot| {
+                    let plan = if background {
+                        plan.for_background_step(window_sample)
+                    } else {
+                        plan
+                    };
+                    let windowed = background && plan.final_background_window().is_some();
+                    let start = (windowed
+                        || chat.slot.as_ref().is_some_and(|slot| {
                             slot.observed() || plan.prefill_trial || plan.prefill_review.is_some()
-                        })
-                        .map(|_| Instant::now());
+                        }))
+                    .then(Instant::now);
                     let (progress, overlap) = queue.policy.signals.measure_overlap(
                         background
                             && chat
@@ -2151,13 +2157,20 @@ pub(super) fn tick_active_chats(
                                 .is_some_and(crate::planning::Slot::observed),
                         || chat.session.prefill_scheduled(&chat.cancel, plan),
                     );
-                    if let (Some(slot), Some(start)) = (&mut chat.slot, start) {
-                        slot.step(
-                            start,
-                            plan,
-                            progress.as_ref().ok().and_then(|(_, n)| *n),
-                            overlap,
-                        );
+                    if let Some(start) = start {
+                        let count = progress.as_ref().ok().and_then(|(_, n)| *n);
+                        if windowed
+                            && let Some(tokens) = count
+                            && let ChatRunState::Preparing { window_sample, .. } = &mut chat.state
+                        {
+                            *window_sample = Some((
+                                tokens,
+                                start.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
+                            ));
+                        }
+                        if let Some(slot) = &mut chat.slot {
+                            slot.step(start, plan, count, overlap);
+                        }
                     }
                     let pending = progress?.0.is_pending();
                     #[cfg(feature = "backend-llamacpp")]

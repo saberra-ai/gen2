@@ -21,7 +21,19 @@ fn wait_until(at: Instant) {
     }
 }
 
-fn run(model: &Model, defer: bool) -> gen2::Result<(String, Value)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arm {
+    Control,
+    Immediate,
+    Reactive,
+    Advance,
+}
+
+fn offset_us(at: Instant, tick: Instant) -> i64 {
+    at.duration_since(tick).as_micros() as i64 - tick.duration_since(at).as_micros() as i64
+}
+
+fn run(model: &Model, arm: Arm) -> gen2::Result<(String, Value)> {
     let rt = model.runtime();
     let mut chat = Session::new();
     let request = model
@@ -43,30 +55,63 @@ fn run(model: &Model, defer: bool) -> gen2::Result<(String, Value)> {
         assert!(started.elapsed() < Duration::from_secs(10));
         thread::sleep(Duration::from_micros(200));
     }
+    let comparison = matches!(arm, Arm::Reactive | Arm::Advance);
+    let defer = arm != Arm::Control;
     let mut tick = Instant::now();
     let mut windows = Vec::new();
+    let publish = |tick: Instant| {
+        let begin = Instant::now();
+        let end = tick + HOLD;
+        let accepted = begin < end
+            && match arm {
+                Arm::Control => false,
+                Arm::Immediate | Arm::Reactive => rt.defer_background_until(end),
+                Arm::Advance => rt.defer_background_between(tick, end),
+            };
+        (
+            offset_us(begin, tick),
+            offset_us(Instant::now(), tick),
+            accepted,
+        )
+    };
+    let mut pending = None;
+    if comparison {
+        tick += PERIOD;
+        if arm == Arm::Advance {
+            pending = Some(publish(tick));
+        }
+        wait_until(tick);
+    }
     while timing().slot_released_us.is_none() {
         assert!(started.elapsed() < Duration::from_secs(30));
-        let end = tick + HOLD;
-        let begin = Instant::now();
-        let accepted = defer && begin < end && rt.defer_background_until(end);
-        let published = Instant::now();
+        let (begin, published, accepted) = pending.take().unwrap_or_else(|| publish(tick));
         let before = timing().cooperative_steps;
-        wait_until(end - Duration::from_micros(500));
+        let observed = tick.elapsed().as_micros();
+        if arm == Arm::Advance {
+            pending = Some(publish(tick + PERIOD));
+        }
+        wait_until(tick + HOLD - Duration::from_micros(500));
         let after = timing().cooperative_steps;
-        let sampled = Instant::now();
-        windows.push(json!([
-            begin.duration_since(tick).as_micros(),
-            published.duration_since(tick).as_micros(),
-            sampled.duration_since(tick).as_micros(),
-            accepted,
-            before,
-            after
-        ]));
+        let sampled = tick.elapsed().as_micros();
+        let mut window = vec![
+            json!(begin),
+            json!(published),
+            json!(sampled),
+            json!(accepted),
+            json!(before),
+            json!(after),
+        ];
+        if comparison {
+            window.push(json!(observed));
+        }
+        windows.push(window);
         tick += PERIOD;
         wait_until(tick);
     }
     let reply = stream.finish()?;
+    if pending.is_some() {
+        wait_until(tick + HOLD);
+    }
     assert!(!reply.text().trim().is_empty());
     let report = reply.execution_report().unwrap();
     let stats = rt.prefill_stats(id).unwrap();
@@ -81,14 +126,18 @@ fn run(model: &Model, defer: bool) -> gen2::Result<(String, Value)> {
             0
         );
     }
-    Ok((
-        reply.text(),
-        json!({
-            "defer":defer, "outcome":report.outcome,"tokens":report.completion_tokens,
-            "prompt":report.prompt_tokens, "release_us":timing().slot_released_us,
-            "prefill":stats, "decode":decode, "waits":waits, "windows":windows
-        }),
-    ))
+    let mut run = json!({
+        "defer":defer, "outcome":report.outcome,"tokens":report.completion_tokens,
+        "prompt":report.prompt_tokens, "release_us":timing().slot_released_us,
+        "prefill":stats, "decode":decode, "waits":waits, "windows":windows
+    });
+    if comparison {
+        run["advance"] = json!(arm == Arm::Advance);
+        if let Some(last) = pending {
+            run["terminal_reservation"] = json!(last);
+        }
+    }
+    Ok((reply.text(), run))
 }
 
 #[test]
@@ -117,14 +166,21 @@ fn periodic_host_deferrals() -> gen2::Result<()> {
         .load()?;
     let mut file = File::create_new(env::var_os("GEN2_PERIODIC_OUTPUT").unwrap()).unwrap();
     let placement = model.info().offload;
+    let arms = match env::var("GEN2_PERIODIC_ADVANCE").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("0") => [Arm::Control, Arm::Immediate],
+        Ok("1") => [Arm::Reactive, Arm::Advance],
+        _ => panic!("expected 0 or 1"),
+    };
     for pair in 0..4 {
-        let (a, left) = run(&model, pair % 2 == 1)?;
-        let (b, right) = run(&model, pair % 2 == 0)?;
+        let (a, left) = run(&model, arms[pair % 2])?;
+        let (b, right) = run(&model, arms[1 - pair % 2])?;
         for run in [&left, &right] {
             let prefill = &run["prefill"];
             if policy == PrefillPolicy::Interruptible {
                 assert_eq!(prefill["limited_steps"], prefill["adaptive_steps"]);
                 assert!(prefill["max_limited_tokens"].as_u64().unwrap() <= 4);
+            } else if run["advance"] == true {
+                assert!(prefill["limited_steps"].as_u64().unwrap() > 0);
             } else {
                 assert_eq!(prefill["limited_steps"], 0);
             }

@@ -1244,11 +1244,57 @@ def digit_completion(rows):
     return metrics
 
 
+def writing_with_peer(rows):
+    require(len(rows) == 21, "expected a warmup and 20 writing pairs")
+    profile = rows[0]["writing_peer"]
+    pins = json.loads((Path(__file__).parent / "fixtures/embedded/models.json").read_text())
+    require(profile["model"] in pins and profile["sha256"] == pins[profile["model"]]["sha256"]
+            and profile["attention"] == "auto" and profile["offload"]["backend"] == "MTL"
+            and positive(profile["offload"]["layers"]) and profile["debug"] is False
+            and re.fullmatch("[0-9a-f]{40}", profile["native"]), "wrong writing configuration")
+    arms = {False: [], True: []}
+    for trial, row in enumerate(rows):
+        require(row["trial"] == trial and row["matched"] is True and len(row["runs"]) == 2
+                and row["writing_peer"] == profile and row["lead_us"] == 16000
+                and row["hold_us"] == 500000, "wrong writing comparison")
+        require(row["runs"][0]["reuse"] == row["runs"][1]["reuse"], "different prepared inputs")
+        for position, run in enumerate(row["runs"]):
+            advance = (trial + position) % 2 == 1
+            require(run["advance"] is advance and run["outcome"] == "Length" and run["tokens"] == 16
+                    and positive(run["reuse"].get("PreparedMessage")), "wrong writing path")
+            require(all(positive(run[k]) for k in ("worker_us", "visible_us", "complete_us"))
+                    and run["visible_us"] <= run["complete_us"]
+                    and all(type(run[k]) is int and run[k] >= 0
+                            for k in ("lag_us", "overlap_us", "wait_us", "limited"))
+                    and run["lag_us"] < row["hold_us"] and run["overlap_us"] <= row["hold_us"]
+                    and positive(run["steps"]) and run["steps"] >= 2
+                    and run["limited"] <= int(advance), "inconsistent writing times or peer steps")
+            if trial:
+                arms[advance].append(run)
+
+    def summary(arm):
+        result = {key: p95([r[key] for r in arm])
+                  for key in ("visible_us", "complete_us", "worker_us", "overlap_us", "lag_us")}
+        combined = [r["worker_us"] + r["complete_us"] for r in arm]
+        return dict(**result, after_first_us=p95([r["complete_us"] - r["visible_us"] for r in arm]),
+                    worker_plus_completion_us=p95(combined),
+                    combined_under_100ms=sum(t < 100000 for t in combined),
+                    under_100ms=sum(r["complete_us"] < 100000 for r in arm),
+                    limited=sum(r["limited"] for r in arm),
+                    overlap_free=sum(r["overlap_us"] == 0 for r in arm))
+
+    return dict(reactive=summary(arms[False]), advance=summary(arms[True]),
+                earlier_text=sum(b["visible_us"] < a["visible_us"] for a, b in zip(arms[False], arms[True])),
+                earlier_finish=sum(b["complete_us"] < a["complete_us"] for a, b in zip(arms[False], arms[True])))
+
+
 def periodic_deferrals(rows):
     require(len(rows) == 4, "expected four matched pairs")
     model, placement = rows[0]["model"], rows[0]["offload"]
     shape = None
-    interruptible = rows[0]["runs"][0]["prefill"]["limited_steps"] > 0
+    first = rows[0]["runs"][0]
+    comparison = "advance" in first
+    interruptible = first["prefill"]["limited_steps"] > 0
     arms = {False: [], True: []}
     for index, row in enumerate(rows):
         require(row["model"] == model and row["offload"] == placement, "mixed placement or model")
@@ -1256,29 +1302,55 @@ def periodic_deferrals(rows):
         require(row["pair"] == index and row["matched"] is True and len(row["runs"]) == 2,
                 "unmatched pair")
         for position, run in enumerate(row["runs"]):
-            defer = (index + position) % 2 == 1
+            arm = (index + position) % 2 == 1
+            advance = comparison and arm
+            require(("advance" in run) == comparison and run.get("advance", False) is advance,
+                    "mixed modes or wrong comparison arm")
+            defer = comparison or arm
             require(run["defer"] is defer, "wrong order")
             shape = shape or (run["prompt"], run["tokens"])
             require((run["prompt"], run["tokens"]) == shape and run["outcome"] == "Stop"
                     and all(map(positive, shape)), "changed workload")
             stats = run["prefill"]
             steps = stats["steps"]
-            require(stats["adaptive_steps"] == steps and
-                    stats["limited_steps"] == (steps if interruptible else 0) and
-                    (not interruptible or 0 < stats["max_limited_tokens"] <= 4), "mixed prefill")
+            limited = stats["limited_steps"]
+            require(stats["adaptive_steps"] == steps and type(limited) is int, "mixed prefill")
+            if interruptible:
+                require(limited == steps and 0 < stats["max_limited_tokens"] <= 4, "mixed prefill")
+            elif advance:
+                require(0 < limited < steps and positive(stats["max_limited_tokens"]), "missing limits")
+            else:
+                require(limited == 0, "unexpected limits")
             require(positive(steps) and run["windows"] and positive(run["release_us"]), "missing work")
             previous, accepted, available, valid, progressed = 0, 0, 0, 0, 0
-            for begin, sent, end, ok, before, after in run["windows"]:
-                require(0 <= begin <= sent <= end and previous <= before <= after <= steps,
-                        "inconsistent window")
+            early = 0
+            for window in run["windows"]:
+                require(len(window) == 6 + comparison, "wrong sampling format")
+                begin, sent, end, ok, before, after = window[:6]
+                observed = window[6] if comparison else sent
+                require(all(type(t) is int for t in (begin, sent, observed, end, before, after))
+                        and (begin >= 0 or advance and begin >= -16_666)
+                        and begin <= sent <= observed <= end and observed >= 0
+                        and previous <= before <= after <= steps, "inconsistent window")
                 require(type(ok) is bool and (not ok or (defer and begin < 8000)), "invalid acceptance")
+                early += ok and sent < 0
                 previous = after
                 accepted += ok
                 if ok:
-                    available += 8000 - begin
+                    available += 8000 - max(0, begin)
                 if end < 8000 and ok == defer:
                     valid += 1
                     progressed += after > before
+            require(("terminal_reservation" in run) == advance, "wrong terminal reservation")
+            if advance:
+                begin, sent, ok = run["terminal_reservation"]
+                require(type(begin) is type(sent) is int and -16_666 <= begin <= sent
+                        and type(ok) is bool and (not ok or begin < 8000) and early > 0,
+                        "invalid terminal reservation or missing advance notice")
+                if ok:
+                    accepted += 1
+                    available += 8000 - max(0, begin)
+                    early += sent < 0
             prefill = run["prefill"].get("deferral_overlap_us", 0)
             decode = run["decode"].get("deferral_overlap_us", 0)
             wait = run["waits"]["host_us"]
@@ -1286,12 +1358,25 @@ def periodic_deferrals(rows):
                     and prefill + decode + wait <= run["release_us"], "impossible overlap or wait")
             require((accepted > 0) == defer and (prefill + decode + wait > 0) == defer,
                     "missing or unexpected deferral")
-            arms[defer].append(dict(release_us=run["release_us"], wait_us=wait, prefill_us=prefill,
-                                    decode_us=decode, scheduled=len(run["windows"]), accepted=accepted,
-                                    sampled=valid, progressed=progressed))
+            record = dict(release_us=run["release_us"], wait_us=wait, prefill_us=prefill,
+                          decode_us=decode, scheduled=len(run["windows"]) + advance,
+                          accepted=accepted, sampled=valid, progressed=progressed)
+            if comparison:
+                record["early"] = early
+            arms[arm].append(record)
+
     def summary(arm):
         return {key: (median if key.endswith("_us") else sum)(r[key] for r in arm)
                 for key in arm[0]}
+
+    if comparison:
+        def totals(arm):
+            overlap = sum(r["prefill_us"] + r["decode_us"] for r in arm)
+            requested = sum(r["accepted"] for r in arm) * 8000
+            return dict(**summary(arm), overlap_us=overlap, requested_us=requested,
+                        overlap_pct=100 * overlap / requested)
+        return dict(policy="interruptible" if interruptible else "responsive",
+                    reactive=totals(arms[False]), advance=totals(arms[True]))
 
     overlap = sum(r["prefill_us"] + r["decode_us"] for r in arms[True])
     requested = sum(r["accepted"] for r in arms[True]) * 8000
@@ -1303,6 +1388,8 @@ def periodic_deferrals(rows):
 def summarize(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     require(rows, "empty file")
+    if "writing_peer" in rows[0]:
+        return dict(file=path.name, pairs=20, metrics=writing_with_peer(rows))
     if "period_ns" in rows[0]:
         return dict(file=path.name, pairs=4, metrics=periodic_deferrals(rows))
     if "poll" in rows[0]:

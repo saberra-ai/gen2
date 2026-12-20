@@ -42,6 +42,8 @@ pub(crate) struct Cache {
     state: Arc<Mutex<State>>,
     model: Arc<Mutex<Option<Key>>>,
     interrupts: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(feature = "backend-llamacpp")]
+    resident_invalidations: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Default)]

@@ -159,6 +159,7 @@ pub struct ControllerState {
     /// idle-unloaded, so wake-on-demand can re-admit the same runtime.
     pub(super) idle_unloaded_llm: Option<(String, u64)>,
     pub(super) last_background_start: Option<Instant>,
+    pub(super) spent_deferral: Option<Instant>,
     /// When residency maintenance last ran.
     ///
     /// The tick pulls one token per call, so anything it does unconditionally
@@ -222,6 +223,7 @@ impl ControllerState {
             last_llm_activity_unix: chrono::Utc::now().timestamp(),
             idle_unloaded_llm: None,
             last_background_start: None,
+            spent_deferral: None,
             last_maintenance: None,
         }
     }

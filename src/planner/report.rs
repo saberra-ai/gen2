@@ -277,6 +277,9 @@ impl fmt::Display for ExecutionAnalysis {
             if plan.background_deferred {
                 writeln!(f, "Timed host deferral active at dispatch")?;
             }
+            if let Some(us) = plan.background_window_us {
+                writeln!(f, "Next timed host deferral in {us} µs at dispatch")?;
+            }
             if let Some(limit) = plan.adaptive_prefill_limit {
                 writeln!(f, "Adaptive prompt batch limit {limit} tokens at dispatch")?;
             }

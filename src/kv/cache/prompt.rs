@@ -65,6 +65,7 @@ pub(crate) struct PromptRequest {
     cache: Cache,
     generation: u64,
     started_at: u64,
+    resident_generation: u64,
     revoked: Arc<AtomicBool>,
     pub(crate) resident_policy: Option<crate::planning::PrefillPolicy>,
     suffix: parking_lot::Mutex<Option<Vec<i32>>>,
@@ -90,6 +91,7 @@ impl Cache {
             cache: self.clone(),
             generation: state.generation,
             started_at: self.interrupts.load(Ordering::Acquire),
+            resident_generation: self.resident_invalidations.load(Ordering::Acquire),
             revoked: Arc::default(),
             resident_policy,
             suffix: Default::default(),
@@ -108,6 +110,7 @@ impl PromptRequest {
             cache: self.cache.clone(),
             generation: self.generation,
             started_at: self.started_at,
+            resident_generation: self.resident_generation,
             revoked: Arc::default(),
             resident_policy: self.resident_policy,
             suffix: Default::default(),
@@ -324,10 +327,21 @@ impl PromptRequest {
 
     fn check(&self, state: &State) -> PromptStatus {
         use PromptStatus::*;
-        if self.revoked.load(Ordering::Acquire)
-            || self.started_at != self.cache.interrupts.load(Ordering::Acquire)
-            || self.generation != state.generation
-        {
+        if self.revoked.load(Ordering::Acquire) || self.generation != state.generation {
+            return Revoked;
+        }
+        if self.resident_policy.is_some() && self.report().is_some_and(|r| r.status == Prepared) {
+            if self.resident_generation != self.cache.resident_invalidations.load(Ordering::Acquire)
+            {
+                return Revoked;
+            }
+            return if state.signals.allows_resident_reuse() {
+                Eligible
+            } else {
+                HostBusy
+            };
+        }
+        if self.started_at != self.cache.interrupts.load(Ordering::Acquire) {
             return Revoked;
         }
         if (self.resident_policy.is_none() || self.report.get().is_none())
@@ -691,6 +705,24 @@ mod tests {
             let plan = clean.deadline.get().unwrap().plan().unwrap();
             assert_eq!((plan.observations, plan.incomplete), (0, 0));
         }
+    }
+
+    #[test]
+    fn deferring_work_preserves_only_published_resident_tokens() {
+        let cache = Cache::new(Some(KvCachePolicy::disabled())).unwrap();
+        let ready = cache.new_prompt_request(Some(Default::default()));
+        let pending = cache.new_prompt_request(Some(Default::default()));
+        let shared = cache.prompt_request();
+        ready.stage(100, vec![7, 8]);
+        ready.publish_resident();
+        pending.stage(100, vec![9]);
+        cache.defer_prewarm();
+        pending.publish_resident();
+        assert_eq!(pending.report().unwrap().status, PromptStatus::Revoked);
+        assert_eq!(shared.status(), PromptStatus::Revoked);
+        assert!(ready.owns_suffix());
+        assert_eq!(ready.take_suffix(), Some(vec![7, 8]));
+        assert_eq!(ready.take_suffix(), None);
     }
 
     #[test]

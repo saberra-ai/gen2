@@ -255,6 +255,12 @@ impl Cache {
     }
 
     pub(crate) fn interrupt_prewarm(&self) {
+        #[cfg(feature = "backend-llamacpp")]
+        self.resident_invalidations.fetch_add(1, Ordering::AcqRel);
+        self.defer_prewarm();
+    }
+
+    pub(crate) fn defer_prewarm(&self) {
         self.interrupts.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -337,7 +343,7 @@ impl Prewarm {
         if self.revoked.load(Ordering::Acquire) {
             return Err(PrewarmStatus::Revoked);
         }
-        if !self.runtime.host_state().schedule().prewarm_allowed {
+        if !self.runtime.host_schedule().prewarm_allowed {
             return Err(PrewarmStatus::HostBusy);
         }
         Ok(())

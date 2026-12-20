@@ -134,7 +134,7 @@ impl Model {
         #[cfg(feature = "backend-llamacpp")]
         {
             let runtime = self.runtime();
-            let allowed = || runtime.host_state().schedule().prewarm_allowed;
+            let allowed = || runtime.host_schedule().prewarm_allowed;
             let controller = self.engine().controller();
             let _pin = self.loaded.pin()?;
             if !allowed() || !controller.model.sole_pin() {

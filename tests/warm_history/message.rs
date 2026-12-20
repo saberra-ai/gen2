@@ -379,3 +379,105 @@ fn forecasts_require_a_verified_match() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a pinned Metal GGUF and fresh GEN2_LATENCY_OUTPUT"]
+fn prepared_writing_during_background_prefill() {
+    let mut file = File::create_new(env::var_os("GEN2_LATENCY_OUTPUT").unwrap()).unwrap();
+    let (model, profile, _) = warm_model(2);
+    let mut profile = profile.unwrap();
+    profile.as_object_mut().unwrap().remove("history");
+    profile.as_object_mut().unwrap().remove("addition");
+    let (_, story) = growing::story();
+    let rt = model.runtime();
+    let lead = Duration::from_millis(16);
+    let hold = Duration::from_millis(500);
+    for trial in 0..=20 {
+        let role = ["the captain", "a diver", "the cook", "the pilot"][trial % 4];
+        let input = format!("{story} {role}.");
+        let mut runs = Vec::new();
+        let mut answers = Vec::new();
+        for advance in [trial % 2 == 1, trial % 2 == 0] {
+            let (mut chat, _) = seed_history(&model, 32, FirstText);
+            let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
+            let work = Instant::now();
+            let ready = hint.prepare_user_message(&chat, &input);
+            let worker_us = work.elapsed().as_micros();
+            assert_eq!(ready.status, PromptStatus::Prepared);
+
+            let mut peer = Session::new();
+            let job = model
+                .turn(&mut peer)
+                .priority(Priority::Background)
+                .user(" apple".repeat(2048))
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(8);
+            let id = job.request_id().unwrap();
+            let stop = job.canceller();
+            let background = job.stream().unwrap();
+            let waiting = Instant::now();
+            let timing = || stop.controller_timing().unwrap();
+            while timing().cooperative_steps < 2 {
+                assert!(waiting.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            let tick = Instant::now() + lead;
+            let end = tick + hold;
+            if advance {
+                assert!(rt.defer_background_between(tick, end));
+            }
+            while let Some(left) = tick.checked_duration_since(Instant::now()) {
+                std::thread::sleep(left.min(Duration::from_micros(400)));
+            }
+            if !advance {
+                assert!(rt.defer_background_until(end));
+            }
+            let lag_us = tick.elapsed().as_micros();
+            let start = Instant::now();
+            let mut stream = model
+                .turn(&mut chat)
+                .user(&input)
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(16)
+                .stream()
+                .unwrap();
+            let handle = stream.canceller();
+            assert!(stream.any(|e| matches!(e.unwrap(), Event::TextDelta(t) if !t.is_empty())));
+            let visible_us = start.elapsed().as_micros();
+            let reply = stream.finish().unwrap();
+            let complete_us = start.elapsed().as_micros();
+            stop.cancel();
+            let cancelled = background.finish().unwrap();
+            await_release(&handle, start);
+            await_release(&stop, start);
+            assert_eq!(
+                cancelled.execution_report().unwrap().outcome,
+                Outcome::Cancelled
+            );
+            let report = reply.execution_report().unwrap();
+            assert!(
+                rt.schedule_plan(report.request_id)
+                    .unwrap()
+                    .background_deferred
+            );
+            assert!(matches!(report.kv_reuse, Some(KvReuse::PreparedMessage(n)) if n > 0));
+            let stats = rt.prefill_stats(id).unwrap();
+            runs.push(json!({
+                "advance":advance, "lag_us":lag_us,"worker_us":worker_us,
+                "visible_us":visible_us, "complete_us":complete_us,
+                "tokens": report.completion_tokens, "outcome":report.outcome,
+                "reuse":report.kv_reuse, "steps":stats.steps,"limited":stats.limited_steps,
+                "overlap_us":stats.deferral_overlap_us,"wait_us":rt.yield_stats(id).unwrap().host_us
+            }));
+            answers.push(reply.text());
+            std::thread::sleep(end.saturating_duration_since(Instant::now()));
+        }
+        let matched = answers[0] == answers[1];
+        let record = json!({"trial":trial,"writing_peer":profile,"matched":matched,
+            "lead_us":lead.as_micros(),"hold_us":hold.as_micros(),"runs":runs});
+        writeln!(file, "{record}").unwrap();
+        assert!(matched);
+    }
+}

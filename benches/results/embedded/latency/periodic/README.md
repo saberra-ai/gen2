@@ -2,6 +2,8 @@
 
 A host can [defer background work](../../../../../docs/embedded-runtime.md#defer-background-work-until-a-deadline) without posting a resume event. This asks the controller to yield between calls. An 8 ms request can arrive and expire inside a single prompt batch.
 
+When the host can predict the next interval, [advance notice](advance/README.md) also lets the planner reduce work before the deadline. That comparison includes both a competing writing turn and a separate test of repeated pauses that lets the background turn finish.
+
 ## Repeated short intervals
 
 The [periodic probe](../../../../../tests/host_pressure/periodic.rs) requested the first 8 ms of every 16.667 ms period during a background turn. On Qwen the four-token limit reduced the fraction of requested time overlapping a backend call, but the turn took about four times as long. On Llama the fraction stayed near 84% and the turn got slower. These results support keeping the existing default.

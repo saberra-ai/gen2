@@ -397,6 +397,8 @@ Test with a fake clock, competing jobs, and a host that supplies no signals. Hos
 
 Exercise [short host deferrals](../embedded-runtime.md#defer-background-work-until-a-deadline) during background prefill and decode. Keep the latest deadline across overlapping updates. Verify automatic eligibility at expiry, independent pressure recovery, foreground progress and start deadline refusal. Measure time inside an uninterruptible step separately from time yielded. Use [periodic synthetic requests](../../benches/results/embedded/latency/periodic/README.md) before testing a real host loop.
 
+Compare [advance notice](../embedded-runtime.md#announce-the-next-busy-interval) with a pause issued at the deadline. Count both aggregate time and the fraction of accepted intervals spent inside backend calls. Measure the effect on a competing foreground request with a previously prepared message. Verify exact reuse, first text, completion, peer cancellation and unchanged output. Keep the background completion cost visible.
+
 ## M4. Reuse session state
 
 ### 4.1 Measure and expose the existing fast paths

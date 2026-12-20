@@ -193,7 +193,7 @@ fn grammar_wait_releases_controller_before_preparation_finishes() {
             let mut hints = HostSignals::at(Instant::now());
             hints.power_saving = Some(true);
             crate::api::runtime::host::publish_host_sample(&background.runtime(), hints);
-            background.runtime().host_state().schedule().prewarm_allowed
+            background.runtime().host_schedule().prewarm_allowed
         })
     });
     started.recv_timeout(LIMIT).unwrap();

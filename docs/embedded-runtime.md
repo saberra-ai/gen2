@@ -45,6 +45,8 @@ Measure from submission to the first visible text and to the finished reply. A p
 
 For [16-token writing on one M4 Pro](../benches/results/embedded/latency/resident/message/forecast/README.md), a prepared Qwen3 0.6B turn reached first text in 2.47 ms and completion in 72.9 ms at p95. Llama 3.2 3B took 1.58 ms and 230.2 ms. Preparation took 148 ms and 446 ms at p95 respectively. Those costs move off the submission path only when the app has enough lead time.
 
+When background work is in progress, [announce an upcoming busy interval](#announce-the-next-busy-interval) if the host can predict it. On [prepared writing with a competing prompt](../benches/results/embedded/latency/periodic/advance/README.md), 16 ms of notice reduced first-text p95 from 17.5 to 6.8 ms on Qwen and from 22.5 to 15.3 ms on Llama. The 16-token continuations took 78.3 and 255.2 ms respectively at p95 after submission. The lead time here is for scheduling. The full message had already been prepared.
+
 Check [`after_first_p95`](#forecast-a-complete-reply) before spending more time on prompt preparation. If it already exceeds the entire completion budget, focus on the remaining generation, delivery and validation. For a short action, measure the smallest useful response that still satisfies the app's contract. For open-ended writing, stream the answer and compare approved variants on the same task.
 
 ## Choose the application's prompt context
@@ -610,6 +612,26 @@ Use `turn.explain_schedule()` for the current decision. With execution history e
 | `prefill.deferral_overlap_us` and `decode.deferral_overlap_us` | Time in background prompt calls or decoder pulls inside the union of timed intervals. Each call contributes whole microseconds. Zero is omitted. |
 
 An in-flight call can span the entire interval. The overlap counters include controller-side call overhead and any time that thread spent descheduled. They exclude foreground work, queued requests and backend setup outside those calls. They cannot establish GPU occupancy or guarantee a frame deadline. See the [periodic host measurements](../benches/results/embedded/latency/periodic/README.md).
+
+### Announce the next busy interval
+
+When the host knows when it will need the device, it can announce one interval ahead. Call this from the host loop. The times use the same monotonic clock as the runtime.
+
+```rust
+use std::time::{Duration, Instant};
+
+fn reserve_time(runtime: &gen2::Runtime, start: Instant) -> bool {
+    runtime.defer_background_between(start, start + Duration::from_millis(8))
+}
+```
+
+Gen2 keeps one active and one future interval. Overlapping or touching intervals merge. A past start applies from publication. A second disjoint future interval, an empty or expired interval, an end more than 30 seconds away or lock contention returns `false`. The host can send the next interval once the previous one starts. Check the return value.
+
+Before the start, `schedule.background_window_us` gives the time left at the snapshot. With less than 16 ms left, the planner declines new optional preparation. In the final 16 ms each generation controller can start at most one more background step. For adaptive prefill it starts with at most eight tokens and sizes subsequent batches from that prompt’s last timed step. It preserves smaller limits, including the four-token interruptible policy. A decoder pull, a fixed batch or even one prompt token can exceed the time available. The limit applies independently to each controller.
+
+A timed pause stops optional work at cooperative boundaries. A complete message or prefix **already prepared on the same live session** remains available for the foreground turn. Keep the hint alive. Gen2 checks the actual input and session state at submission. Dropping the hint, clearing the cache or applying a restrictive host sample still invalidates it. Start a fresh hint for subsequent preparation after a pause.
+
+Use advance notice when foreground latency matters more than the background job’s completion time. Check [the paired measurements](../benches/results/embedded/latency/periodic/advance/README.md) before sending repeated deadlines. A lower fraction of busy time can coincide with more total overlap if the background job takes much longer.
 
 ### Release snapshot memory under pressure
 

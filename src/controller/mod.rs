@@ -140,6 +140,7 @@ pub(super) enum ChatRunState {
     Idle,
     Preparing {
         started: Instant,
+        window_sample: Option<(usize, u64)>,
         delivered: Option<usize>,
         dropped: usize,
         disk_miss: Option<crate::kv::KvMiss>,
@@ -1242,6 +1243,7 @@ impl ChatRuntime {
         self.last_used = Instant::now();
         self.state = ChatRunState::Preparing {
             started: self.last_used,
+            window_sample: None,
             delivered,
             dropped,
             disk_miss,
@@ -1384,7 +1386,9 @@ fn run_loop_with_engine(
             false
         };
         let (schedule, resume_at) = policy.signals.schedule_at(Instant::now());
-        let background = schedule.background_allowed;
+        let background = schedule
+            .for_controller(state.spent_deferral)
+            .background_allowed;
         let runnable = state.chats.values().any(|chat| chat.can_tick(background));
         let idle = if !runnable && state.chats.values().any(ChatRuntime::waiting_for_consumer) {
             CONSUMER_POLL_INTERVAL
@@ -1503,7 +1507,10 @@ fn run_loop_with_engine(
             true
         });
         refresh_active_turns(&mut state, !pending.is_empty());
-        let mut plan = policy.signals.schedule();
+        let mut plan = policy
+            .signals
+            .schedule()
+            .for_controller(state.spent_deferral);
         if !policy.remote && !plan.host.allows_local_start() {
             pending.retain_mut(|job| !job.refuse_local_start(&state));
             lifecycle::stop_background_work(&mut state);
@@ -1578,7 +1585,10 @@ fn run_loop_with_engine(
             }
             // Session setup can block. Honor changes before the first batch.
             refresh_active_turns(&mut state, !pending.is_empty());
-            plan = policy.signals.schedule();
+            plan = policy
+                .signals
+                .schedule()
+                .for_controller(state.spent_deferral);
         }
         let completion = commands::tick_active_chats(&mut state, Duration::ZERO, plan, &queue);
         if let Some(permit) = &mut permit {
