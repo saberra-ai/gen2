@@ -883,6 +883,12 @@ This option needs the Gen2 embedded macOS Metal build with CMake 3.19 or later. 
 
 The native `prefill` time includes the waits inside a checkpointed batch. The separate `prefill_wait` field covers additional waits between batches. A single section can exceed a deadline. Compare [cancellation through slot release and uninterrupted first text](../benches/results/embedded/latency/stops/graph/README.md) on the intended device before opting in.
 
+### Measure short Metal prompts
+
+On Apple silicon macOS, build with `GEN2_METAL_SHORT_PREFILL=1` to test an experimental kernel for batches of 33 through 48 tokens. The count includes the chat template and excludes reused input. Look at `prefill.batch_tokens` in execution analysis. Check the [paired writing results](../benches/results/embedded/latency/short/README.md) before deciding whether to enable it.
+
+The default is off. The build requires embedded Metal and CMake 3.19 or newer. It handles a subset of dense Q4_K and Q6_K matrix products with F32 activations. Other products and tensor mode keep their usual kernels. The planner still controls batch size, priority and cancellation. This kernel does no work on single-token decode steps. Changing this setting separates KV snapshot identities and calibration variants. Match the setting when [importing native packages](../tools/package/README.md).
+
 ### Measure warm inference before tuning
 
 Keep a model loaded and use the same session for successive turns. Check `kv_reuse` in the execution report. Measure from submission to first visible text, then separately to the completed answer. In the [2,048-token history test](../benches/results/embedded/latency/README.md#time-inside-the-first-token), reusing state brought Llama first text from 5.74 seconds to 105 ms at p95 with automatic attention. The remaining 42 tokens already fit in one prompt batch. Increasing the batch limit cannot reduce that count of batches.

@@ -2,6 +2,9 @@ unset(GEN2_METAL_CHECKPOINTS CACHE)
 unset(GEN2_LAZY_METAL CACHE)
 unset(GEN2_MAPPED_VOCAB CACHE)
 if(CMAKE_VERSION VERSION_LESS 3.19)
+    if(GEN2_METAL_SHORT_PREFILL)
+        message(FATAL_ERROR "Metal short prefill requires CMake 3.19 or newer")
+    endif()
     if(GEN2_PRECOMPILE_METAL)
         message(FATAL_ERROR "Precompiling Metal requires CMake 3.19 or newer")
     endif()
@@ -56,11 +59,18 @@ function(gen2_precompile_metal)
     foreach(kernel IN LISTS kernels)
         get_filename_component(name "${kernel}" NAME_WE)
         set(obj "${out}/${name}.air")
+        set(source "${dir}/${kernel}")
+        if(GEN2_METAL_SHORT_PREFILL AND kernel STREQUAL "kernels/mul_mm.metal")
+            set(source "${out}/mul_mm.metal")
+            file(CONFIGURE OUTPUT "${source}" CONTENT [=[#include "kernels/mul_mm.metal"
+@short_prefill_source@
+]=] @ONLY)
+        endif()
         add_custom_command(OUTPUT "${obj}"
             COMMAND xcrun -sdk macosx metal -O3 -std=metal3.1 -mtargetos=macosx14.0
                     -DGGML_METAL_HAS_BF16=1 -I "${dir}" -I "${dir}/.."
-                    -c "${dir}/${kernel}" -o "${obj}"
-            DEPENDS "${dir}/${kernel}" ${headers} "${dir}/../ggml-common.h" "${dir}/ggml-metal-impl.h"
+                    -c "${source}" -o "${obj}"
+            DEPENDS "${source}" "${dir}/${kernel}" ${headers} "${dir}/../ggml-common.h" "${dir}/ggml-metal-impl.h"
             VERBATIM)
         list(APPEND objects "${obj}")
     endforeach()
@@ -84,7 +94,60 @@ _gen2_metallib_end:
     target_sources(ggml-metal PRIVATE "${asm}")
 endfunction()
 
+macro(gen2_edit_short_prefill)
+    gen2_replace([=[    snprintf(base, 256, "kernel_mul_mm_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));]=]
+                 [=[    const ggml_tensor * a = op->src[0];
+    const ggml_tensor * b = op->src[1];
+    const auto dense_matrix = [](const ggml_tensor * t) {
+        // Both shared and private Metal buffer bases are 16-byte aligned.
+        // A view's data pointer already incorporates its byte offset.
+        return t->ne[2] == 1 && t->ne[3] == 1 && t->data &&
+               reinterpret_cast<uintptr_t>(t->data) % 16 == 0 &&
+               t->nb[0] == ggml_type_size(t->type) &&
+               !ggml_is_transposed(t) && ggml_is_contiguous(t);
+    };
+    constexpr int max_output_rows = INT32_MAX / 48;
+    if (!has_tensor && (tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q6_K) &&
+            tsrc1 == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+            a->ne[0] > 0 && a->ne[0] <= INT32_MAX && a->ne[0] % 256 == 0 &&
+            op->ne[0] > 0 && op->ne[0] <= max_output_rows && op->ne[0] % 64 == 0 &&
+            op->ne[1] >= 33 && op->ne[1] <= 48 &&
+            a->ne[0] == b->ne[0] && a->ne[1] == op->ne[0] && b->ne[1] == op->ne[1] &&
+            dense_matrix(a) && dense_matrix(b) && dense_matrix(op)) {
+        snprintf(base, 256, "kernel_mul_mm_gen2_%s_f32", ggml_type_name(tsrc0));
+        auto tile = ggml_metal_library_get_pipeline(lib, base);
+        if (!tile.pipeline) {
+            tile = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
+        }
+        if (tile.pipeline) {
+            static_assert(N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y == 4, "Expected four SIMD groups");
+            static_assert(sizeof(ggml_fp16_t) == 2, "Expected two-byte Metal half");
+            tile.nr0 = 32;
+            tile.nr1 = 48;
+            tile.nsg = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
+            tile.smem = (32 + 48) * 64 * sizeof(ggml_fp16_t);
+            return tile;
+        }
+    }
+
+    snprintf(base, 256, "kernel_mul_mm_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));]=])
+endmacro()
+
 macro(gen2_edit_metal)
+    if(GEN2_METAL_SHORT_PREFILL)
+        string(REPLACE "\\" "\\\\" escaped "${short_prefill_source}")
+        string(REPLACE "\"" "\\\"" escaped "${escaped}")
+        string(REPLACE "\n" "\\n" escaped "${escaped}")
+        set(compile "                lib = [device newLibraryWithSource:src options:options error:&error];")
+        set(append [=[                if (kind == GGML_METAL_LIB_MUL_MM) {
+                    NSString * combined = [src stringByAppendingString:@"\n@escaped@"];
+                    lib = [device newLibraryWithSource:combined options:options error:&error];
+                } else {
+    @compile@
+                }]=])
+        string(CONFIGURE "${append}" append @ONLY)
+        gen2_replace("${compile}" "${append}")
+    endif()
     gen2_replace("    ggml_metal_library_t library;" "    _Atomic(ggml_metal_library_t) library;")
     gen2_replace([=[    ggml_metal_device_t dev = calloc(1, sizeof(struct ggml_metal_device));
 
@@ -204,6 +267,20 @@ function(gen2_apple)
         gen2_derive(ggml-base gguf.cpp gen2-gguf.cpp gen2_edit_gguf)
         gen2_derive(llama llama-vocab.cpp gen2-vocab.cpp gen2_edit_vocab)
         set(GEN2_MAPPED_VOCAB ON CACHE INTERNAL "Map large vocabulary tables")
+    endif()
+    if(GEN2_METAL_SHORT_PREFILL)
+        if(NOT TARGET ggml-metal OR NOT GGML_METAL_EMBED_LIBRARY OR NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+            message(FATAL_ERROR "Short prefill requires an embedded macOS Metal build")
+        endif()
+        get_target_property(metal_dir ggml-metal SOURCE_DIR)
+        get_directory_property(kernels DIRECTORY "${metal_dir}" DEFINITION METALLIB_KERNEL_SOURCES)
+        if(NOT "kernels/mul_mm.metal" IN_LIST kernels)
+            message(FATAL_ERROR "Missing ggml-metal mul_mm kernel")
+        endif()
+        set(shader "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/short-prefill.metal")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${shader}")
+        file(READ "${shader}" short_prefill_source)
+        gen2_derive(ggml-metal ggml-metal-device.cpp gen2-metal-device.cpp gen2_edit_short_prefill)
     endif()
     # Non-embedded metallibs can change tensor capabilities during discovery.
     if(GEN2_PRECOMPILE_METAL)

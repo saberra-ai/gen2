@@ -92,6 +92,10 @@ GEN2_FIRST_TEXT_MODEL=qwen3-0.6b cargo test --release --offline --locked \
   --features validation --test catalog_variants -- --ignored --nocapture --test-threads=1
 ```
 
+### Short Metal prompt batches
+
+The optional [short prefill kernel](../../benches/results/embedded/latency/short/README.md) improved Llama first text in 34 of 36 paired 16-token writing requests. Median first text fell from 93.7 to 79.8 ms. Completion p95 increased from 407.9 to 422.0 ms. All Qwen and Llama output digests matched their paired controls. In the separate 2K history workload Llama still missed the 100 ms first-text target, with 106.9 ms p95 under responsive scheduling and 158.5 ms with graph checkpoints. Both models released within 20 ms on every measured graph stop. The setting remains off by default.
+
 ### Metal cancellation inside a batch
 
 [Graph checkpoints](../../benches/results/embedded/latency/stops/graph/README.md) brought p95 cancellation through slot release to 5.124 ms on Qwen and 13.647 ms on Llama in one shared-host run per model. All 60 stops using this policy released within 20 ms. Llama p95 first text rose from 132.396 to 176.702 ms. Keep this policy opt-in. The native probe confirmed a partial graph and a successful retry with both runtime-compiled and precompiled Metal. The CPU-only Node consumer saw `Unsupported` for graph checkpoints and completed the request.

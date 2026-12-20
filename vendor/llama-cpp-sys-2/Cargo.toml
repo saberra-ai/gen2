@@ -8,6 +8,7 @@ include = [
     "wrapper.h",
     "native_package.py",
     "apple.cmake",
+    "short-prefill.metal",
     "macos-vocab.h",
     "native-revision",
     "LICENSE-MIT",

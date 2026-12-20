@@ -55,7 +55,8 @@ def identity():
     for crate in (SYS, SYS.parent / "llama-cpp-2"):
         paths = [crate / "Cargo.toml", *crate.glob("wrapper*"), *crate.glob("build.rs"),
                  *crate.glob("src/**/*.rs"), *crate.glob("native_package.py"),
-                 *crate.glob("apple.cmake"), *crate.glob("macos-vocab.h")]
+                 *crate.glob("apple.cmake"), *crate.glob("macos-vocab.h"),
+                 *crate.glob("short-prefill.metal")]
         for path in sorted(paths):
             print(f"cargo:rerun-if-changed={path}")
             wrappers[str(path.relative_to(SYS.parent))] = digest(path)
@@ -63,6 +64,7 @@ def identity():
                 wrapper_sha256=hashlib.sha256(json.dumps(wrappers).encode()).hexdigest(),
                 compiler=command("xcrun", "clang++", "--version").splitlines()[0],
                 abi="libc++", features=features, metal="embedded",
+                short_prefill=os.getenv("GEN2_METAL_SHORT_PREFILL") == "1",
                 precompiled_metal=os.getenv("GEN2_PRECOMPILE_METAL") == "1")
 
 
@@ -75,7 +77,9 @@ def export(out, dest, metadata):
     lines = (out / "build/CMakeCache.txt").read_text().splitlines()
     cache = {re.sub(r"^([A-Z0-9_]+):[A-Z]+=", r"\1=", line) for line in lines}
     precompile = "ON" if metadata["precompiled_metal"] else "OFF"
-    for flag in [f"GEN2_PRECOMPILE_METAL={precompile}", "GEN2_MAPPED_VOCAB=ON", "GEN2_LAZY_METAL=ON",
+    short_prefill = "ON" if metadata["short_prefill"] else "OFF"
+    for flag in [f"GEN2_PRECOMPILE_METAL={precompile}", f"GEN2_METAL_SHORT_PREFILL={short_prefill}",
+                 "GEN2_MAPPED_VOCAB=ON", "GEN2_LAZY_METAL=ON",
                  "GEN2_METAL_CHECKPOINTS=ON", "GGML_METAL_EMBED_LIBRARY=ON", "GGML_METAL=ON",
                  "GGML_NATIVE=OFF", "GGML_OPENMP_ENABLED=OFF",
                  "CMAKE_OSX_DEPLOYMENT_TARGET=" + metadata["deployment"],

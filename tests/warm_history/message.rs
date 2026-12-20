@@ -510,3 +510,43 @@ fn prepared_writing_during_background_prefill() {
         assert!(matched);
     }
 }
+
+#[test]
+#[ignore = "requires a pinned Metal GGUF and fresh GEN2_LATENCY_OUTPUT"]
+fn short_writing() {
+    use sha2::{Digest, Sha256};
+
+    let (mut output, trials, model, profile) = setup();
+    let topics = ["rain", "snow", "music", "fire", "light", "birds"];
+    for trial in 0..=trials {
+        let mut session = Session::new();
+        let opening = model
+            .turn(&mut session)
+            .user("You are a novelist. Say ready.")
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(1)
+            .greedy()
+            .run()
+            .unwrap();
+        assert!(!opening.text().is_empty());
+        let topic = topics[trial % topics.len()];
+        let input = format!(
+            "Write a story about {topic} in a small town by the sea. Start with a vivid description of the harbor at sunrise."
+        );
+        let reply = measure_response(&model, &mut session, trial, "story", input, 16);
+        let Some(KvReuse::WarmAppend(retained)) = reply.reuse else {
+            panic!("expected a retained conversation");
+        };
+        let added = reply.prompt as usize - retained;
+        assert!((33..=48).contains(&added), "new tokens {added}");
+        let row = json!({
+            "profile":profile, "trial":trial, "topic":topic,
+            "short_prefill":option_env!("GEN2_SHORT_PREFILL_KERNEL") == Some("1"),
+            "retained":retained, "added":added, "tokens":reply.completion,
+            "first_us":reply.visible, "complete_us":reply.sample["caller_complete_us"],
+            "release_us":reply.sample["caller_release_us"], "prefill":reply.sample["prefill"],
+            "sha256":hex::encode(Sha256::digest(reply.text.as_bytes())),
+        });
+        writeln!(output, "{row}").unwrap();
+    }
+}

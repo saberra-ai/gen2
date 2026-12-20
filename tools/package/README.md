@@ -86,6 +86,12 @@ you can omit the variable. The optional build needs Xcode's Metal
 compiler and linker on the build host. Check them with
 `xcrun -sdk macosx metal --version` and `xcrun -sdk macosx --find metallib`.
 
+The optional [short prompt kernel](../../docs/embedded-runtime.md#measure-short-metal-prompts)
+also requires identical settings at export and import. Use
+`GEN2_METAL_SHORT_PREFILL=1` on both builds or leave it unset on both.
+It works with runtime compilation and the precompiled library. A changed
+setting or shader source invalidates the package.
+
 Set `GEN2_TEST_METAL_LIBRARY=precompiled` for the tests below on a
 compatible Mac. Repeat with `GGML_METAL_BF16_DISABLE=1` and
 `GEN2_TEST_METAL_LIBRARY=source` to exercise fallback. Omit the test

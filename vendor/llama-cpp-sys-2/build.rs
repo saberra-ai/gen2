@@ -471,6 +471,21 @@ fn main() {
         Ok("0") | Err(env::VarError::NotPresent) => false,
         _ => panic!("GEN2_PRECOMPILE_METAL must be 0 or 1"),
     };
+    println!("cargo:rerun-if-env-changed=GEN2_METAL_SHORT_PREFILL");
+    let short_prefill = match env::var("GEN2_METAL_SHORT_PREFILL").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(env::VarError::NotPresent) => false,
+        _ => panic!("GEN2_METAL_SHORT_PREFILL must be 0 or 1"),
+    };
+    if short_prefill {
+        assert_eq!(
+            env::var("TARGET").unwrap(),
+            "aarch64-apple-darwin",
+            "GEN2_METAL_SHORT_PREFILL requires an Apple silicon macOS target"
+        );
+        println!("cargo:rerun-if-changed=short-prefill.metal");
+        println!("cargo:gen2_short_prefill=1");
+    }
     println!("cargo:rerun-if-env-changed=GEN2_LLAMA_PREBUILT");
     println!("cargo:rerun-if-env-changed=GEN2_LLAMA_EXPORT");
     if let Some(directory) = prebuilt {
@@ -890,6 +905,10 @@ fn main() {
         config.define(
             "GEN2_PRECOMPILE_METAL",
             if precompile_metal { "ON" } else { "OFF" },
+        );
+        config.define(
+            "GEN2_METAL_SHORT_PREFILL",
+            if short_prefill { "ON" } else { "OFF" },
         );
         println!("cargo:rerun-if-changed=apple.cmake");
         println!("cargo:rerun-if-changed=macos-vocab.h");

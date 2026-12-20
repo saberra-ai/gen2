@@ -13,6 +13,9 @@ fn main() {
     if std::env::var("DEP_LLAMA_GEN2_METAL_CHECKPOINTS").as_deref() == Ok("1") {
         println!("cargo:rustc-env=GEN2_METAL_CHECKPOINTS=1");
     }
+    if std::env::var("DEP_LLAMA_GEN2_SHORT_PREFILL").as_deref() == Ok("1") {
+        println!("cargo:rustc-env=GEN2_SHORT_PREFILL_KERNEL=1");
+    }
     if std::env::var("DEP_LLAMA_GEN2_LAZY_METAL").as_deref() == Ok("1") {
         println!("cargo:rustc-env=GEN2_LAZY_METAL=1");
     }

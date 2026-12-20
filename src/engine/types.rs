@@ -448,14 +448,15 @@ impl SystemSettings {
         self.flash_attn == Some(false) && self.kv_cache_type.as_deref() == Some("q8_0")
     }
 
-    // Older builds encoded false while still running AUTO. Keep the existing
-    // null/true identities and distinguish only the newly disabled layout.
     pub(crate) fn llama_identity<'a>(&self, revision: &'a str) -> std::borrow::Cow<'a, str> {
+        let mut id = std::borrow::Cow::Borrowed(revision);
         if self.flash_attn == Some(false) {
-            format!("{revision}:flash-disabled").into()
-        } else {
-            revision.into()
+            id.to_mut().push_str(":flash-disabled");
         }
+        if option_env!("GEN2_SHORT_PREFILL_KERNEL") == Some("1") {
+            id.to_mut().push_str(":short-prefill-v1");
+        }
+        id
     }
 }
 
@@ -539,6 +540,25 @@ mod tests {
 
     use super::*;
     use crate::generation::GenSpec;
+
+    #[test]
+    fn llama_snapshot_and_calibration_identity_includes_the_prefill_kernel() {
+        let mut system = SystemSettings::default();
+        let suffix = match option_env!("GEN2_SHORT_PREFILL_KERNEL") {
+            Some("1") => ":short-prefill-v1",
+            None => "",
+            _ => panic!("unrecognized short prefill version"),
+        };
+        for flash in [None, Some(true), Some(false)] {
+            system.flash_attn = flash;
+            let base = if flash == Some(false) {
+                "revision:flash-disabled"
+            } else {
+                "revision"
+            };
+            assert_eq!(system.llama_identity("revision"), format!("{base}{suffix}"));
+        }
+    }
 
     /// Tracer for `Settings::with_gen_spec_overrides`: per-pull GenSpec
     /// fields must win over engine-level Settings.sampling. Without this,
