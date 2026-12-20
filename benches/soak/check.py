@@ -7,6 +7,7 @@ HOUR_MS = 3_600_000
 RELEASE_MS = 72 * HOUR_MS
 MAX_GAP_MS = 300_000
 IDLE_METRICS = ("rss_kib", "descriptors", "threads")
+HEAP_METRICS = ("blocks_in_use", "bytes_in_use")
 
 
 PERSISTENT = {"runtimes", "model_handles", "controllers", "utility_workers"}
@@ -117,6 +118,14 @@ def validate_offload(value):
         raise ValueError("inconsistent offload backend")
 
 
+def validate_heap(heap):
+    fields = {"blocks_in_use", "bytes_in_use", "bytes_allocated"}
+    if (not isinstance(heap, dict) or set(heap) != fields or
+            any(type(n) is not int or n <= 0 for n in heap.values()) or
+            not heap["blocks_in_use"] <= heap["bytes_in_use"] <= heap["bytes_allocated"]):
+        raise ValueError("invalid heap sample")
+
+
 class Audit:
     def __init__(self):
         self.last = {"cycle": 0, "elapsed_ms": 0}
@@ -183,11 +192,15 @@ class Audit:
         rss = row["rss_kib"]
         self.idle_min = rss if self.idle_min is None else min(self.idle_min, rss)
         self.idle_max = max(self.idle_max, rss)
+        metrics = IDLE_METRICS
+        if "heap" in row:
+            metrics += tuple(f"heap_{key}" for key in HEAP_METRICS)
+            host.extend(row["heap"][key] for key in HEAP_METRICS)
         hour = row["elapsed_ms"] // HOUR_MS
         if hour != self.window:
             self.windows.append(self.floor)
             if len(self.windows) == 4:
-                for metric, values in zip(IDLE_METRICS, zip(*self.windows)):
+                for metric, values in zip(metrics, zip(*self.windows)):
                     if all(a < b for a, b in zip(values, values[1:])):
                         self.growth.setdefault(metric, (hour - len(values), values))
             self.window, self.floor = hour, None
@@ -262,7 +275,11 @@ class RegionSamples:
 
 
 def check(lines, require_72h, *, require_24h=False, require_one_shot=False,
-          require_context_reuse=False, require_regions=False):
+          require_context_reuse=False, require_regions=False, require_heap=False,
+          require_gpu_layers=None):
+    if require_gpu_layers is not None and (type(require_gpu_layers) is not int or require_gpu_layers < 0):
+        raise ValueError("required GPU layers must be a nonnegative integer")
+    heap_min = heap_max = None
     if require_72h and require_24h:
         raise ValueError("choose a single qualification duration")
     required_hours = 72 if require_72h else 24 if require_24h else 0
@@ -277,6 +294,16 @@ def check(lines, require_72h, *, require_24h=False, require_one_shot=False,
             raise ValueError("expected a checkpoint object")
         baseline = row.get("baseline") is True
         teardown = row.get("teardown") is True
+        if "heap" in row:
+            validate_heap(row["heap"])
+            if not baseline and (audit.baseline is None or "heap" not in audit.baseline):
+                raise ValueError("heap comparison requires a warmed heap baseline")
+            if not baseline and not teardown:
+                used = row["heap"]["bytes_in_use"]
+                heap_min = used if heap_min is None else min(heap_min, used)
+                heap_max = used if heap_max is None else max(heap_max, used)
+        elif require_heap or (audit.baseline is not None and "heap" in audit.baseline):
+            raise ValueError("missing heap sample")
         if baseline or teardown:
             if baseline and (teardown or audit.baseline is not None or audit.last["cycle"]):
                 raise ValueError("unexpected baseline")
@@ -293,11 +320,20 @@ def check(lines, require_72h, *, require_24h=False, require_one_shot=False,
             if require_one_shot and row.get("one_shot") is None:
                 raise ValueError("missing required one-shot checks")
             audit.accept(row)
+            if require_gpu_layers is not None:
+                if row.get("offload") is None or row["offload"]["layers"] != require_gpu_layers:
+                    raise ValueError(f"expected {require_gpu_layers} GPU layers at cycle {row['cycle']}")
             if require_context_reuse and "repeated" not in (row.get("one_shot") or {}):
                 raise ValueError("missing required context reuse checks")
         if regions is not None:
             regions.observe(row, baseline or teardown)
     result = audit.finish(end, required_hours)
+    if heap_min is not None:
+        before, after = audit.baseline["heap"], end["heap"]
+        result.update(idle_min_heap_bytes_in_use=heap_min,
+                      idle_max_heap_bytes_in_use=heap_max,
+                      teardown_heap_bytes_in_use_delta=after["bytes_in_use"] - before["bytes_in_use"],
+                      teardown_heap_blocks_in_use_delta=after["blocks_in_use"] - before["blocks_in_use"])
     if "offload" in audit.last:
         result["offload"] = audit.last["offload"]
     if regions is not None:
@@ -317,11 +353,14 @@ if __name__ == "__main__":
     parser.add_argument("--require-one-shot", action="store_true")
     parser.add_argument("--require-context-reuse", action="store_true")
     parser.add_argument("--require-regions", action="store_true")
+    parser.add_argument("--require-heap", action="store_true")
+    parser.add_argument("--require-gpu-layers", type=int, metavar="N")
     args = parser.parse_args()
     try:
         print(json.dumps(check(args.log, args.require_72h, require_24h=args.require_24h,
                                require_one_shot=args.require_one_shot,
                                require_context_reuse=args.require_context_reuse,
-                               require_regions=args.require_regions)))
+                               require_regions=args.require_regions, require_heap=args.require_heap,
+                               require_gpu_layers=args.require_gpu_layers)))
     except ValueError as error:
         parser.error(str(error))

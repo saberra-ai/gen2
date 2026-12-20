@@ -48,6 +48,66 @@ class Qualification(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "offload"):
                 run(rows)
 
+    def test_require_gpu_layers_including_cpu(self):
+        for count in (0, 17):
+            rows = self.fixture()
+            placement = dict(layers=count, total=29, backend="MTL" if count else None, device=None)
+            rows[1]["offload"] = rows[2]["offload"] = placement
+            self.assertEqual(run(rows, require_gpu_layers=count)["offload"], placement)
+            with self.assertRaisesRegex(ValueError, "GPU layers"):
+                run(rows, require_gpu_layers=count + 1)
+            del rows[2]["offload"]
+            with self.assertRaisesRegex(ValueError, "offload changed"):
+                run(rows, require_gpu_layers=count)
+        rows = self.fixture()
+        for value in (0, False, -1, 1.5):
+            with self.assertRaisesRegex(ValueError, "GPU layers"):
+                run(rows, require_gpu_layers=value)
+        rows[1]["offload"] = rows[2]["offload"] = None
+        with self.assertRaisesRegex(ValueError, "GPU layers"):
+            run(rows, require_gpu_layers=0)
+
+    def heap_fixture(self):
+        rows = self.fixture()
+        for row, used, blocks in zip(rows, (100, 300, 200, 400), (8, 9, 10, 6)):
+            row["heap"] = dict(blocks_in_use=blocks, bytes_in_use=used, bytes_allocated=400)
+        return rows
+
+    def test_heap_summary_uses_idle_cycles_and_signed_boundary_changes(self):
+        rows = self.heap_fixture()
+        result = run(rows, require_heap=True)
+        self.assertEqual(run(rows), result)
+        self.assertEqual(result["idle_min_heap_bytes_in_use"], 200)
+        self.assertEqual(result["idle_max_heap_bytes_in_use"], 300)
+        self.assertEqual(result["teardown_heap_bytes_in_use_delta"], 300)
+        self.assertEqual(result["teardown_heap_blocks_in_use_delta"], -2)
+        self.assertEqual(result["teardown_rss_delta_kib"], 0)
+        self.assertNotIn("idle_min_heap_bytes_in_use", run(self.fixture()))
+
+    def test_heap_must_be_complete_when_present_or_required(self):
+        with self.assertRaisesRegex(ValueError, "heap"):
+            run(self.fixture(), require_heap=True)
+        for i in range(4):
+            rows = self.heap_fixture()
+            del rows[i]["heap"]
+            with self.assertRaisesRegex(ValueError, "heap"):
+                run(rows)
+        rows = self.fixture(audited=False)
+        for row in rows:
+            row["heap"] = self.heap_fixture()[0]["heap"]
+        with self.assertRaisesRegex(ValueError, "heap baseline"):
+            run(rows)
+
+    def test_invalid_heap_samples(self):
+        sample = self.heap_fixture()[0]["heap"]
+        for bad in (None, {}, dict(sample, extra=1), dict(sample, bytes_in_use=True),
+                    dict(sample, bytes_allocated=99), dict(sample, blocks_in_use=101),
+                    dict(sample, blocks_in_use=0), dict(sample, bytes_allocated=400.0)):
+            rows = self.heap_fixture()
+            rows[-1]["heap"] = bad
+            with self.assertRaisesRegex(ValueError, "heap"):
+                run(rows)
+
     def region_fixture(self):
         rows = self.fixture()
         for index in (0, 1, 3):
@@ -349,6 +409,23 @@ class Qualification(unittest.TestCase):
         self.assertIn("rss_kib hours 1-4 [410, 420, 430, 440]", str(error.exception))
         self.assertIn("threads hours 0-3 [4, 5, 6, 7]", str(error.exception))
         self.assertNotIn("descriptors", str(error.exception))
+
+    def test_rising_live_allocations_fail_even_with_flat_rss(self):
+        rows = [checkpoint(i) for i in range(61)]
+        rows.append(checkpoint(60, final=True))
+        for row in rows:
+            cycle = row.get("cycle", 0)
+            row["heap"] = dict(blocks_in_use=1000 + 7 * cycle,
+                               bytes_in_use=32000 + 112 * cycle, bytes_allocated=65536)
+        with self.assertRaisesRegex(ValueError, "heap_blocks_in_use hours 0-3") as error:
+            run(rows, require_heap=True)
+        self.assertIn("heap_bytes_in_use hours 0-3", str(error.exception))
+        self.assertNotIn("rss_kib", str(error.exception))
+        for row in rows:
+            row["heap"]["blocks_in_use"] = 1000
+            row["heap"]["bytes_in_use"] = 32000
+            row["heap"]["bytes_allocated"] += 4096 * row.get("cycle", 0)
+        self.assertEqual(run(rows, require_heap=True)["status"], "smoke")
 
     def test_slow_descriptor_leak_cannot_qualify(self):
         cycles = RELEASE_MS // MAX_GAP_MS

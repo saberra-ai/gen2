@@ -51,6 +51,22 @@ fn host() -> Result<(u64, u64, usize, usize)> {
 }
 
 fn record(mut row: serde_json::Value, sample_regions: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::var("GEN2_SOAK_HEAP").as_deref() == Ok("1") {
+        let mut stats = libc::malloc_statistics_t {
+            blocks_in_use: 0,
+            size_in_use: 0,
+            max_size_in_use: 0,
+            size_allocated: 0,
+        };
+        // SAFETY: a null zone sums all zones into the writable statistics record.
+        unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), &mut stats) };
+        row["heap"] = json!({
+            "blocks_in_use": stats.blocks_in_use,
+            "bytes_in_use": stats.size_in_use,
+            "bytes_allocated": stats.size_allocated,
+        });
+    }
     if sample_regions {
         let output = Command::new("/usr/bin/vmmap")
             .args(["-summary", "-pages"])
@@ -226,10 +242,12 @@ fn main() -> Result<()> {
         .nth(1)
         .unwrap_or_else(|| "0".into())
         .parse()?;
-    if std::env::var("GEN2_SOAK_REGIONS").as_deref() == Ok("1")
-        && !cfg!(all(target_os = "macos", feature = "resource-audit"))
-    {
-        return Err("GEN2_SOAK_REGIONS requires macOS and resource-audit".into());
+    for flag in ["GEN2_SOAK_REGIONS", "GEN2_SOAK_HEAP"] {
+        if std::env::var(flag).as_deref() == Ok("1")
+            && !cfg!(all(target_os = "macos", feature = "resource-audit"))
+        {
+            return Err(format!("{flag} requires macOS and resource-audit").into());
+        }
     }
     let path = std::env::var("PIO_TEST_MODEL")?;
     let run_id = uuid::Uuid::new_v4();
@@ -287,7 +305,24 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
         Ok(total)
     };
     assert_eq!(charge()?, cache_mb);
-    let planned = || runtime.load_with(path).context(2048).load();
+    let gpu_layers = match std::env::var("GEN2_SOAK_GPU_LAYERS") {
+        Ok(value) if analyze && cfg!(feature = "resource-audit") => Some(value.parse::<u32>()?),
+        Ok(_) => {
+            return Err(
+                "GEN2_SOAK_GPU_LAYERS requires GEN2_SOAK_ANALYSIS=1 and resource-audit".into(),
+            );
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let planned = || {
+        let request = runtime.load_with(path).context(2048);
+        match gpu_layers {
+            Some(n) => request.gpu_layers(n),
+            None => request,
+        }
+        .load()
+    };
     let mut model = if analyze {
         planned()?
     } else {
@@ -323,8 +358,12 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
             model = next;
         }
         runtime.preload(&model)?;
-        let offload = if cfg!(feature = "resource-audit") && !warmup {
-            model.info().offload
+        let offload = if cfg!(feature = "resource-audit") {
+            let placement = model.info().offload;
+            if let Some(n) = gpu_layers {
+                assert_eq!(placement.as_ref().map(|p| p.layers), Some(n));
+            }
+            placement
         } else {
             None
         };
@@ -393,6 +432,9 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
         runtime.evict(&model)?;
         assert_eq!(charge()?, cache_mb);
         runtime.preload(&model)?;
+        if cfg!(feature = "resource-audit") {
+            assert_eq!(model.info().offload, offload);
+        }
         assert_eq!(charge()?, resident);
         let restored = model
             .generate("Say hello.")
