@@ -39,18 +39,30 @@ fn randomized_cancel() {
     } else {
         PrefillPolicy::Responsive
     };
-    let runtime = Runtime::builder()
+    let cpu = env::var("GEN2_CANCEL_CPU").as_deref() == Ok("1");
+    let mut builder = Runtime::builder();
+    if cpu {
+        let mut settings = gen2::advanced::generation::Settings::default();
+        settings.system.threads = Some(4);
+        settings.system.threads_batch = Some(4);
+        builder = builder.settings(settings);
+    }
+    let runtime = builder
         .prefill_policy(policy)
         .execution_history(2)
         .max_active_sessions(1)
         .build()
         .unwrap();
-    let model = runtime
+    let request = runtime
         .load_with(env::var_os("PIO_TEST_MODEL").unwrap())
-        .context(2048)
+        .context(2048);
+    let model = if cpu { request.gpu_layers(0) } else { request }
         .load()
         .unwrap();
     let offload = model.info().offload;
+    if cpu {
+        assert_eq!(offload.as_ref().unwrap().layers, 0);
+    }
     if policy == PrefillPolicy::FirstText {
         let device = offload.as_ref().expect("FirstText requires Metal");
         assert!(device.layers > 0 && device.backend.as_deref() == Some("MTL"));

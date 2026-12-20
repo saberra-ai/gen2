@@ -4,6 +4,7 @@ use std::fmt::{Debug, Formatter};
 use std::num::NonZeroI32;
 use std::ptr::NonNull;
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::llama_batch::LlamaBatch;
 use crate::model::{LlamaLoraAdapter, LlamaModel};
@@ -121,7 +122,42 @@ impl<'model> LlamaContext<'model> {
     /// - the returned [`std::ffi::c_int`] from llama-cpp does not fit into a i32 (this should never happen on most systems)
     pub fn decode(&mut self, batch: &mut LlamaBatch) -> Result<(), DecodeError> {
         let result = unsafe { llama_cpp_sys_2::llama_decode(self.context.as_ptr(), batch.raw) };
+        self.finish_decode(batch, result)
+    }
 
+    /// Decodes the batch while the CPU backend polls `cancel`.
+    /// Waits for native work to finish and clears the callback before returning.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::decode`], including `DecodeError::Unknown(2)`
+    /// when the backend aborts.
+    pub fn decode_cancellable(
+        &mut self,
+        batch: &mut LlamaBatch,
+        cancel: &AtomicBool,
+    ) -> Result<(), DecodeError> {
+        unsafe extern "C" fn should_abort(data: *mut std::ffi::c_void) -> bool {
+            // SAFETY: The caller keeps the flag borrowed until all callbacks finish.
+            let cancel = unsafe { &*data.cast::<AtomicBool>() };
+            cancel.load(Ordering::Relaxed)
+        }
+
+        let ctx = self.context.as_ptr();
+        let data = std::ptr::from_ref(cancel).cast_mut().cast();
+        // SAFETY: Synchronize and detach on every native return before the borrow
+        // ends or Rust result handling can allocate or panic.
+        let result = unsafe {
+            llama_cpp_sys_2::llama_set_abort_callback(ctx, Some(should_abort), data);
+            let result = llama_cpp_sys_2::llama_decode(ctx, batch.raw);
+            llama_cpp_sys_2::llama_synchronize(ctx);
+            llama_cpp_sys_2::llama_set_abort_callback(ctx, None, std::ptr::null_mut());
+            result
+        };
+        self.finish_decode(batch, result)
+    }
+
+    fn finish_decode(&mut self, batch: &LlamaBatch, result: i32) -> Result<(), DecodeError> {
         match NonZeroI32::new(result) {
             None => {
                 self.initialized_logits

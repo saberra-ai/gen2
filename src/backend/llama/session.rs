@@ -58,6 +58,7 @@ pub type SessionId = u64;
 pub enum DepCtx<'a> {
     Plain {
         ctx: LlamaContext<'a>,
+        cpu: bool,
         shape: ContextShape,
         #[cfg(feature = "resource-audit")]
         _owner: crate::advanced::ownership::Owner,
@@ -147,6 +148,7 @@ impl<'a> DepCtx<'a> {
                 .new_context(backend, params.with_output_limits(rows, rows))
                 .map(|ctx| Self::Plain {
                     ctx,
+                    cpu: !owner.offload.on_gpu(),
                     shape,
                     #[cfg(feature = "resource-audit")]
                     _owner: crate::advanced::ownership::Owner::new("llama_contexts"),
@@ -170,7 +172,11 @@ impl<'a> DepCtx<'a> {
             } else {
                 None
             };
-            (self.deref_mut().decode(batch), submitted)
+            let result = match self {
+                Self::Plain { ctx, cpu: true, .. } => ctx.decode_cancellable(batch, cancel),
+                _ => self.deref_mut().decode(batch),
+            };
+            (result, submitted)
         });
         ExecError::check_cancelled(cancel)?;
         result.map_err(|e| ExecError::Other(e.into()))?;
