@@ -726,6 +726,10 @@ if document_open {
 let title = stream.finish()?.text();
 ```
 
+For a predictable, read-only operation, the host can run `stream.finish()` on a worker while the user is still deciding. Keep the result private. At submission check the exact input, model, settings, permissions and source revision. Promote a match and validate the final output. On any change, cancel through `stream.canceller()` captured before moving the stream, discard even a completed answer and run the actual request. Keep tools and side effects out of speculative work. Limit it to spare capacity and cancel abandoned previews.
+
+The [lead-time experiment](../benches/results/embedded/generation/lead-time/README.md) measures this on a short copy task. The host supplies the prediction. Gen2 schedules the request. A model that takes hundreds of milliseconds can have the answer ready by submission, but it still consumes that compute time. If only part of the input is stable, [prepare the opening](#prepare-the-opening-before-typing) instead.
+
 Calling `.options(...)` changes sampling and output settings while keeping the priority, handle and deadline. A separate call to `prepare_context()` only prepares an empty allocation. A deadline on the builder applies to the later generation.
 
 For a conversation, keep the session between requests.

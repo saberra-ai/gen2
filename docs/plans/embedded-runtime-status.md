@@ -957,6 +957,10 @@ The [whole-turn forecast](../embedded-runtime.md#forecast-a-complete-reply) incl
 
 [Eight live Metal launches](../../benches/results/embedded/latency/README.md#first-text-and-completion-for-one-token-replies) repeated four unseen digit prompts. Llama answered every check correctly. Its median caller completion ranged from 217 to 220 ms with Gen2's built-in prompt and 135 to 141 ms without it. Qwen answered half correctly with the prompt and none without. The [runtime setting](../embedded-runtime.md#choose-the-applications-prompt-context) is opt-in. Verified keys now isolate the effective setting, including the legacy process override. Previously generated verified keys require fresh evidence. Energy and live variant promotion remain untested here.
 
+## Generation before submission
+
+The [background generation comparison](../../benches/results/embedded/generation/lead-time/README.md) timed 400 checked 16-token replies across two launches per model. With 500 ms of requested lead time and an exact prompt, 40 of 40 Qwen replies and 34 of 40 Llama replies passed validation within 100 ms of submission. With 75 ms the counts were 36 and zero. All 160 edited requests discarded the obsolete preview and returned correct fresh text. None met 100 ms. This uses host-supplied predictions on one copy task. Automatic selection still needs evidence on real match rates, contention, abandoned requests and power.
+
 ## Decode work and sampling
 
 `ReplyForecast` now reports `after_first_p50` and `after_first_p95` from each reply's remaining generation, delivery and validation time. The [prepared writing replay](../../benches/results/embedded/latency/resident/message/forecast/README.md#what-remains-after-first-text) measured p95 of 71.3 ms after first text on Qwen and 228.9 ms on Llama. All 30 prepared continuations on Qwen and none on Llama finished under 100 ms from dispatch. [Extending a partial draft](../../benches/results/embedded/latency/resident/growing/README.md#which-replies-finished-within-100-ms) showed the same split across 24 turns each. The diagnostic leaves selection and the stored calibration format unchanged.
