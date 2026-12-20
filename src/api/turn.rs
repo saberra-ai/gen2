@@ -125,7 +125,7 @@ pub struct GenerationOptions {
     pub max_tokens: Option<usize>,
     /// Sampling temperature; `0.0` is greedy.
     pub temperature: Option<f32>,
-    /// Sampler seed, for reproducible sampling.
+    /// Sampler seed.
     pub seed: Option<u64>,
     /// Nucleus sampling threshold.
     pub top_p: Option<f32>,
@@ -160,13 +160,13 @@ impl GenerationOptions {
         self
     }
 
-    /// Seed the sampler, making a given temperature reproducible.
+    /// Set the sampler seed. Backend computations can still vary.
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = Some(seed);
         self
     }
 
-    /// Decode deterministically: temperature 0 with a fixed seed.
+    /// Use temperature zero and a fixed seed. The answer may still vary.
     pub fn greedy(mut self) -> Self {
         self.temperature = Some(0.0);
         self.seed = Some(self.seed.unwrap_or(0));
@@ -892,7 +892,7 @@ impl<'a> Turn<'a> {
         self
     }
 
-    /// Seed the sampler, making a given temperature reproducible.
+    /// Set the sampler seed. Backend computations can still vary.
     pub fn seed(mut self, seed: u64) -> Self {
         self.options.seed = Some(seed);
         self
@@ -916,7 +916,7 @@ impl<'a> Turn<'a> {
         self
     }
 
-    /// Decode deterministically: temperature 0 with a fixed seed.
+    /// Use temperature zero and a fixed seed. The answer may still vary.
     pub fn greedy(mut self) -> Self {
         self.options = std::mem::take(&mut self.options).greedy();
         self

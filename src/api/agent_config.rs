@@ -111,7 +111,7 @@ impl AgentConfig {
         self
     }
 
-    /// Decode deterministically for every run built from this config.
+    /// Use greedy decoding for every run built from this config.
     #[must_use]
     pub fn greedy(mut self) -> Self {
         self.greedy = true;

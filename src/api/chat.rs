@@ -179,7 +179,7 @@ impl<'a> Chat<'a> {
         self
     }
 
-    /// Seed the sampler, making a given temperature reproducible.
+    /// Set the sampler seed. Backend computations can still vary.
     ///
     /// Pairs with [`Chat::greedy`] in either order: `greedy()` only supplies a
     /// seed when you haven't set one.
@@ -188,12 +188,10 @@ impl<'a> Chat<'a> {
         self
     }
 
-    /// Decode deterministically: temperature 0 with a fixed seed.
+    /// Use temperature zero and a fixed seed. The answer may still vary.
     ///
-    /// Worth naming, because it is *not* the default — an unconfigured turn
-    /// samples with a random seed. Set it once on
-    /// [`EngineBuilder::greedy`](super::EngineBuilder::greedy) if every turn
-    /// should be reproducible.
+    /// To apply these defaults to every turn, use
+    /// [`EngineBuilder::greedy`](super::EngineBuilder::greedy).
     pub fn greedy(mut self) -> Self {
         self.spec.temperature = Some(0.0);
         self.spec.seed = Some(self.spec.seed.unwrap_or(0));

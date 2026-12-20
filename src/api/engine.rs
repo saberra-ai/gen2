@@ -887,10 +887,8 @@ impl EngineBuilder {
         self
     }
 
-    /// Decode deterministically by default: temperature 0 with a fixed seed.
-    ///
-    /// Set here, every turn is reproducible without repeating `.greedy()` at
-    /// each call site.
+    /// Use temperature zero and a fixed seed by default. Parallel inference
+    /// can still produce different token scores across runs.
     pub fn greedy(mut self) -> Self {
         self.defaults.temperature = Some(0.0);
         self.defaults.seed = Some(self.defaults.seed.unwrap_or(0));

@@ -106,7 +106,7 @@ impl OwnedAgent {
         self
     }
 
-    /// Decode deterministically: temperature 0 with a fixed seed.
+    /// Use temperature zero and a fixed seed. The answer may still vary.
     pub fn greedy(mut self) -> Self {
         self.greedy = true;
         self

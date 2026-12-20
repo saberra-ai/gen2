@@ -340,10 +340,7 @@ impl<'a> Agent<'a> {
         self
     }
 
-    /// Decode deterministically: temperature 0 with a fixed seed.
-    ///
-    /// An agent's choices are as worth reproducing as its prose — more so,
-    /// since which tool it reached for is the part you debug.
+    /// Use temperature zero and a fixed seed. The answer may still vary.
     pub fn greedy(mut self) -> Self {
         self.spec.temperature = Some(0.0);
         self.spec.seed = Some(self.spec.seed.unwrap_or(0));

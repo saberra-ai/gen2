@@ -93,10 +93,8 @@ where
         self
     }
 
-    /// Sample instead of extracting deterministically.
-    ///
-    /// Extraction is deterministic by default: the same document should give
-    /// the same record twice.
+    /// Set the sampling temperature. The default is zero. Parallel
+    /// inference can still change the record across runs.
     pub fn temperature(mut self, t: f32) -> Self {
         self.temperature = Some(t);
         self

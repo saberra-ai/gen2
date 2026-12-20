@@ -1308,17 +1308,86 @@ fn unknown_comparison_ids_do_not_enter_diagnostics() {
     );
 }
 
+fn recovery_runtime(decode: u32, prefill: u32) -> Runtime {
+    let mut settings = gen2::advanced::generation::Settings::default();
+    settings.system.threads = Some(decode);
+    settings.system.threads_batch = Some(prefill);
+    Runtime::builder()
+        .settings(settings)
+        .max_active_sessions(1)
+        .execution_history(3)
+        .resident_memory_budget_mb(8192)
+        .build()
+        .unwrap()
+}
+
+fn tree_reply(model: &gen2::Model) -> gen2::Response {
+    model
+        .generate("Give one example of a tree.")
+        .greedy()
+        .reasoning(gen2::model::ThinkingMode::Off)
+        .max_tokens(8)
+        .run()
+        .unwrap()
+}
+
+#[test]
+#[ignore = "measures greedy CPU repeatability on the pinned Qwen3 0.6B"]
+fn measure_cpu_replies_before_and_after_reloading() {
+    use sha2::{Digest, Sha256};
+    use std::time::Instant;
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let pins: serde_json::Value =
+        serde_json::from_str(include_str!("../benches/fixtures/embedded/models.json")).unwrap();
+    let digest = hex::decode(pins["qwen3-0.6b"]["sha256"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let candidate = Candidate::verified_local("qwen", &path, digest)
+        .unwrap()
+        .gpu_layers(0);
+    let mut reference = None;
+    for (decode, prefill) in [(4, 1), (1, 4), (1, 1), (4, 4)] {
+        let rt = recovery_runtime(decode, prefill);
+        let model = rt
+            .auto()
+            .candidates([candidate.clone()])
+            .context(2048)
+            .load()
+            .unwrap();
+        for index in 0..24 {
+            if index == 12 {
+                rt.evict(&model).unwrap();
+                assert!(!rt.residency().is_resident(model.id()));
+            }
+            let start = Instant::now();
+            let answer = tree_reply(&model);
+            let micros = start.elapsed().as_micros();
+            assert!(!answer.text().is_empty());
+            let result = serde_json::json!({
+                "sha256": hex::encode(Sha256::digest(answer.text().as_bytes())),
+                "finish": format!("{:?}", answer.finish_reason()),
+            });
+            println!(
+                "CPU_REPEAT {}",
+                serde_json::json!({
+                    "decode": decode, "prefill": prefill, "index": index,
+                    "elapsed_us": micros, "result": result,
+                })
+            );
+            if prefill == 1 {
+                assert_eq!(&result, reference.get_or_insert_with(|| result.clone()));
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires PIO_TEST_MODEL"]
 fn idle_recovery_preserves_exact_context_and_tracks_releases_across_a_race() {
     use gen2::planning::{Decision, Degradation, DegradationPolicy, LoadStatus};
     let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
-    let rt = Runtime::builder()
-        .max_active_sessions(1)
-        .execution_history(3)
-        .resident_memory_budget_mb(8192)
-        .build()
-        .unwrap();
+    let rt = recovery_runtime(4, 1);
     let request = |ctx| rt.load_with(&path).gpu_layers(0).context(ctx);
     let cap = request(4096).explain().unwrap().candidates[0]
         .admission
@@ -1332,16 +1401,7 @@ fn idle_recovery_preserves_exact_context_and_tracks_releases_across_a_race() {
     assert!(preview.selected().is_some());
     let first = request(2048).load().unwrap();
     let charge = first.memory_plan().unwrap().total_mb;
-    let greedy = |model: &gen2::Model| {
-        model
-            .generate("Give one example of a tree.")
-            .greedy()
-            .reasoning(gen2::model::ThinkingMode::Off)
-            .max_tokens(8)
-            .run()
-            .unwrap()
-    };
-    let original = greedy(&first);
+    let original = tree_reply(&first);
     assert!(!original.text().is_empty());
     let policy = DegradationPolicy::new([Degradation::EvictIdle]);
     let denied = request(4096).memory_budget_mb(cap);
@@ -1370,7 +1430,7 @@ fn idle_recovery_preserves_exact_context_and_tracks_releases_across_a_race() {
     assert_eq!(rt.stats().evictions, 1);
     assert!(!rt.residency().is_resident(first.id()));
     assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(cap));
-    let reply = greedy(&model);
+    let reply = tree_reply(&model);
     let analysis = rt
         .explain_analyze(reply.execution_report().unwrap().request_id)
         .unwrap();
@@ -1395,11 +1455,11 @@ fn idle_recovery_preserves_exact_context_and_tracks_releases_across_a_race() {
     let already = plan.load().unwrap();
     assert_eq!(already.id(), model.id());
     let analysis = rt
-        .explain_analyze(greedy(&already).execution_report().unwrap().request_id)
+        .explain_analyze(tree_reply(&already).execution_report().unwrap().request_id)
         .unwrap();
     assert!(analysis.load.unwrap().attempts[0].released.is_empty());
     rt.evict(&model).unwrap();
-    assert_eq!(greedy(&first).text(), original.text());
+    assert_eq!(tree_reply(&first).text(), original.text());
     assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(charge));
     let early = denied.load_with_policy(&policy);
     let second = early.result.unwrap();

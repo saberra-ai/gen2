@@ -284,6 +284,29 @@ done
 python3 -B -m unittest discover -s benches -p 'test_quality.py'
 ```
 
+### Greedy CPU repeatability
+
+A CPU recovery test produced different eighth tokens before and after an eviction on the same M4 Pro. Three of ten isolated reruns also failed the exact-text check. We repeated the same request on one loaded model to check whether the answer could vary even before eviction.
+
+The [96 replies](quality/cpu-repeat.jsonl) used the pinned Qwen3 0.6B, CPU only, a 2,048-token context and greedy generation with reasoning off. Each independent request asked for one example of a tree and stopped at the eight-token limit. Each row below used one model handle. The test evicted it after request 12 and restored it through the same handle. The reference is the first reply of the first row. A match requires the same text digest and finish reason.
+
+| Prompt threads | Decode threads | Matches before eviction | Matches after eviction | Distinct replies overall | Median warm time |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4 | 12/12 | 12/12 | 1 | 434.5 ms |
+| 4 | 1 | 6/12 | 8/12 | 3 | 202.2 ms |
+| 1 | 1 | 12/12 | 12/12 | 1 | 481.3 ms |
+| 4 | 4 | 12/12 | 4/12 | 3 | 153.8 ms |
+
+The four-prompt-thread, one-decode-thread run gave three distinct answers **before the first eviction**. Greedy sampling can select a different token if its inputs change. These results do not isolate a native kernel or establish that restoration always preserves scores. The [recovery test](../../../tests/selection.rs) now uses one prompt thread and four decode threads. It kept the full-text assertion and passed ten consecutive isolated reruns. The separate measurement requires matching replies in both single-prompt-thread runs and records all four-thread outcomes. Runtime defaults are unchanged.
+
+Warm time includes generation through return, excluding each group's first request and the first request after eviction (indices 0 and 12). The run used a shared host, fixed group order and one prompt. Use a paired trial on the target workload before choosing thread counts. Release test executable SHA-256 was `12c24f58ab39c2ad9263795968ae6418cf032de342dcfff62d4fe59215c9e96d`.
+
+```sh
+# Set PIO_TEST_MODEL to the pinned Qwen3 0.6B file.
+cargo test --release --locked --features resource-audit,validation,llama-prompt-lookup \
+  --test selection measure_cpu_replies -- --ignored --nocapture --test-threads=1
+```
+
 ## Compare two warm policies on unseen instructions
 
 Run the [paired trial](../../../tests/calibration_matrix.rs) with the pinned Qwen3 0.6B and Llama 3.2 3B Q4_K_M files. Supply a new output path for each run.

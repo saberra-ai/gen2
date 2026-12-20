@@ -211,6 +211,8 @@ Start with `verified_local` and pin GPU layers explicitly (zero selects CPU). Us
 
 The first review replaces any ordinary scores for that UUID. Subsequent reviews add or replace individual windows, up to 16. Calling `quality` or `quality_by_context` replaces the review with a host assertion for that task. Use the reviewed candidate in the runtime catalog or pass it to each selection and keep the floor on production requests.
 
+Repeat critical cases even with `greedy()`. Temperature zero and a fixed seed cannot guarantee identical model scores across parallel executions. In a [CPU repeatability check](../benches/results/embedded/README.md#greedy-cpu-repeatability), one prompt thread produced consistent text at a latency cost. Review any thread change before relying on it.
+
 ### Limit task scores to tested context windows
 
 Use `quality_by_context` when results depend on the configured context size. A short answer in a 2,048-token window provides no evidence for a 32,768-token window. The key is the configured token capacity, including room for output. It does not describe the current prompt length or the padded allocation.

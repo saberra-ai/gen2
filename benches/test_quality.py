@@ -1,4 +1,5 @@
 import json
+from statistics import median
 import unittest
 from quality import FIXTURE, score
 
@@ -81,6 +82,25 @@ class Scorecard(unittest.TestCase):
                 if not reasons:
                     eligible.append(alt["id"])
             self.assertEqual(eligible, [] if plan["selected"] is None else [plan["selected"]])
+
+    def test_cpu_replay_covers_both_sides_of_eviction(self):
+        path = FIXTURE.parents[2] / "results" / "embedded" / "quality" / "cpu-repeat.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual(len(rows), 96)
+        reference = rows[0]["result"]["sha256"]
+        for prefill, decode, before, after, distinct, warm_ms in [
+            (1, 4, 12, 12, 1, 434.5), (4, 1, 6, 8, 3, 202.2),
+            (1, 1, 12, 12, 1, 481.3), (4, 4, 12, 4, 3, 153.8),
+        ]:
+            group = [r for r in rows if (r["prefill"], r["decode"]) == (prefill, decode)]
+            self.assertEqual([r["index"] for r in group], list(range(24)))
+            self.assertEqual({r["result"]["finish"] for r in group}, {"Length"})
+            hashes = [r["result"]["sha256"] for r in group]
+            self.assertEqual(hashes[:12].count(reference), before)
+            self.assertEqual(hashes[12:].count(reference), after)
+            self.assertEqual(len(set(hashes)), distinct)
+            warm = [r["elapsed_us"] for r in group if r["index"] not in (0, 12)]
+            self.assertEqual(round(median(warm) / 1000, 1), warm_ms)
 
     def test_no_credit_for_refusal_or_unknown_variant(self):
         for case in self.run_data["answers"]:

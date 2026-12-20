@@ -122,13 +122,13 @@ impl<'m> Generation<'m> {
         self
     }
 
-    /// Seed the sampler, making a given temperature reproducible.
+    /// Set the sampler seed. Backend computations can still vary.
     pub fn seed(mut self, seed: u64) -> Self {
         self.options.seed = Some(seed);
         self
     }
 
-    /// Decode deterministically: temperature 0 with a fixed seed.
+    /// Use temperature zero and a fixed seed. The answer may still vary.
     pub fn greedy(mut self) -> Self {
         self.options = std::mem::take(&mut self.options).greedy();
         self

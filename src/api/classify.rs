@@ -89,12 +89,8 @@ impl<'e> Classify<'e> {
         self
     }
 
-    /// Sample instead of deciding.
-    ///
-    /// Classification is deterministic by default. This exists because a
-    /// caller who wants to sample several labels to see where a model is
-    /// uncertain has a real use for it — but that is an unusual thing to want,
-    /// which is why it is not the default.
+    /// Set the sampling temperature. The default is zero. Parallel
+    /// inference can still change the label across runs.
     pub fn temperature(mut self, t: f32) -> Self {
         self.temperature = Some(t);
         self
