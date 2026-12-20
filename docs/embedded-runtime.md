@@ -818,6 +818,17 @@ Use the same reasoning mode on the previous turn, hint and submission. `explain_
 
 Compare `hint.prefill_stats()` after release with the time available before submission. The [paired Metal trials](../benches/results/embedded/latency/resident/README.md) include waiting for preparation, hiding it behind user input, editing, withdrawing and interrupting the worker. If the user has already submitted, start the real turn directly.
 
+### Prepare a complete message
+
+When a local app already knows the full text and has permission to process it, call `hint.start_user_message(chat, text)` in place of `start_user_prefix` in the [live conversation example](#prepare-input-on-a-live-conversation). For example, the app may be waiting for the user to confirm a dictated message. Start streaming the real turn as soon as the user submits. Waiting for preparation on the submit path adds its cost to the user's wait.
+
+- Preview with `explain_user_message`. This needs the same live, idle session. Shared checkpoints cannot carry the scores.
+- To finalize a prepared prefix, use `let final_hint = prefix.extend();` and then `final_hint.start_user_message(chat, text)`. The text may be unchanged. Keep the parent alive through successful preparation and the final hint through submission. A complete message cannot be extended.
+- Gen2 evaluates the entire rendered prompt, including the assistant marker. It samples nothing and commits no message until the actual request. The normal output allowance still applies.
+- Check the execution report for `KvReuse::PreparedMessage(n)`. The live owner, rendered tokens and native position must match. On an edit Gen2 can keep a shorter matching prefix. Withdrawal, cache clearing or host pressure can invalidate the prepared work. A preparation receipt alone cannot predict which path ran.
+
+In [paired writing trials](../benches/results/embedded/latency/resident/message/README.md) the exact path displayed text within 3.6 ms at p95 in each launch. Preparation itself took 83–304 ms at p95. A full reply still takes multiple decode steps. Use a prefix while input is changing and measure both first text and completion on the destination device.
+
 ### Prepare text while the input grows
 
 An editor can prepare the stable part of an authorized draft on a worker. Send the entire known input with each update. Keep the previous hint alive until the update succeeds. Submit the complete message immediately when the user is ready, even during an update.

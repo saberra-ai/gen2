@@ -880,6 +880,12 @@ The [streaming follow-up](../../benches/results/embedded/latency/resident/foreca
 
 On the same 30 prepared requests per model, first-text p95 from dispatch was 11.4 ms on Qwen and 30.3 ms on Llama. Completion p95 for 16 tokens was 85.8 and 246.5 ms respectively. Preparation moved prompt work ahead of submission. Long responses, the reference 32-token prompt addition, cold loads and unattended selection still need independent evidence.
 
+## Complete messages on a live session
+
+The [complete-message measurements](../../benches/results/embedded/latency/resident/message/README.md) cover two launches each on Qwen and Llama. All 120 measured groups preserved the same greedy output across a warm append, a stable prefix and a full match. At the verified boundary, a full match retained 190/190 or 204/204 rendered tokens. The report requires a native position check and zero foreground prefill for this calibration profile.
+
+First-text p95 was 1.71–1.83 ms on Qwen and 1.65–3.55 ms on Llama after preparation. The worker consumed 83–304 ms at p95. Against the stable prefix, 16-token completion p95 improved on Llama and regressed on Qwen. All 60 measured cancellations after visible text released the slot in under 20 ms. The [2K warm append and stops during prefill](../../benches/results/embedded/latency/stops/README.md) remain separate release checks.
+
 ## One-token completion
 
 The [whole-turn forecast](../embedded-runtime.md#forecast-a-complete-reply) includes work after a one-token answer. For a qualified pair in balanced mode, the planner ranks one-token completion by measured p95 after first-visible lateness and quality. A [verified catalog test](../../tests/verified_calibration.rs) checks the selected plan, the first-text override, power saving and EXPLAIN using synthetic measurements.
