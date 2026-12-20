@@ -468,7 +468,8 @@ impl<'a> Turn<'a> {
 
     /// Choose a measured width after matching the actual prefix. Supply two
     /// profiles for the same task and prompt length, shorter prefix first.
-    /// Neither profile can lend its width to the other.
+    /// The longer profile may cover a complete prepared message. Each
+    /// profile needs its own measurements before it can propose tokens.
     #[cfg(feature = "llama-prompt-lookup")]
     pub fn calibrated_prompt_lookup_with_preparation(
         mut self,

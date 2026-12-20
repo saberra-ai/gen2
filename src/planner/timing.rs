@@ -331,7 +331,7 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         let released = Instant::now();
-        if self.prefill.steps != 0 {
+        if self.prefill != super::PrefillStats::default() {
             let _ = self.clock.prefill.set(Box::new(self.prefill));
         }
         if let Some(stats) = self.decode.take() {
@@ -429,6 +429,35 @@ mod tests {
                 slot.may_reuse_context(),
                 policy == Some(ContextPolicy::TryReuse)
             );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "llama-prompt-lookup")]
+    fn lookup_verdicts_survive_release_without_a_prompt_step() {
+        use crate::planning::{LookupFallback, LookupWidth};
+        for (width, fallback) in [
+            (Some(LookupWidth::Two), None),
+            (None, Some(LookupFallback::Context)),
+            (None, None),
+        ] {
+            let clock = Arc::new(ControllerClock::default());
+            clock.dispatch.set(Instant::now()).unwrap();
+            let mut slot = clock.clone().acquire().unwrap();
+            slot.prefill.lookup_width = width;
+            slot.prefill.lookup_fallback = fallback;
+            assert!(clock.prefill.get().is_none());
+            drop(slot);
+            let observed = clock.prefill.get();
+            assert_eq!(observed.is_some(), width.is_some() || fallback.is_some());
+            if let Some(stats) = observed {
+                assert_eq!(
+                    (stats.lookup_width, stats.lookup_fallback),
+                    (width, fallback)
+                );
+                assert_eq!(stats.steps, 0);
+                assert!(stats.batch_tokens().is_empty());
+            }
         }
     }
 

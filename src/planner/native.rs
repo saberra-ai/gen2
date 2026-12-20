@@ -88,6 +88,14 @@ pub(super) fn retained_context(native: &NativeTimings) -> bool {
         .all(|phase| !native.contains_key(phase))
 }
 
+pub(super) fn prepared_message(native: &NativeTimings) -> bool {
+    native
+        .get(&NativePhase::LogitsCheck)
+        .map(|timing| timing.calls)
+        == Some(1)
+        && !native.contains_key(&NativePhase::Prefill)
+}
+
 pub(super) fn display(f: &mut fmt::Formatter<'_>, timings: &NativeTimings) -> fmt::Result {
     for (phase, entry) in timings {
         write!(

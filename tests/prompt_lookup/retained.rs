@@ -6,16 +6,37 @@ use gen2::{
 
 const SEED: u64 = 9217;
 
-fn prepare(model: &Model, chat: &Session, input: &str) -> gen2::planning::PromptHint {
-    let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
-    assert_eq!(
-        hint.prepare_user_prefix(chat, input).status,
-        gen2::planning::PromptStatus::Prepared
-    );
-    hint
+#[derive(Clone, Copy, PartialEq)]
+enum Preparation {
+    Ordinary,
+    Prefix,
+    Message,
 }
 
-fn measure(model: &Model, meter: &Meter, file: &mut File, prepared: bool) -> LookupCalibration {
+impl Preparation {
+    fn prepare(
+        self,
+        model: &Model,
+        chat: &Session,
+        input: &str,
+    ) -> Option<gen2::planning::PromptHint> {
+        let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
+        let result = match self {
+            Self::Ordinary => return None,
+            Self::Prefix => hint.prepare_user_prefix(chat, input),
+            Self::Message => hint.prepare_user_message(chat, input),
+        };
+        assert_eq!(result.status, gen2::planning::PromptStatus::Prepared);
+        Some(hint)
+    }
+}
+
+fn measure(
+    model: &Model,
+    meter: &Meter,
+    file: &mut File,
+    prepared: Preparation,
+) -> LookupCalibration {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     let mut rng = StdRng::seed_from_u64(SEED);
     let mut trials = LookupCalibration::for_turns(model, CAP as u32).unwrap();
@@ -82,11 +103,13 @@ fn sample(
     meter: &Meter,
     arm: usize,
     stop: Option<(usize, u64)>,
-    prepared: bool,
+    prepared: Preparation,
 ) -> (RequestId, u64, Value) {
     let (input, expected) = task("copy");
     let mut chat = seeded(model);
-    let _hint = prepared.then(|| prepare(model, &chat, &input));
+    let start = Instant::now();
+    let _hint = prepared.prepare(model, &chat, &input);
+    let preparation_us = start.elapsed().as_micros();
     let turn = request(model, &mut chat, input);
     let turn = if let Some(width) = WIDTHS[arm] {
         turn.prompt_lookup_trial(width)
@@ -129,10 +152,19 @@ fn sample(
     let id = report.request_id;
     let analysis = model.runtime().explain_analyze(id).unwrap();
     assert_eq!(analysis.schedule, Some(plan));
-    assert!(
-        matches!(report.kv_reuse, Some(KvReuse::WarmAppend(1..))),
-        "{analysis:?}"
-    );
+    if prepared == Preparation::Message {
+        assert!(matches!(
+            report.kv_reuse,
+            Some(KvReuse::PreparedMessage(1..))
+        ));
+        assert_eq!(analysis.native[&NativePhase::LogitsCheck].calls, 1);
+        assert!(!analysis.native.contains_key(&NativePhase::Prefill));
+    } else {
+        assert!(
+            matches!(report.kv_reuse, Some(KvReuse::WarmAppend(1..))),
+            "{analysis:?}"
+        );
+    }
     let draft = analysis.decode.unwrap().draft.unwrap_or_default();
     assert_eq!(draft.blocks > 0, arm != 0);
     let cancelled = report.outcome == Outcome::Cancelled;
@@ -150,18 +182,41 @@ fn sample(
     }
     let managed = model.runtime().stats().estimated_resident_mb;
     assert!(managed <= 4096);
-    (
-        id,
-        reading.microjoules().unwrap(),
-        json!({
-            "id":id, "arm":arm, "reuse":report.kv_reuse,"prompt":report.prompt_tokens,
-            "batches":analysis.prefill.unwrap().batch_tokens(),"tokens":report.completion_tokens,
-            "first_us":report.first_visible_us,"completion_us":report.elapsed_us,
-            "longest_gap_us":report.longest_text_gap_us,"managed_mb":managed,"reading":reading,
-            "cancelled":cancelled,"release_us":analysis.controller.cancel_to_release_us,
-            "draft": draft, "text":reply.text(),"decodes":decodes,"events":report.text_events
-        }),
-    )
+    let mut row = json!({
+        "id":id, "arm":arm, "reuse":report.kv_reuse,"prompt":report.prompt_tokens,
+        "batches":analysis.prefill.unwrap_or_default().batch_tokens(),"tokens":report.completion_tokens,
+        "first_us":report.first_visible_us,"completion_us":report.elapsed_us,
+        "longest_gap_us":report.longest_text_gap_us,"managed_mb":managed,"reading":reading,
+        "cancelled":cancelled,"release_us":analysis.controller.cancel_to_release_us,
+        "draft": draft, "text":reply.text(),"decodes":decodes,"events":report.text_events
+    });
+    if prepared == Preparation::Message {
+        row["preparation_us"] = json!(preparation_us as u64);
+        row["native"] = json!(analysis.native);
+    }
+    (id, reading.microjoules().unwrap(), row)
+}
+
+#[test]
+#[ignore = "requires a pinned local Metal GGUF"]
+fn message_group() {
+    let meter = Meter::open();
+    let (model, _) = pinned_with_history(1, 6);
+    let mut profile = LookupCalibration::for_turns(&model, CAP as u32).unwrap();
+    for mode in [
+        Preparation::Message,
+        Preparation::Prefix,
+        Preparation::Ordinary,
+    ] {
+        let rows = [0, 1, 2].map(|arm| sample(&model, &meter, arm, None, mode));
+        let ids = rows.each_ref().map(|e| e.0);
+        let result = profile.record_trials(ids, true, None);
+        if mode == Preparation::Message {
+            result.unwrap();
+        } else {
+            assert!(result.is_err());
+        }
+    }
 }
 
 #[test]
@@ -177,7 +232,7 @@ fn retained_delivery() {
         "width_decisions": true
     });
     writeln!(file, "{metadata}").unwrap();
-    let trials = measure(&model, &meter, &mut file, false);
+    let trials = measure(&model, &meter, &mut file, Preparation::Ordinary);
     for ms in [20, 100] {
         let budget = Duration::from_millis(ms);
         let first = Duration::from_millis(100);
@@ -278,13 +333,19 @@ fn check_held_out(
 #[test]
 #[ignore = "requires a pinned local Metal GGUF and a fresh GEN2_LOOKUP_OUTPUT"]
 fn prefix_delivery() {
-    prefix_trials(false);
+    prefix_trials(Preparation::Prefix, false);
 }
 
 #[test]
 #[ignore = "requires a pinned local Metal GGUF and a fresh GEN2_LOOKUP_OUTPUT"]
 fn prefix_cancellation() {
-    prefix_trials(true);
+    prefix_trials(Preparation::Prefix, true);
+}
+
+#[test]
+#[ignore = "requires a pinned local Metal GGUF and a fresh GEN2_LOOKUP_OUTPUT"]
+fn message_cancellation() {
+    prefix_trials(Preparation::Message, true);
 }
 
 #[derive(Clone, Copy)]
@@ -304,7 +365,7 @@ fn check_recovery(model: &Model, chat: &mut Session) -> Value {
     json!({"after":after, "control":control})
 }
 
-fn prefix_trials(interrupt: bool) {
+fn prefix_trials(preparation: Preparation, interrupt: bool) {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     let mut file = File::create_new(env::var_os("GEN2_LOOKUP_OUTPUT").unwrap()).unwrap();
     let meter = Meter::open();
@@ -313,12 +374,13 @@ fn prefix_trials(interrupt: bool) {
         "model":capture.model, "sha256":capture.sha256, "native":capture.native,
         "device":capture.device, "cap":CAP, "seed":SEED, "offset":0, "prefixes":true,
         "timed_preview":true, "width_decisions":true, "interrupt":interrupt,
-        "verify_commit":interrupt, "paired_completion":interrupt
+        "verify_commit":interrupt, "paired_completion":interrupt,
+        "complete_message":preparation == Preparation::Message
     });
     writeln!(file, "{metadata}").unwrap();
-    let ordinary = measure(&model, &meter, &mut file, false);
+    let ordinary = measure(&model, &meter, &mut file, Preparation::Ordinary);
     writeln!(file, "{}", json!({"prepared":true})).unwrap();
-    let prepared = measure(&model, &meter, &mut file, true);
+    let prepared = measure(&model, &meter, &mut file, preparation);
     for ms in [20, 100] {
         let budget = Duration::from_millis(ms);
         let first = Duration::from_millis(100);
@@ -339,15 +401,17 @@ fn prefix_trials(interrupt: bool) {
             } else {
                 seeded(&model)
             };
+            let start = Instant::now();
             let hint = match case {
-                "withdrawn" | "prepared" => Some(prepare(&model, &chat, &input)),
-                "partial" => Some(prepare(
+                "withdrawn" | "prepared" => preparation.prepare(&model, &chat, &input),
+                "partial" => Preparation::Prefix.prepare(
                     &model,
                     &chat,
                     input.split_once("castle").unwrap().0,
-                )),
+                ),
                 _ => None,
             };
+            let preparation_us = hint.as_ref().map(|_| start.elapsed().as_micros() as u64);
             let text = if case == "edited" {
                 input.replace("Copy the passage", "Please copy the passage")
             } else {
@@ -437,7 +501,7 @@ fn prefix_trials(interrupt: bool) {
                     )));
                 }
             }
-            let p = a.prefill.unwrap();
+            let p = a.prefill.unwrap_or_default();
             let draft = a.decode.unwrap().draft.unwrap_or_default();
             let width = match case {
                 "prepared" if measured => reviews[1].preferred,
@@ -464,6 +528,14 @@ fn prefix_trials(interrupt: bool) {
                 "longest_gap_us":r.longest_text_gap_us,"managed_mb":managed,"reading":reading,
                 "draft":draft, "text":reply.text(),"decodes":a.native[&NativePhase::Decode].calls,
                 "events":r.text_events});
+            if preparation == Preparation::Message {
+                assert_eq!(
+                    matches!(r.kv_reuse, Some(KvReuse::PreparedMessage(_))),
+                    case == "prepared"
+                );
+                row["native"] = json!(a.native);
+                row["preparation_us"] = json!(preparation_us);
+            }
             if let (Some(stop), Some((start, pause, call))) = (stop, signal) {
                 assert_eq!(model.runtime().stats().active_sessions, 0);
                 if cancelled {

@@ -79,7 +79,7 @@ impl LookupCalibration {
                 expected_retained_tokens: self
                     .scope
                     .as_ref()
-                    .map(|s| s.retained)
+                    .map(Scope::retained)
                     .filter(|&n| n > 0),
                 width: review.preferred,
                 fallback: None,
@@ -97,7 +97,7 @@ impl LookupSnapshot {
         };
         let ordinary = self.scope.as_ref().ok_or_else(incompatible)?;
         let prepared = other.scope.ok_or_else(incompatible)?;
-        let total = |s: &Scope| s.retained + s.batches.iter().sum::<usize>();
+        let total = |s: &Scope| s.retained() + s.batches.iter().sum::<usize>();
         if self.one_shot
             || other.one_shot
             || !self.same_model
@@ -106,7 +106,7 @@ impl LookupSnapshot {
             || self.host != other.host
             || self.tokens != other.tokens
             || ordinary.policy != prepared.policy
-            || ordinary.retained >= prepared.retained
+            || ordinary.retained() >= prepared.retained()
             || total(ordinary) != total(&prepared)
         {
             return Err(incompatible());
@@ -177,9 +177,7 @@ impl LookupSnapshot {
         reuse: KvReuse,
     ) -> std::result::Result<LookupWidth, LookupFallback> {
         let (scope, choice) = match &self.prepared {
-            Some((scope, choice)) if reuse == KvReuse::WarmAppend(scope.retained) => {
-                (scope, choice)
-            }
+            Some((scope, choice)) if reuse == scope.reuse => (scope, choice),
             _ => (
                 self.scope.as_ref().ok_or(LookupFallback::Context)?,
                 &self.selection,
@@ -191,7 +189,7 @@ impl LookupSnapshot {
                 && !native.contains_key(&NativePhase::ContextCreate)
                 && !native.contains_key(&NativePhase::ContextReset)
         } else {
-            reuse == KvReuse::WarmAppend(scope.retained) && retained_context(native)
+            reuse == scope.reuse && retained_context(native)
         };
         if !matched {
             return Err(LookupFallback::Context);
@@ -218,7 +216,11 @@ mod tests {
             scope: Some(Scope {
                 policy: plan.prefill_policy,
                 batches: vec![38],
-                retained,
+                reuse: if plan.one_shot {
+                    KvReuse::Cold
+                } else {
+                    KvReuse::WarmAppend(retained)
+                },
             }),
             selection: LookupSelection {
                 groups: 60,
@@ -283,6 +285,70 @@ mod tests {
             assert!(dispatch.lookup_selection.unwrap().width.is_none());
             assert!(dispatch.lookup_prepared.unwrap().width.is_none());
         }
+    }
+
+    #[test]
+    fn complete_message_requires_the_live_scores_and_no_foreground_batches() {
+        use crate::planning::NativeTiming;
+        let plan = HostState::default().schedule();
+        let mut ordinary = qualified(plan, 13);
+        ordinary.selection.width = Some(LookupWidth::Two);
+        let mut complete = qualified(plan, 51);
+        let reuse = KvReuse::PreparedMessage(51);
+        let scope = complete.scope.as_mut().unwrap();
+        scope.reuse = reuse;
+        scope.batches.clear();
+        let profile = ordinary.with_prepared(complete).unwrap();
+        let stats = PrefillStats::default();
+        let mut native = NativeTimings::new();
+        let one = NativeTiming {
+            calls: 1,
+            ..Default::default()
+        };
+        let reject = Err(LookupFallback::Prefill);
+        assert_eq!(profile.check_execution(&stats, &native, reuse), reject);
+        native.insert(NativePhase::LogitsCheck, NativeTiming { calls: 2, ..one });
+        assert_eq!(profile.check_execution(&stats, &native, reuse), reject);
+        native.insert(NativePhase::LogitsCheck, one);
+        assert_eq!(
+            profile.check_execution(&stats, &native, reuse),
+            Ok(LookupWidth::Four)
+        );
+        for other in [
+            KvReuse::PreparedMessage(50),
+            KvReuse::WarmAppend(51),
+            KvReuse::Cold,
+        ] {
+            assert_eq!(
+                profile.check_execution(&stats, &native, other),
+                Err(LookupFallback::Context)
+            );
+        }
+        let mut observed = stats;
+        observed.observe(plan, 50, Some(1));
+        assert_eq!(profile.check_execution(&observed, &native, reuse), reject);
+        native.insert(NativePhase::Prefill, one);
+        assert_eq!(profile.check_execution(&stats, &native, reuse), reject);
+        native.remove(&NativePhase::Prefill);
+        native.insert(NativePhase::Restore, one);
+        assert_eq!(
+            profile.check_execution(&stats, &native, reuse),
+            Err(LookupFallback::Context)
+        );
+        let mut ordinary_stats = stats;
+        ordinary_stats.observe(plan, 50, Some(38));
+        let mut ordinary_native = NativeTimings::new();
+        ordinary_native.insert(
+            NativePhase::Prefill,
+            NativeTiming {
+                submitted_tokens: Some(38),
+                ..one
+            },
+        );
+        assert_eq!(
+            profile.check_execution(&ordinary_stats, &ordinary_native, KvReuse::WarmAppend(13)),
+            Ok(LookupWidth::Two)
+        );
     }
 
     #[test]

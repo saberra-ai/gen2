@@ -3,7 +3,7 @@ use super::{
     HostState, LookupWidth, Measurement, Outcome, PrefillPolicy, PromptLookupPolicy,
     Recommendation, RequestId,
     calibration::{HISTORY, WINDOW},
-    native::retained_context,
+    native::{prepared_message, retained_context},
 };
 use crate::{Error, Model, Priority, Result, kv::KvReuse};
 use serde::Serialize;
@@ -80,11 +80,23 @@ pub use selection::{LookupFallback, LookupLimits, LookupSelection};
 struct Scope {
     policy: PrefillPolicy,
     batches: Vec<usize>,
-    retained: usize,
+    reuse: KvReuse,
 }
 
 impl Scope {
+    fn retained(&self) -> usize {
+        match self.reuse {
+            KvReuse::WarmAppend(n) | KvReuse::PreparedMessage(n) => n,
+            _ => 0,
+        }
+    }
+
     fn matches_prefill(&self, stats: &super::PrefillStats, native: &super::NativeTimings) -> bool {
+        if matches!(self.reuse, KvReuse::PreparedMessage(_)) {
+            return self.batches.is_empty()
+                && *stats == super::PrefillStats::default()
+                && prepared_message(native);
+        }
         !self.batches.is_empty()
             && stats.fallback.is_none()
             && stats.batch_tokens() == self.batches
@@ -139,7 +151,7 @@ impl LookupCalibration {
     }
 
     /// Measure retained turns. The first group fixes the number of tokens
-    /// kept from the live context, including any prepared user prefix.
+    /// kept from the live context and whether the entire message was prepared.
     pub fn for_turns(model: &Model, tokens: u32) -> Result<Self> {
         Ok(Self {
             one_shot: false,
@@ -179,8 +191,8 @@ impl LookupCalibration {
         }
         let scope = Scope {
             policy: a.schedule.ok_or_else(invalid)?.prefill_policy,
-            batches: a.prefill.ok_or_else(invalid)?.batch_tokens().to_vec(),
-            retained: self.retained(&a)?,
+            batches: a.prefill.unwrap_or_default().batch_tokens().to_vec(),
+            reuse: self.reuse(&a)?,
         };
         if self.scope.as_ref().is_some_and(|prev| prev != &scope) {
             return Err(invalid());
@@ -305,18 +317,19 @@ impl LookupCalibration {
         })
     }
 
-    fn retained(&self, trial: &ExecutionAnalysis) -> Result<usize> {
-        match trial.report.kv_reuse {
-            Some(KvReuse::Cold)
+    fn reuse(&self, trial: &ExecutionAnalysis) -> Result<KvReuse> {
+        let reuse = trial.report.kv_reuse.ok_or_else(invalid)?;
+        match reuse {
+            KvReuse::Cold
                 if self.one_shot
                     && trial.generation_context() == Some(GenerationContext::Reused) =>
             {
-                Ok(0)
+                Ok(reuse)
             }
-            Some(KvReuse::WarmAppend(n))
+            KvReuse::WarmAppend(n) | KvReuse::PreparedMessage(n)
                 if !self.one_shot && n > 0 && retained_context(&trial.native) =>
             {
-                Ok(n)
+                Ok(reuse)
             }
             _ => Err(invalid()),
         }
@@ -330,7 +343,7 @@ impl LookupCalibration {
     ) -> Result<super::DraftStats> {
         let r = &trial.report;
         let plan = trial.schedule.ok_or_else(invalid)?;
-        let prefill = trial.prefill.ok_or_else(invalid)?;
+        let prefill = trial.prefill.unwrap_or_default();
         let decode = trial.decode.ok_or_else(invalid)?;
         let waits = trial.yields.ok_or_else(invalid)?;
         if plan.host != self.host
@@ -342,9 +355,9 @@ impl LookupCalibration {
             || plan.prefill_policy != scope.policy
             || !scope.matches_prefill(&prefill, &trial.native)
             || r.prompt_tokens.is_some_and(|n| {
-                (n as usize).checked_sub(scope.retained) != Some(scope.batches.iter().sum())
+                (n as usize).checked_sub(scope.retained()) != Some(scope.batches.iter().sum())
             })
-            || self.retained(trial)? != scope.retained
+            || self.reuse(trial)? != scope.reuse
             || r.plan.priority != Priority::Foreground
             || r.plan.max_tokens != Some(self.tokens as usize)
             || r.plan.requires_restore

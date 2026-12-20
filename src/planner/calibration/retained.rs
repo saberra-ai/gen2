@@ -1,6 +1,6 @@
 use crate::planning::{
     CalibrationKey, ExecutionAnalysis, NativePhase, PrefillPolicy, SchedulePlan, TurnPlan,
-    native::retained_context,
+    native::{prepared_message, retained_context},
 };
 use crate::{Priority, kv::KvReuse};
 use sha2::{Digest, Sha256};
@@ -117,8 +117,7 @@ impl ExecutionAnalysis {
         }
         if let Some(KvReuse::PreparedMessage(_)) = self.report.kv_reuse {
             return (input.prompt_tokens == input.retained_tokens
-                && self.native.get(&NativePhase::LogitsCheck)?.calls == 1
-                && !self.native.contains_key(&NativePhase::Prefill))
+                && prepared_message(&self.native))
             .then_some(input);
         }
         let prefill = self.native.get(&NativePhase::Prefill)?;
