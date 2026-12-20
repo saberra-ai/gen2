@@ -35,7 +35,7 @@ pub mod plugin;
 pub mod runtime {
     pub use crate::api::{
         AdmissionChecks, AdmissionLedger, LocalAdmissionReport, ModelResidency, ResidencySnapshot,
-        RuntimeBuilder, RuntimeStats, WorkingMemoryReservation,
+        RuntimeBuilder, RuntimeStats, UtilityMemoryPlan, WorkingMemoryReservation,
     };
     pub use crate::hardware::{GpuBackend, HardwareProfile};
     pub use crate::kv::{KvCachePolicy, KvCacheStats, KvMiss, KvReuse};

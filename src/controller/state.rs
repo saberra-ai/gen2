@@ -17,6 +17,7 @@ use super::metrics::ControllerMetrics;
 #[derive(Default)]
 pub(crate) struct ControllerResidency {
     pub(super) ready: AtomicBool,
+    pub(crate) embedding_width: std::sync::atomic::AtomicUsize,
     #[cfg(feature = "llama-prompt-lookup")]
     pub(super) llama_backend: AtomicBool,
     active_turns: AtomicU64,

@@ -33,6 +33,10 @@ mod rerank;
 mod types;
 mod worker;
 
+pub(crate) const UTILITY_TOKENS: usize = 2048;
+pub(crate) const EMBEDDING_SEQUENCES: usize = 8;
+pub(crate) const QWEN_EMBEDDING_SUFFIX: &str = "<|endoftext|>";
+
 pub use rerank::RerankResult;
 pub use types::{LoadedUtility, UtilityStatus};
 #[cfg(test)]

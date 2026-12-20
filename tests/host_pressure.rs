@@ -98,7 +98,6 @@ fn native_utilities_share_one_charge_per_engine_until_the_last_handle_drops() {
     }));
     assert!(matches!(second.embed(excess), Err(gen2::Error::Busy)));
     assert_eq!(runtime.working_memory_reserved_mb(), first);
-    assert_eq!(runtime.working_memory_reserved_mb(), first);
     assert!(!second.embed_one("A local test").unwrap().is_empty());
     let reranker = runtime
         .load_reranker(std::env::var_os("GEN2_TEST_RERANKER").unwrap())
@@ -107,6 +106,42 @@ fn native_utilities_share_one_charge_per_engine_until_the_last_handle_drops() {
     assert!(combined > first);
     assert_eq!(runtime.admission_ledger().unwrap().total_mb, Some(combined));
     assert!(runtime.reserve_working_memory(4097 - combined).is_err());
+    let occupied = runtime.reserve_working_memory(4096 - combined).unwrap();
+    let embedding_plan = second.memory_plan(&["A local test".into()]);
+    let ranking_plan = reranker.memory_plan("apple", &["apple pie".into(), "railway".into()]);
+    assert_eq!(embedding_plan.resident_mb, first);
+    assert_eq!(ranking_plan.resident_mb, combined - first);
+    let embedding = second.embed_one("A local test");
+    let ranking = reranker.rerank("apple", ["apple pie", "railway"]);
+    assert!(
+        matches!(embedding, Err(gen2::Error::ResourceLimit { requested_mb }) if requested_mb == embedding_plan.scratch_mb + embedding_plan.request_mb),
+        "embedding admission"
+    );
+    assert!(
+        matches!(ranking, Err(gen2::Error::ResourceLimit { requested_mb }) if requested_mb == ranking_plan.scratch_mb + ranking_plan.request_mb),
+        "rerank admission"
+    );
+    assert_eq!(runtime.working_memory_reserved_mb(), 4096);
+    assert!(second.embed(Vec::<String>::new()).unwrap().is_empty());
+    assert!(
+        reranker
+            .rerank("apple", Vec::<String>::new())
+            .unwrap()
+            .is_empty()
+    );
+    drop(occupied);
+    assert!(matches!(
+        second.embed_one("bad\0input"),
+        Err(gen2::Error::Generation { code, .. }) if code == "embedding_failed"
+    ));
+    assert_eq!(runtime.working_memory_reserved_mb(), combined);
+    assert!(matches!(
+        reranker.rerank("apple", ["bad\0input"]),
+        Err(gen2::Error::Generation { code, .. }) if code == "rerank_failed"
+    ));
+    assert_eq!(runtime.working_memory_reserved_mb(), combined);
+    assert!(!second.embed_one("A local test").unwrap().is_empty());
+    assert_eq!(runtime.working_memory_reserved_mb(), combined);
     assert!(matches!(
         reranker.rerank("x".repeat(4097), ["apple"]),
         Err(gen2::Error::Busy)

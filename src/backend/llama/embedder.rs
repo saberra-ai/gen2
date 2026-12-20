@@ -131,7 +131,7 @@ impl EmbedderKind {
             EmbedderKind::Gemma => "",
             // Qwen3-Embedding GGUF expects the context to end with the EOS
             // token; last-token pooling then reads the vector at that position.
-            EmbedderKind::Qwen3 => "<|endoftext|>",
+            EmbedderKind::Qwen3 => crate::utilities::QWEN_EMBEDDING_SUFFIX,
         }
     }
 
@@ -145,8 +145,7 @@ impl EmbedderKind {
     }
 }
 
-const TOKEN_BUDGET: usize = 2048;
-const MAX_SEQS: usize = 8;
+use crate::utilities::{EMBEDDING_SEQUENCES as MAX_SEQS, UTILITY_TOKENS as TOKEN_BUDGET};
 
 fn batch_shape(
     lengths: impl ExactSizeIterator<Item = usize>,
@@ -196,6 +195,10 @@ impl LlamaEmbedder {
     /// The family this embedder was loaded as.
     pub fn kind(&self) -> EmbedderKind {
         self.kind
+    }
+
+    pub(crate) fn output_width(&self) -> usize {
+        self.model.n_embd_out().try_into().unwrap_or_default()
     }
 
     pub fn embed(&self, prompts: &[&str], normalize: bool) -> Result<Vec<Vec<f32>>> {

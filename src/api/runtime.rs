@@ -132,6 +132,20 @@ pub struct WorkingMemoryReservation {
     #[cfg(feature = "resource-audit")]
     _owner: crate::advanced::ownership::Owner,
 }
+
+impl WorkingMemoryReservation {
+    pub(super) fn split_off(&mut self, mb: u64) -> Self {
+        assert!(mb > 0 && mb < self.mb);
+        self.mb -= mb;
+        Self {
+            inner: self.inner.clone(),
+            mb,
+            #[cfg(feature = "resource-audit")]
+            _owner: crate::advanced::ownership::Owner::new("reservations"),
+        }
+    }
+}
+
 impl Drop for WorkingMemoryReservation {
     fn drop(&mut self) {
         self.inner

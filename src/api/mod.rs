@@ -52,7 +52,7 @@ mod voice;
 // engine below rather than beside it: a `Model` is an `Engine` with a
 // registry entry, and one-shot `Generation` is a `Chat` on a session it
 // throws away.
-pub use embed::{Embedder, Reranker};
+pub use embed::{Embedder, Reranker, UtilityMemoryPlan};
 pub use error::{Error, Result};
 pub use event::{Event, EventStream};
 pub use generation::Generation;

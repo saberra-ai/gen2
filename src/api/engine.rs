@@ -396,13 +396,14 @@ impl Engine {
         query: impl Into<String>,
         documents: &[String],
     ) -> Result<Vec<crate::utilities::RerankResult>> {
-        self.rerank_inputs(query, documents)
+        self.rerank_inputs(query, documents, None)
     }
 
     pub(crate) fn rerank_inputs(
         &self,
         query: impl Into<String>,
         documents: impl IntoIterator<Item = impl Into<String>>,
+        memory: Option<&super::embed::UtilityMemory>,
     ) -> Result<Vec<crate::utilities::RerankResult>> {
         let mut documents = documents.into_iter().peekable();
         if documents.peek().is_none() {
@@ -410,6 +411,9 @@ impl Engine {
         }
         let query = query.into();
         let documents = self.handle.utility_inputs(documents, query.capacity())?;
+        let _work = memory
+            .map(|m| m.reserve(&documents, query.capacity()))
+            .transpose()?;
         let (resp, rx) = channel();
         self.send(ControllerCmd::Rerank {
             query,
@@ -445,7 +449,15 @@ impl Engine {
     /// Prefer [`Engine::embed`] for several at once — batching is what makes
     /// embedding a corpus fast.
     pub fn embed_one(&self, input: impl Into<String>) -> Result<Vec<f32>> {
-        let mut out = self.embed_inputs([input])?;
+        self.embed_single(input, None)
+    }
+
+    pub(super) fn embed_single(
+        &self,
+        input: impl Into<String>,
+        memory: Option<&super::embed::UtilityMemory>,
+    ) -> Result<Vec<f32>> {
+        let mut out = self.embed_inputs([input], memory)?;
         out.pop().ok_or_else(|| Error::Generation {
             code: "embedding_failed".into(),
             message: "embedder returned no vectors".into(),
@@ -457,14 +469,26 @@ impl Engine {
     /// Returns one vector per input, in order. Load an embedder first, with
     /// [`EngineBuilder::embedder`] or [`Engine::load_embedder`].
     pub fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
-        self.embed_inputs(inputs)
+        self.embed_inputs(inputs, None)
+    }
+
+    pub(super) fn embedding_width(&self) -> usize {
+        self.handle
+            .model
+            .embedding_width
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn embed_inputs(
         &self,
         inputs: impl IntoIterator<Item = impl Into<String>>,
+        memory: Option<&super::embed::UtilityMemory>,
     ) -> Result<Vec<Vec<f32>>> {
         let inputs = self.handle.utility_inputs(inputs.into_iter(), 0)?;
+        if inputs.is_empty() && memory.is_some() {
+            return Ok(Vec::new());
+        }
+        let _work = memory.map(|m| m.reserve(&inputs, 0)).transpose()?;
         let (resp, rx) = channel();
         self.send(ControllerCmd::GenerateEmbeddings { inputs, resp })?;
         rx.recv()

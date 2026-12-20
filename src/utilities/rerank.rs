@@ -132,8 +132,7 @@ impl RerankerRuntime for LlamaReranker {
             .str_to_token(query, AddBos::Never)
             .map_err(|e| format!("could not tokenize the query: {e}"))?;
 
-        const MAX_RERANK_CTX: u32 = 2048;
-        let ctx_size = self.model.n_ctx_train().min(MAX_RERANK_CTX);
+        let ctx_size = self.model.n_ctx_train().min(super::UTILITY_TOKENS as u32);
         let n_ctx = std::num::NonZeroU32::new(ctx_size)
             .ok_or_else(|| "the reranking model reports a zero context".to_string())?;
         let n_threads = std::thread::available_parallelism()

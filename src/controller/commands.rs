@@ -799,7 +799,7 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
             let res = state
                 .utilities
                 .load_embedder(EmbedLoadRequest { model_path, kind }, estimated_mb);
-            if res.is_ok() {
+            if let Ok(width) = res {
                 let admitted = state.residency.admit(
                     ResidentRuntime::new(
                         RuntimeKind::Embedder,
@@ -816,8 +816,9 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
                     ));
                     return ControlFlow::Continue;
                 }
+                state.model.embedding_width.store(width, Ordering::Release);
             }
-            let _ = resp.send(res);
+            let _ = resp.send(res.map(|_| ()));
             ControlFlow::Continue
         }
         _ => unreachable!("handle_model_command: non-model cmd"),

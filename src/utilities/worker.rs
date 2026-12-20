@@ -18,7 +18,7 @@ pub(crate) enum UtilityCmd {
     LoadEmbedder {
         req: Box<EmbedLoadRequest>,
         estimated_mb: u64,
-        resp: Sender<Result<(), String>>,
+        resp: Sender<Result<usize, String>>,
     },
     UnloadEmbedder,
     /// Embed, answering `resp` directly.
@@ -122,7 +122,7 @@ impl UtilityWorker {
         &self,
         req: EmbedLoadRequest,
         estimated_mb: u64,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         let (resp, rx) = channel();
         self.send(UtilityCmd::LoadEmbedder {
             req: Box::new(req),
@@ -248,11 +248,16 @@ fn run(rx: std::sync::mpsc::Receiver<UtilityCmd>, factories: Factories) {
                 estimated_mb,
                 resp,
             } => {
-                let outcome = factory(&req).map(|runtime| {
+                let outcome = factory(&req).and_then(|runtime| {
+                    let width = runtime.output_width();
+                    if width == 0 {
+                        return Err("the embedder reported a zero output width".into());
+                    }
                     runtimes.embedder = Some(Loaded {
                         runtime,
                         estimated_mb,
                     });
+                    Ok(width)
                 });
                 let _ = resp.send(outcome);
             }
@@ -269,6 +274,7 @@ fn run(rx: std::sync::mpsc::Receiver<UtilityCmd>, factories: Factories) {
                     Some(loaded) => loaded.runtime.embed(&inputs),
                     None => Err("no embedding model is loaded".to_string()),
                 };
+                drop(inputs);
                 // Straight to whoever asked. A closed channel means the caller
                 // gave up, which is their right and not an error here.
                 let _ = resp.send(outcome);
@@ -307,6 +313,7 @@ fn run(rx: std::sync::mpsc::Receiver<UtilityCmd>, factories: Factories) {
                         .and_then(|scores| super::rerank::rank(scores, documents.len())),
                     None => Err("no reranking model is loaded".to_string()),
                 };
+                drop((query, documents));
                 let _ = resp.send(outcome);
             }
             UtilityCmd::Status { resp } => {

@@ -14,6 +14,8 @@ use crate::engine::EmbedLoadRequest;
 /// implementation is free to hold non-`Send` native state — which is the
 /// reason the factory below returns one rather than taking one.
 pub(crate) trait EmbeddingRuntime {
+    fn output_width(&self) -> usize;
+
     /// What was loaded, for status reporting.
     fn name(&self) -> String;
 
@@ -75,6 +77,10 @@ struct LlamaEmbeddingRuntime {
 
 #[cfg(feature = "backend-llamacpp")]
 impl EmbeddingRuntime for LlamaEmbeddingRuntime {
+    fn output_width(&self) -> usize {
+        self.inner.output_width()
+    }
+
     fn name(&self) -> String {
         self.name.clone()
     }
@@ -111,6 +117,10 @@ pub(crate) struct ScriptedEmbedder {
 
 #[cfg(test)]
 impl EmbeddingRuntime for ScriptedEmbedder {
+    fn output_width(&self) -> usize {
+        3
+    }
+
     fn name(&self) -> String {
         self.name.clone()
     }

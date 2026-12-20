@@ -64,7 +64,7 @@ fn utility_queue_counts_queries_and_retained_allocations() {
         Err(crate::Error::Busy)
     ));
     assert!(matches!(
-        engine.embed_inputs(short.iter().filter(|text| !text.is_empty())),
+        engine.embed_inputs(short.iter().filter(|text| !text.is_empty()), None),
         Err(crate::Error::Generation { .. })
     ));
 }
@@ -76,6 +76,10 @@ fn utility_queue_stays_bounded_after_forwarding() {
         resume: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
     }
     impl EmbeddingRuntime for Gate {
+        fn output_width(&self) -> usize {
+            1
+        }
+
         fn name(&self) -> String {
             "gate".into()
         }

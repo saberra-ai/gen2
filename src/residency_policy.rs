@@ -73,6 +73,13 @@ pub struct ModelMemoryPlan {
 }
 
 impl ModelMemoryPlan {
+    pub(crate) fn utility_scratch_mb(path: &std::path::Path, context: u32) -> u64 {
+        match crate::api::fit::ModelInfo::read(path) {
+            Ok(info) => Self::estimate(&info, 0, context, 1, false, None).total_mb,
+            Err(_) => estimate_resident_mb_for_path(path).saturating_add(500),
+        }
+    }
+
     fn estimate(
         info: &crate::api::fit::ModelInfo,
         weights_mb: u64,
