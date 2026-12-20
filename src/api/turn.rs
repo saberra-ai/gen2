@@ -237,6 +237,7 @@ impl GenerationOptions {
                 )
         });
         let mut plan = runtime.host_state().schedule();
+        plan.runtime_prefill = runtime.prefill_policy();
         plan.residency_generation = residency_generation;
         if one_shot {
             let greedy = spec.as_ref().is_some_and(|s| s.temperature == Some(0.0));
@@ -2559,6 +2560,46 @@ mod tests {
             assert_eq!(stats.first_text_requests, 0);
             assert_eq!(stats.fallback, Some(PrefillFallback::Host));
         }
+    }
+
+    #[test]
+    fn interruptible_prefill_respects_pressure_and_stays_out_of_first_text_trials() {
+        use crate::planning::{HostSignals, PrefillFallback, PrefillPolicy::*, Thermal};
+        let runtime = Runtime::builder()
+            .execution_history(4)
+            .prefill_policy(Interruptible)
+            .build()
+            .unwrap();
+        let script = Script::new().say(["ok"]);
+        let gate = Gate::new();
+        script.block_next_prefill(gate.clone());
+        let model = runtime.scripted_in(script, 1);
+        let mut chat = Session::new();
+        let turn = model.turn(&mut chat).user("first").max_tokens(8);
+        assert_eq!(turn.explain_schedule().prefill_policy, Interruptible);
+        let turn = turn.prefill_trial(Interruptible);
+        let trial = turn.explain_schedule();
+        assert_eq!(trial.prefill_fallback, Some(PrefillFallback::Incompatible));
+        assert_eq!(trial.prefill_policy, Responsive);
+        let turn = turn.prefill_policy(Responsive);
+        assert_eq!(turn.explain_schedule().prefill_policy, Responsive);
+        let turn = turn.prefill_policy(Interruptible);
+        let frozen = turn.explain_schedule();
+        assert!(!frozen.prefill_trial);
+        let id = turn.request_id().unwrap();
+        let stream = turn.stream().unwrap();
+        assert!(gate.wait_until_reached());
+        let mut sample = HostSignals::at(std::time::Instant::now());
+        sample.thermal = Some(Thermal::Fair);
+        publish_host_sample(&runtime, sample);
+        gate.open();
+        assert_eq!(stream.finish().unwrap().text(), "ok");
+        model.info();
+        assert_eq!(runtime.schedule_plan(id), Some(frozen));
+        assert_eq!(runtime.prefill_stats(id).unwrap().limited_requests, 2);
+        let pressured = model.turn(&mut chat).user("next").explain_schedule();
+        assert_eq!(pressured.host.thermal, Some(Thermal::Fair));
+        assert_eq!(pressured.adaptive_prefill_limit.unwrap().get(), 4);
     }
 
     #[test]

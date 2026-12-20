@@ -446,6 +446,53 @@ mod tests {
     use crate::test_support::{Gate, Script, Step};
 
     #[test]
+    fn interruptible_prefill_survives_a_priority_change_without_history() {
+        use crate::{Priority, planning::PrefillPolicy::*};
+
+        for history in [0, 4] {
+            let runtime = Runtime::builder()
+                .prefill_policy(FirstText)
+                .execution_history(history)
+                .build()
+                .unwrap();
+            let script = Script::new().say(["ok"]);
+            let gate = Gate::new();
+            script.block_next_prefill(gate.clone());
+            let model = runtime.scripted_in(script.clone(), 1);
+            let generation = model.generate("go").prefill_policy(Interruptible);
+            let handle = generation.priority_handle();
+            let plan = generation.explain_schedule();
+            assert_eq!(plan.prefill_policy, Interruptible);
+            assert_eq!(plan.adaptive_prefill_limit.unwrap().get(), 4);
+            let stream = generation.stream().unwrap();
+            assert!(gate.wait_until_reached());
+            handle.set(Priority::Background);
+            gate.open();
+            let reply = stream.finish().unwrap();
+            assert_eq!(reply.text(), "ok");
+            model.info();
+            assert_eq!(script.count("limited_prompt_batch"), 2);
+            assert_eq!(
+                model.generate("next").explain_schedule().prefill_policy,
+                FirstText
+            );
+            if history > 0 {
+                let id = reply.execution_report().unwrap().request_id;
+                assert_eq!(runtime.schedule_plan(id), Some(plan));
+                let analysis = runtime.explain_analyze(id).unwrap();
+                assert_eq!(analysis.prefill.unwrap().limited_requests, 2);
+                assert!(
+                    analysis
+                        .to_string()
+                        .contains("Adaptive prompt batch limit 4 tokens")
+                );
+            } else {
+                assert!(reply.execution_report().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn priority_preview_matches_dispatch_and_promotion_reaches_the_next_batch() {
         use crate::{Priority, planning::PrefillPolicy};
 

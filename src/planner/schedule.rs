@@ -254,6 +254,8 @@ pub struct SchedulePlan {
     #[serde(skip)]
     requested: PrefillPolicy,
     #[serde(skip)]
+    pub(crate) runtime_prefill: PrefillPolicy,
+    #[serde(skip)]
     pub(crate) residency_generation: u64,
 }
 
@@ -290,6 +292,7 @@ impl HostState {
             prefill_budget_us: None,
             prefill_fallback: None,
             requested: PrefillPolicy::Responsive,
+            runtime_prefill: PrefillPolicy::Responsive,
             residency_generation: 0,
         }
     }

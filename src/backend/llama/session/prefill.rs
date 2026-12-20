@@ -75,6 +75,22 @@ mod tests {
     use crate::planning::{HostState, PROBE_TOKENS, PrefillPolicy};
 
     #[test]
+    fn interruptible_limits_warm_batches_even_when_other_work_arrives() {
+        let plan = HostState::default()
+            .schedule()
+            .for_prefill(PrefillPolicy::Interruptible, crate::Priority::Background);
+        let batch = Batch::scheduled(plan);
+        for metal in [false, true] {
+            let adaptive = batch.resolve(false, metal);
+            assert_eq!(adaptive.limit(512, 42), 4);
+            assert_eq!(adaptive.limit(512, 2), 2);
+            let next = adaptive.after_step(4, 1, 512, metal);
+            assert_eq!(adaptive.limit(512, next), 4);
+            assert_eq!(batch.resolve(true, metal).limit(512, 42), 42);
+        }
+    }
+
+    #[test]
     fn first_text_is_bounded_and_resets_the_responsive_probe() {
         let plan = HostState::default()
             .schedule()

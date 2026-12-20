@@ -131,11 +131,7 @@ impl CalibrationKey {
             hash.update(input.prompt_tokens.to_le_bytes());
             hash.update(input.retained_tokens.to_le_bytes());
             hash.update(input.max_tokens.to_le_bytes());
-            hash.update([match input.prefill_policy {
-                PrefillPolicy::Responsive => 1,
-                PrefillPolicy::FirstText => 2,
-                PrefillPolicy::Interruptible => 3,
-            }]);
+            hash.update([input.prefill_policy.tag()]);
         }
         self.workload = hash.finalize().into();
         self

@@ -62,7 +62,30 @@ impl super::ExecutionAnalysis {
     }
 }
 
+impl super::PrefillPolicy {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Responsive => 1,
+            Self::FirstText => 2,
+            Self::Interruptible => 3,
+        }
+    }
+}
+
 impl super::SchedulePlan {
+    pub(crate) fn prefill_key(&self, mut base: CalibrationKey) -> CalibrationKey {
+        use sha2::{Digest, Sha256};
+        if self.prefill_policy != self.runtime_prefill {
+            base.workload = Sha256::new()
+                .chain_update(b"gen2.prefill.override.v1")
+                .chain_update([self.prefill_policy.tag()])
+                .chain_update(base.workload)
+                .finalize()
+                .into();
+        }
+        base
+    }
+
     /// Forecast using only the expected one-shot allocation profile. Supply
     /// the exact original calibration key (before [`CalibrationKey::for_generation`]),
     /// including workload, token counts, weight residency and power mode.
@@ -86,7 +109,7 @@ impl super::SchedulePlan {
         {
             return None;
         }
-        table.reply_forecast(base.for_generation(context))
+        table.reply_forecast(self.prefill_key(base).for_generation(context))
     }
 }
 

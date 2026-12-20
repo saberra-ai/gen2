@@ -98,8 +98,8 @@ impl Request {
                 cfg!(feature = "llama-dflash2"),
             ))?,
             workload: fingerprint((
-                // Old keys did not distinguish the effective process override.
-                "gen2.workload.v2",
+                "gen2.workload.v3",
+                self.runtime.prefill_policy(),
                 scope.workload,
                 req.task,
                 req.required_capability_bits,
@@ -317,11 +317,12 @@ impl CalibrationTrial {
                 .unwrap_or(GenerationContext::Unobserved)
         });
         let outcome = self.assess(a, accepted, energy, context);
+        let key = a.schedule.map_or(self.key, |s| s.prefill_key(self.key));
         if let Some(context) = context {
-            return (self.key.for_generation(context), outcome);
+            return (key.for_generation(context), outcome);
         }
         if matches!(kind, TrialKind::Turn) {
-            return (self.key, outcome);
+            return (key, outcome);
         }
         let input = a.retained_input();
         let key = self.key.retained_key(input);
@@ -791,6 +792,50 @@ mod tests {
                 TrialOutcome::Recorded(Measurement::Cancelled)
             )
         );
+    }
+
+    #[test]
+    fn forecasts_follow_the_observed_prefill_policy() {
+        use crate::planning::{NativePhase, NativeTiming, PrefillPolicy::*};
+        let (trial, mut a) = fixture();
+        a.report.kv_reuse = Some(crate::kv::KvReuse::Cold);
+        a.native.insert(
+            NativePhase::ContextCreate,
+            NativeTiming {
+                calls: 1,
+                ..Default::default()
+            },
+        );
+        let mut table = Calibration::new(3);
+        let mut previews = vec![];
+        for policy in [Responsive, Interruptible, FirstText] {
+            let mut plan = a
+                .schedule
+                .unwrap()
+                .host
+                .schedule()
+                .for_generation(true, true, true)
+                .for_prefill(policy, crate::Priority::Foreground);
+            plan.expected_context = Some(GenerationContext::Created);
+            a.schedule = Some(plan);
+            assert_eq!(plan.generation_forecast(&table, trial.key()), None);
+            let (key, result) = trial.profile(TrialKind::Generation, &a, true, None);
+            let TrialOutcome::Recorded(sample) = result else {
+                panic!("{result:?}")
+            };
+            for _ in 0..30 {
+                table.record(key, sample).unwrap();
+            }
+            previews.push(plan);
+        }
+        for plan in previews {
+            assert_eq!(
+                plan.generation_forecast(&table, trial.key())
+                    .unwrap()
+                    .successes,
+                30
+            );
+        }
     }
 
     #[test]

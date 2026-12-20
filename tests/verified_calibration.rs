@@ -421,6 +421,25 @@ fn finish_trial(
 }
 
 #[test]
+fn verified_workload_distinguishes_runtime_prefill_defaults() {
+    use gen2::planning::PrefillPolicy::*;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, digest) = artifact(dir.path(), 4096);
+    let mut keys = std::collections::HashSet::new();
+    for policy in [Responsive, Interruptible, FirstText] {
+        let rt = Runtime::builder()
+            .prefill_policy(policy)
+            .catalog([Candidate::verified_local("fixture", &path, digest).unwrap()])
+            .build()
+            .unwrap();
+        let key = trial_request(&rt)
+            .calibration_key(SCOPE, "fixture")
+            .unwrap();
+        assert!(keys.insert(key.workload));
+    }
+}
+
+#[test]
 fn generation_keys_separate_context_outcomes_and_preserve_verified_settings() {
     use gen2::planning::{CalibrationKey, GenerationContext::*};
 
@@ -556,6 +575,101 @@ fn native_retained_trial_distinguishes_live_kv_from_loaded_weights() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "requires the pinned Qwen3-0.6B-Q4_K_M in PIO_TEST_MODEL"]
+fn native_one_shot_forecasts_stay_with_their_batch_policy() {
+    use gen2::{
+        model::ThinkingMode,
+        planning::{GenerationContext::Reused, PrefillPolicy::*, TrialOutcome},
+    };
+    let candidate = trial_model::candidate(std::env::var_os("PIO_TEST_MODEL").unwrap());
+    let rt = Runtime::builder()
+        .execution_history(4)
+        .max_active_sessions(1)
+        .reuse_one_shot_contexts(true)
+        .include_meta(false)
+        .catalog([candidate])
+        .build()
+        .unwrap();
+    let request = || trial_request(&rt).expected_output_tokens(1);
+    let scope = CalibrationScope {
+        device: "CPU with one cleared context",
+        workload: "repeat fruit, greedy, one token, reasoning off",
+    };
+    let model = request().load().unwrap();
+    let input = format!(
+        "Repeat this sequence. Respond with only the sequence.\n{}",
+        ["apple"; 16].join(" ")
+    );
+    let generate = |policy| {
+        model
+            .generate(input.clone())
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(1)
+            .prefill_policy(policy)
+    };
+    assert!(generate(Responsive).prepare_context().unwrap());
+    let mut table = Calibration::new(2);
+    let base = request().calibration_key(scope, "fixture").unwrap();
+    let mut keys = vec![];
+    for policy in [Responsive, Interruptible] {
+        let preview = generate(policy).explain_schedule();
+        assert_eq!(preview.expected_context, Some(Reused));
+        assert_eq!(preview.generation_forecast(&table, base), None);
+        for _ in 0..30 {
+            let mut trial = request().calibration_trial(scope).unwrap();
+            assert_eq!(trial.key(), base);
+            let turn = trial
+                .generate(input.clone())
+                .unwrap()
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(1)
+                .prefill_policy(policy);
+            let plan = turn.explain_schedule();
+            assert_eq!(plan.expected_context, Some(Reused));
+            let response = turn.run().unwrap();
+            assert_eq!(response.text(), "apple");
+            let outcome = finish_trial(&mut trial, &mut table, true, Default::default());
+            assert!(
+                matches!(outcome, TrialOutcome::Recorded(Measurement::Success(_))),
+                "{outcome:?}"
+            );
+            let id = response.execution_report().unwrap().request_id;
+            let analysis = rt.explain_analyze(id).unwrap();
+            assert_eq!(analysis.schedule, Some(plan));
+            assert_eq!(analysis.generation_context(), Some(Reused));
+            let stats = analysis.prefill.unwrap();
+            if policy == Interruptible {
+                assert!(stats.steps > 1 && stats.limited_steps == stats.steps);
+                assert!(stats.max_limited_tokens <= 4);
+            } else {
+                assert_eq!(stats.limited_requests, 0);
+            }
+            let key = trial.recorded_key().unwrap();
+            assert_eq!(key == base.for_generation(Reused), policy == Responsive);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    assert_eq!(keys.len(), 2);
+    for policy in [Responsive, Interruptible] {
+        let plan = generate(policy).explain_schedule();
+        assert_eq!(
+            plan.generation_forecast(&table, base).unwrap().successes,
+            30
+        );
+    }
+    assert_eq!(
+        generate(FirstText)
+            .explain_schedule()
+            .generation_forecast(&table, base),
+        None
+    );
 }
 
 #[test]
