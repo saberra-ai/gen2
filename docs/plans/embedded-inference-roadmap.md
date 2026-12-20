@@ -500,6 +500,8 @@ For [retained conversations](../embedded-runtime.md#measure-lookup-on-a-retained
 
 Expose [each candidate's verdict](../embedded-runtime.md#explain-a-rejected-lookup-width) independently of dispatch and prefill vetoes. Freeze the choice on a new input. Pair each completed comparison with a [matched interruption](../../benches/results/embedded/lookup/cancellation/README.md) on the same profile. Record caller latency, terminal delivery, controller release, the longest instrumented native call and completion races. Verify the committed fragment and recovery from acknowledged history. Check latency, cost and cancellation together before considering promotion.
 
+Include [fully prepared messages](../../benches/results/embedded/lookup/message/README.md) in retained lookup comparisons. Match the native position check and absence of foreground prefill. Verify that a partial prefix, a complete message and a withdrawal cannot exchange their width recommendations. Report unfinished verification work at cancellation separately from acceptance. Compare worker time and submission latency on the same requests.
+
 ### 6.2 Decide when to use DFlash2
 
 Use the [historical 27B measurements](dflash2-inprocess.md) for a deterministic scoring test. With `N` output tokens, assume the first visible event contains one token and subsequent tokens arrive at a constant rate.

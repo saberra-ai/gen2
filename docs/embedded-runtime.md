@@ -492,6 +492,14 @@ The builder freezes both reviews. Pass the shorter prefix first. Each profile ne
 
 Gen2 checks the live prefix and remaining native batches after prefill. A withdrawal can match the ordinary profile. A partial match, cold start or changed batch falls back to ordinary decoding. A profile with too few samples or no qualified width never inherits the other profile's recommendation. Check `analysis.prefill` for `lookup_width` and `lookup_fallback`, and `analysis.decode` for the proposals actually verified. Host pressure and contention can still suppress individual blocks. See the [paired measurements](../benches/results/embedded/lookup/prefixes/README.md).
 
+### Finish a prepared copy faster
+
+If the complete message is available before submission, collect the second profile with [`prepare_user_message`](#prepare-a-complete-message). Use the same reasoning settings, output cap and committed history in the ordinary and prepared groups. Keep the live hint until dispatch. The identical `calibrated_prompt_lookup_with_preparation` call above can now use a profile with no foreground prompt batches.
+
+Gen2 checks that the backend reused the entire rendered message on its original session, verified the native position once and performed no additional prefill. Even a warm append with the same retained count cannot borrow this profile. The report can show `prefill.steps == 0` alongside a matched width or a live veto. A submitted message may still need ordinary decoding when neither width meets the host's limits.
+
+To inspect a cancellation, read `analysis.unfinished_lookup_proposals()` after slot release. The count covers proposal positions submitted to the target in a block that did not finish. The completed block totals in `analysis.decode` already include rejected proposals. Missing evidence returns `None`. The [paired copy runs](../benches/results/embedded/lookup/message/README.md) show how to compare preparation cost, response time and cancellation independently.
+
 ## Handle resource changes
 
 - Use `.priority(Priority::Background)` on a turn or one-shot generation for disposable work. A full queue returns a retryable busy error. A start deadline limits waiting to begin work. Native calls can delay cancellation.

@@ -222,6 +222,50 @@ class TestLookupPrefixes(unittest.TestCase):
                 obj[key] = old
 
 
+class TestPreparedLookup(unittest.TestCase):
+    captures = ROOT.parent / "message"
+
+    def test_both_profiles_are_reviewed_independently(self):
+        for model in ("qwen", "llama"):
+            rows = read(model + ".jsonl", self.captures)
+            self.assertIs(rows[0]["complete_message"], True)
+            result = lookup.replay(rows)
+            for ms in (20, 100):
+                cases = result[ms]["cases"]
+                for case in ("prepared", "withdrawn"):
+                    costs = cases[case]["completion"]
+                    for i, arm in enumerate(("control", "challenger")):
+                        self.assertGreater(costs["combined_p95_us"][i], costs[arm]["completion_p95_us"])
+                        self.assertGreater(costs["preparation_p95_us"][i], 0)
+                self.assertNotIn("preparation_p95_us", cases["ordinary"]["completion"])
+
+    def test_full_match_needs_the_original_native_evidence(self):
+        rows = read("qwen.jsonl", self.captures)
+        first = rows[rows.index({"prepared": True}) + 1]["rows"][0]
+        prepared = next(r for pair in rows[-2]["completions"] for r in pair
+                        if r["case"] == "prepared" and r["measured"])
+        stopped = next(r for pair in rows[-2]["pairs"] for r in pair
+                       if r["case"] == "prepared" and r["measured"])
+        for obj, key, value, reason in [
+            (first["native"]["logits_check"], "calls", 2, "live prepared scores"),
+            (first, "batches", [1], "prefill shape"),
+            (first["native"]["decode"], "calls", 0, "native verification work"),
+            (prepared, "reuse", {"WarmAppend": 55}, "actual input"),
+            (prepared, "preparation_us", 0, "preparation time"),
+            (prepared["native"]["decode"], "submitted_tokens", 20, "native verification work"),
+            (stopped["native"]["decode"], "submitted_tokens", 99, "native verification work"),
+            (stopped["stop"], "decode_max_us", 0, "stop evidence"),
+        ]:
+            with self.subTest(field=key):
+                old, obj[key] = obj[key], value
+                with self.assertRaisesRegex(ValueError, reason):
+                    lookup.replay(rows)
+                obj[key] = old
+        prepared["native"]["prefill"] = {"calls": 1}
+        with self.assertRaisesRegex(ValueError, "live prepared scores"):
+            lookup.replay(rows)
+
+
 class TestLookupCancellation(unittest.TestCase):
     captures = ROOT.parent / "cancellation"
 

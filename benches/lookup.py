@@ -202,6 +202,34 @@ def replay_delivery(lines):
     return result
 
 
+def check_message_work(row, pending, prepared):
+    native = row["native"]
+    require(positive(row["preparation_us"]) if prepared else row["preparation_us"] is None,
+            "missing or unexpected preparation time")
+    cold = row.get("case") == "cold"
+    require(native.get("context_create", {}).get("calls", 0) == int(cold)
+            and not {"context_reuse", "context_reset", "restore", "draft_injection"}.intersection(native),
+            "wrong native context")
+    if pending:
+        require("logits_check" not in native and native["prefill"]["calls"] == 1
+                and native["prefill"]["submitted_tokens"] == pending,
+                "foreground prompt work")
+    else:
+        require(native.get("logits_check", {}).get("calls") == 1 and "prefill" not in native,
+                "expected live prepared scores")
+    work = row["draft"]
+    cancelled = row.get("cancelled", row.get("stop", {}).get("cancelled", False))
+    submitted = native["decode"]["submitted_tokens"] - row["decodes"]
+    unfinished = submitted - work["verified"]
+    attempts = native.get("draft", {}).get("calls", 0)
+    require(native["decode"]["calls"] == row["decodes"] and attempts >= work["blocks"] and
+            (unfinished == 0 or cancelled and unfinished == 2 * row["arm"]
+             and attempts > work["blocks"]), "native verification work")
+    if "stop" in row:
+        require(row["stop"]["native_max_us"] == max(n["max_us"] for n in native.values())
+                and row["stop"]["decode_max_us"] == native["decode"]["max_us"], "stop evidence")
+
+
 def retained_measurements(groups, ids, retained, batch, answer):
     records = iter(groups)
     arms, stops = [[], [], []], [[], [], []]
@@ -223,10 +251,12 @@ def retained_measurements(groups, ids, retained, batch, answer):
                 for row in rows:
                     cancelled = row["cancelled"]
                     require(type(cancelled) is bool and (interrupt or not cancelled), "outcome")
-                    require(row["reuse"] == {"WarmAppend": retained}
+                    require(row["reuse"] == {("WarmAppend" if batch else "PreparedMessage"): retained}
                             and (row["prompt"] == retained + batch or cancelled and row["prompt"] is None),
                             "retained prefix")
-                    check_row(row, next(ids), [batch], "retained", cancelled)
+                    check_row(row, next(ids), [batch] if batch else [], "retained", cancelled)
+                    if not batch:
+                        check_message_work(row, 0, True)
                     if interrupt:
                         require(valid_release(row["release_us"], row["reading"]["elapsed_us"] - row["first_us"],
                                               cancelled), "release clock")
@@ -398,6 +428,11 @@ def replay_prefixes(lines):
             "interruption settings")
     require(type(timed) is bool, "preview settings")
     prompt = retained + batch
+    message = lines[0].get("complete_message", False)
+    require(type(message) is bool and (not message or paired), "complete message settings")
+    if message:
+        require("layers: 29, total: 29," in lines[0]["device"], "unexpected offload")
+        prepared = prompt
     boundary = lines.index({"prepared": True})
     ids = count(8, 2)
     shorter = retained_measurements(lines[1:boundary], ids, retained, batch, answer)
@@ -438,13 +473,16 @@ def replay_prefixes(lines):
             stopping = interrupt and index is not None
             require(("stop" in row) == stopping, "missing stop or extra signal")
             cancelled = stopping and row["stop"]["cancelled"]
-            require(row["reuse"] == ({"WarmAppend": kept} if kept else "Cold")
+            reuse = "PreparedMessage" if kept == total else "WarmAppend"
+            require(row["reuse"] == ({reuse: kept} if kept else "Cold")
                     and (row["prompt"] == total or cancelled and row["prompt"] is None), "actual input")
             width = widths[int(case == "prepared")] if measured and not reason else None
             fallback = (reason or "NoQualifiedWidth") if measured and any(widths) and not width else None
             require(row["width"] == width and row["arm"] == WIDTHS.index(width)
                     and row["fallback"] == fallback, "matched width")
-            check_row(row, last, [total - kept], "retained", cancelled)
+            check_row(row, last, [total - kept] if kept != total else [], "retained", cancelled)
+            if message:
+                check_message_work(row, total - kept, case in ("partial", "prepared", "withdrawn"))
             expected = answer.replace("market", "castle")
             if stopping:
                 check_stop(row, expected, index == 0)
@@ -471,6 +509,14 @@ def replay_prefixes(lines):
             for case, arms in complete.items():
                 outcome = result[ms]["cases"][case]
                 costs = held_out_costs(arms, limit)
+                if message and case in ("prepared", "withdrawn"):
+                    costs["preparation_p95_us"] = [p95([r["preparation_us"] for r in arm]) for arm in arms]
+                    costs["combined_p95_us"] = [
+                        p95([r["preparation_us"] + r["completion_us"] for r in arm]) for arm in arms]
+                if message:
+                    outcome["interrupted_verifications"] = [
+                        sum(r["native"]["decode"]["submitted_tokens"] > r["decodes"] + r["draft"]["verified"]
+                            for r in arm) for arm in samples[case]]
                 outcome["completion"] = costs
                 outcome["met_all_limits"] = (
                     widths[int(case == "prepared")] is not None
