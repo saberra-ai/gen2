@@ -12,6 +12,7 @@ const PROMPT_WINDOW: usize = 4096;
 pub(super) struct PromptLookup {
     predictor: PromptLookupPredictor,
     pub(super) allowed: bool,
+    pub(super) retained: bool,
     rows: usize,
     context: usize,
     budget: Option<(u64, LookupFeedback)>,
@@ -26,6 +27,7 @@ impl PromptLookup {
         Self {
             predictor,
             allowed: false,
+            retained: false,
             rows,
             context,
             budget: None,
@@ -95,7 +97,11 @@ impl TokenPuller {
         ExecError::check_cancelled(&self.cancel)?;
         let anchor = match self.block.next_action() {
             DraftNext::Verified(token) => {
-                self.lookup.as_mut().unwrap().observe(token);
+                let lookup = self.lookup.as_mut().unwrap();
+                lookup.observe(token);
+                if lookup.retained {
+                    self.generated.push(token);
+                }
                 return Ok(token);
             }
             DraftNext::Correction(token) => token,
@@ -131,7 +137,11 @@ impl TokenPuller {
             self.decode_single(anchor)?;
         } else {
             let timing = timer.map(|(stats, t)| (stats, t.elapsed().as_micros() as u64));
+            let retained = lookup.retained;
             self.verify_block(anchor, &proposed, proposed.len(), timing)?;
+            if retained {
+                self.generated.push(anchor);
+            }
         }
         Ok(anchor)
     }

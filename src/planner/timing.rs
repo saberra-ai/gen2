@@ -81,7 +81,10 @@ impl ControllerClock {
             && self.resume.get().is_none()
             && self.priority.get().is_none()
             && self.prefill_policy.get().is_none()
-            && !self.schedule.get().is_some_and(|plan| plan.one_shot)
+            && !self
+                .schedule
+                .get()
+                .is_some_and(super::SchedulePlan::needs_controller_slot)
         {
             return None;
         }
@@ -178,8 +181,7 @@ impl Slot {
     #[cfg(feature = "llama-prompt-lookup")]
     pub(crate) fn lookup_plan(&self) -> Option<&super::SchedulePlan> {
         self.clock.schedule.get().filter(|plan| {
-            plan.one_shot
-                && self.prefill.lookup_fallback.is_none()
+            self.prefill.lookup_fallback.is_none()
                 && plan.prompt_lookup == Some(super::PromptLookupPolicy::TryLookup)
         })
     }

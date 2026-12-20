@@ -118,7 +118,7 @@ pub enum ContextPolicy {
     Incompatible,
 }
 
-/// Permission to try target-verified prompt lookup on a one-shot generation.
+/// Permission to try target-verified prompt lookup on a text request.
 #[cfg(feature = "llama-prompt-lookup")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -286,6 +286,17 @@ impl HostState {
 }
 
 impl SchedulePlan {
+    pub(crate) fn needs_controller_slot(&self) -> bool {
+        self.one_shot || self.lookup_requested()
+    }
+
+    pub(crate) fn lookup_requested(&self) -> bool {
+        #[cfg(feature = "llama-prompt-lookup")]
+        return self.prompt_lookup.is_some();
+        #[cfg(not(feature = "llama-prompt-lookup"))]
+        false
+    }
+
     pub(crate) fn for_generation(mut self, enabled: bool, eligible: bool, greedy: bool) -> Self {
         self.one_shot = true;
         self.context_policy = Some(if !enabled {

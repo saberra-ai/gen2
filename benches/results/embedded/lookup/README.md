@@ -4,6 +4,8 @@ On one M4 Pro, copying the same 22-token passage finished about 49% sooner on Qw
 
 All 90 pairs matched in visible text, token count and termination. Repetition, copying and editing also matched the expected strings. Free writing was a control for low overlap. Qwen answered in one sentence and Llama reached the 32-token limit. Agreement on that control says nothing about instruction quality.
 
+The [conversation comparison](turn/README.md) tests the same passage on a warm second turn, including preparation before submission and the next ordinary reply.
+
 ## What a caller waited for
 
 Each cell shows ordinary generation followed by [prompt lookup](../../../../docs/embedded-runtime.md#speed-up-copying-and-small-edits). Times are pooled medians in milliseconds. Gap is each reply's longest interval between nonempty text events. The last column counts completed replies strictly below 100 ms per arm.

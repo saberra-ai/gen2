@@ -446,3 +446,103 @@ fn lookup_drains_after_permission_is_withdrawn() {
         }
     }
 }
+
+#[cfg(feature = "llama-prompt-lookup")]
+#[test]
+#[ignore = "requires a greedy copy-capable PIO_TEST_MODEL"]
+fn retained_lookup_discards_undelivered_verified_tokens() {
+    use crate::{
+        backend::{TokenPullerDyn, common::speculative::SpeculativeMode},
+        generation::{GenSpec, TokenEvent},
+    };
+    let engine = Engine::new();
+    engine.upload_settings(control_settings()).unwrap();
+    engine
+        .load_model(LoadRequest {
+            model_path: std::env::var_os("PIO_TEST_MODEL").unwrap().into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let open = || {
+        let sequence = ["apple"; 16].join(" ");
+        let prompt = format!("Repeat this sequence. Respond with only the sequence.\n{sequence}");
+        engine
+            .start_session(SessionSpec {
+                messages: vec![Message::user(prompt)],
+                thinking: ThinkingMode::Off,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let control = open();
+    let ordinary = |session: &Session, n| {
+        session
+            .pull(GenSpec {
+                max_tokens: Some(n),
+                ..Default::default()
+            })
+            .unwrap()
+            .filter_map(|event| match event.unwrap() {
+                TokenEvent::Token(t) => Some(t.id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = ordinary(&control, 16);
+    assert_eq!(expected.len(), 16);
+    engine.end_session(control.id).unwrap();
+    for extra in 0..=1 {
+        let session = open();
+        let start = session.state.lock().as_ref().unwrap().cur_pos;
+        let mut tokens = session
+            .pull(GenSpec {
+                max_tokens: Some(16),
+                speculative: Some(SpeculativeMode::Pld),
+                ..Default::default()
+            })
+            .unwrap();
+        tokens.retain_prompt_lookup();
+        let (mut draft, mut first) = (None, None);
+        let mut ids = Vec::new();
+        let mut remaining = extra;
+        loop {
+            tokens.set_prompt_lookup_allowed(draft.is_none());
+            let TokenEvent::Token(t) = tokens
+                .next_measured(&mut draft, &mut first)
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected copy token")
+            };
+            ids.push(t.id);
+            if let Some(stats) = draft {
+                assert!(stats.accepted > extra);
+                if remaining == 0 {
+                    break;
+                }
+                remaining -= 1;
+            }
+        }
+        drop(tokens);
+        {
+            let state = session.state.lock();
+            let state = state.as_ref().unwrap();
+            assert_eq!(
+                state
+                    .generated
+                    .iter()
+                    .map(|token| token.0 as u32)
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            assert_eq!(state.cur_pos, start + ids.len() as i32);
+            assert_eq!(
+                state.ctx_cell.borrow_dependent().kv_cache_seq_pos_max(0),
+                state.cur_pos - 1
+            );
+        }
+        ids.extend(ordinary(&session, 16 - ids.len()));
+        assert_eq!(ids, expected);
+        engine.end_session(session.id).unwrap();
+    }
+}

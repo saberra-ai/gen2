@@ -1073,16 +1073,19 @@ fn attach_user_turn(
             .pull_cancellable(pull_spec, chat.cancel.clone())?;
         if chat.one_shot() {
             puller.0.discard_after_turn();
-            #[cfg(feature = "llama-prompt-lookup")]
-            if let Some(plan) = lookup {
-                if let Some(width) = plan
-                    .lookup_trial
-                    .or_else(|| plan.lookup_selection.and_then(|s| s.width))
-                {
-                    puller.0.set_prompt_lookup_width(width);
-                } else if let Some(us) = plan.lookup_block_budget_us {
-                    puller.0.set_prompt_lookup_budget(us);
-                }
+        }
+        #[cfg(feature = "llama-prompt-lookup")]
+        if let Some(plan) = lookup {
+            if !chat.one_shot() {
+                puller.0.retain_prompt_lookup();
+            }
+            if let Some(width) = plan
+                .lookup_trial
+                .or_else(|| plan.lookup_selection.and_then(|s| s.width))
+            {
+                puller.0.set_prompt_lookup_width(width);
+            } else if let Some(us) = plan.lookup_block_budget_us {
+                puller.0.set_prompt_lookup_budget(us);
             }
         }
         attach_generating_puller(chat, puller, spec);

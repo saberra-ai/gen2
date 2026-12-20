@@ -328,7 +328,7 @@ let plan = reply.explain_schedule();
 let response = reply.run()?;
 ```
 
-`plan.prompt_lookup` explains the decision. `TryLookup` allows the controller to try. `Host`, `Incompatible`, `NonGreedy` and `OutputLimit` leave the existing execution path in place. Use a local llama.cpp model, a single independent text generation and an explicit limit of 4 through 4,096 tokens. Leave tools, grammar, media and other speculation settings unset. The native path checks for a compatible Llama or Qwen3 model, a complete plain prompt and enough batch capacity. The build reserves an additional 9 MiB per planned concurrent session for unpaired Llama and Qwen3 models, even for requests that skip lookup. This is an admission estimate.
+`plan.prompt_lookup` explains the decision. `TryLookup` allows the controller to try. `Host`, `Incompatible`, `NonGreedy` and `OutputLimit` leave the existing execution path in place. Use a local llama.cpp model, greedy text and an explicit limit of 4 through 4,096 tokens. Leave tools, grammar, media and other speculation settings unset. The native path checks for a compatible Llama or Qwen3 model, a complete plain prompt and enough batch capacity. The build reserves an additional 9 MiB per planned concurrent session for unpaired Llama and Qwen3 models, even for requests that skip lookup. This is an admission estimate.
 
 The first token follows the ordinary path. After that, Gen2 looks for a matching suffix in the last 4,096 prompt tokens and the accepted output. It can check up to four proposed tokens in one target evaluation. The target samples each position, discards the suffix at the first miss and supplies the correction. No additional model is loaded. New proposals pause under host pressure or competing work. Tokens that already passed verification can still arrive together.
 
@@ -339,6 +339,28 @@ Gen2 times proposal and verification together, even with history off. If a block
 Check `explain_analyze` after controller release. With history enabled, `decode.draft` reports completed blocks. Its `lookup` field records the number of overruns and the final proposal limit for a time-limited request. A trial can finish with no blocks. Completed replies also expose `response.stats().execution().spec_accepted`. An interrupted stream may end before it receives final counters. Lookup requests stay out of ordinary generation forecasts and calibration even when no block runs.
 
 The [paired measurements](../benches/results/embedded/lookup/README.md) show shorter completion times on copying and edits, longer gaps between updates and little benefit for free writing. The [cancellation comparison](../benches/results/embedded/lookup/stops/README.md) found higher p95 time to release on both models. Changes in batch shape can change greedy answers. Check answer quality, gaps and cancellation on the target device before enabling lookup.
+
+### Speed up a copy inside a conversation
+
+On a conversation, opt in again for each copy or edit. The planner checks the request without starting inference. Inspect the actual verified work after the turn. The following example assumes a loaded model and an existing mutable conversation.
+
+```rust
+use gen2::model::ThinkingMode;
+
+let edit = model.turn(&mut chat)
+    .user("Copy exactly, replacing April with May. Return just the sentence.\nThe next meeting is on April 21 at the library.")
+    .greedy()
+    .reasoning(ThinkingMode::Off)
+    .max_tokens(32)
+    .prompt_lookup();
+let plan = edit.explain_schedule();
+let response = edit.run()?;
+println!("{:?}, {} tokens accepted", plan.prompt_lookup, response.stats().execution().spec_accepted);
+```
+
+A normal completion can keep the live conversation warm. The next turn compares the actual token prefix as usual. If the receiver disconnects during decoding, Gen2 releases the abandoned session. Submit the next request against the committed messages. A dropped stream does not commit a partial assistant message. Use explicit cancellation and collect the result to keep a partial reply.
+
+You can combine lookup with [preparing a draft](#prepare-input-on-a-live-conversation) if the user has authorized local processing before submission. Submit immediately when the user is ready. See the [four-way comparison](../benches/results/embedded/lookup/turn/README.md) for the separate costs of preparing input and verifying output. The measured width profiles below apply only to independent generations.
 
 ### Compare prompt lookup widths
 

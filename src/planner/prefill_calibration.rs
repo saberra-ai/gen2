@@ -231,6 +231,7 @@ impl PrefillCalibration {
         let schedule = trial.schedule.ok_or_else(invalid)?;
         let stats = trial.prefill.ok_or_else(invalid)?;
         if !schedule.prefill_trial
+            || schedule.lookup_requested()
             || schedule.prefill_fallback.is_some()
             || schedule.prefill_policy != policy
             || schedule.host.power_saving != self.power_saving

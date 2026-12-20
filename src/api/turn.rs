@@ -215,7 +215,7 @@ impl GenerationOptions {
                 || (!requires_restore && self.max_tokens.is_some_and(|n| n > 0)));
         let enabled = one_shot && runtime.reuse_one_shot_contexts();
         #[cfg(feature = "llama-prompt-lookup")]
-        let lookup = one_shot && self.prompt_lookup.is_some();
+        let lookup = self.prompt_lookup.is_some();
         #[cfg(not(feature = "llama-prompt-lookup"))]
         let lookup = false;
         let candidate = (enabled || lookup)
@@ -241,27 +241,6 @@ impl GenerationOptions {
         if one_shot {
             let greedy = spec.as_ref().is_some_and(|s| s.temperature == Some(0.0));
             plan = plan.for_generation(enabled, candidate && ordinary, greedy);
-            #[cfg(feature = "llama-prompt-lookup")]
-            if let Some(request) = &self.prompt_lookup {
-                use crate::planning::PromptLookupPolicy;
-                let policy = match spec {
-                    Some(spec)
-                        if candidate && model.engine().controller().model.is_llama_backend() =>
-                    {
-                        PromptLookupPolicy::for_spec(&spec, self.max_tokens, plan.prewarm_allowed)
-                    }
-                    _ => PromptLookupPolicy::Incompatible,
-                };
-                match request {
-                    PromptLookupRequest::Default | PromptLookupRequest::Measured(_) => {}
-                    PromptLookupRequest::Trial(width) => plan.lookup_trial = Some(*width),
-                    PromptLookupRequest::Limited(limit) => {
-                        plan.lookup_block_budget_us =
-                            Some(u64::try_from(limit.as_micros()).unwrap_or(u64::MAX));
-                    }
-                }
-                plan.prompt_lookup = Some(policy.with_block_budget(plan.lookup_block_budget_us));
-            }
             #[cfg(feature = "backend-llamacpp")]
             if plan.context_policy == Some(crate::planning::ContextPolicy::TryReuse) {
                 use crate::planning::GenerationContext;
@@ -276,6 +255,25 @@ impl GenerationOptions {
                     GenerationContext::Created
                 });
             }
+        }
+        #[cfg(feature = "llama-prompt-lookup")]
+        if let Some(request) = &self.prompt_lookup {
+            use crate::planning::PromptLookupPolicy;
+            let policy = match spec {
+                Some(spec) if candidate && model.engine().controller().model.is_llama_backend() => {
+                    PromptLookupPolicy::for_spec(&spec, self.max_tokens, plan.prewarm_allowed)
+                }
+                _ => PromptLookupPolicy::Incompatible,
+            };
+            match request {
+                PromptLookupRequest::Default | PromptLookupRequest::Measured(_) => {}
+                PromptLookupRequest::Trial(width) => plan.lookup_trial = Some(*width),
+                PromptLookupRequest::Limited(limit) => {
+                    plan.lookup_block_budget_us =
+                        Some(u64::try_from(limit.as_micros()).unwrap_or(u64::MAX));
+                }
+            }
+            plan.prompt_lookup = Some(policy.with_block_budget(plan.lookup_block_budget_us));
         }
         plan = plan.for_request(request, priority, prefill && ordinary, self.max_tokens);
         #[cfg(feature = "llama-prompt-lookup")]
@@ -431,6 +429,23 @@ impl<'a> Turn<'a> {
     /// Live appends and independent shared prompt matches remain eligible.
     pub fn resume_costs(mut self, costs: crate::planning::ResumeCosts) -> Self {
         self.resume_costs = Some(costs);
+        self
+    }
+
+    /// Try target-verified prompt lookup for this turn. Use greedy, capped text
+    /// with repeated input, such as a copy or edit. A different verification
+    /// batch can change the response. Check the plan and actual draft counts.
+    #[cfg(feature = "llama-prompt-lookup")]
+    pub fn prompt_lookup(mut self) -> Self {
+        self.options.prompt_lookup = Some(PromptLookupRequest::Default);
+        self
+    }
+
+    /// Like [Self::prompt_lookup], with a soft time limit on each block.
+    /// A slow block reduces the next proposal limit. The last lookup setting wins.
+    #[cfg(feature = "llama-prompt-lookup")]
+    pub fn prompt_lookup_with_block_limit(mut self, limit: std::time::Duration) -> Self {
+        self.options.prompt_lookup = Some(PromptLookupRequest::Limited(limit));
         self
     }
 
@@ -820,6 +835,11 @@ impl<'a> Turn<'a> {
 
     /// Every common control at once, replacing what was set so far.
     pub fn options(mut self, options: GenerationOptions) -> Self {
+        #[cfg(feature = "llama-prompt-lookup")]
+        let options = GenerationOptions {
+            prompt_lookup: self.options.prompt_lookup.or(options.prompt_lookup),
+            ..options
+        };
         self.options = options;
         self
     }
@@ -991,7 +1011,7 @@ impl<'a> Turn<'a> {
         let mut spec = self.generation_spec();
         let draft = self.plan_draft(&spec, schedule.host, microphone, residency.requires_restore);
         let mut clock = recording.as_ref().map(|r| r.clock.clone());
-        if schedule.one_shot && clock.is_none() {
+        if schedule.needs_controller_slot() && clock.is_none() {
             let _ = clock
                 .get_or_insert_with(Arc::default)
                 .schedule
@@ -2502,6 +2522,78 @@ mod tests {
             .schedule_at(crate::Priority::Foreground, false, true);
         assert_eq!(fixed.prefill_policy, FirstText);
         assert!(!fixed.prefill_trial);
+    }
+
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[test]
+    fn retained_lookup_reaches_only_the_requested_turn() {
+        use crate::{
+            backend::common::speculative::SpeculativeMode, planning::PromptLookupPolicy::*,
+        };
+        for history in [0, 4] {
+            let runtime = Runtime::builder()
+                .execution_history(history)
+                .build()
+                .unwrap();
+            let script = Script::new().say(["one"]).say(["two"]);
+            let model = runtime.scripted_in(script.clone(), 0);
+            let mut chat = Session::new();
+            let lookup = model
+                .turn(&mut chat)
+                .user("repeat")
+                .prompt_lookup_with_block_limit(std::time::Duration::from_millis(12))
+                .options(GenerationOptions::new().greedy().max_tokens(12));
+            let plan = lookup.explain_schedule();
+            assert!(!plan.one_shot);
+            assert_eq!(plan.prompt_lookup, Some(TryLookup));
+            assert_eq!(plan.lookup_block_budget_us, Some(12_000));
+            assert!(plan.context_policy.is_none());
+            assert!(script.seen().is_empty());
+            let first = lookup.run().unwrap();
+            if let Some(report) = first.execution_report() {
+                assert_eq!(
+                    runtime.explain_analyze(report.request_id).unwrap().schedule,
+                    Some(plan)
+                );
+            } else {
+                assert_eq!(history, 0);
+            }
+            model
+                .turn(&mut chat)
+                .user("next")
+                .greedy()
+                .max_tokens(12)
+                .run()
+                .unwrap();
+            let seen = script.specs_seen();
+            assert_eq!(seen[0].speculative, Some(SpeculativeMode::Pld));
+            assert_eq!(seen[1].speculative, None);
+        }
+    }
+
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[test]
+    fn retained_lookup_checks_eligibility_and_limits() {
+        use crate::planning::PromptLookupPolicy::*;
+        let runtime = Runtime::builder().build().unwrap();
+        let model = runtime.scripted_in(Script::new(), 0);
+        let mut chat = Session::new();
+        let base = model
+            .turn(&mut chat)
+            .user("repeat")
+            .prompt_lookup()
+            .greedy()
+            .max_tokens(3);
+        assert_eq!(base.explain_schedule().prompt_lookup, Some(OutputLimit));
+        let base = base
+            .max_tokens(8)
+            .prompt_lookup_with_block_limit(std::time::Duration::ZERO);
+        assert_eq!(base.explain_schedule().prompt_lookup, Some(StepBudget));
+        let base = base.prompt_lookup();
+        assert_eq!(base.explain_schedule().prompt_lookup, Some(TryLookup));
+        assert_eq!(base.explain_schedule().lookup_block_budget_us, None);
+        let draft = base.draft_trial(crate::planning::Speculation::Off);
+        assert_eq!(draft.explain_schedule().prompt_lookup, Some(Incompatible));
     }
 
     #[test]

@@ -854,6 +854,12 @@ With execution history enabled, `explain_analyze` publishes backend call timings
 
 The [native control](../../src/backend/llama/session/control.rs) originally repeated an acceptance already performed by the native sampler. Gen2 made the same mistake. Once the control accepted each token once, a 64-token frequency penalty window with a 0.8 penalty exposed output differences at byte 210 on Qwen and 165 on Llama. After `2d0959ae` both 128-token greedy outputs matched native sampling with and without the penalty. The masked grammar path explicitly accepts its chosen token after applying the sampler. A rejected draft leaves a sampled correction outside the verified KV prefix. Unit tests cover mismatch after two accepted proposals, end of generation, full acceptance and clipping to the output budget. A live target and draft are still required to qualify this path.
 
+### Prompt lookup on retained conversations
+
+The [four-way comparison](../../benches/results/embedded/lookup/turn/README.md) measured a 22-token copy 108 times per setting on each model. With no advance preparation, lookup reduced median completion from 94.9 to 47.8 ms on Qwen3 0.6B and from 304.5 to 165.4 ms on Llama 3.2 3B. With the prompt ready before submission, lookup finished in a median 39.2 and 112.6 ms respectively. The target accepted 16 proposed tokens per reply. Gaps between updates grew. All copies matched and the next ordinary turn reused the same prefix. Qwen missed the direction question in every mode. The result supports opt-in copying on this host. General writing and automatic selection remain open.
+
+The [turn API](../embedded-runtime.md#speed-up-a-copy-inside-a-conversation) keeps lookup local to the requested turn. Native checks on both models verified rollback of accepted tokens still in the queue. Dropping a reader during decoding now releases the session even on ordinary primary turns. Cancellation and reader loss both rebuilt the next prompt from the committed messages in the [release tests](../../tests/prompt_lookup/turn.rs).
+
 ### Prompt lookup for independent replies
 
 The experimental [request policy](../embedded-runtime.md#speed-up-copying-and-small-edits) allows a resident llama.cpp controller to verify up to four continuations after the first token. The backend shares the DFlash2 verification loop. The runtime excludes lookup requests from ordinary calibration and checks live host and queue state before allowing more proposals.

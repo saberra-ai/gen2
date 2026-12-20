@@ -319,6 +319,11 @@ pub trait TokenPullerDyn {
     /// omit work needed only for a subsequent turn.
     fn discard_after_turn(&mut self) {}
 
+    /// Preserve committed tokens and roll back any undelivered proposal suffix.
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[doc(hidden)]
+    fn retain_prompt_lookup(&mut self) {}
+
     /// Allow new proposals on this pull. Suppression still drains verified output.
     #[cfg(feature = "llama-prompt-lookup")]
     #[doc(hidden)]

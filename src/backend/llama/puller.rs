@@ -776,6 +776,11 @@ impl TokenPuller {
         if let Some(anchor) = self.block.anchor.take() {
             self.decode_single(anchor)?;
         }
+        self.trim_queued()
+    }
+
+    #[cfg(any(feature = "llama-dflash2", feature = "llama-prompt-lookup"))]
+    fn trim_queued(&mut self) -> Result<(), ExecError> {
         if !self.block.queued.is_empty() {
             let count = self.block.queued.len() as i32;
             let keep = self.cur_pos - count;
@@ -783,6 +788,15 @@ impl TokenPuller {
                 |_, ctx| -> Result<(), ExecError> {
                     ctx.kv_cache_seq_rm(0, Some(keep as u32), None)
                         .map_err(|e| ExecError::Other(e.into()))?;
+                    #[cfg(feature = "llama-prompt-lookup")]
+                    if matches!(ctx, super::session::DepCtx::Plain { .. })
+                        && ctx.kv_cache_seq_pos_max(0) != keep - 1
+                    {
+                        return Err(ExecError::InvalidArg(
+                            "unconsumed draft tokens remain in KV",
+                        ));
+                    }
+                    #[cfg(feature = "llama-dflash2")]
                     if let super::session::DepCtx::DFlash2(spec) = ctx {
                         spec.draft_context_mut()
                             .kv_cache_seq_rm(0, Some(keep as u32), None)
@@ -865,6 +879,14 @@ impl TokenPuller {
 impl Drop for TokenPuller {
     fn drop(&mut self) {
         if self.cancel.load(Ordering::Acquire) {
+            self.stopped.store(true, Ordering::Release);
+            return;
+        }
+        #[cfg(feature = "llama-prompt-lookup")]
+        if self.lookup.as_ref().is_some_and(|lookup| lookup.retained)
+            && let Err(e) = self.trim_queued()
+        {
+            tracing::error!(%e, "prompt lookup state could not be restored");
             self.stopped.store(true, Ordering::Release);
             return;
         }
@@ -955,9 +977,10 @@ impl TokenPuller {
                 ReplyDecoder::Speech => self.step_speech(),
                 #[cfg(feature = "llama-prompt-lookup")]
                 ReplyDecoder::Text { .. }
-                    if self.lookup.is_some()
-                        && self.produced > 0
-                        && self.final_advance == FinalAdvance::Discard =>
+                    if self.produced > 0
+                        && self.lookup.as_ref().is_some_and(|lookup| {
+                            lookup.retained || self.final_advance == FinalAdvance::Discard
+                        }) =>
                 {
                     self.next_lookup_token(draft.as_deref_mut(), lookup_allowed)
                         .map(Some)
@@ -972,6 +995,11 @@ impl TokenPuller {
                 Err(e) => {
                     self.emit_final_stats();
                     self.done = true;
+                    #[cfg(feature = "llama-prompt-lookup")]
+                    if self.lookup.as_ref().is_some_and(|lookup| lookup.retained) {
+                        self.disable_session_restore();
+                        self.lookup = None;
+                    }
                     if !matches!(self.reply_decoder, ReplyDecoder::Text { .. }) {
                         self.ctx_cell.take();
                         self.stopped.store(true, Ordering::Release);
@@ -1064,6 +1092,13 @@ impl crate::backend::traits::TokenPullerDyn for TokenPuller {
     }
 
     #[cfg(feature = "llama-prompt-lookup")]
+    fn retain_prompt_lookup(&mut self) {
+        if let Some(lookup) = &mut self.lookup {
+            lookup.retained = self.final_advance == FinalAdvance::Optional;
+        }
+    }
+
+    #[cfg(feature = "llama-prompt-lookup")]
     fn set_prompt_lookup_width(&mut self, width: crate::planning::LookupWidth) {
         if let Some(lookup) = &mut self.lookup {
             lookup.set_width(width);
@@ -1080,7 +1115,8 @@ impl crate::backend::traits::TokenPullerDyn for TokenPuller {
     #[cfg(feature = "llama-prompt-lookup")]
     fn set_prompt_lookup_allowed(&mut self, allowed: bool) {
         if let Some(lookup) = &mut self.lookup {
-            lookup.allowed = allowed && self.final_advance == FinalAdvance::Discard;
+            lookup.allowed =
+                allowed && (lookup.retained || self.final_advance == FinalAdvance::Discard);
         }
     }
 
