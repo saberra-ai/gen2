@@ -62,6 +62,8 @@ class Gen2:
         for name in ("explain", "load_report", "poll", "report", "explain_analyze"):
             self._bind(native, name, handle, c.POINTER(c.c_char), c.c_size_t)
         self._bind(native, "start", handle, c.c_char_p, c.c_uint32)
+        if hasattr(native, "gen2_v1_start_greedy"):
+            self._bind(native, "start_greedy", handle, c.c_char_p, c.c_uint32, c.c_uint32)
         self._bind(native, "signals", handle, _Signals)
         if hasattr(native, "gen2_v1_prepare_message"):
             self._bind(native, "prepare_message", handle, c.c_char_p)
@@ -169,12 +171,22 @@ class Conversation:
         self._require_preparation()
         return self._stop("withdraw")
 
-    def start(self, prompt, tokens=128):
-        self._start(prompt, tokens)
+    def start(self, prompt, tokens=128, *, greedy=False, lookup_block_us=None):
+        """Start one turn. Greedy turns can request a soft lookup budget in microseconds."""
+        self._start(prompt, tokens, greedy, lookup_block_us)
 
-    def _start(self, prompt, tokens):
-        result = self._native.gen2_v1_start(self._handle, _encode(prompt), _positive(tokens, 32))
-        return _check(result, "start")
+    def _start(self, prompt, tokens, greedy, lookup_block_us):
+        if type(greedy) is not bool:
+            raise ValueError("expected a boolean for greedy")
+        if lookup_block_us is not None and not greedy:
+            raise ValueError("lookup_block_us requires greedy=True")
+        args = self._handle, _encode(prompt), _positive(tokens, 32)
+        if not greedy:
+            return _check(self._native.gen2_v1_start(*args), "start")
+        budget = 0 if lookup_block_us is None else _positive(lookup_block_us, 32)
+        if not hasattr(self._native, "gen2_v1_start_greedy"):
+            raise NotImplementedError("This Gen2 library lacks greedy turns")
+        return _check(self._native.gen2_v1_start_greedy(*args, budget), "start_greedy")
 
     def poll(self):
         """Return a text or finish event, or None while inference is pending."""
@@ -199,9 +211,9 @@ class Conversation:
             await asyncio.sleep(0.005)
         return event
 
-    async def stream(self, prompt, tokens=128):
+    async def stream(self, prompt, tokens=128, *, greedy=False, lookup_block_us=None):
         """Yield text deltas. Use contextlib.aclosing when exiting early."""
-        early_checks = 3 if self._start(prompt, tokens) == 1 else 0
+        early_checks = 3 if self._start(prompt, tokens, greedy, lookup_block_us) == 1 else 0
         finished = False
         try:
             while True:

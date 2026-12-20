@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 [features]
 default = ["llama"]
 llama = ["gen2/backend-llamacpp"]
+llama-prompt-lookup = ["llama", "gen2/llama-prompt-lookup"]
 external-api = ["gen2/backend-external-api"]
 
 [dependencies]

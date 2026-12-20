@@ -93,10 +93,31 @@ export interface ExecutionReport {
 export interface ExecutionAnalysis {
   version: number
   report: ExecutionReport
+  schedule: {
+    prompt_lookup?: string
+    lookup_block_budget_us?: number
+    [key: string]: unknown
+  } | null
+  decode?: {
+    draft?: {
+      blocks: number
+      proposed: number
+      verified: number
+      accepted: number
+      lookup?: { overruns: number, proposal_limit: number }
+      [key: string]: unknown
+    }
+    [key: string]: unknown
+  }
   load: LoadTrace | null
   failure_code: string | null
   [key: string]: unknown
 }
+
+export type StreamOptions = { tokens?: number, signal?: AbortSignal } & (
+  | { greedy?: boolean, lookupBlockUs?: never }
+  | { greedy: true, lookupBlockUs?: number }
+)
 
 export interface Conversation {
   explain(): Promise<Plan>
@@ -115,7 +136,7 @@ export interface Conversation {
     powerSaving?: boolean
     paused?: boolean
   }): Promise<void>
-  stream(prompt: string, options?: { tokens?: number, signal?: AbortSignal }): AsyncGenerator<string, void>
+  stream(prompt: string, options?: StreamOptions): AsyncGenerator<string, void>
   cancel(): Promise<boolean>
   close(): Promise<void>
 }

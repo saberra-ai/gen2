@@ -126,6 +126,13 @@ struct Conversation {
     preparation: Option<Box<gen2::planning::QueuedMessage>>,
     active: Option<Worker>,
 }
+enum Decoding {
+    Sample,
+    Greedy,
+    #[cfg(feature = "llama-prompt-lookup")]
+    Lookup(std::time::Duration),
+}
+
 struct Worker {
     #[cfg(feature = "llama")]
     preparation: Option<Box<gen2::planning::QueuedMessage>>,
@@ -141,6 +148,7 @@ impl Worker {
         conversation: &mut Conversation,
         prompt: String,
         tokens: u32,
+        decoding: Decoding,
     ) -> Result<Self> {
         let session = conversation.session.clone();
         let (ready, setup) = mpsc::channel();
@@ -153,6 +161,12 @@ impl Worker {
                     .user(prompt)
                     .reasoning(ThinkingMode::Off)
                     .max_tokens(tokens as usize);
+                let turn = match decoding {
+                    Decoding::Sample => turn,
+                    Decoding::Greedy => turn.greedy(),
+                    #[cfg(feature = "llama-prompt-lookup")]
+                    Decoding::Lookup(limit) => turn.greedy().prompt_lookup_with_block_limit(limit),
+                };
                 if ready.send((turn.canceller(), turn.request_id())).is_err() {
                     return Ok(());
                 }
@@ -513,6 +527,29 @@ pub extern "C" fn gen2_v1_withdraw(id: u64) -> Reply {
 /// prompt must be null or a readable NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gen2_v1_start(id: u64, prompt: *const c_char, tokens: u32) -> Reply {
+    unsafe { start(id, prompt, tokens, Decoding::Sample) }
+}
+
+/// # Safety
+/// prompt must be null or a readable NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_start_greedy(
+    id: u64,
+    prompt: *const c_char,
+    tokens: u32,
+    lookup_block_us: u32,
+) -> Reply {
+    let decoding = match lookup_block_us {
+        0 => Decoding::Greedy,
+        #[cfg(feature = "llama-prompt-lookup")]
+        us => Decoding::Lookup(std::time::Duration::from_micros(us.into())),
+        #[cfg(not(feature = "llama-prompt-lookup"))]
+        _ => return boundary(|| Err((INVALID, "prompt lookup unavailable in this build".into()))),
+    };
+    unsafe { start(id, prompt, tokens, decoding) }
+}
+
+unsafe fn start(id: u64, prompt: *const c_char, tokens: u32, decoding: Decoding) -> Reply {
     boundary(|| {
         access(id, |c| {
             if c.active.is_some() {
@@ -527,7 +564,8 @@ pub unsafe extern "C" fn gen2_v1_start(id: u64, prompt: *const c_char, tokens: u
                     "token limit outside the declared output range".into(),
                 ));
             }
-            let worker = Worker::start(model.clone(), c, unsafe { text(prompt) }?, tokens)?;
+            let worker =
+                Worker::start(model.clone(), c, unsafe { text(prompt) }?, tokens, decoding)?;
             #[cfg(feature = "llama")]
             let value = u64::from(worker.preparation.is_some());
             #[cfg(not(feature = "llama"))]

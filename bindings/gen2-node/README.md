@@ -110,6 +110,34 @@ including any approved retry window. Unlisted windows get `UnqualifiedContext`.
   load can delay shutdown. Closing again is safe. The library stays mapped for
   Rust thread cleanup. Restart the process before replacing it.
 
+## Copy or edit text with greedy decoding
+
+Pass `greedy: true` on a turn to select the highest scoring token at each step.
+The default is `false`. To try prompt lookup on a copy or small edit, add
+`--features llama-prompt-lookup` to the native Cargo build above. With a
+loaded Llama or Qwen3 conversation, try a 16 ms budget per lookup block.
+
+```js
+const prompt = 'Copy exactly. The old bridge crosses the river just north of the market.'
+const options = { tokens: 32, greedy: true, lookupBlockUs: 16_000 }
+for await (const text of chat.stream(prompt, options)) process.stdout.write(text)
+const { schedule } = await chat.explainAnalyze()
+console.log(schedule?.prompt_lookup, schedule?.lookup_block_budget_us)
+```
+
+`lookupBlockUs` requires `greedy: true` and an integer from 1 to 4,294,967,295
+microseconds. Omit it for ordinary greedy decoding. Both options apply only
+to this turn. Older v1 libraries missing greedy support reject greedy turns
+with `Gen2Error` code -3. Builds with greedy support but without the feature
+reject lookup with code -1.
+
+`TryLookup` permits a trial. The controller may complete zero blocks.
+Token caps outside 4–4,096 yield `OutputLimit` and ordinary decoding.
+The soft budget can reduce or stop future proposals. It cannot interrupt a
+running block or guarantee a cancellation time. See the
+[lookup guide](../../docs/embedded-runtime.md#speed-up-copying-and-small-edits)
+for memory costs and effects on answer quality and streaming gaps.
+
 ## Rank models by expected response time
 
 Set a completion target in milliseconds and supply cold estimates in
@@ -187,6 +215,8 @@ pressure. For the full suite set `PIO_TEST_MODEL` to Qwen3 0.6B Q4_K_M and
 `PIO_TEST_SECOND_MODEL` to Llama 3.2 3B Instruct Q4_K_M. The live cases
 exercise cancellation before and after output, reuse, pressure denial,
 completion ranking, and one explicitly authorized context reduction.
+Set `GEN2_TEST_LOOKUP=1` with `PIO_TEST_MODEL` and a lookup-enabled library
+to check the schedule and output cap on greedy turns.
 
 To check task accuracy separately, copy [check-orders.mjs](examples/check-orders.mjs)
 into the installed app and run `node check-orders.mjs`. It sends five requests

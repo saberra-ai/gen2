@@ -76,6 +76,10 @@ gen2_result gen2_v1_withdraw(uint64_t handle);
  * IDLE means no turn, or start before load. Cancel requests a cooperative
  * stop. Already queued text remains available. Completion can win the race. */
 gen2_result gen2_v1_start(uint64_t handle, const char *prompt, uint32_t tokens);
+/* Greedy for this turn only. Zero disables lookup. A positive soft block
+ * budget in microseconds requires the llama-prompt-lookup build feature. */
+gen2_result gen2_v1_start_greedy(uint64_t handle, const char *prompt, uint32_t tokens,
+                                  uint32_t lookup_block_us);
 gen2_result gen2_v1_poll(uint64_t handle, char *out, size_t cap);
 gen2_result gen2_v1_cancel(uint64_t handle);
 /* Close invalidates the handle, requests cancellation and joins the worker. */

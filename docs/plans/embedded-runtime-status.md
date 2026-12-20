@@ -1106,6 +1106,10 @@ The [C ABI](../../bindings/gen2-ffi/README.md) at `3d054825` adds `gen2_v1_expla
 
 The [catalog comparison](../../bindings/gen2-ffi/README.md#rank-models-by-response-time) used Qwen3 0.6B and Llama 3.2 3B Q4_K_M on CPU. C11, C++17, Python 3.13 and 3.14 and Node 25.9 selected Qwen for a 100 ms goal at ten expected tokens. The [Python](../../bindings/gen2-python/tests/test_gen2.py) and [Node](../../bindings/gen2-node/tests/consumer.test.cjs) tests also selected Llama with a 15 ms first-text target and checked that the generation limit survived dispatch. Python checked that a denied 16K preview had no estimates and only the 2K retry committed. These timings are synthetic ranking inputs. The tests measure selection and reporting.
 
+### Accelerating copies through installed clients
+
+The [per-turn C extension](../../bindings/gen2-ffi/README.md#copy-or-edit-text-on-one-turn) passed C11 and C++17 tests on the default and lookup builds. The feature build passed 15 Python 3.13 and 18 Node 25.9 tests on macOS arm64 with both pinned files available. A [Python comparison](../../benches/results/embedded/hosts/lookup/README.md) measured eight paired warm copies per model at a 16 ms block budget. Median completion dropped from 104.5 to 51.2 ms on Qwen and from 321.9 to 277.7 ms on Llama. One Llama pair finished later. These are short greedy copies on a shared machine.
+
 ### Preparing complete input from a host
 
 The [ABI v1 extension](../../bindings/gen2-ffi/README.md#prepare-the-next-message) at `742f70a9` transfers a single queued hint from the idle conversation to a successfully started worker. The previous report survives preparation. C11 and C++17 consumers on Qwen and Llama checked exact reuse, edits, withdrawal, a rejected start, immediate submission, power saving and shutdown. Older v1 libraries can still serve the existing Python and Node methods.

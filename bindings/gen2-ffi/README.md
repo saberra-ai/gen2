@@ -59,6 +59,37 @@ query, retry the read later or close. Fallible registry reservation and
 worker creation report `GEN2_RESOURCE`. Rust allocator exhaustion and
 native aborts remain process fatal.
 
+## Copy or edit text on one turn
+
+Call `gen2_v1_start_greedy(handle, prompt, tokens, 0)` for ordinary greedy
+decoding. For an experimental speedup on copies or small edits, build with
+`--features llama-prompt-lookup` and pass a positive soft budget in
+microseconds per verification block. Use the same polling, cancellation
+and shutdown calls as for `gen2_v1_start`. A prepared message can still
+transfer to the worker.
+
+```c
+gen2_result started = gen2_v1_start_greedy(handle, prompt, 32, 16000);
+```
+
+The default build rejects a positive budget with `GEN2_INVALID` before
+starting a worker. Older v1 libraries may lack this symbol. The feature
+adds a planned 9 MiB per concurrent session on eligible Llama and Qwen3
+models. It applies even to ordinary turns in that build.
+
+Read `schedule.prompt_lookup` in `gen2_v1_explain_analyze`. A cap outside
+4 through 4,096 tokens yields `OutputLimit`. A decision of `TryLookup`
+allows the backend to try. After slot release, read `decode.draft` if
+present for completed blocks, accepted tokens and `lookup.overruns`.
+Slow blocks can reduce or stop further proposals. In-flight blocks
+can delay cancellation. The budget cannot guarantee a response time.
+Verify output quality for your workload. See the [warm copy comparison](../../benches/results/embedded/hosts/lookup/README.md)
+and [native lookup guide](../../docs/embedded-runtime.md#speed-up-copying-and-small-edits).
+
+Run `GEN2_TEST_LOOKUP=1 sh tests/run.sh` with `PIO_TEST_MODEL` and
+the lookup build to exercise shutdown during a greedy turn. Use
+`GEN2_TEST_LOOKUP=0` with the default build to check rejection.
+
 ## Prepare the next message
 
 After a successful text turn, use this optional ABI v1 extension when the
@@ -231,5 +262,5 @@ An attempt denied at preview has no commit.
 
 The C and C++ tests use POSIX threads. Physical mobile operation is
 unverified. Each handle loads one model. Version 1 omits persistent
-sessions, callbacks, multimodal inputs, tools and speculative decoding.
+sessions, callbacks, multimodal inputs, tools and separate draft models.
 It disables reasoning for text turns.

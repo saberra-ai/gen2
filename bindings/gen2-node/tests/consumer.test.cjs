@@ -58,6 +58,43 @@ test('the loader checks the ABI and all required symbols before opening a handle
   }
 })
 
+test('greedy and lookup options are validated before submission', async t => {
+  const chat = await conversation(t, 'missing')
+  for (const options of [{ greedy: 1 }, { greedy: null }, { lookupBlockUs: 1 },
+    { greedy: false, lookupBlockUs: 1 }]) {
+    await assert.rejects(collect(chat.stream('invalid', options)), TypeError)
+  }
+  for (const lookupBlockUs of [null, true, '1', NaN, Infinity, 0, -1, 1.5, 2 ** 32]) {
+    await assert.rejects(collect(chat.stream('invalid', { greedy: true, lookupBlockUs })), RangeError)
+  }
+  await assert.rejects(collect(chat.stream('unloaded', { greedy: true })), status(5))
+  assert.equal(await chat.report(), null)
+})
+
+test('v1 libraries without greedy support still handle default streams', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gen2-legacy-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const library = join(dir, 'legacy.so')
+  execFileSync(process.env.CC || 'cc', [
+    '-x', 'c', '-fPIC', process.platform === 'darwin' ? '-dynamiclib' : '-shared', '-o', library, '-'
+  ], { input: `
+    #include <stdint.h>
+    typedef struct { int32_t code; uint64_t value; } result;
+    unsigned gen2_abi_version(void) { return 1; }
+    result gen2_v1_open(const char *p, uint64_t b, uint32_t c) { return (result){0, 1}; }
+    result gen2_v1_close(uint64_t h) { return (result){0, 0}; }
+    result gen2_v1_start(uint64_t h, const char *p, uint32_t n) { return (result){5, 0}; }
+    #define STUB(name) void gen2_v1_##name(void) {}
+    STUB(open_catalog) STUB(explain) STUB(load) STUB(load_report) STUB(signals)
+    STUB(report) STUB(explain_analyze) STUB(poll) STUB(cancel) STUB(error)
+  ` })
+  const chat = await conversation(t, 'missing', { library })
+  for (const options of [{ greedy: true }, { greedy: true, lookupBlockUs: 1 }]) {
+    await assert.rejects(collect(chat.stream('unsupported', options)), { code: -3, message: /greedy/ })
+  }
+  await assert.rejects(collect(chat.stream('unloaded')), status(5))
+})
+
 test('catalog serialization cannot silently discard a constraint', async () => {
   const models = [{ id: 'a', path: 'missing' }]
   for (const field of [
@@ -232,6 +269,28 @@ test('slow consumption, break, abort, and reuse share one bounded native stream'
   await assert.rejects(pending, status(-2))
   await closed
 })
+
+test('lookup applies to one greedy turn and respects the output cap',
+  { skip: !small || process.env.GEN2_TEST_LOOKUP !== '1' }, async t => {
+    const chat = await conversation(t, small)
+    await chat.load()
+    const prompt = 'Copy exactly. The old bridge crosses the river just north of the market.'
+    const options = { greedy: true, lookupBlockUs: 16_000 }
+    for (const [tokens, decision] of [[32, 'TryLookup'], [2, 'OutputLimit']]) {
+      await collect(chat.stream(prompt, { ...options, tokens }))
+      const { schedule, report } = await chat.explainAnalyze()
+      assert.equal(schedule.prompt_lookup, decision)
+      assert.equal(schedule.lookup_block_budget_us, options.lookupBlockUs)
+      assert.equal(report.plan.max_tokens, tokens)
+      assert.ok(['Stop', 'Length'].includes(report.outcome))
+    }
+    for (const greedy of [true, false]) {
+      await collect(chat.stream(prompt, { greedy, tokens: 8 }))
+      const { schedule } = await chat.explainAnalyze()
+      assert.equal(schedule.prompt_lookup, undefined)
+      assert.equal(schedule.lookup_block_budget_us, undefined)
+    }
+  })
 
 test('a prepared message only applies to the actual next turn', { skip: !small }, async t => {
   const chat = await conversation(t, small)

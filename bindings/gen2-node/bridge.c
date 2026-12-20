@@ -8,14 +8,14 @@
 #define V1_FUNCTIONS(F) \
     F(open) F(open_catalog) F(explain) F(load) F(load_report) F(signals) \
     F(report) F(explain_analyze) F(start) F(poll) F(cancel) F(close) F(error)
-#define V1_PREPARATION(F) F(prepare_message) F(prepare_opening) F(preparation) F(withdraw)
+#define V1_OPTIONAL(F) F(start_greedy) F(prepare_message) F(prepare_opening) F(preparation) F(withdraw)
 
 typedef struct {
     void *library;
     uint64_t handle;
 #define FIELD(name) __typeof__(&gen2_v1_##name) name;
     V1_FUNCTIONS(FIELD)
-    V1_PREPARATION(FIELD)
+    V1_OPTIONAL(FIELD)
 #undef FIELD
 } bridge;
 
@@ -110,7 +110,7 @@ static const char *resolve(bridge *b, void *library) {
     V1_FUNCTIONS(LOAD)
 #undef LOAD
 #define OPTIONAL(name) b->name = dlsym(library, "gen2_v1_" #name);
-    V1_PREPARATION(OPTIONAL)
+    V1_OPTIONAL(OPTIONAL)
 #undef OPTIONAL
     return NULL;
 }
@@ -199,28 +199,44 @@ static napi_value load(napi_env env, napi_callback_info info) {
     return b ? checked(env, b, b->load(b->handle)) : NULL;
 }
 
-static napi_value submit(napi_env env, napi_callback_info info, bool prepare) {
-    napi_value args[2];
-    bridge *b = arguments(env, info, prepare ? 1 : 2, args, true);
+typedef enum { PREPARE, START, START_GREEDY } submission;
+
+static napi_value submit(napi_env env, napi_callback_info info, submission mode) {
+    napi_value args[3];
+    size_t count = mode == PREPARE ? 1 : mode == START ? 2 : 3;
+    bridge *b = arguments(env, info, count, args, true);
     if (!b) return NULL;
-    if (prepare && !b->prepare_message)
+    if (mode == PREPARE && !b->prepare_message)
         return fail(env, GEN2_ERROR, "This Gen2 library lacks message preparation");
-    uint64_t tokens = 0;
-    if (!prepare && !integer(env, args[1], 1, UINT32_MAX, &tokens))
+    uint64_t tokens = 0, lookup_block_us = 0;
+    if (mode != PREPARE && !integer(env, args[1], 1, UINT32_MAX, &tokens))
         return fail(env, GEN2_INVALID, "Expected a positive 32-bit token count");
+    if (mode == START_GREEDY) {
+        if (!b->start_greedy)
+            return fail(env, GEN2_ERROR, "This Gen2 library lacks greedy streaming");
+        if (!integer(env, args[2], 0, UINT32_MAX, &lookup_block_us))
+            return fail(env, GEN2_INVALID, "Invalid lookup block limit");
+    }
     char *prompt = string(env, args[0]);
     if (!prompt) return NULL;
-    gen2_result result = prepare ? b->prepare_message(b->handle, prompt) : b->start(b->handle, prompt, tokens);
+    gen2_result result;
+    if (mode == PREPARE) result = b->prepare_message(b->handle, prompt);
+    else if (mode == START_GREEDY) result = b->start_greedy(b->handle, prompt, tokens, lookup_block_us);
+    else result = b->start(b->handle, prompt, tokens);
     free(prompt);
     return checked(env, b, result);
 }
 
 static napi_value start(napi_env env, napi_callback_info info) {
-    return submit(env, info, false);
+    return submit(env, info, START);
+}
+
+static napi_value start_greedy(napi_env env, napi_callback_info info) {
+    return submit(env, info, START_GREEDY);
 }
 
 static napi_value prepare_message(napi_env env, napi_callback_info info) {
-    return submit(env, info, true);
+    return submit(env, info, PREPARE);
 }
 
 static napi_value prepare_opening(napi_env env, napi_callback_info info) {
@@ -321,6 +337,7 @@ NAPI_MODULE_INIT() {
         METHOD("explain", explain), METHOD("load", load), METHOD("loadReport", load_report),
         METHOD("signals", signals), METHOD("report", report),
         METHOD("explainAnalyze", explain_analyze), METHOD("start", start),
+        METHOD("startGreedy", start_greedy),
         METHOD("prepareMessage", prepare_message), METHOD("prepareOpening", prepare_opening),
         METHOD("preparation", preparation),
         METHOD("withdraw", withdraw),

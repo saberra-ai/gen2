@@ -85,10 +85,17 @@ async function open(source, {
     return closing
   }
 
-  async function* stream(prompt, { tokens = 128, signal } = {}) {
+  async function* stream(prompt, { tokens = 128, signal, greedy = false, lookupBlockUs } = {}) {
     if (stopped) throw stopped
     if (active) throw new Gen2Error('Conversation already has an active stream', 6)
     if (typeof prompt !== 'string' || !prompt.isWellFormed()) throw new TypeError('Expected valid text')
+    if (typeof greedy !== 'boolean') throw new TypeError('Expected greedy to be a boolean')
+    if (lookupBlockUs !== undefined) {
+      if (!greedy) throw new TypeError('lookupBlockUs requires greedy to be true')
+      if (!Number.isInteger(lookupBlockUs) || lookupBlockUs < 1 || lookupBlockUs > 0xffffffff) {
+        throw new RangeError('Expected lookupBlockUs to be a positive 32-bit integer')
+      }
+    }
     if (signal?.aborted) return
     active = true
     try {
@@ -97,7 +104,8 @@ async function open(source, {
           call('cancel').catch(() => {})
         })
       }
-      await call('start', prompt, tokens)
+      if (greedy) await call('startGreedy', prompt, tokens, lookupBlockUs ?? 0)
+      else await call('start', prompt, tokens)
       while (true) {
         const event = await call('poll')
         if ('finish' in event) return

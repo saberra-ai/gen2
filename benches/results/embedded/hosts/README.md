@@ -2,6 +2,8 @@
 
 Preparing a confirmed draft while the application waits for the user reduced the delay **after submission**. Starting that work at submission would have increased p95 time to text in all four final runs. The scripts wait for the receipt to measure the two intervals separately. An application should submit immediately when the user is ready.
 
+For time to the last token, the [warm copy comparison](lookup/README.md) measures target-verified prompt lookup in the installed Python package.
+
 ## What the application saw
 
 Times are p95 milliseconds from the final [Python wheel](../../../hosts/message.py) and [Node package](../../../hosts/message.cjs). Each row includes 30 ordinary and 30 prepared turns. The first two columns measure time from submission to the first nonblank fragment. Preparation includes waiting for the receipt. The next column measures first text from the start of preparation on each turn, before taking p95. The last column measures the prepared stream through completion from submission.

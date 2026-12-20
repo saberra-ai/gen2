@@ -398,6 +398,8 @@ For a short decision, request just the answer and validate it. A tight output ca
 
 ### Speed up copying and small edits
 
+The [C ABI](../bindings/gen2-ffi/README.md#copy-or-edit-text-on-one-turn), [Python wheel](../bindings/gen2-python/README.md#copy-or-edit-text) and [Node package](../bindings/gen2-node/README.md#copy-or-edit-text-with-greedy-decoding) can request greedy decoding with a soft lookup budget per turn.
+
 When most of the answer already appears in the prompt, build with the experimental Cargo feature `llama-prompt-lookup` and opt in on that request. For a loaded model, try a short edit.
 
 ```rust

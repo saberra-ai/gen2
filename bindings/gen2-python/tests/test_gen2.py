@@ -6,13 +6,54 @@ import time
 import unittest
 from contextlib import aclosing
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from gen2 import Gen2, Gen2Error
+from gen2 import Conversation, Gen2, Gen2Error
 
 
 MODEL = os.environ.get("PIO_TEST_MODEL")
 SECOND = os.environ.get("PIO_TEST_SECOND_MODEL")
+
+
+class TurnOptionsTests(unittest.TestCase):
+    def test_invalid_options(self):
+        native = Mock()
+        native.gen2_v1_close.return_value.code = 0
+        with Conversation(native, 7) as chat:
+            with self.assertRaises(ValueError):
+                chat.start("draft", greedy=1)
+            with self.assertRaises(ValueError):
+                chat.start("draft", lookup_block_us=1)
+            for bad in (0, -1, 1.5, True, "1", 2**32):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    chat.start("draft", greedy=True, lookup_block_us=bad)
+            native.gen2_v1_start.assert_not_called()
+            native.gen2_v1_start_greedy.assert_not_called()
+
+    def test_older_library_only_accepts_default_turns(self):
+        native = Mock(spec=["gen2_v1_start", "gen2_v1_close"])
+        native.gen2_v1_start.return_value.code = 0
+        native.gen2_v1_close.return_value.code = 0
+        with Conversation(native, 7) as chat:
+            chat.start("draft")
+            for budget in (None, 16_000):
+                with self.assertRaises(NotImplementedError):
+                    chat.start("draft", greedy=True, lookup_block_us=budget)
+            native.gen2_v1_start.assert_called_once_with(7, b"draft", 128)
+
+    def test_lookup_rejection_does_not_retry(self):
+        native = Mock()
+        native.gen2_v1_close.return_value.code = 0
+        with Conversation(native, 7) as chat:
+            native.gen2_v1_start_greedy.return_value.code = -1
+            with self.assertRaises(Gen2Error) as exc:
+                chat.start("edit", 32, greedy=True, lookup_block_us=2**32 - 1)
+            self.assertEqual(exc.exception.code, -1)
+            native.gen2_v1_start_greedy.assert_called_once_with(7, b"edit", 32, 2**32 - 1)
+            native.gen2_v1_start.assert_not_called()
+            native.gen2_v1_start_greedy.return_value.code = 0
+            chat.start("reply", greedy=True)
+            native.gen2_v1_start_greedy.assert_called_with(7, b"reply", 128, 0)
 
 
 class CatalogTests(unittest.TestCase):
@@ -232,6 +273,33 @@ class CatalogTests(unittest.TestCase):
             self.assertTrue(drain(chat))
             self.assertEqual(chat.explain_analyze()["load"]["id"], load["id"])
             self.assertNotIn(MODEL, repr(load))
+
+    @unittest.skipUnless(MODEL and os.environ.get("GEN2_TEST_LOOKUP") == "1",
+                         "requires a local GGUF and prompt lookup support")
+    def test_live_prompt_lookup(self):
+        prompt = ("Copy this, changing north to south. Return only the sentence.\n"
+                  "The old bridge crosses the river just north of the market.")
+
+        async def copy(chat):
+            async for _ in chat.stream(prompt, 32, greedy=True, lookup_block_us=16_000):
+                pass
+
+        with self.ai.open(MODEL) as chat:
+            chat.load()
+            asyncio.run(asyncio.wait_for(copy(chat), 120))
+            plan = chat.explain_analyze()["schedule"]
+            self.assertEqual(plan["prompt_lookup"], "TryLookup")
+            self.assertEqual(plan["lookup_block_budget_us"], 16_000)
+            chat.start(prompt, 2, greedy=True, lookup_block_us=8_000)
+            drain(chat)
+            plan = chat.explain_analyze()["schedule"]
+            self.assertEqual(plan["prompt_lookup"], "OutputLimit")
+            self.assertEqual(plan["lookup_block_budget_us"], 8_000)
+            chat.start(prompt, 8, greedy=True)
+            drain(chat)
+            plan = chat.explain_analyze()["schedule"]
+            self.assertIsNone(plan.get("prompt_lookup"))
+            self.assertIsNone(plan.get("lookup_block_budget_us"))
 
     @unittest.skipUnless(MODEL, "requires a local GGUF")
     def test_prepare_only_the_next_message(self):

@@ -160,6 +160,7 @@ int main(int argc, char **argv) {
     assert(gen2_v1_load(h).code == GEN2_ERROR);
     assert(gen2_v1_load_report(h, buf, sizeof buf).code == GEN2_OK && strstr(buf, "\"id\":2,"));
     assert(gen2_v1_start(h, "hello", 8).code == GEN2_IDLE);
+    assert(gen2_v1_start_greedy(h, "hello", 8, 0).code == GEN2_IDLE);
     assert(gen2_v1_prepare_message(h, "hello").code == GEN2_IDLE);
     assert(gen2_v1_prepare_opening(h).code == GEN2_IDLE);
     assert(gen2_v1_preparation(h, NULL, 0).code == GEN2_IDLE);
@@ -192,6 +193,13 @@ int main(int argc, char **argv) {
         assert(strstr(load, "\"failure_code\":null") && strstr(load, "\"commits\":[{"));
         assert(!strstr(load, argv[1]));
         assert(gen2_v1_load(model).code == GEN2_OK);
+        assert(gen2_v1_start_greedy(model, NULL, 8, 0).code == GEN2_INVALID);
+        assert(gen2_v1_start_greedy(model, "hello", 0, 0).code == GEN2_INVALID);
+        const char *lookup = getenv("GEN2_TEST_LOOKUP");
+        if (lookup && !strcmp(lookup, "0")) {
+            assert(gen2_v1_start_greedy(model, "hello", 8, 16000).code == GEN2_INVALID);
+            assert(gen2_v1_poll(model, NULL, 0).code == GEN2_IDLE);
+        }
         char previous_id[64] = {0};
         for (int turn = 0; turn < 2; ++turn) {
             assert(gen2_v1_start(model, "Say hello", 16).code == GEN2_OK);
@@ -200,6 +208,7 @@ int main(int argc, char **argv) {
             assert(gen2_v1_report(model, NULL, 0).code == GEN2_PENDING);
             assert(gen2_v1_explain_analyze(model, NULL, 0).code == GEN2_PENDING);
             assert(gen2_v1_start(model, "busy", 8).code == GEN2_BUSY);
+            assert(gen2_v1_start_greedy(model, "busy", 8, 0).code == GEN2_BUSY);
             assert(gen2_v1_prepare_message(model, "busy").code == GEN2_BUSY);
             assert(gen2_v1_prepare_opening(model).code == GEN2_BUSY);
             if (turn) assert(gen2_v1_cancel(model).code == GEN2_OK);
@@ -259,7 +268,9 @@ int main(int argc, char **argv) {
             assert(gen2_v1_poll(model, NULL, 0).code == GEN2_IDLE);
         }
         assert(gen2_v1_prepare_message(model, "Count to 100").code == GEN2_OK);
-        assert(gen2_v1_start(model, "Count to 100", 512).code == GEN2_OK);
+        uint32_t limit = lookup && !strcmp(lookup, "1") ? 16000 : 0;
+        r = gen2_v1_start_greedy(model, "Count to 100", 512, limit);
+        assert(r.code == GEN2_OK && r.value == 1);
         shutdown_race(model);
     }
     puts("ABI v1 passed");

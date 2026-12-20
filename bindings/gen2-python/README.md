@@ -48,6 +48,35 @@ Run them off the UI thread. Closing stops any active worker and joins it.
 Use `aclosing` to cancel and drain the stream on an early exit. Reuse
 the conversation after it drains. Partial text remains in history.
 
+## Copy or edit text
+
+Pass `greedy=True` to `start()` or `stream()` for greedy decoding on one
+turn. To try prompt lookup, add `--features llama-prompt-lookup` to the
+native build command above and supply a soft time limit per block.
+
+```python
+async def edit(chat):
+    prompt = ("Copy this, changing north to south. Return only the sentence.\n"
+              "The old bridge crosses the river just north of the market.")
+    async with aclosing(chat.stream(prompt, 32, greedy=True, lookup_block_us=16_000)) as stream:
+        async for text in stream:
+            print(text, end="", flush=True)
+    schedule = chat.explain_analyze()["schedule"]
+    print(schedule["prompt_lookup"], schedule["lookup_block_budget_us"])
+```
+
+Use a positive 32-bit unsigned integer in microseconds for `lookup_block_us`.
+It requires `greedy=True`. Omit it or pass `None` for ordinary decoding.
+Older v1 libraries without `gen2_v1_start_greedy` raise `NotImplementedError`
+for greedy turns. Builds with that entry point and without the feature
+raise `Gen2Error` with code `-1` for lookup requests.
+
+`TryLookup` allows a trial. A token cap outside 4 through 4,096 yields
+`OutputLimit` on an otherwise eligible turn. The budget can reduce or stop
+future proposals. It cannot interrupt a running block. Lookup can change
+greedy answers and increase gaps between updates. See the
+[lookup guide](../../docs/embedded-runtime.md#speed-up-copying-and-small-edits).
+
 ## Prepare input before confirmation
 
 In a loaded conversation with a completed text turn, the app can authorize
@@ -172,3 +201,5 @@ the tests cover invalid requests, failed loads and artifact verification.
 The live tests use `PIO_TEST_MODEL` for Qwen3 0.6B Q4_K_M and
 `PIO_TEST_SECOND_MODEL` for Llama 3.2 3B Instruct Q4_K_M. The choice test
 requires the second model to be larger and both to fit individually.
+Set `GEN2_TEST_LOOKUP=1` with `PIO_TEST_MODEL` and a lookup-enabled library
+to test the schedule for eligible and short turns.
