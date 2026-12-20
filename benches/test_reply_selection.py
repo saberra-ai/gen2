@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 import unittest
 
-from reply_selection import check
+from reply_selection import check, check_catalog
 
 
 ROOT = Path(__file__).parent / "results/embedded/energy/replies"
@@ -54,3 +54,44 @@ class ReplySelection(unittest.TestCase):
             rows[3]["peaks"][field] = 2**64 - 1
             with self.assertRaisesRegex(ValueError, "memory"):
                 check(rows)
+
+def catalog(order):
+    path = ROOT / "catalog" / f"{order}.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+class ReplyCatalog(unittest.TestCase):
+    def test_replay_each_configuration_against_the_static_winner(self):
+        for order in ("forward", "reverse"):
+            rows = catalog(order)
+            self.assertEqual(rows[-1]["reverse"], order == "reverse")
+            check_catalog(rows)
+
+    def test_reject_changes_to_costs_and_selection(self):
+        for path, value, message in [
+            (("baseline", "host", "power_saving"), True, "host state"),
+            (("baseline", "completion", "estimates"), {}, "static estimates"),
+            (("baseline", "candidates", 2, "kv_type"), "F16", "cache precision"),
+            (("comparisons", 0, "evidence", "windows", 0, "latency"), "WithinLimit", "windows"),
+            (("comparisons", 1, "review", "challenger_id"), "qwen", "verdict"),
+            (("comparisons", 0, "selected"), "llama", "pair ranking"),
+            (("suggested_challenger",), "llama", "catalog ranking"),
+        ]:
+            with self.subTest(path=path):
+                rows = catalog("forward")
+                item = rows[-1]["decision"]
+                for key in path[:-1]:
+                    item = item[key]
+                item[path[-1]] = value
+                with self.assertRaisesRegex(ValueError, message):
+                    check_catalog(rows)
+
+    def test_reject_invalid_rounds(self):
+        rows = catalog("reverse")
+        rows[185]["measurement"]["Success"]["validation_us"] = -100
+        with self.assertRaisesRegex(ValueError, "time components"):
+            check_catalog(rows)
+        rows = catalog("forward")
+        rows[2], rows[1] = rows[1], rows[2]
+        with self.assertRaisesRegex(ValueError, "trial order"):
+            check_catalog(rows)

@@ -1980,6 +1980,35 @@ The [two-window gate](#evaluate-the-policy) still applies. When the comparison q
 
 Changing the cap requires fresh evidence. A retained conversation, a prompt batch override, or a one-shot `Request::generate` uses a separate path. The loaded model can serve other turns, so keep the deployed settings and session state consistent with the workload you measured. See the [paired CPU check](../benches/results/embedded/energy/replies/README.md).
 
+### Preview every eligible model for a complete reply
+
+Use `review_verified_replies` when the app has an approved catalog and wants advice before a policy change. Set a task, a quality floor, expected visible length and the output cap used for the trials. This example assumes the runtime owns the catalog. Use the same device and workload scope as the measurements.
+
+```rust
+use gen2::{Runtime, planning::{Calibration, CalibrationScope, ReplyCatalogReview, Task}};
+use std::time::Duration;
+
+fn compare(
+    runtime: &Runtime,
+    table: &Calibration,
+    scope: CalibrationScope<'_>,
+) -> gen2::Result<ReplyCatalogReview> {
+    runtime.auto()
+        .task(Task::Assistant)
+        .min_quality(90)
+        .context(2048)
+        .expected_output_tokens(12)
+        .completion_target(Duration::from_millis(100))
+        .review_verified_replies(table, scope, 32)
+}
+```
+
+- `baseline` contains the frozen EXPLAIN, including rejected models. The static winner must have a verified identity. Run the review before attaching a pair.
+- `comparisons` has one entry per eligible challenger. Each entry shows the two cost windows when available, the planner's verdict and the projected winner of that pair. An unverified challenger has an incompatible verdict. A missing observation for one model leaves other comparisons available.
+- `suggested_challenger` identifies the highest ranked alternative that passed the two-window gate and beat the control. A first-text deadline takes precedence over completion. Quality breaks ties before balanced time or power-saving energy. Check measured memory refusals even when there is no suggestion.
+
+The review loads no model and changes no dispatch settings. An applied comparison used measured costs inside that projection only. Test every option on held-out tasks before enabling any measured policy. The [three-configuration CPU comparison](../benches/results/embedded/energy/replies/catalog/README.md) illustrates why the median and p95 can favor different cache formats.
+
 ### Inspect a calibration decision
 
 Call `explain_detailed` on the calibrated request to inspect the same frozen preview as `explain`. Each window shows the control and challenger in that order. Both windows must show `MeetsGain` for the same metric. An `ExceedsLimit` on either metric in either window vetoes promotion. `WithinLimit` means the cost stayed within tolerance but missed the required gain.

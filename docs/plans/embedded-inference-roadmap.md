@@ -593,6 +593,8 @@ Run `tests/dflash2_public.rs` plus [paired benchmark runs](../../benches/results
 
 First compute recommendations without applying them. Compare the proposed choice to every eligible configuration on a bounded offline matrix. Hold back entire prompt families and device profiles. Compare fixed defaults, static planning, and learned planning on task success, p95 latency, energy, memory, and decision overhead.
 
+Use the [advisory catalog review](../embedded-runtime.md#preview-every-eligible-model-for-a-complete-reply) to compare each eligible option with the same frozen static winner. Verify each projected result against the explicit pair API. Record the [three-way comparison](../../benches/results/embedded/energy/replies/catalog/README.md) separately from automatic deployment.
+
 Enable learning per qualified device and workload only after repeated live runs show improvement without a quality or reliability regression. Keep the fixed policy for sparse or inconclusive cases. Require either a 10% reduction in p95 time to usable output or a 10% reduction in measured energy per successful task on the held-out profile. Require the other measured cost to stay within 5% of control. Treat these thresholds as provisional until M0 establishes measurement noise. Never run hidden calibration generations during interactive use. Expose the applied settings, evidence count, reason for a rejected alternative, and any fallback in the report.
 
 ## M7. Ship and qualify integrations

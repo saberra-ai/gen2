@@ -1026,6 +1026,10 @@ The [CPU extraction experiment](../../benches/results/embedded/energy/deadlines/
 
 [Fresh-session reply selection](../../benches/results/embedded/energy/replies/README.md) compared two CPU models at a 32-token limit with 10- and 16-token answers. Both launches chose Qwen over the static Llama choice. Caller p95 fell from 1,590 to 269 ms and from 1,916 to 331 ms. Each model passed 68 checks across six copying inputs withheld from calibration. Neither model completed one within 100 ms. The live test checked the text and committed load decisions. Offline replay verified the recorded outcomes, both comparison windows, pooled p95s and energy. Free-form answers and other devices remain unqualified.
 
+### Catalog advice before promotion
+
+[`review_verified_replies`](../embedded-runtime.md#preview-every-eligible-model-for-a-complete-reply) compares each eligible challenger with the static winner of one frozen plan. It preserves the original request. In [two CPU launches](../../benches/results/embedded/energy/replies/catalog/README.md), the static choice was Llama 3.2 3B and the recommendation was Qwen3 0.6B with F16 KV. With 18 held-out copies per configuration per launch, the Q8 cache gave Qwen a slightly faster median and a slower worst case. Both measured comparisons matched independent two-model plans. Reviews on a frozen preview took 11.7 and 12.7 microseconds at the median. The six held-out inputs use a single copy task. Different devices, other prompt families and deployment remain unqualified.
+
 ## Calibrated placement through a complete reply
 
 At `b1604ff5`, a qualified balanced pair ranks by measured completion p95 for every matched output bucket after first-visible lateness and quality. [Verified planner tests](../../tests/verified_calibration.rs) cover a case where a linear estimate and p95 prefer different variants, a binding first-text target, quality, power saving and a changed output length. Qualification checks two windows separately, then the planner ranks using the pooled 60 observations. Static requests keep their supplied costs.

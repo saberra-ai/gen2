@@ -29,6 +29,8 @@ Compare the two groups of 30 successful training pairs separately. Each must imp
 
 An initial check stopped when the caller finished before the controller published the result of pair 85. That partial launch is excluded. The probe now waits up to two seconds for publication without repeating the task. The archived runs used release executable SHA-256 `68fae227da3bf5015e9b16ed878abff142346db0428fcc194d57defbb391111d` and llama.cpp `8642541b255bfb5dc39cd351a178be09013a55d6`. Other endurance jobs shared the host.
 
+The [catalog preview](catalog/README.md) compares both Qwen cache formats against the same Llama baseline and measures all three on inputs withheld from that calibration.
+
 ## Reproduce
 
 Set `PIO_TEST_MODEL` and `PIO_TEST_SECOND_MODEL` to the [pinned Qwen and Llama files](../../../../fixtures/embedded/models.json). Run from the repository root on an Apple silicon Mac. The test uses the local SDK to verify the process meter layout.
