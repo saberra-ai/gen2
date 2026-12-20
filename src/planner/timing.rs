@@ -54,6 +54,7 @@ pub struct ControllerClock {
     pub(crate) yields: OnceLock<YieldStats>,
     pub(crate) priority: OnceLock<super::PriorityHandle>,
     pub(crate) refused_start: OnceLock<()>,
+    pub(crate) emergency_action: OnceLock<super::EmergencyAction>,
     #[cfg(feature = "backend-llamacpp")]
     pub(crate) prompt: OnceLock<Arc<crate::kv::PromptRequest>>,
     pub(crate) resume: OnceLock<Box<super::ResumeRequest>>,
@@ -302,6 +303,13 @@ impl Slot {
         }
         self.prefill
             .at_boundary(plan, self.prefill_policy(), quiet, window)
+    }
+
+    pub(crate) fn note_emergency_cancellation(&self) {
+        let _ = self
+            .clock
+            .emergency_action
+            .set(super::EmergencyAction::CancelledBackground);
     }
 
     pub(crate) fn priority(&self) -> Option<crate::Priority> {

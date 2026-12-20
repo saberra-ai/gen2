@@ -396,6 +396,7 @@ mod tests {
             #[cfg(feature = "validation")]
             validation: None,
             failure_code: None,
+            emergency_action: None,
             load: None,
             native: Default::default(),
             controller: ControllerTiming {

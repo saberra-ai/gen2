@@ -52,6 +52,25 @@ fn provider(model: &str, body: &str) -> (mockito::ServerGuard, mockito::Mock) {
 }
 
 #[test]
+fn explicit_remote_generation_is_independent_of_local_emergency_admission() {
+    use gen2::planning::{HostSignals, Pressure};
+
+    let (server, completions) = provider("remote", &sse(&[token("ok")]));
+    let runtime = Runtime::new().unwrap();
+    let model = runtime
+        .openai()
+        .base_url(format!("{}/v1", server.url()))
+        .model("remote")
+        .connect()
+        .unwrap();
+    let mut sample = HostSignals::at(std::time::Instant::now());
+    sample.pressure = Some(Pressure::Emergency);
+    assert!(runtime.update_host_signals(sample));
+    assert_eq!(model.generate("go").text().unwrap(), "ok");
+    completions.assert();
+}
+
+#[test]
 fn a_remote_model_generates_and_names_itself_on_the_wire() {
     let (server, completions) = provider("m", &sse(&[token("Hello"), token(", world")]));
     let runtime = Runtime::new().expect("a runtime builds");

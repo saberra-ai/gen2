@@ -441,6 +441,8 @@ Refresh on admission, host lifecycle changes, and bounded intervals during activ
 
 Never change an active model, quantization, exact context, or sampling settings to recover memory. On recovery, recheck admission and resume eligible jobs gradually. Avoid cycles of unloading and reloading the same model.
 
+For local text, verify [refusal and cancellation during a GPU wait](embedded-runtime-status.md#emergency-pressure-during-generation). Require a refused queue entry to release its charge before retry and withdraw its staged input. Stop disposable background work between steps, preserve partial replies and honor live promotion to foreground. Keep the dispatch decision frozen and report the later action separately. Check explicit remote work on a loopback server.
+
 ### 5.2 Audit every reservation and release
 
 Use `Runtime::admission_ledger` as the shared accounting path. It includes resident text and image models, speech, decisions, diarization, and reserved host work. Audit embeddings, reranking, draft contexts, snapshot copies, active media buffers, and utility workers for gaps and double counting. Use `reserve_working_memory` for transient allocations outside an existing plan.

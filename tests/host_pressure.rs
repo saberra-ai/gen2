@@ -486,3 +486,100 @@ fn change_limit_during_prefill(first_text: bool) -> gen2::Result<()> {
     assert_eq!(rt.admission_ledger()?.total_mb, Some(0));
     Ok(())
 }
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires a local PIO_TEST_MODEL GGUF"]
+fn native_emergency_releases_background_prefill_and_decode() -> gen2::Result<()> {
+    use gen2::{
+        Event, Priority, Session, model::ThinkingMode, output::FinishReason, planning::Outcome,
+    };
+
+    for decoding in [false, true] {
+        let rt = Runtime::builder()
+            .max_active_sessions(1)
+            .execution_history(4)
+            .shared_gpu_permit(true)
+            .build()?;
+        let model = rt
+            .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
+            .context(2048)
+            .load()?;
+        let mut session = Session::new();
+        let prompt = if decoding {
+            "Write out the integers from 1 through 100, one per line.".into()
+        } else {
+            " apple".repeat(1300)
+        };
+        let turn = model
+            .turn(&mut session)
+            .user(prompt)
+            .priority(Priority::Background)
+            .reasoning(ThinkingMode::Off)
+            .greedy()
+            .max_tokens(128);
+        let cancel = turn.canceller();
+        let id = turn.request_id().unwrap();
+        let mut stream = turn.stream()?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut first = None;
+        if decoding {
+            for event in stream.by_ref() {
+                if let Event::TextDelta(text) = event?
+                    && !text.is_empty()
+                {
+                    first = Some(text);
+                    break;
+                }
+            }
+            assert!(first.is_some());
+        } else {
+            while cancel.controller_timing().unwrap().cooperative_steps == 0 {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+        assert!(
+            cancel
+                .controller_timing()
+                .unwrap()
+                .slot_released_us
+                .is_none()
+        );
+        let mut sample = HostSignals::at(Instant::now());
+        sample.pressure = Some(Pressure::Emergency);
+        publish_host_sample(&rt, sample);
+        while cancel
+            .controller_timing()
+            .unwrap()
+            .slot_released_us
+            .is_none()
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        let reply = stream.finish()?;
+        assert_eq!(reply.finish_reason(), &FinishReason::Cancelled);
+        let report = rt.execution_report(id).unwrap();
+        assert_eq!(report.outcome, Outcome::Cancelled);
+        assert_eq!(
+            rt.explain_analyze(id).unwrap().emergency_action,
+            Some(gen2::planning::EmergencyAction::CancelledBackground)
+        );
+        if let Some(prefix) = first {
+            assert!(reply.text().starts_with(&prefix));
+            assert!(report.text_events > 0);
+        } else {
+            assert_eq!(report.text_events, 0);
+        }
+        println!(
+            "background decoding={decoding} steps={} text_events={} offload={:?}",
+            cancel.controller_timing().unwrap().cooperative_steps,
+            report.text_events,
+            model.info().offload
+        );
+        assert_eq!(rt.trim_idle()?, 1);
+        assert_eq!(rt.admission_ledger()?.total_mb, Some(0));
+    }
+    Ok(())
+}

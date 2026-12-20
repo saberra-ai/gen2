@@ -1498,6 +1498,10 @@ fn run_loop_with_engine(
         });
         refresh_active_turns(&mut state, !pending.is_empty());
         let mut plan = policy.signals.schedule();
+        if !policy.remote && !plan.host.allows_local_start() {
+            pending.retain_mut(|job| !job.refuse_local_start(&state));
+            lifecycle::stop_background_work(&mut state);
+        }
         #[cfg(feature = "backend-llamacpp")]
         if state.spare_context.occupied()
             && (!plan.prewarm_allowed

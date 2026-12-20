@@ -1170,6 +1170,16 @@ fn admit_slot(
         );
         return true;
     }
+    refuse_busy_start(state, clock, tx, "all session slots are occupied");
+    false
+}
+
+pub(super) fn refuse_busy_start(
+    state: &ControllerState,
+    clock: Option<&crate::planning::ControllerClock>,
+    tx: &std::sync::mpsc::SyncSender<ControllerEvent>,
+    message: &str,
+) {
     if let Some(clock) = clock {
         let _ = clock.refused_start.set(());
     }
@@ -1178,10 +1188,9 @@ fn admit_slot(
         tx,
         ControllerEvent::Error {
             code: "busy".into(),
-            message: "all session slots are occupied".into(),
+            message: message.into(),
         },
     );
-    false
 }
 
 fn handle_chat_command(

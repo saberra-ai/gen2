@@ -291,6 +291,14 @@ let reply = result?;
 
 The version 1 analysis joins a turn report with controller timing, scheduling waits, prompt batches, decode timing, cache decisions and any draft decision. Compare `draft_at_dispatch` with `draft` to see a later veto. A failure code identifies the category without copying a backend message. A read runs no inference and returns an owned snapshot. After a stream ends, a later read can include the controller's release time. An unfinished or evicted request has no entry.
 
+For a local text turn, `analysis.emergency_action` records what Gen2 did under host emergency memory pressure. The frozen schedule still describes dispatch. For example, a turn accepted at normal pressure can report `RefusedInQueue` if pressure rises before it gets the GPU. JSON omits the field when Gen2 took no emergency action.
+
+| Emergency action | Result | Session effect |
+| --- | --- | --- |
+| `RefusedAtSubmission` | `Error::Busy` before queue admission | No new messages |
+| `RefusedInQueue` | `Error::Busy` before controller start | The pending input is withdrawn |
+| `CancelledBackground` | `FinishReason::Cancelled` for an active background turn | Any partial reply is preserved |
+
 After `controller.slot_released_us` is available, `analysis.decode` reports the number of backend calls during generation, their combined wall time and the durations of the first and longest calls. The field is absent when no call ran. A call can return buffered data, process multiple tokens, fail or report the end of the stream. Use completion token counts and delivery clocks for throughput. The call durations include host-side sampling and any native waits inside the call. They exclude time spent waiting for the scheduler and sending events to the caller. The first call can include the wait for outstanding prompt work. These measurements do not force a GPU synchronization.
 
 For ordinary llama.cpp text, `decode.first_sample` splits the first successful sampling step into two intervals. `sample_us` includes waiting for the prompt logits, applying any grammar and choosing a token. `advance_us` measures the native call that adds the chosen token to the context. An end token needs no advance. For a [capped one-shot reply](../benches/results/embedded/decode/README.md#one-shot-session-lifetime), the ordinary llama.cpp text path can also omit the final advance. If the cap is one, `advance_us` is absent. A turn on a reusable session still advances its context. Both intervals are already part of `decode.total_us`. A filter can hold text or release multiple events, so use the caller's first text delta for visible latency.
@@ -603,7 +611,9 @@ The eight-token suggestion matches the initial probe used for long prompts. Shor
 
 Use `runtime.host_state().allows_local_start()` to preview the emergency pressure check shared by local text turns and [Bark transcription](../tools/bark/README.md). This checks the latest host signal, including the five-second recovery hold. Memory admission and queue limits apply separately.
 
-Emergency pressure returns `Error::Busy` for a new local text turn and `SpeechError::ResourceLimit` for a new Bark recording. A queued recording checks again when the worker takes it. If it cannot start, the worker returns the error and discards the recording. A running transcription can finish. The host can still cancel it. Wait for `shutdown()` on a worker if you need to reclaim the speech reservation before starting another model.
+Emergency pressure refuses queued and new local text turns with `Error::Busy`. At the next cooperative boundary Gen2 stops active local background generation and releases its slot. A foreground turn already running can finish, including a preview promoted before that boundary. An explicitly connected remote model stays on its chosen route. Pressure never redirects a local request to a remote service.
+
+Bark returns `SpeechError::ResourceLimit` for a new recording during emergency pressure. A queued recording checks again when the worker takes it. If it cannot start, the worker returns the error and discards the recording. A running transcription can finish. The host can still cancel it. Wait for `shutdown()` on a worker if you need to reclaim the speech reservation before starting another model.
 
 A loaded Laya decision worker and a NeMo diarizer check the same emergency policy at submission and again when taking a job. A refused job returns `DecisionError::ResourceLimit` or `DiarizationError::ResourceLimit`. A decision or diarization stream already in progress can finish. The host can cancel it. When stopping Laya, wait for `shutdown()` to finish before reusing its memory allowance. The worker releases queued inputs before returning its reservation.
 

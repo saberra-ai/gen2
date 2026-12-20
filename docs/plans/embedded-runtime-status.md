@@ -281,6 +281,23 @@ cargo test --locked --features tokio --lib -- --test-threads=4 occupied_slot \
   queued_cancellation_without queued_deadline dropping_a_queued_stream host_limits_busy
 ```
 
+### Emergency pressure during generation
+
+With a peer holding the only shared GPU permit, a queued foreground turn previously waited past a one-second observation window. A background generation already in progress held its session slot past a second test's two-second limit. The [queue test](../../src/api/runtime.rs) now receives `Busy` while the peer still holds the permit, with no new grant and no backend session start. The turn leaves the serialized conversation unchanged with history enabled or disabled. The [active test](../../src/controller/tests/soak.rs) observes the release while the peer is still running and retains the first text fragment. A separate preview promoted before the next tick finishes normally. An explicitly configured [loopback provider](../../tests/remote_runtime.rs) remains usable.
+
+The controller checks the live host observation before seeking a permit. [Execution analysis](../embedded-runtime.md) distinguishes a late `RefusedInQueue` from `RefusedAtSubmission`. An interrupted background turn records `CancelledBackground`. Ordinary user cancellation omits the field. A system job interrupted during execution returns a coded cancellation so a partial answer cannot be mistaken for a successful result. The twelve focused library tests passed in all twelve launches with four test threads.
+
+The [native test](../../tests/host_pressure.rs) ran five times per GGUF, alternating model order across pairs. Each launch used a fresh runtime for each interruption point, one active session slot and a 2,048-token context. The host published synthetic emergency pressure after the first cooperative prompt step or after the first visible text. All [20 interruptions](../../benches/results/embedded/latency/emergency.jsonl) released the slot before the caller finished draining the stream and reported `CancelledBackground`. During prefill both models emitted zero text events. During decode both retained the observed prefix and reported two text events. An idle trim then released the model and returned the ledger to zero. The M4 Pro offloaded all 29 layers of both models. These are ordering and cleanup checks. They do not measure cancellation latency or real operating system memory pressure.
+
+```sh
+cargo test --offline --locked --no-default-features --lib -- --test-threads=4 \
+  emergency_ cancelled_background_releases dropping_a_queued_stream_releases \
+  a_queued_deadline_can_expire
+cargo test --offline --locked --release --no-default-features --features backend-llamacpp \
+  --test host_pressure -- --ignored --test-threads=1 --nocapture \
+  native_emergency_releases_background_prefill_and_decode
+```
+
 ## Speech admission and release
 
 Local text turns and Bark share the planner's emergency pressure check. Bark checks each recording at submission and before worker activation. An active 60-second recording finished during pressure. New and queued work returned `SpeechError::ResourceLimit`. A new recording succeeded after recovery. The existing speech reservation covers bounded PCM inputs. A short clip now releases unused capacity from a caller's oversized vector.

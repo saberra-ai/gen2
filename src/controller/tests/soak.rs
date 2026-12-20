@@ -779,6 +779,15 @@ fn first_gpu_grant_before_aging() -> Option<bool> {
 
 #[test]
 fn cancelled_background_releases_its_slot_while_another_controller_holds_the_gpu() {
+    background_stops_before_next_grant(false);
+}
+
+#[test]
+fn emergency_stops_active_background_work_before_the_next_gpu_grant() {
+    background_stops_before_next_grant(true);
+}
+
+fn background_stops_before_next_grant(emergency: bool) {
     use crate::{Priority, Runtime, Session, output::FinishReason};
     let rt = Runtime::builder()
         .execution_history(4)
@@ -800,12 +809,12 @@ fn cancelled_background_releases_its_slot_while_another_controller_holds_the_gpu
     foreground.block_next_prefill(held.clone());
     let primary = rt.scripted_in(foreground, 0);
     let mut session = Session::new();
-    let peer = background
+    let turn = background
         .turn(&mut session)
         .user("index")
-        .priority(Priority::Background)
-        .stream()
-        .unwrap();
+        .priority(Priority::Background);
+    let id = turn.request_id().unwrap();
+    let peer = turn.stream().unwrap();
     let active = first_token.wait_until_reached();
     let request = primary.generate("answer").stream().unwrap();
     let waiting = wait_for_gpu(|| rt.gpu_permit_stats().unwrap().waiters == 1);
@@ -814,7 +823,13 @@ fn cancelled_background_releases_its_slot_while_another_controller_holds_the_gpu
     let queued = wait_for_gpu(|| rt.gpu_permit_stats().unwrap().waiters == 1);
     let stop = peer.canceller();
     let before = rt.gpu_permit_stats().unwrap();
-    stop.cancel();
+    if emergency {
+        let mut sample = crate::planning::HostSignals::at(std::time::Instant::now());
+        sample.pressure = Some(crate::planning::Pressure::Emergency);
+        crate::api::runtime::host::publish_host_sample(&rt, sample);
+    } else {
+        stop.cancel();
+    }
     let released = wait_for_gpu(|| {
         let stats = rt.gpu_permit_stats().unwrap();
         stats.busy
@@ -829,5 +844,92 @@ fn cancelled_background_releases_its_slot_while_another_controller_holds_the_gpu
     let reply = peer.finish().unwrap();
     assert_eq!(reply.finish_reason(), &FinishReason::Cancelled);
     assert_eq!(reply.text(), "partial");
+    let analysis = rt.explain_analyze(id).unwrap();
+    assert_eq!(
+        analysis.emergency_action,
+        emergency.then_some(crate::planning::EmergencyAction::CancelledBackground)
+    );
+    assert_eq!(
+        serde_json::to_value(analysis)
+            .unwrap()
+            .get("emergency_action")
+            .is_some(),
+        emergency
+    );
     assert_eq!(request.finish().unwrap().text(), "primary");
+}
+
+#[test]
+fn emergency_distinguishes_active_and_queued_system_work() {
+    use crate::{
+        controller::SystemTask,
+        planning::{HostSignals, Pressure},
+    };
+    use std::{sync::mpsc, time::Instant};
+    let rt = crate::Runtime::new().unwrap();
+    let script = Script::new().say(["unexpected"]);
+    let gate = Gate::new();
+    script.block_next_prefill(gate.clone());
+    let model = rt.scripted_in(script.clone(), 0);
+    let submit = |id: &str| {
+        let (tx, rx) = mpsc::sync_channel(8);
+        model
+            .engine()
+            .send(ControllerCmd::SystemInfer {
+                task: SystemTask::Title,
+                chat_id: id.into(),
+                messages: vec![crate::types::message::Message::user("name this")],
+                gen_spec: Default::default(),
+                thinking: Default::default(),
+                model_id: None,
+                model_size_bytes: None,
+                required_node: None,
+                tx,
+            })
+            .unwrap();
+        rx
+    };
+    let active = submit("active");
+    assert!(gate.wait_until_reached());
+    let pending = submit("pending");
+    let mut sample = HostSignals::at(Instant::now());
+    sample.pressure = Some(Pressure::Emergency);
+    crate::api::runtime::host::publish_host_sample(&rt, sample);
+    gate.open();
+    for (rx, expected) in [(active, "cancelled"), (pending, "busy")] {
+        let event = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(&event,ControllerEvent::Error {code,..} if code==expected),
+            "{event:?}"
+        );
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+    assert_eq!(script.live_sessions(), 0);
+    assert_eq!(script.count("pull"), 0);
+}
+
+#[test]
+fn emergency_keeps_a_preview_promoted_before_the_next_tick() {
+    use crate::{
+        Priority,
+        planning::{HostSignals, Pressure},
+    };
+    let rt = crate::Runtime::new().unwrap();
+    let script = Script::new().say(["keep"]);
+    let gate = Gate::new();
+    script.block_next_prefill(gate.clone());
+    let model = rt.scripted_in(script, 0);
+    let preview = model.generate("preview").priority(Priority::Background);
+    let handle = preview.priority_handle();
+    let stream = preview.stream().unwrap();
+    assert!(gate.wait_until_reached());
+    handle.set(Priority::Foreground);
+    let mut emergency = HostSignals::at(std::time::Instant::now());
+    emergency.pressure = Some(Pressure::Emergency);
+    crate::api::runtime::host::publish_host_sample(&rt, emergency);
+    gate.open();
+    assert_eq!(stream.finish().unwrap().text(), "keep");
 }

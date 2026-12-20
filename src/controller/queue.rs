@@ -6,6 +6,7 @@ use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Scheduling {
+    pub(crate) remote: bool,
     pub(crate) reuse_one_shot_contexts: bool,
     max_jobs: usize,
     max_bytes: usize,
@@ -18,6 +19,7 @@ pub(crate) struct Scheduling {
 impl Default for Scheduling {
     fn default() -> Self {
         Self {
+            remote: false,
             reuse_one_shot_contexts: false,
             max_jobs: 512,
             max_bytes: 64 * 1024 * 1024,
@@ -378,7 +380,46 @@ impl Envelope {
     }
 
     pub fn dequeue(mut self) -> ControllerCmd {
-        if let Some(mut r) = self.reservation {
+        self.release_reservation();
+        self.cmd
+    }
+
+    pub(super) fn refuse_local_start(&mut self, state: &super::ControllerState) -> bool {
+        let now = Instant::now();
+        if matches!(self.cmd, ControllerCmd::PushMicrophone { .. })
+            || self.wakeup(now).is_some_and(|limit| limit <= now)
+        {
+            return false;
+        }
+        #[cfg(feature = "backend-llamacpp")]
+        if let Some(request) = self.cmd.prompt() {
+            request.finish(crate::kv::PromptStatus::Revoked);
+            return true;
+        }
+        self.release_reservation();
+        let (clock, tx) = match &self.cmd {
+            ControllerCmd::RunTurn { clock, tx, .. } => (clock.as_deref(), tx),
+            ControllerCmd::StartChat { tx, .. }
+            | ControllerCmd::ContinueChat { tx, .. }
+            | ControllerCmd::SystemInfer { tx, .. } => (None, tx),
+            _ => unreachable!("only queued model starts reach emergency refusal"),
+        };
+        if let Some(clock) = clock {
+            let _ = clock
+                .emergency_action
+                .set(crate::planning::EmergencyAction::RefusedInQueue);
+        }
+        super::commands::refuse_busy_start(
+            state,
+            clock,
+            tx,
+            "emergency memory pressure prevents starting local inference",
+        );
+        true
+    }
+
+    fn release_reservation(&mut self) {
+        if let Some(mut r) = self.reservation.take() {
             if let Some(payload) = r.release()
                 && let ControllerCmd::RunTurn { messages, .. } = &mut self.cmd
             {
@@ -394,7 +435,6 @@ impl Envelope {
             }
             tracing::debug!(target: "gen2::scheduler", queue_delay_us = r.enqueued.elapsed().as_micros() as u64, queued_bytes = r.bytes, "job dequeued");
         }
-        self.cmd
     }
 }
 

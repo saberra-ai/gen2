@@ -2018,8 +2018,10 @@ impl RemoteModelBuilder {
         })?;
         let key = self.api_key.unwrap_or_default();
         let inner = &self.runtime.inner;
+        let mut scheduling = inner.scheduler.clone();
+        scheduling.remote = true;
         let builder = Engine::builder()
-            .scheduling(inner.scheduler.clone())
+            .scheduling(scheduling)
             .kv_cache(inner.kv_cache.clone())
             .settings(inner.settings.clone())
             .config(inner.config.clone())
@@ -2683,6 +2685,86 @@ mod tests {
         gate.open();
         assert_eq!(running.finish().unwrap().text(), "first");
         assert_eq!(next.finish().unwrap().text(), "next");
+    }
+
+    #[test]
+    fn emergency_refuses_queued_turns_without_a_gpu_grant() {
+        use crate::{
+            Priority, Session,
+            planning::{HostSignals, Pressure},
+            test_support::Gate,
+        };
+        use std::time::Duration;
+
+        for (priority, history) in [(Priority::Foreground, 4), (Priority::Background, 0)] {
+            let rt = Runtime::builder()
+                .execution_history(history)
+                .queue_limits(1, 4096)
+                .shared_gpu_permit(true)
+                .build()
+                .unwrap();
+            let gate = Gate::new();
+            let owner = Script::new().on_gpu().say(["first"]);
+            owner.block_next_prefill(gate.clone());
+            let first = rt.scripted_in(owner, 0);
+            let peer = Script::new().on_gpu().say(["next"]);
+            let second = rt.scripted_in(peer.clone(), 0);
+            let running = first.generate("occupy").stream().unwrap();
+            assert!(gate.wait_until_reached());
+            let mut waiting = Session::new();
+            waiting.push_user("kept");
+            let before = serde_json::to_vec(&waiting).unwrap();
+            let turn = second.turn(&mut waiting).user("queued").priority(priority);
+            let id = turn.request_id();
+            let stream = turn.stream().unwrap();
+            let end = Instant::now() + Duration::from_secs(2);
+            while rt.gpu_permit_stats().unwrap().waiters != 1 && Instant::now() < end {
+                std::thread::yield_now();
+            }
+            let queued = rt.gpu_permit_stats().unwrap();
+            let mut sample = HostSignals::at(Instant::now());
+            sample.pressure = Some(Pressure::Emergency);
+            host::publish_host_sample(&rt, sample);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let _ = tx.send(stream.finish());
+                });
+                let result = rx.recv_timeout(Duration::from_secs(1));
+                let status = rt.gpu_permit_stats().unwrap();
+                gate.open();
+                assert_eq!(queued.waiters, 1);
+                assert!(matches!(result, Ok(Err(Error::Busy))), "{result:?}");
+                assert_eq!(status.grants, queued.grants);
+                assert!(status.busy);
+            });
+            assert_eq!(serde_json::to_vec(&waiting).unwrap(), before);
+            if let Some(id) = id {
+                let report = rt.execution_report(id).unwrap();
+                assert_eq!(report.outcome, crate::planning::Outcome::Refused);
+                assert!(report.queue_delay_us.is_some());
+                assert_eq!(rt.controller_timing(id).unwrap().started_us, None);
+                let analysis = rt.explain_analyze(id).unwrap();
+                assert_eq!(analysis.failure_code, Some("busy"));
+                assert_eq!(
+                    analysis.emergency_action,
+                    Some(crate::planning::EmergencyAction::RefusedInQueue)
+                );
+                assert!(analysis.to_string().contains("RefusedInQueue"));
+                let next = second.turn(&mut waiting).user("retry");
+                let retry_id = next.request_id().unwrap();
+                assert!(matches!(next.run(), Err(Error::Busy)));
+                let refused = rt.explain_analyze(retry_id).unwrap();
+                assert_eq!(
+                    refused.emergency_action,
+                    Some(crate::planning::EmergencyAction::RefusedAtSubmission)
+                );
+                assert!(refused.report.queue_delay_us.is_none());
+                assert_eq!(serde_json::to_vec(&waiting).unwrap(), before);
+            }
+            assert_eq!(peer.count("start_session"), 0);
+            assert_eq!(running.finish().unwrap().text(), "first");
+        }
     }
 
     #[test]

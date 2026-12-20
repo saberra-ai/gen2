@@ -119,6 +119,15 @@ pub struct LoadCommit {
     pub calibration_evidence: Option<Box<super::CalibrationEvidence>>,
 }
 
+/// Action taken on a local turn because of host emergency memory pressure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum EmergencyAction {
+    RefusedAtSubmission,
+    RefusedInQueue,
+    CancelledBackground,
+}
+
 /// Detached observation of a terminal turn. Read again after controller
 /// teardown to pick up late release and cancellation measurements.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -131,6 +140,8 @@ pub struct ExecutionAnalysis {
     pub validation: Option<super::ValidationReport>,
     /// A recognized error category, without backend messages or arbitrary codes.
     pub failure_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emergency_action: Option<EmergencyAction>,
     /// Only handles obtained through the load planner have a parent trace.
     pub load: Option<LoadTrace>,
     pub controller: super::ControllerTiming,
@@ -223,6 +234,9 @@ impl fmt::Display for ExecutionAnalysis {
                 "Live prefix   {} of {} tokens at {} µs",
                 boundary.input.retained_tokens, boundary.input.prompt_tokens, boundary.observed_us
             )?;
+        }
+        if let Some(action) = self.emergency_action {
+            writeln!(f, "Emergency memory pressure   {action:?}")?;
         }
         if let Some(code) = self.failure_code {
             writeln!(f, "Failure {code}")?;
@@ -536,6 +550,7 @@ impl History {
             #[cfg(feature = "validation")]
             validation: clock.validation.get().map(|v| v.snapshot()),
             failure_code,
+            emergency_action: clock.emergency_action.get().copied(),
             load: load.as_deref().cloned(),
             controller: clock.snapshot(),
             #[cfg(feature = "backend-llamacpp")]

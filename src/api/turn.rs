@@ -1200,9 +1200,15 @@ impl<'a> Turn<'a> {
         {
             return Err(Error::DeadlineExceeded);
         }
-        if (priority == crate::Priority::Background && !schedule.background_allowed)
-            || (self.model.loaded().source.is_local() && !schedule.host.allows_local_start())
-        {
+        if self.model.loaded().source.is_local() && !schedule.host.allows_local_start() {
+            if let Some(clock) = &clock {
+                let _ = clock
+                    .emergency_action
+                    .set(crate::planning::EmergencyAction::RefusedAtSubmission);
+            }
+            return Err(Error::Busy);
+        }
+        if priority == crate::Priority::Background && !schedule.background_allowed {
             return Err(Error::Busy);
         }
         let pin = residency.pin?;

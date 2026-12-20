@@ -68,6 +68,27 @@ pub(super) fn finalize_runtime_session(
     }
 }
 
+pub(super) fn stop_background_work(state: &mut super::ControllerState) {
+    for (_, chat) in state.chats.extract_if(|_, chat| {
+        chat.should_tick() && !matches!(chat.workload, WorkloadKind::PrimaryChat)
+    }) {
+        if let Some(slot) = &chat.slot
+            && !chat.cancel.load(Ordering::Acquire)
+        {
+            slot.note_emergency_cancellation();
+        }
+        let event = if chat.workload.is_system_task() {
+            ControllerEvent::Error {
+                code: "cancelled".into(),
+                message: "system inference stopped under emergency memory pressure".into(),
+            }
+        } else {
+            ControllerEvent::Stopped
+        };
+        finalize_runtime_session(&state.engine, chat, &state.metrics, Some(event));
+    }
+}
+
 /// Remove a runtime from the map (if present) and finalize its engine session once.
 pub(super) fn terminate_runtime(
     engine: &Engine,
