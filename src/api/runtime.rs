@@ -211,7 +211,7 @@ pub(crate) struct Loaded {
     pub(crate) draft_configured: bool,
     binding: Option<planning::Binding>,
     #[cfg(feature = "backend-llamacpp")]
-    pub(super) calibration_variant: Option<crate::planning::CalibrationVariant>,
+    pub(super) calibration_variant: std::sync::OnceLock<crate::planning::CalibrationVariant>,
     pub(crate) load_preview: Option<crate::planning::LoadPreview>,
     pub(crate) memory_plan: Option<crate::residency_policy::ModelMemoryPlan>,
     pub(crate) engine: Engine,
@@ -268,7 +268,7 @@ impl Loaded {
             draft_configured: false,
             binding: None,
             #[cfg(feature = "backend-llamacpp")]
-            calibration_variant: None,
+            calibration_variant: std::sync::OnceLock::new(),
             load_preview: None,
             memory_plan: None,
             engine,
@@ -1188,8 +1188,8 @@ impl Runtime {
         loaded.draft_configured = draft_configured;
         loaded.binding = binding.cloned();
         #[cfg(feature = "backend-llamacpp")]
-        {
-            loaded.calibration_variant = plan.and_then(|p| p.calibration_variant(concurrent));
+        if let Some(plan) = plan {
+            plan.bind_calibration(&loaded, concurrent);
         }
         loaded.memory_plan = memory_plan;
         if let Some(plan) = plan {

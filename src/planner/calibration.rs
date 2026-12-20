@@ -78,14 +78,74 @@ impl super::PrefillPolicy {
     }
 }
 
+/// Why a one-shot request has no applicable forecast. The request can still run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub enum ForecastMiss {
+    NoContextPlan,
+    PromptLookup,
+    ResidencyMismatch,
+    ContextMismatch,
+    VariantMismatch,
+    PowerMismatch,
+    InsufficientEvidence { successes: usize, required: usize },
+}
+
+/// Frozen decision from a schedule and the caller's calibration table.
+/// No artifact, device or workload fingerprints are included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct GenerationForecast {
+    pub version: u8,
+    /// False means the host is responsible for matching the loaded variant.
+    pub verified_load: bool,
+    pub expected_context: Option<GenerationContext>,
+    pub outcome: std::result::Result<ReplyForecast, ForecastMiss>,
+}
+
+impl std::fmt::Display for GenerationForecast {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let source = if self.verified_load {
+            "verified load"
+        } else {
+            "host supplied"
+        };
+        writeln!(f, "Variant  {source}")?;
+        if let Some(context) = self.expected_context {
+            writeln!(f, "Expected context  {context:?}")?;
+        }
+        match self.outcome {
+            Ok(cost) => write!(
+                f,
+                "First visible p95  {:?}\nCompletion p95  {:?}\nSuccessful trials  {}",
+                cost.first_visible_p95, cost.completion_p95, cost.successes
+            ),
+            Err(reason) => write!(f, "Forecast unavailable  {reason:?}"),
+        }
+    }
+}
+
 impl super::SchedulePlan {
-    pub(crate) fn matches_calibration(&self, base: &CalibrationKey) -> bool {
-        self.calibration_variant
-            .is_none_or(|v| v.digest == base.variant && v.context_tokens == base.context_tokens)
-            && self
-                .host
-                .power_saving
-                .is_none_or(|saving| saving == base.power_saving)
+    pub(crate) fn check_calibration(
+        &self,
+        base: &CalibrationKey,
+    ) -> std::result::Result<(), ForecastMiss> {
+        if let Some(variant) = self.calibration_variant {
+            if variant.context_tokens != base.context_tokens {
+                return Err(ForecastMiss::ContextMismatch);
+            }
+            if variant.digest != base.variant {
+                return Err(ForecastMiss::VariantMismatch);
+            }
+        }
+        if self
+            .host
+            .power_saving
+            .is_some_and(|saving| saving != base.power_saving)
+        {
+            return Err(ForecastMiss::PowerMismatch);
+        }
+        Ok(())
     }
 
     pub(crate) fn prefill_key(&self, mut base: CalibrationKey) -> CalibrationKey {
@@ -111,18 +171,49 @@ impl super::SchedulePlan {
         table: &Calibration,
         base: CalibrationKey,
     ) -> Option<ReplyForecast> {
+        self.explain_generation_forecast(table, base).outcome.ok()
+    }
+
+    /// Explain the same estimate as [Self::generation_forecast] without updating
+    /// the table, loading a model or starting inference.
+    pub fn explain_generation_forecast(
+        &self,
+        table: &Calibration,
+        base: CalibrationKey,
+    ) -> GenerationForecast {
+        GenerationForecast {
+            version: 1,
+            verified_load: self.calibration_variant.is_some(),
+            expected_context: self.expected_context,
+            outcome: self.forecast_outcome(table, base),
+        }
+    }
+
+    fn forecast_outcome(
+        &self,
+        table: &Calibration,
+        base: CalibrationKey,
+    ) -> std::result::Result<ReplyForecast, ForecastMiss> {
         #[cfg(feature = "llama-prompt-lookup")]
         if self.prompt_lookup.is_some() {
-            return None;
+            return Err(ForecastMiss::PromptLookup);
         }
-        let context = self.expected_context?;
-        if context == GenerationContext::Unobserved
-            || (context == GenerationContext::Reused && !base.warm)
-            || !self.matches_calibration(&base)
-        {
-            return None;
+        let context = self
+            .expected_context
+            .filter(|c| *c != GenerationContext::Unobserved)
+            .ok_or(ForecastMiss::NoContextPlan)?;
+        if context == GenerationContext::Reused && !base.warm {
+            return Err(ForecastMiss::ResidencyMismatch);
         }
-        table.reply_forecast(self.prefill_key(base).for_generation(context))
+        self.check_calibration(&base)?;
+        let key = self.prefill_key(base).for_generation(context);
+        let samples = table.samples(key).unwrap_or_default();
+        samples
+            .forecast()
+            .ok_or(ForecastMiss::InsufficientEvidence {
+                successes: samples.rows.len(),
+                required: WINDOW,
+            })
     }
 }
 
@@ -1162,6 +1253,10 @@ fn generation_forecast_requires_exact_context_and_environment() {
     fill(&mut table, base, 10);
     fill(&mut table, base.for_generation(Created), 20);
     let mut plan = super::HostState::default().schedule();
+    assert_eq!(
+        plan.explain_generation_forecast(&table, base).outcome,
+        Err(ForecastMiss::NoContextPlan)
+    );
     assert_eq!(plan.generation_forecast(&table, base), None);
     plan = plan.for_generation(true, true, true);
     plan.expected_context = Some(Created);
@@ -1179,22 +1274,53 @@ fn generation_forecast_requires_exact_context_and_environment() {
         let mut lookup = plan;
         lookup.prompt_lookup = Some(policy);
         assert_eq!(lookup.generation_forecast(&table, base), None);
+        assert_eq!(
+            lookup.explain_generation_forecast(&table, base).outcome,
+            Err(ForecastMiss::PromptLookup)
+        );
     }
     plan.expected_context = Some(Reused);
     assert_eq!(plan.generation_forecast(&table, base), None);
+    let before = table.export().unwrap();
+    let missing = plan.explain_generation_forecast(&table, base);
+    assert_eq!(
+        missing.outcome,
+        Err(ForecastMiss::InsufficientEvidence {
+            successes: 0,
+            required: WINDOW
+        })
+    );
+    assert_eq!(table.export().unwrap(), before);
     fill(&mut table, base.for_generation(Reused), 30);
+    assert!(missing.outcome.is_err());
     let verified = CalibrationVariant {
         digest: base.variant,
         context_tokens: base.context_tokens,
     };
     let public = serde_json::to_value(plan).unwrap();
+    assert!(!plan.explain_generation_forecast(&table, base).verified_load);
     plan.calibration_variant = Some(verified);
     assert_eq!(serde_json::to_value(plan).unwrap(), public);
+    let matched = plan.explain_generation_forecast(&table, base);
+    assert!(matched.verified_load);
+    assert_eq!(matched.outcome.ok(), plan.generation_forecast(&table, base));
     let mut changed = plan;
     changed.calibration_variant.as_mut().unwrap().digest[0] ^= 1;
     assert_eq!(changed.generation_forecast(&table, base), None);
+    let mismatch = changed.explain_generation_forecast(&table, base);
+    assert_eq!(
+        serde_json::to_value(mismatch).unwrap(),
+        serde_json::json!({
+            "version": 1, "verified_load": true, "expected_context":"Reused", "outcome":{"Err":"VariantMismatch"}
+        })
+    );
+    assert!(mismatch.to_string().contains("VariantMismatch"));
     changed = plan;
     changed.calibration_variant.as_mut().unwrap().context_tokens += 1;
+    assert_eq!(
+        changed.explain_generation_forecast(&table, base).outcome,
+        Err(ForecastMiss::ContextMismatch)
+    );
     assert_eq!(changed.generation_forecast(&table, base), None);
     assert_eq!(
         plan.generation_forecast(&table, base)
@@ -1208,6 +1334,14 @@ fn generation_forecast_requires_exact_context_and_environment() {
     };
     fill(&mut table, cold.for_generation(Reused), 40);
     assert_eq!(plan.generation_forecast(&table, cold), None);
+    assert_eq!(
+        plan.explain_generation_forecast(&table, cold).outcome,
+        Err(ForecastMiss::ResidencyMismatch)
+    );
     plan.host.power_saving = Some(true);
+    assert_eq!(
+        plan.explain_generation_forecast(&table, base).outcome,
+        Err(ForecastMiss::PowerMismatch)
+    );
     assert_eq!(plan.generation_forecast(&table, base), None);
 }

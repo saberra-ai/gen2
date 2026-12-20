@@ -1636,3 +1636,115 @@ fn calibrated_speed_cannot_bypass_window_approval() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a local PIO_TEST_MODEL GGUF"]
+fn verified_reload_checks_forecasts_on_a_previously_unverified_handle() {
+    use gen2::{model::ThinkingMode, planning::GenerationContext::Created};
+
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let runtime = Runtime::builder()
+        .execution_history(8)
+        .max_active_sessions(1)
+        .reuse_one_shot_contexts(true)
+        .catalog([trial_model::candidate(&path)])
+        .build()
+        .unwrap();
+    let direct = || runtime.load_with(&path).context(2048).gpu_layers(0);
+    let verified = || trial_request(&runtime);
+    let first = direct().load().unwrap();
+    let matching = verified().calibration_key(SCOPE, "fixture").unwrap();
+    let second = direct().kv_type(KvType::Q8).load().unwrap();
+    let other = verified()
+        .kv_type(KvType::Q8)
+        .calibration_key(SCOPE, "fixture")
+        .unwrap();
+    assert!(matching.warm);
+    assert_ne!(matching.variant, other.variant);
+    assert!(other.warm);
+    assert_ne!(second.id(), first.id());
+    let mut table = Calibration::new(2);
+    for key in [matching, other] {
+        for _ in 0..30 {
+            table
+                .record(
+                    key.for_generation(Created),
+                    Measurement::Success(CostSample {
+                        first_visible_us: 10_000,
+                        remaining_decode_us: 70_000,
+                        decode_intervals: 7,
+                        queue_us: 0,
+                        setup_us: 0,
+                        validation_us: 0,
+                        peak_bytes: 0,
+                        energy_microjoules: None,
+                    }),
+                )
+                .unwrap();
+        }
+    }
+    let schedule = |m: &gen2::Model| {
+        m.generate("Name a fruit.")
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(8)
+            .explain_schedule()
+    };
+    let prior = schedule(&first);
+    assert!(
+        !prior
+            .explain_generation_forecast(&table, matching)
+            .verified_load
+    );
+    assert!(prior.generation_forecast(&table, other).is_some());
+    let resident_mb = runtime.residency().resident_mb();
+    let handle = verified().load().unwrap();
+    assert_eq!(handle.id(), first.id());
+    assert_eq!(runtime.residency().resident_mb(), resident_mb);
+    runtime.evict(&second).unwrap();
+    let restored = verified().kv_type(KvType::Q8).load().unwrap();
+    assert_eq!(restored.id(), second.id());
+    assert_eq!(runtime.residency().resident_mb(), resident_mb);
+    assert_eq!(runtime.models().len(), 2);
+    assert!(prior.generation_forecast(&table, other).is_some());
+    for model in [
+        &handle,
+        &first,
+        &direct().load().unwrap(),
+        &second,
+        &restored,
+    ] {
+        let (own, wrong) = if model.id() == first.id() {
+            (matching, other)
+        } else {
+            (other, matching)
+        };
+        let plan = schedule(model);
+        assert_eq!(plan.expected_context, Some(Created));
+        assert!(plan.generation_forecast(&table, own).is_some());
+        assert_eq!(plan.generation_forecast(&table, wrong), None);
+        let detail = plan.explain_generation_forecast(&table, wrong);
+        assert!(detail.verified_load);
+        assert_eq!(
+            detail.outcome,
+            Err(gen2::planning::ForecastMiss::VariantMismatch)
+        );
+    }
+    let mut session = gen2::Session::new();
+    for (key, expected) in [(matching, false), (other, false), (matching, true)] {
+        let (stream, watch) = first
+            .turn(&mut session)
+            .user("Name a fruit.")
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(8)
+            .stream_with_retained_forecast(&table, key)
+            .unwrap();
+        let reply = stream.finish().unwrap();
+        assert!(!reply.text().is_empty());
+        assert_eq!(watch.is_some(), expected);
+        if let Some(watch) = watch {
+            assert!(watch.boundary().is_some());
+        }
+    }
+}

@@ -614,6 +614,8 @@ impl Runtime {
         plan.policy.check()?;
         if let Some((id, loaded)) = existing {
             self.restore_locked(id, &loaded, super::RestoreReason::OnDemand, Some(plan))?;
+            #[cfg(feature = "backend-llamacpp")]
+            plan.bind_calibration(&loaded, self.inner.config.max_active_chats);
             loaded.touch();
             return Ok(Model::new(self.inner.clone(), id, loaded));
         }
@@ -1123,6 +1125,10 @@ impl Request {
         let available = ledger
             .available_mb(governor)
             .min(cap.saturating_sub(ledger.total_mb.unwrap_or(u64::MAX)));
+        if settings.system.q8_without_flash() {
+            a.reasons.push(Reason::InvalidSettings);
+            return Err(Reason::Q8RequiresFlashAttention);
+        }
         settings.validate().map_err(|_| Reason::InvalidSettings)?;
         if settings.system.ctx_size.is_none() {
             let models = inner.models.lock().map_err(|_| Reason::InvalidArtifact)?;

@@ -28,8 +28,9 @@ pub use calibration::RetainedForecast;
 pub(crate) use calibration::RetainedWatch;
 pub use calibration::{
     Calibration, CalibrationEvidence, CalibrationKey, CalibrationReview, CalibrationWindow,
-    CostChange, CostSample, Estimate, GenerationContext, Measurement, MemoryPeaks, Recommendation,
-    ReplyForecast, RetainedBoundary, RetainedInput, WindowCosts,
+    CostChange, CostSample, Estimate, ForecastMiss, GenerationContext, GenerationForecast,
+    Measurement, MemoryPeaks, Recommendation, ReplyForecast, RetainedBoundary, RetainedInput,
+    WindowCosts,
 };
 pub(crate) use calibration::{CalibrationVariant, Pair};
 mod decode;
@@ -114,6 +115,8 @@ pub enum Reason {
     MissingArtifact,
     InvalidArtifact,
     InvalidSettings,
+    /// Q8 value storage is incompatible with explicitly disabled flash attention.
+    Q8RequiresFlashAttention,
     /// The host, catalog or model cannot honor the requested offload.
     GpuLayers,
     /// The KV format conflicts with the catalog or known attention head widths.

@@ -168,9 +168,7 @@ impl Settings {
                 "build with llama-dflash2 for embedded drafting",
             ));
         }
-        if self.system.flash_attn == Some(false)
-            && self.system.kv_cache_type.as_deref() == Some("q8_0")
-        {
+        if self.system.q8_without_flash() {
             return Err(ExecError::SettingsError(
                 "q8_0 value cache requires flash attention".into(),
             ));
@@ -446,6 +444,10 @@ pub struct SystemSettings {
 }
 
 impl SystemSettings {
+    pub(crate) fn q8_without_flash(&self) -> bool {
+        self.flash_attn == Some(false) && self.kv_cache_type.as_deref() == Some("q8_0")
+    }
+
     // Older builds encoded false while still running AUTO. Keep the existing
     // null/true identities and distinguish only the newly disabled layout.
     pub(crate) fn llama_identity<'a>(&self, revision: &'a str) -> std::borrow::Cow<'a, str> {

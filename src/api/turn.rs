@@ -241,7 +241,7 @@ impl GenerationOptions {
         plan.residency_generation = residency_generation;
         #[cfg(feature = "backend-llamacpp")]
         {
-            plan.calibration_variant = model.loaded().calibration_variant;
+            plan.calibration_variant = model.loaded().calibration_variant.get().copied();
         }
         if one_shot {
             let greedy = spec.as_ref().is_some_and(|s| s.temperature == Some(0.0));
@@ -750,7 +750,7 @@ impl<'a> Turn<'a> {
         let schedule = self.explain_schedule();
         let plan = self.explain();
         if !base.warm
-            || !schedule.matches_calibration(&base)
+            || schedule.check_calibration(&base).is_err()
             || !crate::planning::RetainedInput::eligible(&plan, &schedule)
             || self.draft_policy.is_some()
             || self.model.loaded().draft_configured

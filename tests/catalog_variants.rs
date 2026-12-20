@@ -378,3 +378,42 @@ fn retargeting_one_alias_does_not_refresh_the_other_registered_path() {
     assert!(linked.admission.is_none());
     assert!(rt.models().is_empty());
 }
+
+#[test]
+fn q8_requires_flash_attention_even_when_the_cache_would_fit() {
+    use gen2::{advanced::generation::Settings, planning::Reason};
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(dir.path());
+    let mut defaults = Settings::default();
+    defaults.system.flash_attn = Some(false);
+    let runtime = Runtime::builder()
+        .settings(defaults)
+        .resident_memory_budget_mb(4096)
+        .catalog([
+            Candidate::local("small", &path).kv_type(KvType::Q8),
+            Candidate::local("full", &path).kv_type(KvType::F16),
+        ])
+        .build()
+        .unwrap();
+    let preview = runtime.auto().context(CONTEXT).explain().unwrap();
+    assert_eq!(preview.selected(), Some("full"));
+    let explicit = runtime
+        .load_with(&path)
+        .context(CONTEXT)
+        .kv_type(KvType::Q8);
+    assert!(explicit.plan().is_err());
+    for plan in [preview, explicit.explain().unwrap()] {
+        let compact = plan
+            .candidates
+            .iter()
+            .find(|c| c.kv_type == Some(KvType::Q8))
+            .unwrap();
+        assert_eq!(
+            compact.reasons,
+            [Reason::InvalidSettings, Reason::Q8RequiresFlashAttention]
+        );
+        assert!(compact.admission.is_none());
+        assert!(plan.to_string().contains("Q8RequiresFlashAttention"));
+    }
+    assert!(runtime.models().is_empty());
+}

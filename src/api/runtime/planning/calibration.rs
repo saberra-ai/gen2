@@ -38,7 +38,19 @@ fn variant(
 
 #[cfg(feature = "backend-llamacpp")]
 impl super::LoadPlan {
-    pub(in crate::api::runtime) fn calibration_variant(
+    pub(in crate::api::runtime) fn bind_calibration(
+        &self,
+        loaded: &super::Loaded,
+        concurrent: usize,
+    ) {
+        if loaded.calibration_variant.get().is_none()
+            && let Some(variant) = self.calibration_variant(concurrent)
+        {
+            loaded.calibration_variant.get_or_init(|| variant);
+        }
+    }
+
+    fn calibration_variant(
         &self,
         concurrent: usize,
     ) -> Option<crate::planning::CalibrationVariant> {
