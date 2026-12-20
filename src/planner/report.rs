@@ -292,6 +292,9 @@ impl fmt::Display for ExecutionAnalysis {
                         "Lookup calibration   {} groups   {} with cancellation",
                         selection.groups, selection.cancellation_groups
                     )?;
+                    if let Some(cap) = selection.reply_cap {
+                        writeln!(f, "Lookup replies   Up to {cap} tokens")?;
+                    }
                     if let Some(tokens) = selection.expected_retained_tokens {
                         writeln!(f, "Lookup requires {tokens} retained tokens")?;
                     }

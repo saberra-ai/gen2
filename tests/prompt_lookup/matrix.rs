@@ -1,5 +1,5 @@
 use super::{meter::Meter, *};
-use gen2::planning::{LookupCalibration, LookupWidth, RequestId};
+use gen2::planning::{LookupCalibration, LookupFallback, LookupLimits, LookupWidth, RequestId};
 use serde_json::{Value, json};
 use std::{io::Write, time::Duration};
 
@@ -48,12 +48,74 @@ fn trial(model: &Model, input: String, arm: usize) -> gen2::model::Generation<'_
     }
 }
 
+const REPLY_CAP: usize = 24;
+
+struct CopyTask {
+    input: String,
+    expected: String,
+    tokens: usize,
+    cap: usize,
+}
+
+impl CopyTask {
+    fn fixed(word: &str) -> Self {
+        let (input, expected) = task(word);
+        Self {
+            input,
+            expected,
+            tokens: CAP,
+            cap: CAP,
+        }
+    }
+
+    fn passage(group: usize, held: bool) -> Self {
+        let mut case = Self::fixed("copy");
+        case.cap = REPLY_CAP;
+        if !(group / 6 + group).is_multiple_of(2) {
+            case.expected = "The bridge crosses the river north of the market. We left.".into();
+            case.input = format!(
+                "Copy the passage exactly. Return only the passage as it appears.\n{}",
+                case.expected
+            );
+            case.tokens = 13;
+        }
+        if held {
+            case.input = case.input.replace("market", "castle");
+            case.expected = case.expected.replace("market", "castle");
+        }
+        case
+    }
+
+    fn outcome(&self) -> Outcome {
+        if self.tokens == self.cap {
+            Outcome::Length
+        } else {
+            Outcome::Stop
+        }
+    }
+}
+
 fn measure(model: &Model, meter: &Meter, word: &str, arm: usize) -> (RequestId, u64, Value) {
-    let (input, expected) = task(word);
-    let request = trial(model, input, arm);
-    let width = WIDTHS[arm];
+    complete(model, meter, &CopyTask::fixed(word), arm, None)
+}
+
+fn complete(
+    model: &Model,
+    meter: &Meter,
+    case: &CopyTask,
+    arm: usize,
+    profile: Option<(&LookupCalibration, LookupLimits)>,
+) -> (RequestId, u64, Value) {
+    let request = trial(model, case.input.clone(), arm).max_tokens(case.cap);
+    let request = if let Some((trials, limits)) = profile {
+        request.calibrated_prompt_lookup(trials, limits)
+    } else {
+        request
+    };
     let plan = request.explain_schedule();
-    assert_eq!(plan.lookup_trial, width);
+    assert_eq!(plan.lookup_trial, WIDTHS[arm]);
+    let width = plan.lookup_selection.map_or(WIDTHS[arm], |s| s.width);
+    let arm = WIDTHS.iter().position(|w| *w == width).unwrap();
     assert_eq!(plan.expected_context, Some(GenerationContext::Reused));
     let runtime = model.runtime();
     let window = meter.start();
@@ -62,7 +124,7 @@ fn measure(model: &Model, meter: &Meter, word: &str, arm: usize) -> (RequestId, 
     let reading = window.finish();
     assert_eq!(stats.active_sessions, 0);
     assert!(stats.estimated_resident_mb <= 4096);
-    assert_eq!(reply.text(), expected);
+    assert_eq!(reply.text(), case.expected);
     let report = reply.execution_report().unwrap();
     let id = report.request_id;
     let analysis = runtime.explain_analyze(id).unwrap();
@@ -71,19 +133,32 @@ fn measure(model: &Model, meter: &Meter, word: &str, arm: usize) -> (RequestId, 
         analysis.generation_context(),
         Some(GenerationContext::Reused)
     );
-    assert_eq!(report.outcome, Outcome::Length);
-    assert_eq!(report.completion_tokens, Some(CAP as u32));
+    assert_eq!(report.outcome, case.outcome());
+    assert_eq!(report.completion_tokens, Some(case.tokens as u32));
+    if profile.is_some() {
+        assert!(
+            analysis
+                .to_string()
+                .contains("Lookup replies   Up to 24 tokens")
+        );
+    }
     let draft = analysis.decode.unwrap().draft.unwrap_or_default();
     let decode = analysis.native[&NativePhase::Decode];
     let decodes = decode.calls;
     assert_eq!(decode.submitted_tokens, Some(decodes + draft.verified));
     let advanced = decodes + draft.accepted;
-    assert!(advanced == CAP as u64 - 1 || (width.is_some() && advanced == CAP as u64));
+    if case.outcome() == Outcome::Stop {
+        assert_eq!(advanced, case.tokens as u64);
+    } else {
+        assert!(advanced == CAP as u64 - 1 || (width.is_some() && advanced == CAP as u64));
+    }
+    assert_eq!(analysis.prefill.unwrap().lookup_fallback, None);
     assert_eq!(draft.accepted > 0, width.is_some());
     (
         id,
         reading.microjoules().unwrap(),
         json!({
+            "text":reply.text(), "outcome":report.outcome, "selection":plan.lookup_selection,
             "id": id,"arm": arm, "batches": analysis.prefill.unwrap().batch_tokens(),
             "first_us":report.first_visible_us,"completion_us":report.elapsed_us,
             "longest_gap_us":report.longest_text_gap_us, "managed_mb":stats.estimated_resident_mb,
@@ -217,13 +292,13 @@ fn trial_groups_cannot_reuse_rejected_evidence() {
 
 fn interrupt_copy(
     model: &Model,
+    case: &CopyTask,
     meter: &Meter,
     arm: usize,
     after: usize,
     offset_us: u64,
 ) -> (RequestId, bool, Value) {
-    let (input, expected) = task("copy");
-    let request = trial(model, input, arm);
+    let request = trial(model, case.input.clone(), arm).max_tokens(case.cap);
     let plan = request.explain_schedule();
     assert_eq!(plan.expected_context, Some(GenerationContext::Reused));
     assert_eq!(plan.lookup_trial, WIDTHS[arm]);
@@ -265,7 +340,7 @@ fn interrupt_copy(
     assert_eq!(stats.active_sessions, 0);
     assert!(stats.estimated_resident_mb <= 4096);
     let partial = reply.text();
-    assert!(partial.starts_with(&seen) && expected.starts_with(&partial));
+    assert!(partial.starts_with(&seen) && case.expected.starts_with(&partial));
     let report = reply.execution_report().unwrap();
     let id = report.request_id;
     let analysis = runtime.explain_analyze(id).unwrap();
@@ -276,7 +351,7 @@ fn interrupt_copy(
     );
     assert_eq!(analysis.controller.cancel_to_release_us, release_us);
     let reset = analysis.native.contains_key(&NativePhase::ContextReset);
-    let next = trial(model, task("copy").0, arm);
+    let next = trial(model, case.input.clone(), arm).max_tokens(case.cap);
     let context = next.explain_schedule().expected_context.unwrap();
     let cancelled = report.outcome == Outcome::Cancelled;
     if cancelled {
@@ -284,9 +359,9 @@ fn interrupt_copy(
         assert_eq!(context, GenerationContext::Created);
         next.prepare_context().unwrap();
     } else {
-        assert_eq!(report.outcome, Outcome::Length);
-        assert_eq!(report.completion_tokens, Some(CAP as u32));
-        assert!(partial == expected && reset);
+        assert_eq!(report.outcome, case.outcome());
+        assert_eq!(report.completion_tokens, Some(case.tokens as u32));
+        assert!(partial == case.expected && reset);
         assert_eq!(context, GenerationContext::Reused);
     }
     let draft = analysis.decode.unwrap().draft.unwrap_or_default();
@@ -299,6 +374,7 @@ fn interrupt_copy(
             "longest_gap_us":report.longest_text_gap_us, "managed_mb":stats.estimated_resident_mb,
             "text_events":report.text_events, "tokens":report.completion_tokens,
             "decodes":analysis.native[&NativePhase::Decode].calls, "draft":draft, "reading":reading,
+            "text":partial, "outcome":report.outcome,
             "cancelled":cancelled, "pause_us":start.duration_since(boundary).as_micros(),
             "cancel_us":cancel_us, "terminal_us":terminal_us, "release_us":release_us,
             "accepted":draft.accepted, "max_block_us":draft.max_block_us
@@ -309,6 +385,17 @@ fn interrupt_copy(
 #[test]
 #[ignore = "requires a pinned Metal GGUF and a fresh GEN2_LOOKUP_OUTPUT"]
 fn lookup_delivery() {
+    delivery(false);
+}
+
+#[test]
+#[ignore = "requires a pinned Metal GGUF and a fresh GEN2_LOOKUP_OUTPUT"]
+fn lookup_replies() {
+    delivery(true);
+}
+
+fn delivery(replies: bool) {
+    let cap = if replies { REPLY_CAP } else { CAP };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     let mut file = File::create_new(env::var_os("GEN2_LOOKUP_OUTPUT").unwrap()).unwrap();
     let meter = Meter::open();
@@ -328,19 +415,34 @@ fn lookup_delivery() {
         "{}",
         json!({
             "model":capture.model, "sha256":capture.sha256, "device":capture.device,
-            "native":capture.native, "offset":offset, "cap":CAP, "seed":seed
+            "native":capture.native, "offset":offset, "cap":cap, "seed":seed, "replies":replies
         })
     )
     .unwrap();
-    trial(&model, task("copy").0, 0).prepare_context().unwrap();
-    for arm in 0..3 {
-        measure(&model, &meter, "copy", arm);
-    }
-    let mut trials = LookupCalibration::new(&model, CAP as u32).unwrap();
+    trial(&model, task("copy").0, 0)
+        .max_tokens(cap)
+        .prepare_context()
+        .unwrap();
+    let case = |i| {
+        if replies {
+            CopyTask::passage(i, false)
+        } else {
+            CopyTask::fixed("copy")
+        }
+    };
+    let warm = [0, 1, 2].map(|arm| complete(&model, &meter, &case(0), arm, None).0);
+    let mut fixed = LookupCalibration::new(&model, cap as u32).unwrap();
+    let mut trials = if replies {
+        assert!(fixed.record_trials(warm, true, None).is_err());
+        LookupCalibration::for_replies(&model, cap as u32).unwrap()
+    } else {
+        fixed
+    };
     let mut attempts = 0;
     for group in 0..60 {
         let order = ORDERS[(group + offset) % ORDERS.len()];
-        let mut rows = order.map(|arm| measure(&model, &meter, "copy", arm));
+        let input = case(group);
+        let mut rows = order.map(|arm| complete(&model, &meter, &input, arm, None));
         writeln!(
             file,
             "{}",
@@ -358,7 +460,8 @@ fn lookup_delivery() {
         loop {
             assert!(attempts < 75, "too many cancellation races");
             attempts += 1;
-            let mut stops = order.map(|arm| interrupt_copy(&model, &meter, arm, after, offset_us));
+            let mut stops =
+                order.map(|arm| interrupt_copy(&model, &input, &meter, arm, after, offset_us));
             let matched = stops.iter().all(|r| r.1);
             writeln!(
                 file,
@@ -384,13 +487,43 @@ fn lookup_delivery() {
         let review = trials.stream_review(first, limit, gap, limit);
         writeln!(file, "{}", json!({"review":review})).unwrap();
     }
-    for budget in [limit, Duration::MAX] {
-        check_selection(&model, &trials, first.max(budget), budget);
+    if replies {
+        let limits = LookupLimits {
+            first_visible: first,
+            block: limit,
+            gap: limit,
+            cancellation: limit,
+        };
+        let review = trials.stream_review(first, limit, limit, limit);
+        assert_eq!(review.reply_cap, Some(cap as u32));
+        let changed = trial(&model, case(0).input, 0)
+            .calibrated_prompt_lookup(&trials, limits)
+            .explain_schedule();
+        assert_eq!(
+            changed.lookup_selection.unwrap().fallback,
+            Some(LookupFallback::OutputLimit)
+        );
+        for held in 0..24 {
+            let task = CopyTask::passage(held, true);
+            let rows = [held % 2, 1 - held % 2].map(|i| {
+                let profile = (i == 1).then_some((&trials, limits));
+                let row = complete(&model, &meter, &task, 0, profile).2;
+                if i == 1 {
+                    assert_eq!(row["selection"]["width"], json!(review.preferred));
+                    assert_eq!(row["selection"]["reply_cap"], cap);
+                }
+                row
+            });
+            writeln!(file, "{}", json!({"held":held,"rows":rows})).unwrap();
+        }
+    } else {
+        for budget in [limit, Duration::MAX] {
+            check_selection(&model, &trials, first.max(budget), budget);
+        }
     }
 }
 
 fn check_selection(model: &Model, trials: &LookupCalibration, first: Duration, budget: Duration) {
-    use gen2::planning::{LookupFallback, LookupLimits};
     let limits = LookupLimits {
         first_visible: first,
         block: budget,

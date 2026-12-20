@@ -28,6 +28,9 @@ pub enum LookupFallback {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct LookupSelection {
+    /// Set when the profile permits natural stops below the output cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_cap: Option<u32>,
     pub groups: usize,
     pub cancellation_groups: usize,
     /// Required live prefix length for a retained conversation profile.
@@ -46,7 +49,7 @@ pub(crate) struct LookupSnapshot {
     one_shot: bool,
     generation: u64,
     host: HostState,
-    tokens: usize,
+    output: Output,
     scope: Option<Scope>,
     selection: LookupSelection,
     prepared: Option<(Scope, LookupSelection)>,
@@ -68,10 +71,11 @@ impl LookupCalibration {
                     .is_some_and(|h| self.history.ptr_eq(&Arc::downgrade(h))),
             generation: self.generation,
             host: self.host,
-            tokens: self.tokens as usize,
+            output: self.output,
             scope: self.scope.clone(),
             prepared: None,
             selection: LookupSelection {
+                reply_cap: review.reply_cap,
                 groups: review.groups,
                 cancellation_groups: review.delivery.unwrap().cancellation_groups,
                 two_proposals: review.comparisons[0].decision,
@@ -104,7 +108,7 @@ impl LookupSnapshot {
             || !other.same_model
             || self.generation != other.generation
             || self.host != other.host
-            || self.tokens != other.tokens
+            || self.output != other.output
             || ordinary.policy != prepared.policy
             || ordinary.retained() >= prepared.retained()
             || total(ordinary) != total(&prepared)
@@ -131,7 +135,7 @@ impl LookupSnapshot {
             Some(Residency)
         } else if plan.host != self.host {
             Some(Host)
-        } else if cap != Some(self.tokens) {
+        } else if cap != Some(self.output.cap() as usize) {
             Some(OutputLimit)
         } else if priority != crate::Priority::Foreground {
             Some(Priority)
@@ -212,7 +216,7 @@ mod tests {
             one_shot: plan.one_shot,
             generation: plan.residency_generation,
             host: plan.host,
-            tokens: 16,
+            output: Output::Fixed(16),
             scope: Some(Scope {
                 policy: plan.prefill_policy,
                 batches: vec![38],
@@ -223,6 +227,7 @@ mod tests {
                 },
             }),
             selection: LookupSelection {
+                reply_cap: None,
                 groups: 60,
                 cancellation_groups: 60,
                 two_proposals: LookupDecision::Qualified,
@@ -368,7 +373,8 @@ mod tests {
             |p: &mut LookupSnapshot| p.generation += 1,
             |p: &mut LookupSnapshot| p.host.paused = true,
             |p: &mut LookupSnapshot| p.one_shot = true,
-            |p: &mut LookupSnapshot| p.tokens += 1,
+            |p: &mut LookupSnapshot| p.output = Output::Fixed(17),
+            |p: &mut LookupSnapshot| p.output = Output::Replies(16),
             |p: &mut LookupSnapshot| p.scope.as_mut().unwrap().batches[0] += 1,
             |p: &mut LookupSnapshot| p.scope.as_mut().unwrap().policy = PrefillPolicy::FirstText,
             |p: &mut LookupSnapshot| p.scope = None,

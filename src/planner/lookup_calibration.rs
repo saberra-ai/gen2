@@ -40,6 +40,9 @@ pub struct LookupComparison {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct LookupReview {
+    /// Output cap when replies can stop at different lengths across groups.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_cap: Option<u32>,
     pub groups: usize,
     pub first_visible_limit: Duration,
     pub block_limit: Duration,
@@ -108,14 +111,36 @@ impl Scope {
     }
 }
 
-/// Compare ordinary decoding and two lookup widths on one resident model
-/// at a fixed output length. Recording and review never start inference.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Output {
+    Fixed(u32),
+    Replies(u32),
+}
+
+impl Output {
+    fn cap(self) -> u32 {
+        match self {
+            Self::Fixed(n) | Self::Replies(n) => n,
+        }
+    }
+
+    fn accepts(self, outcome: Outcome, tokens: Option<u32>) -> bool {
+        match (self, outcome, tokens) {
+            (_, Outcome::Length, Some(n)) => n == self.cap(),
+            (Self::Replies(cap), Outcome::Stop, Some(n)) => (1..=cap).contains(&n),
+            _ => false,
+        }
+    }
+}
+
+/// Compare ordinary decoding and two lookup widths on one resident model.
+/// Recording and review never start inference.
 pub struct LookupCalibration {
     history: Weak<History>,
     model_id: u64,
     generation: u64,
     host: HostState,
-    tokens: u32,
+    output: Output,
     one_shot: bool,
     scope: Option<Scope>,
     last: Option<RequestId>,
@@ -142,7 +167,7 @@ impl LookupCalibration {
             model_id: model.id().0,
             generation: model.loaded().residency_generation(),
             host: model.runtime().host_state(),
-            tokens,
+            output: Output::Fixed(tokens),
             one_shot: true,
             scope: None,
             last: None,
@@ -156,6 +181,23 @@ impl LookupCalibration {
         Ok(Self {
             one_shot: false,
             ..Self::new(model, tokens)?
+        })
+    }
+
+    /// Measure independent replies under one explicit cap. The three arms
+    /// must agree on the stop reason and token count within each group.
+    pub fn for_replies(model: &Model, max_tokens: u32) -> Result<Self> {
+        Ok(Self {
+            output: Output::Replies(max_tokens),
+            ..Self::new(model, max_tokens)?
+        })
+    }
+
+    /// Measure replies that can stop early on equivalent live conversations.
+    pub fn for_turn_replies(model: &Model, max_tokens: u32) -> Result<Self> {
+        Ok(Self {
+            one_shot: false,
+            ..Self::for_replies(model, max_tokens)?
         })
     }
 
@@ -180,11 +222,15 @@ impl LookupCalibration {
             return Err(invalid());
         }
         let trials = [&a, &b, &c];
-        if trials.iter().any(|t| {
-            t.failure_code.is_some()
-                || t.report.outcome != Outcome::Length
-                || t.report.completion_tokens != Some(self.tokens)
-        }) {
+        if !self
+            .output
+            .accepts(a.report.outcome, a.report.completion_tokens)
+            || trials.iter().any(|t| {
+                t.failure_code.is_some()
+                    || t.report.outcome != a.report.outcome
+                    || t.report.completion_tokens != a.report.completion_tokens
+            })
+        {
             self.reset();
             self.last = Some(newest);
             return Err(invalid());
@@ -359,7 +405,7 @@ impl LookupCalibration {
             })
             || self.reuse(trial)? != scope.reuse
             || r.plan.priority != Priority::Foreground
-            || r.plan.max_tokens != Some(self.tokens as usize)
+            || r.plan.max_tokens != Some(self.output.cap() as usize)
             || r.plan.requires_restore
             || r.plan.grammar
             || r.plan.full_context
@@ -392,7 +438,11 @@ impl LookupCalibration {
     /// Assess the last 60 groups. Limits apply to each window's first visible
     /// p95 and the single longest completed verification block, respectively.
     pub fn review(&self, first_visible_limit: Duration, block_limit: Duration) -> LookupReview {
-        review(&self.groups, first_visible_limit, block_limit)
+        let mut result = review(&self.groups, first_visible_limit, block_limit);
+        if let Output::Replies(cap) = self.output {
+            result.reply_cap = Some(cap);
+        }
+        result
     }
 
     /// Also require a p95 longest gap at or below the limit and p95
@@ -455,6 +505,7 @@ fn review(
         }
     });
     LookupReview {
+        reply_cap: None,
         groups: groups.len(),
         first_visible_limit,
         block_limit,
@@ -532,6 +583,24 @@ mod tests {
     use super::*;
     use LookupDecision::*;
     use LookupWidth::*;
+
+    #[test]
+    fn only_matched_replies_allow_a_natural_stop_below_the_cap() {
+        let replies = Output::Replies(24);
+        let fixed = Output::Fixed(24);
+        for output in [fixed, replies] {
+            assert!(output.accepts(Outcome::Length, Some(24)));
+            assert!(!output.accepts(Outcome::Length, Some(23)));
+            assert!(!output.accepts(Outcome::Cancelled, Some(16)));
+            for invalid in [None, Some(0), Some(25)] {
+                assert!(!output.accepts(Outcome::Stop, invalid));
+            }
+        }
+        for n in [1, 13, 24] {
+            assert!(!fixed.accepts(Outcome::Stop, Some(n)));
+            assert!(replies.accepts(Outcome::Stop, Some(n)));
+        }
+    }
 
     fn observation(total: u64, energy: u64) -> Observation {
         Observation {

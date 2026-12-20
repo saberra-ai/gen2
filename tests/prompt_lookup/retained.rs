@@ -610,3 +610,46 @@ fn prefix_trials(preparation: Preparation, interrupt: bool) {
         println!("{ms} ms selected {:?}", reviews.map(|r| r.preferred));
     }
 }
+
+#[test]
+#[ignore = "requires a pinned Metal GGUF"]
+fn natural_stops_on_retained_turns_must_match_within_each_group() {
+    let (model, _) = pinned_with_history(1, 8);
+    let mut live = LookupCalibration::for_turn_replies(&model, REPLY_CAP as u32).unwrap();
+    let mut fixed = LookupCalibration::for_turns(&model, REPLY_CAP as u32).unwrap();
+    let mut independent = LookupCalibration::for_replies(&model, REPLY_CAP as u32).unwrap();
+    let count = |profile: &LookupCalibration| profile.review(Duration::MAX, Duration::MAX).groups;
+    for (index, cases) in [[0, 0, 0], [1, 1, 1], [1, 0, 1], [0, 0, 0]]
+        .into_iter()
+        .enumerate()
+    {
+        let ids = [0, 1, 2].map(|arm| {
+            let case = CopyTask::passage(cases[arm], false);
+            let mut chat = seeded(&model);
+            let turn = request(&model, &mut chat, case.input).max_tokens(case.cap);
+            let turn = if let Some(width) = WIDTHS[arm] {
+                turn.prompt_lookup_trial(width)
+            } else {
+                turn
+            };
+            let reply = turn.run().unwrap();
+            model.runtime().stats();
+            let report = reply.execution_report().unwrap();
+            assert_eq!(reply.text(), case.expected);
+            assert_eq!(report.outcome, Outcome::Stop);
+            assert_eq!(report.completion_tokens, Some(case.tokens as u32));
+            assert!(matches!(report.kv_reuse,Some(KvReuse::WarmAppend(n)) if n>0));
+            report.request_id
+        });
+        assert!(fixed.record_trials(ids, true, None).is_err());
+        assert!(independent.record_trials(ids, true, None).is_err());
+        if index == 2 {
+            assert!(live.record_trials(ids, true, None).is_err());
+            assert_eq!(count(&live), 0);
+            assert!(live.record_trials(ids, true, None).is_err());
+        } else {
+            live.record_trials(ids, true, None).unwrap();
+            assert_eq!(count(&live), [1, 2, 0, 1][index]);
+        }
+    }
+}
