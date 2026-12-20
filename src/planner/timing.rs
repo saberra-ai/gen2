@@ -184,7 +184,7 @@ impl Slot {
             return None;
         }
         let (retained, pending) = window()?;
-        if retained == 0 || pending == 0 {
+        if retained == 0 {
             return None;
         }
         let input = super::RetainedInput {
@@ -375,7 +375,7 @@ mod tests {
         clock.priority.set(priority.clone()).unwrap();
         assert!(slot.observe_append(|| panic!("demoted")).is_none());
         priority.set(Priority::Foreground);
-        for window in [None, Some((0, 12)), Some((90, 0)), Some((1, usize::MAX))] {
+        for window in [None, Some((0, 12)), Some((1, usize::MAX))] {
             assert!(slot.observe_append(|| window).is_none());
             assert!(watch.boundary.get().is_none());
         }

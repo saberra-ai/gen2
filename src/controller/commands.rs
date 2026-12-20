@@ -1486,21 +1486,22 @@ fn handle_chat_command(
                     .session
                     .begin_append(new_messages, &chat.cancel, cooperative, spec.max_tokens)
                     .and_then(|dropped| {
+                        chat.slot = slot;
+                        #[cfg(feature = "backend-llamacpp")]
+                        if dropped == 0
+                            && let Some(slot) = &chat.slot
+                        {
+                            slot.observe_append(|| chat.session.0.retained_prefill_window());
+                        }
                         if chat.session.has_pending_prefill() {
-                            #[cfg(feature = "backend-llamacpp")]
-                            if dropped == 0
-                                && let Some(slot) = &slot
-                            {
-                                slot.observe_append(|| chat.session.0.retained_prefill_window());
-                            }
                             chat.last_gen_spec = spec;
                             chat.queue_prefill(Some(appended), dropped, None);
                             return Ok(None);
                         }
                         attach_user_turn(chat, spec, microphone).map(|()| Some(dropped))
                     });
-                if prepared.is_ok() {
-                    chat.slot = slot;
+                if prepared.is_err() {
+                    chat.slot = None;
                 }
                 match prepared {
                     Ok(None) => {}

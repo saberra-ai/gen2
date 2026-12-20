@@ -23,6 +23,8 @@ pub enum NativePhase {
     /// Acquiring a compatible, empty allocation before fresh prefill.
     ContextReuse,
     Restore,
+    /// Verify the native position before consuming prepared next-token scores.
+    LogitsCheck,
     Prefill,
     PrefillWait,
     PrefillCleanup,
@@ -45,6 +47,7 @@ impl NativePhase {
             Self::ContextReset => "context_reset",
             Self::ContextReuse => "context_reuse",
             Self::Restore => "restore",
+            Self::LogitsCheck => "logits_check",
             Self::Prefill => "prefill",
             Self::PrefillWait => "prefill_wait",
             Self::PrefillCleanup => "prefill_cleanup",

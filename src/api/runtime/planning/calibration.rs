@@ -713,6 +713,35 @@ mod tests {
         a.native.get_mut(&Prefill).unwrap().submitted_tokens = Some(10);
         let prepared = a.retained_input().unwrap();
         assert_ne!(key, base.retained_key(Some(prepared)));
+        let mut full = a.clone();
+        full.report.kv_reuse = Some(KvReuse::PreparedMessage(140));
+        full.native.remove(&Prefill);
+        assert_eq!(full.retained_input(), None);
+        full.native.insert(
+            LogitsCheck,
+            NativeTiming {
+                calls: 1,
+                ..Default::default()
+            },
+        );
+        let input = full.retained_input().unwrap();
+        assert_eq!(input.prompt_tokens, input.retained_tokens);
+        assert_ne!(
+            base.retained_key(Some(input)),
+            base.retained_key(Some(prepared))
+        );
+        for change in [
+            |a: &mut ExecutionAnalysis| a.report.kv_reuse = Some(KvReuse::WarmAppend(140)),
+            |a: &mut ExecutionAnalysis| a.report.kv_reuse = Some(KvReuse::PreparedMessage(139)),
+            |a: &mut ExecutionAnalysis| a.native.get_mut(&LogitsCheck).unwrap().calls = 2,
+            |a: &mut ExecutionAnalysis| {
+                a.native.insert(Prefill, NativeTiming::default());
+            },
+        ] {
+            let mut changed = full.clone();
+            change(&mut changed);
+            assert_eq!(changed.retained_input(), None);
+        }
         for change in [
             |a: &mut ExecutionAnalysis| a.report.plan.max_tokens = Some(17),
             |a: &mut ExecutionAnalysis| {

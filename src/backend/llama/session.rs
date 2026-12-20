@@ -425,9 +425,26 @@ impl TextPrompt {
             previous.append(&mut state.generated);
             previous.truncate(staged.retained);
             if let Some(owner) = staged.owner.upgrade()
-                && let Some(suffix) = owner.prompt.get().and_then(|request| request.take_suffix())
+                && let Some(request) = owner.prompt.get()
+                && let Some(suffix) = request.take_suffix()
             {
                 previous.extend(suffix.into_iter().map(LlamaToken));
+                if matches!(
+                    request.input.get(),
+                    Some(crate::planning::PromptInput::Message(_))
+                ) && state.logits_i >= 0
+                    && state.cur_pos > 0
+                    && state.cur_pos as usize == previous.len()
+                    && *previous == tokens
+                    && super::timed(NativePhase::LogitsCheck, || {
+                        state.ctx_cell.with_dependent(|_, ctx| {
+                            ctx.kv_cache_seq_pos_max(0) == state.cur_pos - 1
+                        })
+                    })
+                {
+                    state.prefill_start_us = llama_cpp_2::ggml_time_us() as u64;
+                    return Vec::new();
+                }
             }
         }
         let limit = Self::matching_prefix(
@@ -2351,7 +2368,9 @@ impl Session {
             && new_messages.iter().any(|m| m.role != "assistant")
         {
             let suffix = prompt.retain_prefix(st, full_tokens);
-            if st.cur_pos > 0 {
+            if st.cur_pos > 0 && suffix.is_empty() {
+                *self.reuse.lock() = KvReuse::PreparedMessage(st.cur_pos as usize);
+            } else if st.cur_pos > 0 {
                 *self.reuse.lock() = KvReuse::WarmAppend(st.cur_pos as usize);
             } else {
                 *self.reuse.lock() = KvReuse::Miss(KvMiss::Incompatible);
@@ -2535,8 +2554,10 @@ impl BackendSession for Session {
         self.advance_prefill(cancel, Batch::Responsive(limit), false)
     }
     fn retained_prefill_window(&self) -> Option<(usize, usize)> {
-        let KvReuse::WarmAppend(retained) = self.kv_reuse() else {
-            return None;
+        let retained = match self.kv_reuse() {
+            KvReuse::PreparedMessage(n) => return Some((n, 0)),
+            KvReuse::WarmAppend(n) => n,
+            _ => return None,
         };
         let guard = self.state.lock();
         let state = guard.as_ref()?;

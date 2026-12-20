@@ -478,7 +478,7 @@ impl Cache {
                 state.miss(reason);
                 return;
             }
-            KvReuse::WarmAppend(n) => {
+            KvReuse::WarmAppend(n) | KvReuse::PreparedMessage(n) => {
                 stats.warm_appends += 1;
                 n
             }

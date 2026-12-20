@@ -12,6 +12,8 @@ mod prompt;
 #[cfg(feature = "backend-llamacpp")]
 pub use crate::kv::{PromptReport, PromptStats, PromptStatus};
 #[cfg(feature = "backend-llamacpp")]
+pub(crate) use prompt::PromptInput;
+#[cfg(feature = "backend-llamacpp")]
 pub use prompt::{PromptHint, PromptPreparation};
 #[cfg(feature = "backend-llamacpp")]
 mod prompt_cost;

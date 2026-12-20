@@ -1,6 +1,6 @@
 use super::prewarm::{self, Source};
 use super::{Cache, Key, PromptCache, State};
-use crate::planning::PromptExecution;
+use crate::planning::{PromptExecution, PromptInput};
 use bytes::Bytes;
 use serde::Serialize;
 use std::sync::{
@@ -70,7 +70,7 @@ pub(crate) struct PromptRequest {
     suffix: parking_lot::Mutex<Option<Vec<i32>>>,
     parent: Option<Weak<Self>>,
     restored: OnceLock<usize>,
-    pub(crate) user_prefix: OnceLock<usize>,
+    pub(crate) input: OnceLock<PromptInput<usize>>,
     pub(crate) deadline: OnceLock<crate::planning::PromptDeadline>,
     report: OnceLock<PromptReport>,
 }
@@ -92,7 +92,7 @@ impl Cache {
             suffix: Default::default(),
             parent: None,
             restored: OnceLock::new(),
-            user_prefix: OnceLock::new(),
+            input: OnceLock::new(),
             deadline: OnceLock::new(),
             report: OnceLock::new(),
         })
@@ -110,7 +110,7 @@ impl PromptRequest {
             suffix: Default::default(),
             parent: Some(Arc::downgrade(self)),
             restored: OnceLock::new(),
-            user_prefix: OnceLock::new(),
+            input: OnceLock::new(),
             deadline: OnceLock::new(),
             report: OnceLock::new(),
         })
@@ -120,11 +120,13 @@ impl PromptRequest {
         self.parent.is_some()
     }
 
-    pub(crate) fn check_growth(&self, bytes: usize) -> Result<(), PromptStatus> {
+    pub(crate) fn check_growth(&self, input: PromptInput<usize>) -> Result<(), PromptStatus> {
         if let Some(parent) = &self.parent {
             let parent = parent.upgrade().ok_or(PromptStatus::Revoked)?;
-            if parent.user_prefix.get().is_none_or(|&n| n >= bytes) {
-                return Err(PromptStatus::Ineligible);
+            match (parent.input.get(), input) {
+                (Some(PromptInput::Prefix(old)), PromptInput::Prefix(new)) if new > *old => {}
+                (Some(PromptInput::Prefix(old)), PromptInput::Message(new)) if new >= *old => {}
+                _ => return Err(PromptStatus::Ineligible),
             }
         }
         Ok(())
@@ -740,6 +742,31 @@ mod tests {
         assert!(next.take_suffix().is_none());
         assert_eq!(third.take_suffix().unwrap(), [1, 2, 3, 5]);
         assert!(!third.owns_suffix());
+    }
+
+    #[test]
+    fn a_resident_draft_can_be_finalized_once_at_the_same_length() {
+        use PromptInput::{Message, Prefix};
+        let cache = Cache::new(Some(KvCachePolicy::disabled())).unwrap();
+        let parent = cache.new_prompt_request(true);
+        parent.input.set(Prefix(20)).unwrap();
+        let next = parent.successor();
+        assert_eq!(next.check_growth(Prefix(20)), Err(PromptStatus::Ineligible));
+        assert_eq!(
+            next.check_growth(Message(19)),
+            Err(PromptStatus::Ineligible)
+        );
+        assert_eq!(next.check_growth(Prefix(21)), Ok(()));
+        assert_eq!(next.check_growth(Message(20)), Ok(()));
+        next.input.set(Message(20)).unwrap();
+        for input in [Prefix(21), Message(21)] {
+            assert_eq!(
+                next.successor().check_growth(input),
+                Err(PromptStatus::Ineligible)
+            );
+        }
+        drop(parent);
+        assert_eq!(next.check_growth(Message(21)), Err(PromptStatus::Revoked));
     }
 
     #[test]

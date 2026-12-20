@@ -160,6 +160,9 @@ pub enum KvReuse {
     #[default]
     Cold,
     WarmAppend(usize),
+    /// The complete rendered input and its next-token scores were prepared
+    /// on this session. The count includes the assistant template suffix.
+    PreparedMessage(usize),
     ExactRestore(usize),
     SharedPrompt(usize),
     Miss(KvMiss),

@@ -9,6 +9,30 @@ use crate::{Message, Model, Priority, Session};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Instant;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptInput<T> {
+    History,
+    Prefix(T),
+    Message(T),
+}
+
+impl<'a> PromptInput<&'a str> {
+    fn text(self) -> Option<&'a str> {
+        match self {
+            Self::History => None,
+            Self::Prefix(text) | Self::Message(text) => Some(text),
+        }
+    }
+
+    fn lengths(self) -> PromptInput<usize> {
+        match self {
+            Self::History => PromptInput::History,
+            Self::Prefix(text) => PromptInput::Prefix(text.len()),
+            Self::Message(text) => PromptInput::Message(text.len()),
+        }
+    }
+}
+
 /// A single opportunity to prepare input without sampling. Keep the hint
 /// alive until the real turn consumes it. Dropping it withdraws unused work.
 #[must_use]
@@ -136,9 +160,9 @@ impl PromptHint {
         self.request.deadline.get()?.measured_us()
     }
 
-    /// Make a new, single-use hint for a longer input. Keep the parent
-    /// alive until this hint publishes. An edit before the saved boundary
-    /// cannot extend it. The parent's report remains unchanged.
+    /// Extend a prefix with a longer draft or finalize it as a complete
+    /// message. Keep the parent alive until this hint publishes. Edits
+    /// before the saved boundary and completed messages cannot be extended.
     pub fn extend(&self) -> Self {
         Self {
             model: self.model.clone(),
@@ -159,15 +183,21 @@ impl PromptHint {
     /// Preview eligibility without tokenization, a native context or model loading.
     /// The controller checks the actual rendered token boundary and available slots.
     pub fn explain(&self, session: &Session) -> PromptStatus {
-        self.eligibility(session, None)
+        self.eligibility(session, PromptInput::History)
     }
 
     /// Preview a draft without committing a message or running the model.
     pub fn explain_user_prefix(&self, session: &Session, text: &str) -> PromptStatus {
-        self.eligibility(session, Some(text))
+        self.eligibility(session, PromptInput::Prefix(text))
     }
 
-    fn eligibility(&self, session: &Session, text: Option<&str>) -> PromptStatus {
+    /// Preview a complete user message for the current idle session.
+    /// A shared checkpoint cannot carry ready logits.
+    pub fn explain_user_message(&self, session: &Session, text: &str) -> PromptStatus {
+        self.eligibility(session, PromptInput::Message(text))
+    }
+
+    fn eligibility(&self, session: &Session, input: PromptInput<&str>) -> PromptStatus {
         use PromptStatus::*;
         if self.deadline.is_some_and(|at| Instant::now() >= at) {
             return DeadlineExceeded;
@@ -176,6 +206,10 @@ impl PromptHint {
         if !model.source.is_local() || !model.is_resident() || model.draft_configured {
             return Ineligible;
         }
+        if matches!(input, PromptInput::Message(_)) && !self.request.resident {
+            return Ineligible;
+        }
+        let text = input.text();
         if !session.tools().is_empty()
             || text.is_some_and(|s| s.trim().is_empty())
             || (text.is_none() && session.messages().is_empty() && session.system().is_none())
@@ -190,11 +224,13 @@ impl PromptHint {
             return Ineligible;
         }
         if self.request.resident {
-            let Some(text) = text else { return Ineligible };
+            if text.is_none() {
+                return Ineligible;
+            }
             if !session.can_prepare_on(self.model.engine(), self.thinking) {
                 return Ineligible;
             }
-            if let Err(status) = self.request.check_growth(text.len()) {
+            if let Err(status) = self.request.check_growth(input.lengths()) {
                 return status;
             }
         }
@@ -206,7 +242,7 @@ impl PromptHint {
     /// output is sampled. A repeated call returns the original result or Busy
     /// while the first call runs. A fresh hint is required for a new prediction.
     pub fn prepare(&self, session: &Session) -> PromptReport {
-        self.start(session, None).wait()
+        self.start(session, PromptInput::History).wait()
     }
 
     /// Prepare an authorized prefix of a future user message on a worker.
@@ -219,10 +255,24 @@ impl PromptHint {
     /// Queue the authorized text without waiting for native prefill. Keep the
     /// hint alive until the actual turn uses the prepared prefix.
     pub fn start_user_prefix(&self, session: &Session, text: &str) -> PromptPreparation<'_> {
-        self.start(session, Some(text))
+        self.start(session, PromptInput::Prefix(text))
     }
 
-    fn start(&self, session: &Session, text: Option<&str>) -> PromptPreparation<'_> {
+    /// Prepare the complete rendered message on an idle resident context.
+    /// This computes the next-token scores without sampling or committing input.
+    /// Submit the same message on the same session to use the scores.
+    pub fn prepare_user_message(&self, session: &Session, text: &str) -> PromptReport {
+        self.start_user_message(session, text).wait()
+    }
+
+    /// Queue complete-message preparation without waiting for the worker.
+    /// Keep the hint alive through submission. A prefix may be finalized
+    /// with the same text via [Self::extend].
+    pub fn start_user_message(&self, session: &Session, text: &str) -> PromptPreparation<'_> {
+        self.start(session, PromptInput::Message(text))
+    }
+
+    fn start(&self, session: &Session, input: PromptInput<&str>) -> PromptPreparation<'_> {
         let state = if self.clock.dispatch.set(Instant::now()).is_err() {
             Preparation::Ready(self.result.get().copied().unwrap_or(PromptReport {
                 status: PromptStatus::Busy,
@@ -230,7 +280,7 @@ impl PromptHint {
                 bytes: 0,
             }))
         } else {
-            self.dispatch(session, text)
+            self.dispatch(session, input)
                 .unwrap_or_else(|reason| Preparation::Ready(self.complete(reason)))
         };
         PromptPreparation { hint: self, state }
@@ -243,10 +293,14 @@ impl PromptHint {
         result
     }
 
-    fn dispatch(&self, session: &Session, text: Option<&str>) -> Result<Preparation, PromptStatus> {
+    fn dispatch(
+        &self,
+        session: &Session,
+        input: PromptInput<&str>,
+    ) -> Result<Preparation, PromptStatus> {
         use PromptStatus::*;
         let pin = self.model.loaded().pin().map_err(|_| Busy)?;
-        let status = self.eligibility(session, text);
+        let status = self.eligibility(session, input);
         if status != Eligible {
             return Err(status);
         }
@@ -262,9 +316,9 @@ impl PromptHint {
         } else {
             session.transcript()
         };
-        if let Some(text) = text {
+        let _ = self.request.input.set(input.lengths());
+        if let Some(text) = input.text() {
             messages.push(Message::user(text));
-            let _ = self.request.user_prefix.set(text.len());
         }
         let chat_id = if self.request.resident {
             let owner = session.lifetime.as_ref().ok_or(Ineligible)?;

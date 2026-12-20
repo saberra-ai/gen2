@@ -1,7 +1,7 @@
 use super::*;
 use gen2::planning::{Calibration, CalibrationScope, PrefillPolicy::*};
 
-fn recovery(model: &Model, chat: &mut Session) -> Value {
+pub(super) fn recovery(model: &Model, chat: &mut Session) -> Value {
     let mut fresh = Session::from_messages(chat.messages().iter().cloned());
     let next = |session: &mut Session| {
         let reply = model

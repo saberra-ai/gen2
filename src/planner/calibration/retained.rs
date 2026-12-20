@@ -23,7 +23,7 @@ impl RetainedInput {
             && schedule.prefill_policy == self.prefill_policy
             && plan.max_tokens == Some(self.max_tokens as usize)
             && self.retained_tokens > 0
-            && self.retained_tokens < self.prompt_tokens
+            && self.retained_tokens <= self.prompt_tokens
     }
 
     pub(crate) fn eligible(plan: &TurnPlan, schedule: &SchedulePlan) -> bool {
@@ -93,8 +93,9 @@ impl ExecutionAnalysis {
     /// Identify a retained append only when the native prefill accounts for
     /// exactly the remaining input. Preparing a draft alone is insufficient.
     pub fn retained_input(&self) -> Option<RetainedInput> {
-        let Some(KvReuse::WarmAppend(n)) = self.report.kv_reuse else {
-            return None;
+        let n = match self.report.kv_reuse? {
+            KvReuse::WarmAppend(n) | KvReuse::PreparedMessage(n) => n,
+            _ => return None,
         };
         let schedule = self.schedule?;
         let plan = &self.report.plan;
@@ -114,8 +115,15 @@ impl ExecutionAnalysis {
         {
             return None;
         }
+        if let Some(KvReuse::PreparedMessage(_)) = self.report.kv_reuse {
+            return (input.prompt_tokens == input.retained_tokens
+                && self.native.get(&NativePhase::LogitsCheck)?.calls == 1
+                && !self.native.contains_key(&NativePhase::Prefill))
+            .then_some(input);
+        }
         let prefill = self.native.get(&NativePhase::Prefill)?;
         (prefill.calls > 0
+            && input.prompt_tokens > input.retained_tokens
             && prefill.submitted_tokens
                 == Some(u64::from(input.prompt_tokens - input.retained_tokens)))
         .then_some(input)

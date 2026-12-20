@@ -22,6 +22,8 @@ const ADDITION: usize = 32;
 mod forecast;
 #[path = "warm_history/growing.rs"]
 mod growing;
+#[path = "warm_history/message.rs"]
+mod message;
 #[path = "warm_history/stops.rs"]
 mod stops;
 

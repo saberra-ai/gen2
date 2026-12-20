@@ -1,5 +1,6 @@
 use super::{BackendSession, KvReuse, Session, SessionCtxCell};
 use crate::kv::{PromptCache, PromptRequest, PromptStatus};
+use crate::planning::PromptInput;
 use sha2::Digest;
 use std::sync::Arc;
 use std::time::Duration;
@@ -125,8 +126,7 @@ impl Session {
             .filter(|r| r.resident)
             .ok_or(Ineligible)?;
         let prompt = self.text_prompt.as_ref().ok_or(Ineligible)?;
-        if request.user_prefix.get().is_none()
-            || self.as_kv_snapshot().is_none()
+        if self.as_kv_snapshot().is_none()
             || self.initial_messages_dropped != 0
             || self.enabled_tool_names.is_some()
             || self.settings.system.dflash2.is_some()
@@ -147,7 +147,11 @@ impl Session {
         if tokens.len() >= self.ctx_size as usize {
             return Err(Ineligible);
         }
-        let boundary = self.stable_boundary(messages, &tokens, true)?;
+        let boundary = match request.input.get() {
+            Some(PromptInput::Prefix(_)) => self.stable_boundary(messages, &tokens, true)?,
+            Some(PromptInput::Message(_)) => tokens.len(),
+            _ => return Err(Ineligible),
+        };
         let mut guard = self.state.lock();
         let state = guard.as_mut().ok_or(Ineligible)?;
         if state.microphone.is_some() || state.prefill.is_some() || state.cur_pos <= 0 {
@@ -282,7 +286,7 @@ impl Session {
             available = self.stable_boundary(
                 messages.clone(),
                 &prompt.tokens,
-                request.user_prefix.get().is_some(),
+                matches!(request.input.get(), Some(PromptInput::Prefix(_))),
             )?;
             if available < MIN {
                 return Err(PromptStatus::Ineligible);
@@ -391,12 +395,19 @@ fn small_context() -> crate::backend::llama::Engine {
 #[test]
 #[ignore = "requires a local text GGUF in PIO_TEST_MODEL"]
 fn a_staged_input_is_never_a_conversation_snapshot() {
+    let engine = small_context();
+    for input in [PromptInput::Prefix(1), PromptInput::Message(1)] {
+        check_snapshot_fence(&engine, input);
+    }
+}
+
+#[cfg(test)]
+fn check_snapshot_fence(engine: &crate::backend::llama::Engine, input: PromptInput<usize>) {
     use crate::Message;
     use crate::engine::ExecError;
     use crate::kv::{Cache, KvLoadSpec, KvSaveSpec};
     use crate::session_rt::SessionSpec;
 
-    let engine = small_context();
     let session = engine
         .start_session(SessionSpec {
             messages: vec![Message::user("Name one fruit.")],
@@ -411,7 +422,7 @@ fn a_staged_input_is_never_a_conversation_snapshot() {
     let original = std::fs::read(&path).unwrap();
     let clock = Arc::new(crate::planning::ControllerClock::default());
     let request = Cache::default().new_prompt_request(true);
-    request.user_prefix.set(1).unwrap();
+    request.input.set(input).unwrap();
     clock.prompt.set(request.clone()).unwrap();
     let mut messages = vec![
         Message::assistant_structured("apple", None),
@@ -448,9 +459,16 @@ fn a_staged_input_is_never_a_conversation_snapshot() {
 #[test]
 #[ignore = "requires a local text GGUF in PIO_TEST_MODEL"]
 fn resident_continuation_reserves_the_new_output_limit() {
+    let engine = small_context();
+    for input in [PromptInput::Prefix(1), PromptInput::Message(1)] {
+        check_output_reserve(&engine, input);
+    }
+}
+
+#[cfg(test)]
+fn check_output_reserve(engine: &crate::backend::llama::Engine, input: PromptInput<usize>) {
     use crate::Message;
     use crate::session_rt::SessionSpec;
-    let engine = small_context();
     let session = engine
         .start_session(SessionSpec {
             messages: vec![
@@ -463,7 +481,7 @@ fn resident_continuation_reserves_the_new_output_limit() {
         .unwrap();
     let clock = Arc::new(crate::planning::ControllerClock::default());
     let request = crate::kv::Cache::default().new_prompt_request(true);
-    request.user_prefix.set(1).unwrap();
+    request.input.set(input).unwrap();
     clock.prompt.set(request.clone()).unwrap();
     let reply = Message::assistant_structured("Red.", None);
     session
