@@ -3,6 +3,7 @@
 use std::sync::mpsc::{Sender, channel};
 use std::thread::JoinHandle;
 
+use crate::controller::QueueReservation;
 use crate::engine::EmbedLoadRequest;
 
 use super::embedding::{EmbedderFactory, EmbeddingRuntime};
@@ -26,6 +27,7 @@ pub(crate) enum UtilityCmd {
     /// controller. That is what keeps the controller free: it forwards and
     /// moves on, and the reply never travels back through it.
     Embed {
+        pending: Option<QueueReservation>,
         inputs: Vec<String>,
         resp: Sender<Result<Vec<Vec<f32>>, String>>,
     },
@@ -37,6 +39,7 @@ pub(crate) enum UtilityCmd {
     UnloadReranker,
     /// Rank documents, answering `resp` directly — same hand-off as `Embed`.
     Rerank {
+        pending: Option<QueueReservation>,
         query: String,
         documents: Vec<String>,
         resp: Sender<Result<Vec<RerankResult>, String>>,
@@ -159,8 +162,10 @@ impl UtilityWorker {
         query: String,
         documents: Vec<String>,
         resp: Sender<Result<Vec<RerankResult>, String>>,
+        pending: Option<QueueReservation>,
     ) -> Result<(), String> {
         self.send(UtilityCmd::Rerank {
+            pending,
             query,
             documents,
             resp,
@@ -176,8 +181,13 @@ impl UtilityWorker {
         &self,
         inputs: Vec<String>,
         resp: Sender<Result<Vec<Vec<f32>>, String>>,
+        pending: Option<QueueReservation>,
     ) -> Result<(), String> {
-        self.send(UtilityCmd::Embed { inputs, resp })
+        self.send(UtilityCmd::Embed {
+            inputs,
+            resp,
+            pending,
+        })
     }
 
     /// Which helpers are loaded.
@@ -249,7 +259,12 @@ fn run(rx: std::sync::mpsc::Receiver<UtilityCmd>, factories: Factories) {
             UtilityCmd::UnloadEmbedder => {
                 runtimes.embedder = None;
             }
-            UtilityCmd::Embed { inputs, resp } => {
+            UtilityCmd::Embed {
+                inputs,
+                resp,
+                pending,
+            } => {
+                drop(pending);
                 let outcome = match runtimes.embedder.as_ref() {
                     Some(loaded) => loaded.runtime.embed(&inputs),
                     None => Err("no embedding model is loaded".to_string()),
@@ -275,10 +290,12 @@ fn run(rx: std::sync::mpsc::Receiver<UtilityCmd>, factories: Factories) {
                 runtimes.reranker = None;
             }
             UtilityCmd::Rerank {
+                pending,
                 query,
                 documents,
                 resp,
             } => {
+                drop(pending);
                 let outcome = match runtimes.reranker.as_ref() {
                     // An empty list never reaches the model: there is nothing
                     // to score, and loading a context to prove it would be
@@ -348,7 +365,7 @@ mod tests {
         let (worker, _) = worker_with_latency(Duration::ZERO);
         let (resp, rx) = channel();
         worker
-            .embed_forwarding(vec!["hello".into()], resp)
+            .embed_forwarding(vec!["hello".into()], resp, None)
             .expect("the worker should take the request");
         let outcome = rx.recv().expect("the worker answers the caller directly");
         assert!(
@@ -364,7 +381,7 @@ mod tests {
 
         let (resp, rx) = channel();
         worker
-            .embed_forwarding(vec!["hello".into(), "hi".into()], resp)
+            .embed_forwarding(vec!["hello".into(), "hi".into()], resp, None)
             .expect("forward");
         let vectors = rx.recv().expect("reply").expect("embeddings");
 
@@ -389,7 +406,7 @@ mod tests {
         let (resp, rx) = channel();
         let handed_over = std::time::Instant::now();
         worker
-            .embed_forwarding(vec!["slow".into()], resp)
+            .embed_forwarding(vec!["slow".into()], resp, None)
             .expect("forward");
         let to_hand_over = handed_over.elapsed();
 
@@ -448,7 +465,9 @@ mod tests {
     fn dropping_the_worker_stops_its_thread() {
         let (worker, _) = worker_with_latency(Duration::ZERO);
         let (resp, rx) = channel();
-        worker.embed_forwarding(vec!["x".into()], resp).unwrap();
+        worker
+            .embed_forwarding(vec!["x".into()], resp, None)
+            .unwrap();
         let _ = rx.recv();
 
         drop(worker);
@@ -465,12 +484,14 @@ mod tests {
         let (resp, rx) = channel();
         drop(rx); // the caller walked away
         worker
-            .embed_forwarding(vec!["orphan".into()], resp)
+            .embed_forwarding(vec!["orphan".into()], resp, None)
             .unwrap();
 
         // The worker is still answering afterwards.
         let (resp, rx) = channel();
-        worker.embed_forwarding(vec!["after".into()], resp).unwrap();
+        worker
+            .embed_forwarding(vec!["after".into()], resp, None)
+            .unwrap();
         let vectors = rx.recv().expect("reply").expect("embeddings");
         assert_eq!(vectors.len(), 1);
         assert_eq!(handles.calls.load(Ordering::SeqCst), 2);

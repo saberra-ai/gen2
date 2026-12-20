@@ -21,6 +21,119 @@ use crate::utilities::{EmbeddingRuntime, ScriptedEmbedder, UtilityWorker};
 /// scheduled tokens in the meantime, short enough not to slow the suite.
 const HELPER_LATENCY: Duration = Duration::from_millis(600);
 
+#[test]
+fn utility_queue_counts_queries_and_retained_allocations() {
+    let engine = Engine::scripted_with_scheduling(
+        Script::new(),
+        ControllerConfig::default(),
+        None,
+        crate::controller::Scheduling::default()
+            .with_queue_limits(2, size_of::<ControllerCmd>() + size_of::<String>() + 4),
+    );
+    let short = [String::from("four")];
+    assert!(matches!(
+        engine.embed(&short),
+        Err(crate::Error::Generation { .. })
+    ));
+    assert!(matches!(
+        engine.rerank("x", &short),
+        Err(crate::Error::Busy)
+    ));
+    assert!(matches!(
+        engine.embed(&[String::from("large")]),
+        Err(crate::Error::Busy)
+    ));
+    let (resp, _) = channel();
+    let mut inputs = Vec::with_capacity(8);
+    inputs.push(String::new());
+    assert!(matches!(
+        engine.send_for_test(ControllerCmd::GenerateEmbeddings { inputs, resp }),
+        Err(crate::Error::Busy)
+    ));
+    assert!(matches!(
+        engine.rerank(String::with_capacity(256), &short),
+        Err(crate::Error::Busy)
+    ));
+    let (resp, _) = channel();
+    assert!(matches!(
+        engine.send_for_test(ControllerCmd::Rerank {
+            query: "x".into(),
+            documents: short.to_vec(),
+            resp,
+        }),
+        Err(crate::Error::Busy)
+    ));
+    assert!(matches!(
+        engine.embed_inputs(short.iter().filter(|text| !text.is_empty())),
+        Err(crate::Error::Generation { .. })
+    ));
+}
+
+#[test]
+fn utility_queue_stays_bounded_after_forwarding() {
+    struct Gate {
+        running: std::sync::mpsc::Sender<()>,
+        resume: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl EmbeddingRuntime for Gate {
+        fn name(&self) -> String {
+            "gate".into()
+        }
+        fn embed(&self, _: &[String]) -> Result<Vec<Vec<f32>>, String> {
+            self.running.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            Ok(vec![vec![1.0]])
+        }
+    }
+    let (started, running) = channel();
+    let (resume, rx) = channel();
+    let rx = Arc::new(std::sync::Mutex::new(rx));
+    let worker = UtilityWorker::spawn_with(Box::new(move |_| {
+        Ok(Box::new(Gate {
+            running: started.clone(),
+            resume: rx.clone(),
+        }))
+    }));
+    let engine = Engine::scripted_with_scheduling(
+        Script::new(),
+        ControllerConfig::default(),
+        Some(worker),
+        crate::controller::Scheduling::default().with_queue_limits(1, 4096),
+    );
+    engine.load_embedder("/models/gate.gguf", None).unwrap();
+    let submit = || {
+        let (resp, rx) = channel();
+        engine.send_for_test(ControllerCmd::GenerateEmbeddings {
+            inputs: vec!["one".into()],
+            resp,
+        })?;
+        Ok::<_, crate::Error>(rx)
+    };
+    let first = submit().unwrap();
+    running.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (resp, abandoned) = channel();
+    engine
+        .send_for_test(ControllerCmd::Rerank {
+            query: "one".into(),
+            documents: vec!["two".into()],
+            resp,
+        })
+        .unwrap();
+    drop(abandoned);
+    assert!(engine.is_model_loaded());
+    let overflow = submit();
+    resume.send(()).unwrap();
+    resume.send(()).unwrap();
+    assert!(matches!(overflow, Err(crate::Error::Busy)));
+    assert_eq!(first.recv().unwrap().unwrap(), vec![vec![1.0]]);
+    engine.utility_status().unwrap();
+    assert_eq!(engine.embed_one("next").unwrap(), [1.0]);
+}
+
 struct Fake {
     calls: Arc<AtomicUsize>,
 }

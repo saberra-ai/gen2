@@ -1717,7 +1717,11 @@ fn handle_system_command(state: &mut ControllerState, cmd: ControllerCmd) -> Con
     }
 }
 
-fn handle_utility_command(state: &mut ControllerState, cmd: ControllerCmd) -> ControlFlow {
+fn handle_utility_command(
+    state: &mut ControllerState,
+    cmd: ControllerCmd,
+    pending: Option<super::QueueReservation>,
+) -> ControlFlow {
     match cmd {
         ControllerCmd::GenerateEmbeddings { inputs, resp } => {
             // Handed to the utility worker, which answers `resp` itself. This
@@ -1725,7 +1729,10 @@ fn handle_utility_command(state: &mut ControllerState, cmd: ControllerCmd) -> Co
             // chat token scheduling for the whole call, and the helpers still
             // to come — transcription, OCR — take seconds rather than
             // milliseconds.
-            match state.utilities.embed_forwarding(inputs, resp.clone()) {
+            match state
+                .utilities
+                .embed_forwarding(inputs, resp.clone(), pending)
+            {
                 Ok(()) => {
                     // Touched on acceptance rather than completion. The reply
                     // never comes back through here, so this is the last
@@ -1748,7 +1755,7 @@ fn handle_utility_command(state: &mut ControllerState, cmd: ControllerCmd) -> Co
         } => {
             match state
                 .utilities
-                .rerank_forwarding(query, documents, resp.clone())
+                .rerank_forwarding(query, documents, resp.clone(), pending)
             {
                 Ok(()) => {
                     state
@@ -1772,6 +1779,14 @@ fn handle_utility_command(state: &mut ControllerState, cmd: ControllerCmd) -> Co
 }
 
 pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> ControlFlow {
+    dispatch_immediate(cmd, state, None)
+}
+
+pub(super) fn dispatch_immediate(
+    cmd: ControllerCmd,
+    state: &mut ControllerState,
+    pending_utility: Option<super::QueueReservation>,
+) -> ControlFlow {
     match cmd {
         ControllerCmd::LoadPlannedModel { .. }
         | ControllerCmd::LoadModel { .. }
@@ -1921,7 +1936,7 @@ pub(super) fn dispatch_cmd(cmd: ControllerCmd, state: &mut ControllerState) -> C
         ControllerCmd::GenerateEmbeddings { .. }
         | ControllerCmd::Rerank { .. }
         | ControllerCmd::WarmModel { .. }
-        | ControllerCmd::Shutdown => handle_utility_command(state, cmd),
+        | ControllerCmd::Shutdown => handle_utility_command(state, cmd, pending_utility),
     }
 }
 

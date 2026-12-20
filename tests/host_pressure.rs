@@ -82,6 +82,7 @@ fn publish_host_sample(runtime: &Runtime, sample: HostSignals) {
 #[ignore = "requires local GEN2_TEST_EMBEDDER and GEN2_TEST_RERANKER GGUFs"]
 fn native_utilities_share_one_charge_per_engine_until_the_last_handle_drops() {
     let runtime = Runtime::builder()
+        .queue_limits(1, 4096)
         .resident_memory_budget_mb(4096)
         .build()
         .unwrap();
@@ -92,6 +93,11 @@ fn native_utilities_share_one_charge_per_engine_until_the_last_handle_drops() {
     assert!(first > 0);
     let second = embedder.clone();
     drop(embedder);
+    let excess = std::iter::once("x".repeat(4097)).chain(std::iter::from_fn(|| {
+        panic!("read past the oversized item")
+    }));
+    assert!(matches!(second.embed(excess), Err(gen2::Error::Busy)));
+    assert_eq!(runtime.working_memory_reserved_mb(), first);
     assert_eq!(runtime.working_memory_reserved_mb(), first);
     assert!(!second.embed_one("A local test").unwrap().is_empty());
     let reranker = runtime
@@ -101,6 +107,11 @@ fn native_utilities_share_one_charge_per_engine_until_the_last_handle_drops() {
     assert!(combined > first);
     assert_eq!(runtime.admission_ledger().unwrap().total_mb, Some(combined));
     assert!(runtime.reserve_working_memory(4097 - combined).is_err());
+    assert!(matches!(
+        reranker.rerank("x".repeat(4097), ["apple"]),
+        Err(gen2::Error::Busy)
+    ));
+    assert_eq!(runtime.admission_ledger().unwrap().total_mb, Some(combined));
     assert_eq!(
         reranker
             .rerank("apple", ["apple pie", "railway"])

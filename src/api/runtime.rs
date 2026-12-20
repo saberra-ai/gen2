@@ -1751,6 +1751,8 @@ pub struct RuntimeBuilder {
 
 impl RuntimeBuilder {
     /// Bound pending jobs and their payload bytes on each model controller.
+    /// Embedding and reranking requests share this limit until the utility
+    /// worker takes them. A full queue returns [crate::Error::Busy].
     pub fn queue_limits(mut self, max_jobs: usize, max_bytes: usize) -> Self {
         self.scheduler = self.scheduler.with_queue_limits(max_jobs, max_bytes);
         self

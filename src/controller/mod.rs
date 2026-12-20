@@ -4,7 +4,7 @@ mod compute;
 #[cfg(feature = "backend-llamacpp")]
 mod prompt;
 mod queue;
-pub(crate) use queue::Scheduling;
+pub(crate) use queue::{Reservation as QueueReservation, Scheduling};
 mod config;
 mod lifecycle;
 pub(crate) mod metrics;
@@ -1430,7 +1430,7 @@ fn run_loop_with_engine(
         };
         let drained = received.is_err();
         match received {
-            Ok(envelope) if envelope.is_job() => {
+            Ok(envelope) if envelope.needs_scheduler() => {
                 let background = envelope.background();
                 pending.push_back(envelope);
                 if background && !retired && pending.len() < 8 {
@@ -1442,7 +1442,7 @@ fn run_loop_with_engine(
                     .native_load
                     .as_ref()
                     .map(crate::planning::NativeRecorder::enter);
-                let cmd = envelope.dequeue();
+                let (cmd, pending_utility) = envelope.into_immediate();
                 let changing_model = matches!(
                     cmd,
                     ControllerCmd::Shutdown
@@ -1464,7 +1464,9 @@ fn run_loop_with_engine(
                 ) {
                     pending.retain(|job| !job.stopped_by(&cmd));
                 }
-                if let ControlFlow::Break = commands::dispatch_cmd(cmd, &mut state) {
+                if let ControlFlow::Break =
+                    commands::dispatch_immediate(cmd, &mut state, pending_utility)
+                {
                     break;
                 }
                 if changing_model {

@@ -396,13 +396,24 @@ impl Engine {
         query: impl Into<String>,
         documents: &[String],
     ) -> Result<Vec<crate::utilities::RerankResult>> {
-        if documents.is_empty() {
+        self.rerank_inputs(query, documents)
+    }
+
+    pub(crate) fn rerank_inputs(
+        &self,
+        query: impl Into<String>,
+        documents: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<Vec<crate::utilities::RerankResult>> {
+        let mut documents = documents.into_iter().peekable();
+        if documents.peek().is_none() {
             return Ok(Vec::new());
         }
+        let query = query.into();
+        let documents = self.handle.utility_inputs(documents, query.capacity())?;
         let (resp, rx) = channel();
         self.send(ControllerCmd::Rerank {
-            query: query.into(),
-            documents: documents.to_vec(),
+            query,
+            documents,
             resp,
         })?;
         rx.recv()
@@ -434,7 +445,7 @@ impl Engine {
     /// Prefer [`Engine::embed`] for several at once — batching is what makes
     /// embedding a corpus fast.
     pub fn embed_one(&self, input: impl Into<String>) -> Result<Vec<f32>> {
-        let mut out = self.embed(&[input.into()])?;
+        let mut out = self.embed_inputs([input])?;
         out.pop().ok_or_else(|| Error::Generation {
             code: "embedding_failed".into(),
             message: "embedder returned no vectors".into(),
@@ -446,11 +457,16 @@ impl Engine {
     /// Returns one vector per input, in order. Load an embedder first, with
     /// [`EngineBuilder::embedder`] or [`Engine::load_embedder`].
     pub fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.embed_inputs(inputs)
+    }
+
+    pub(crate) fn embed_inputs(
+        &self,
+        inputs: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<Vec<Vec<f32>>> {
+        let inputs = self.handle.utility_inputs(inputs.into_iter(), 0)?;
         let (resp, rx) = channel();
-        self.send(ControllerCmd::GenerateEmbeddings {
-            inputs: inputs.to_vec(),
-            resp,
-        })?;
+        self.send(ControllerCmd::GenerateEmbeddings { inputs, resp })?;
         rx.recv()
             .map_err(|_| Error::ControllerGone)?
             .map_err(|e| Error::Generation {

@@ -35,8 +35,7 @@ impl Embedder {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let inputs: Vec<String> = inputs.into_iter().map(Into::into).collect();
-        self.utility.engine.embed(&inputs)
+        self.utility.engine.embed_inputs(inputs)
     }
 
     /// Embed one string — a query, typically.
@@ -65,8 +64,7 @@ impl Reranker {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let documents: Vec<String> = documents.into_iter().map(Into::into).collect();
-        self.utility.engine.rerank(query, &documents)
+        self.utility.engine.rerank_inputs(query, documents)
     }
 }
 

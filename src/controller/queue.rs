@@ -43,6 +43,43 @@ impl Scheduling {
     }
 }
 
+impl super::ControllerHandle {
+    pub(crate) fn utility_inputs(
+        &self,
+        inputs: impl Iterator<Item = impl Into<String>>,
+        query_bytes: usize,
+    ) -> crate::Result<Vec<String>> {
+        let super::CommandSender::Local { queue, .. } = &self.tx else {
+            return Ok(inputs.map(Into::into).collect());
+        };
+        let mut remaining = queue
+            .policy
+            .max_bytes
+            .checked_sub(size_of::<ControllerCmd>() + query_bytes)
+            .ok_or(crate::Error::Busy)?;
+        let count = inputs.size_hint().0;
+        if queue.policy.max_jobs == 0 || count > remaining / size_of::<String>() {
+            return Err(crate::Error::Busy);
+        }
+        let mut batch = Vec::new();
+        batch
+            .try_reserve_exact(count)
+            .map_err(|_| crate::Error::Busy)?;
+        for input in inputs {
+            let text = input.into();
+            remaining = remaining
+                .checked_sub(size_of::<String>() + text.capacity())
+                .ok_or(crate::Error::Busy)?;
+            batch.try_reserve(1).map_err(|_| crate::Error::Busy)?;
+            batch.push(text);
+        }
+        if batch.capacity() - batch.len() > remaining / size_of::<String>() {
+            batch.shrink_to_fit();
+        }
+        Ok(batch)
+    }
+}
+
 #[derive(Default)]
 struct Usage {
     jobs: usize,
@@ -148,7 +185,7 @@ impl Queue {
     }
 }
 
-struct Reservation {
+pub(crate) struct Reservation {
     usage: Option<Arc<Mutex<Usage>>>,
     #[cfg(feature = "backend-llamacpp")]
     hint: bool,
@@ -191,8 +228,17 @@ pub(super) struct Envelope {
 }
 
 impl Envelope {
-    pub fn is_job(&self) -> bool {
+    pub fn needs_scheduler(&self) -> bool {
         self.reservation.is_some()
+            && !matches!(
+                self.cmd,
+                ControllerCmd::GenerateEmbeddings { .. } | ControllerCmd::Rerank { .. }
+            )
+    }
+
+    pub fn into_immediate(self) -> (ControllerCmd, Option<Reservation>) {
+        debug_assert!(!self.needs_scheduler());
+        (self.cmd, self.reservation)
     }
 
     pub(super) fn refresh_priority(&mut self) {
@@ -396,6 +442,13 @@ fn tools_bytes(tools: &Option<(Vec<ToolSpec>, String)>) -> usize {
     })
 }
 
+fn utility_bytes(inputs: &Vec<String>, query_bytes: usize) -> usize {
+    size_of::<ControllerCmd>()
+        + query_bytes
+        + inputs.capacity() * size_of::<String>()
+        + inputs.iter().map(String::capacity).sum::<usize>()
+}
+
 fn job_bytes(cmd: &ControllerCmd) -> Option<usize> {
     use crate::backend::common::grammar::GrammarSpec;
     let (id, messages, spec, extra) = match cmd {
@@ -457,6 +510,12 @@ fn job_bytes(cmd: &ControllerCmd) -> Option<usize> {
                 + model_id.as_ref().map_or(0, String::capacity)
                 + required_node.as_ref().map_or(0, String::capacity),
         ),
+        ControllerCmd::GenerateEmbeddings { inputs, .. } => return Some(utility_bytes(inputs, 0)),
+        ControllerCmd::Rerank {
+            query, documents, ..
+        } => {
+            return Some(utility_bytes(documents, query.capacity()));
+        }
         ControllerCmd::PushMicrophone {
             chat_id, samples, ..
         } => {
