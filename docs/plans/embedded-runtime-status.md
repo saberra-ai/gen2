@@ -549,6 +549,8 @@ In [three Qwen comparisons](../../benches/results/embedded/soak/capture/README.m
 
 ### Live allocations under pressure
 
+Across [16 isolated load runs](../../benches/results/embedded/soak/reloads/README.md), the increase in empty large malloc regions appeared even with llama.cpp vocabulary-only loading. It reached 19,008 KiB on Qwen after two reloads and 9,584 KiB on Llama after one. The same metric stayed flat during admission inspection. Each managed eviction left zero managed charges. This finding covers the early increase. The later rise in empty small regions during the pressure pilots remains open.
+
 The old token leak added seven 16-byte allocations per cycle while RSS stayed flat across six cooldown samples. Two later builds held their allocation counts steady in six samples each. The [soak checker](../../benches/soak/README.md#compare-live-heap-and-rss-at-a-known-placement) now checks hourly minima for live allocation counts and bytes whenever heap data is available. It continues to check raw RSS. The [explicit CPU and Metal probes](../../benches/results/embedded/soak/heap/README.md#explicit-placement) exercised the two placements separately. They are short diagnostics on a shared host. A 24-hour CPU pilot using the source of `abf0ca9e` started on December 20 at 12:11 UTC with heap and region sampling. Both duration gates remain open.
 
 ## Temporary requests before eviction

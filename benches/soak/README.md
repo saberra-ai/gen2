@@ -120,6 +120,25 @@ GEN2_SOAK_HEAP=1 GEN2_SOAK_REGIONS=1 GEN2_SOAK_GPU_LAYERS=0 \
 
 With heap sampling enabled the checker requires the same fields throughout, including the warmed baseline and teardown. It reports the idle range of live bytes and signed changes in live bytes and blocks at teardown. `--require-heap` rejects logs without samples. Rising hourly minima for either live measure fail the run independently of RSS. Reserved capacity alone does not trigger this check. A failure warrants investigation. See the [recorded growth and placement checks](../results/embedded/soak/heap/README.md).
 
+## Isolate memory after repeated model loads
+
+On macOS use the [reload probe](../../examples/embedded_soak/reload.rs) to compare four separate processes without generating text. Each process records a warm operation at cycle zero, the requested number of further operations, then teardown. Use a fresh directory per launch. Set `PIO_TEST_MODEL` to one local GGUF.
+
+```sh
+cargo build --release --locked --example embedded_soak --features resource-audit
+out=$(mktemp -d)
+for mode in inspect vocab native managed
+do
+  GEN2_SOAK_HEAP=1 nice -n 12 target/release/examples/embedded_soak \
+    --reload-only "$mode" 8 > "$out/$mode.jsonl" || exit 1
+done
+python3 -B benches/soak/reloads.py "$out"/*.jsonl
+```
+
+The probe hashes the file before the first operation. It samples heap and allocator regions at every checkpoint. The `vocab` and `native` modes use llama.cpp directly with zero GPU layers and memory locking requested. The `managed` mode holds one Gen2 handle, preloads with a 2,048-token context, then evicts. The ledger must return to zero every time. Use `inspect` to measure the effect of repeated admission checks without loading a model.
+
+Compare the last cycle and teardown separately with cycle zero. The [recordings](../results/embedded/soak/reloads/README.md) include reversed launch order. No inference occurs. These logs cannot qualify a duration or substitute for the pressure workload.
+
 ## Duration and release checks
 
 The argument is the minimum active time in seconds. Zero runs two cycles.
