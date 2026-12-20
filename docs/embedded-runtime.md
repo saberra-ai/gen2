@@ -2140,6 +2140,28 @@ Use the same approved catalog and request settings as the calibration trials. Co
 
 Planning runs no inference. It binds a model for this request. The caller must use the measured turn settings, a fresh session and the same cap, and still check each answer. Ordinary `plan`, `load` and `generate` calls keep their existing policy.
 
+### Protect both deadlines when switching models
+
+For a feature that streams text and also needs the complete answer quickly, set both targets on the same request before calling `review_verified_replies` or `plan_qualified_replies`.
+
+```rust
+let request = runtime.auto()
+    .task(Task::Assistant)
+    .min_quality(90)
+    .context(2048)
+    .expected_output_tokens(12)
+    .first_visible_target(Duration::from_millis(80))
+    .completion_target(Duration::from_millis(100));
+let plan = request.plan_qualified_replies(table, training, holdout_workload, 32)?;
+println!("{}", plan.explain_detailed());
+```
+
+Count a hit when **one reply** meets both limits, including setup and queue time. The completion clock includes any recorded validation. A reply exactly at a limit counts. If both models meet each limit on 24 of 30 calls, one could meet both on 24 calls while the other meets both on only 18. Compare the `both` counts in `ReplyComparison::deadline_windows` to see the difference.
+
+Gen2 checks the same two 30-reply windows as the cost comparison, oldest first. A drop in either window excludes that challenger from the training suggestion. On the independent workload, a drop vetoes the switch and retains the static winner. Missing or unreliable measurements cannot qualify a switch. The `selected` field still shows which model won the projected pair. Use `deadline_regressed()` to check for a drop and the final plan to see what will load.
+
+Equal counts pass this check, even when both models missed every deadline. Check absolute counts before promising a response time. The [CPU comparison](../benches/results/embedded/energy/replies/qualification/deadlines/README.md) illustrates that case. With one target or neither, existing cost and reliability checks still apply. Explicit pair comparisons retain their original ranking.
+
 ### Inspect a calibration decision
 
 Call `explain_detailed` on the calibrated request to inspect the same frozen preview as `explain`. Each window shows the control and challenger in that order. Both windows must show `MeetsGain` for the same metric. An `ExceedsLimit` on either metric in either window vetoes promotion. `WithinLimit` means the cost stayed within tolerance but missed the required gain.

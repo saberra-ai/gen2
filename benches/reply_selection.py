@@ -9,6 +9,8 @@ from responsiveness import p95, positive, prefill_choice, prefill_evidence, requ
 
 MODELS = ["llama", "qwen"]
 CATALOG = MODELS + ["qwen-q8"]
+FIRST_US = 80_000
+COMPLETION_US = 100_000
 
 
 def replay(path):
@@ -16,18 +18,19 @@ def replay(path):
     return check_catalog(rows) if "comparisons" in rows[-1]["decision"] else check(rows)
 
 
-def check_policy(info, plan, models):
+def check_policy(info, plan, models, *, joint=False):
     require(info["native"] == "8642541b255bfb5dc39cd351a178be09013a55d6", "native revision")
     require(info["files"] == [PINS[name]["sha256"] for name in ("llama-3.2-3b-instruct", "qwen3-0.6b")],
             "model pins")
     require(info["cap"] == 32, "wrong cap")
     require(plan["host"]["power_saving"] in (None, False) and not plan["host"]["paused"],
             "host state")
-    require(plan["completion"]["target"] == {"secs": 0, "nanos": 100_000_000}, "target")
+    require(plan["completion"]["target"] == {"secs": 0, "nanos": COMPLETION_US * 1000}, "target")
     require(plan["requirements"]["expected_output_tokens"] == 12, "expected length")
     requirements = plan["requirements"]
     require(requirements["min_quality"] == 90 and requirements["task"] == "Assistant", "quality floor")
-    require(requirements["power"] == "Balanced" and requirements["first_visible_target"] is None,
+    first = {"secs": 0, "nanos": FIRST_US * 1000} if joint else None
+    require(requirements["power"] == "Balanced" and requirements["first_visible_target"] == first,
             "ranking policy")
     require(requirements["context"] == 2048 and requirements["gpu_layers"] == 0, "CPU context")
     candidates = {c["id"]: c for c in plan["candidates"]}
@@ -165,14 +168,34 @@ def check_catalog(rows):
     return result
 
 
-def compare_training(train, candidates, decision):
+def lateness(costs, joint):
+    first = max(0, costs["first_visible_p95_us"] - FIRST_US) if joint else 0
+    return first, max(0, costs["completion_p95_us"] - COMPLETION_US)
+
+
+def deadline_windows(turns, challenger):
+    def hits(group, name):
+        pairs = [(r[name]["first_us"] <= FIRST_US, r[name]["completion_us"] <= COMPLETION_US)
+                 for r in group]
+        return dict(first_visible=sum(a for a, b in pairs), completion=sum(b for a, b in pairs),
+                    both=sum(a and b for a, b in pairs))
+
+    return [dict(control=hits(group, "llama"), challenger=hits(group, challenger))
+            for group in (turns[:30], turns[30:])]
+
+
+def deadline_regressed(windows):
+    return any(w["challenger"]["both"] < w["control"]["both"] for w in windows)
+
+
+def compare_training(train, candidates, decision, *, joint=False):
     pooled = {name: cost([r[name] for r in train]) for name in CATALOG}
 
     def rank(name):
         total = pooled[name]["completion_p95_us"]
         candidate = candidates[name]
         memory = candidate["admission"]["snapshot"]["memory"]
-        return max(0, total - 100_000), -candidate["quality"], total, memory["total_mb"], name
+        return lateness(pooled[name], joint), -candidate["quality"], total, memory["total_mb"], name
 
     winners = []
     require(len(decision["comparisons"]) == 2, "comparison count")
@@ -186,7 +209,10 @@ def compare_training(train, candidates, decision):
                 control=None, challenger=None, recommendation=recommendation), "comparison verdict")
         winner = name if applied and rank(name) < rank("llama") else "llama"
         require(row["selected"] == winner, "pair ranking")
-        if winner == name:
+        windows = deadline_windows(train, name) if joint else []
+        require(row.get("deadline_windows") == windows if joint else "deadline_windows" not in row,
+                "training deadline windows")
+        if winner == name and not deadline_regressed(windows):
             winners.append(name)
     suggestion = min(winners, key=rank, default=None)
     require(decision["suggested_challenger"] == suggestion, "catalog ranking")

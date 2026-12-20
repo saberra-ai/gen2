@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import unittest
 
+from reply_qualification import check as qualify, load
 from reply_selection import check, check_catalog
 
 
@@ -99,9 +100,8 @@ class ReplyCatalog(unittest.TestCase):
 
 class QualifiedReplies(unittest.TestCase):
     def setUp(self):
-        import reply_qualification
-        self.data = reply_qualification.load(ROOT / "qualification")
-        self.check = reply_qualification.check
+        self.data = load(ROOT / "qualification")
+        self.check = qualify
 
     def test_measured_veto_and_promotion(self):
         result = self.check(*self.data)
@@ -110,7 +110,6 @@ class QualifiedReplies(unittest.TestCase):
             self.assertEqual(result[task]["dispatch"]["qualified"]["correct"], 18)
 
     def test_repeated_dispatch(self):
-        from reply_qualification import load
         root = ROOT / "qualification"
         result = self.check(*load(root, root / "repeat"))
         for task, winner in (("extraction", "llama"), ("copy", "qwen")):
@@ -143,3 +142,103 @@ class QualifiedReplies(unittest.TestCase):
         row["model"] = "llama"
         with self.assertRaisesRegex(ValueError, "wrong dispatch"):
             self.check(*self.data)
+
+
+class JointDeadlines(unittest.TestCase):
+    def setUp(self):
+        root = ROOT / "qualification"
+        self.data = load(root, root / "deadlines")
+        self.extraction = self.data[1][0]["decision"]
+        self.copy = self.data[3][0]["decision"]
+
+    def test_joint_policy_is_explicit_and_exact(self):
+        result = qualify(*self.data, joint=True)
+        for task, winner in (("extraction", "llama"), ("copy", "qwen")):
+            self.assertEqual(result[task]["winner"], winner)
+            self.assertEqual(result[task]["dispatch"]["qualified"]["correct"], 18)
+        with self.assertRaisesRegex(ValueError, "ranking policy"):
+            qualify(*self.data)
+        self.extraction["requirements"]["first_visible_target"]["nanos"] += 1
+        with self.assertRaisesRegex(ValueError, "ranking policy"):
+            qualify(*self.data, joint=True)
+
+    def test_repeat_preserves_both_routing_decisions(self):
+        root = ROOT / "qualification"
+        repeated = qualify(*load(root, root / "deadlines/repeat"), joint=True)
+        original = qualify(*self.data, joint=True)
+        for task in ("copy", "extraction"):
+            self.assertEqual(repeated[task]["winner"], original[task]["winner"])
+            for run in (original, repeated):
+                arms = run[task]["dispatch"]
+                self.assertEqual(arms["qualified"]["correct"], 18)
+                self.assertEqual(arms["suggested"]["correct"], 18 if task == "copy" else 0)
+                self.assertEqual(sum(r["both"] for r in arms.values()), 0)
+
+    def test_new_collection_keeps_its_own_holdout(self):
+        root = ROOT / "qualification"
+        directory = root / "deadlines/refresh"
+        result = qualify(*load(directory, training=root), joint=True)
+        self.assertEqual(result["suggestion"], "qwen")
+        self.assertEqual(result["extraction"]["winner"], "llama")
+        self.assertEqual(result["copy"]["winner"], "qwen")
+        for window in result["copy"]["deadline_windows"]:
+            self.assertEqual(window["challenger"], dict(first_visible=30, completion=0, both=0))
+        arm = result["copy"]["dispatch"]["qualified"]
+        self.assertEqual((arm["correct"], arm["first_visible"], arm["both"]), (18, 16, 0))
+        with self.assertRaisesRegex(ValueError, "holdout comparison"):
+            qualify(*load(root, directory), joint=True)
+
+    def test_reject_changed_training_and_holdout_counts(self):
+        gate = self.extraction["reply_qualification"]
+        training = gate["comparisons"][1]["deadline_windows"]
+        holdout = self.copy["reply_qualification"]["holdout"]["deadline_windows"]
+        for counts, field, error in (
+            (training[1]["challenger"], "both", "training deadline"),
+            (training[0]["control"], "completion", "training deadline"),
+            (holdout[1]["challenger"], "first_visible", "holdout comparison"),
+        ):
+            counts[field] += 1
+            with self.assertRaisesRegex(ValueError, error):
+                qualify(*self.data, joint=True)
+            counts[field] -= 1
+        gate["holdout"]["deadline_windows"] = holdout
+        with self.assertRaisesRegex(ValueError, "holdout comparison"):
+            qualify(*self.data, joint=True)
+
+    def test_one_control_hit_vetoes_the_projected_winner(self):
+        # Move a non-tail turn to both exact limits, preserving all p95s.
+        training = self.extraction["reply_qualification"]["comparisons"]
+        holdout = self.copy["reply_qualification"]["holdout"]
+        for window, pairs, error in ((self.data[2][0], [holdout], "outcome"),
+                                     (self.data[0][0], training, "catalog ranking")):
+            row = next(r for r in window if r["round"] == 1
+                       and r["model"] == "llama" and not r.get("holdout"))
+            row["measurement"]["Success"].update(setup_us=500, queue_us=500, first_visible_us=79_000,
+                                                  remaining_decode_us=19_999, validation_us=1)
+            for pair in pairs:
+                pair["deadline_windows"][0]["control"] = dict(first_visible=1, completion=1, both=1)
+            with self.assertRaisesRegex(ValueError, error):
+                qualify(*self.data, joint=True)
+
+    def test_separate_hits_do_not_count_as_both(self):
+        rows = [r["measurement"]["Success"] for r in self.data[2][0]
+                if r["model"] == "llama" and r["round"] in (1, 2)]
+        for i, sample in enumerate(rows):
+            sample.update(setup_us=500, queue_us=500, first_visible_us=79_000+i,
+                          remaining_decode_us=20_000-i, validation_us=1-i)
+        holdout = self.copy["reply_qualification"]["holdout"]
+        holdout["deadline_windows"][0]["control"] = dict(first_visible=1, completion=1, both=0)
+        qualify(*self.data, joint=True)
+
+    def test_dispatch_counts_correct_replies_with_setup(self):
+        rows = [r for r in self.data[1][1:] if r["arm"] == "static"]
+        for row in rows:
+            row.update(setup_us=1, first_us=79_999, completion_us=99_999)
+        rows[1]["first_us"] += 1
+        rows[2]["completion_us"] += 1
+        rows[3]["correct"] = False
+        result = qualify(*self.data, joint=True)
+        self.assertEqual(result["extraction"]["dispatch"]["static"]["both"], 15)
+        rows[4]["first_us"] = 0
+        with self.assertRaisesRegex(ValueError, "dispatch timing"):
+            qualify(*self.data, joint=True)

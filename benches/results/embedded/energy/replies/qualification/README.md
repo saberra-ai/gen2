@@ -2,6 +2,8 @@
 
 The [opt-in planner](../../../../../../docs/embedded-runtime.md#require-an-independent-check-before-switching-models) chose Qwen3 0.6B for exact copying and kept Llama 3.2 3B Instruct for status extraction. Both decisions used the same training data. Each feature supplied its own holdout. Using the training suggestion for both features would have missed every extraction in the two later dispatch runs.
 
+A [second comparison](deadlines/README.md) sets explicit targets for both first text and completion. It checks whether the same turns met both deadlines before approving a switch.
+
 ## Which measurements changed the decision?
 
 The [native probe](../../../../../../tests/calibration_matrix/replies.rs) used a shared 64 GiB Apple M4 Pro. All three configurations stayed resident on CPU with four threads, 2,048 context tokens, a single active session and an 8,192 MiB managed budget. Both models used Q4_K_M. Llama used an F16 KV cache. Qwen used either F16 or Q8. The fixture assigned quality 100 to Llama and 90 to both alternatives. With a floor of 90 and no measured costs, the planner picked Llama. These scores were test inputs.

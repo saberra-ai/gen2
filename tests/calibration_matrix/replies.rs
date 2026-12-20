@@ -335,6 +335,15 @@ const HOLDOUT: CalibrationScope<'static> = CalibrationScope {
     ..SCOPE
 };
 
+fn qualification_request(rt: &Runtime) -> Request {
+    let request = catalog_request(rt);
+    if env::var_os("GEN2_JOINT_DEADLINES").is_some() {
+        request.first_visible_target(Duration::from_millis(80))
+    } else {
+        request
+    }
+}
+
 fn qualification_dir() -> std::path::PathBuf {
     env::var_os("GEN2_QUALIFICATION_DIR").unwrap().into()
 }
@@ -444,7 +453,7 @@ fn collect_library_window() {
     let mut out = File::create_new(dir.join(format!("library-{window}.jsonl"))).unwrap();
     let meter = Meter::open();
     let (rt, catalog) = catalog_variants();
-    let single = |i: usize| catalog_request(&rt).candidates([catalog[i].clone()]);
+    let single = |i: usize| qualification_request(&rt).candidates([catalog[i].clone()]);
     let models = [0, 1, 2].map(|i| single(i).load().unwrap());
     let previous = if window == 1 {
         "window-2.table"
@@ -452,7 +461,7 @@ fn collect_library_window() {
         "library-1.table"
     };
     let mut table = Calibration::import(&std::fs::read(dir.join(previous)).unwrap(), 8).unwrap();
-    let review = catalog_request(&rt)
+    let review = qualification_request(&rt)
         .candidates(catalog.clone())
         .review_verified_replies(&table, SCOPE, CAP)
         .unwrap();
@@ -521,9 +530,9 @@ fn compare_dispatch(
     let mut out = File::create_new(dir.join(output)).unwrap();
     let meter = Meter::open();
     let (rt, catalog) = catalog_variants();
-    let single = |i: usize| catalog_request(&rt).candidates([catalog[i].clone()]);
+    let single = |i: usize| qualification_request(&rt).candidates([catalog[i].clone()]);
     let models = [0, 1, 2].map(|i| single(i).load().unwrap());
-    let request = || catalog_request(&rt).candidates(catalog.clone());
+    let request = || qualification_request(&rt).candidates(catalog.clone());
     let qualify = |r: &Request| {
         r.plan_qualified_replies(&table, SCOPE, scope.workload, CAP)
             .unwrap()
@@ -531,6 +540,7 @@ fn compare_dispatch(
     let frozen = request();
     let review = frozen.review_verified_replies(&table, SCOPE, CAP).unwrap();
     let preview = qualify(&frozen).explain_detailed();
+    let joint = preview.plan.requirements.first_visible_target.is_some();
     let gate = preview.reply_qualification.as_ref().unwrap();
     if gate.outcome == HoldoutRejected {
         assert_eq!(preview.plan, review.baseline.plan);
@@ -599,8 +609,19 @@ fn compare_dispatch(
                 detail.calibration_evidence
             );
             assert_eq!(load.commits[0].reply_qualification.as_ref(), expected_gate);
-            let row = json!({"arm":arm,"round":round,"model":detail.plan.selected(),
+            let mut row = json!({"arm":arm,"round":round,"model":detail.plan.selected(),
                 "correct":correct,"tokens":report.completion_tokens,"reading":reading});
+            if joint {
+                row["setup_us"] = json!(load.commits[0].elapsed_us);
+                row["first_us"] = json!(report.first_visible_us.unwrap());
+                row["completion_us"] = json!(report.elapsed_us);
+                if arm == "qualified" {
+                    let explain = detail.to_string();
+                    let analysis = rt.explain_analyze(report.request_id).unwrap();
+                    assert!(explain.contains("Reply qualification"));
+                    assert!(analysis.to_string().contains("Reply qualification"));
+                }
+            }
             writeln!(out, "{row}").unwrap();
         }
     }
