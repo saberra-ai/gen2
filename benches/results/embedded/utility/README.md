@@ -47,5 +47,30 @@ for line in sys.stdin:
         print(item["executable"])')
 stage=$(mktemp -d)
 cp "$exe" "$stage/"
-/usr/bin/time -l "$stage/${exe##*/}" --ignored --nocapture --test-threads=1
+/usr/bin/time -l "$stage/${exe##*/}" --ignored --nocapture --test-threads=1 \
+  --exact packed_documents_match_independent_embeddings
 ```
+
+## Memory admission
+
+The [runtime handles](../../../../docs/embedded-runtime.md#budget-embedding-and-reranking) estimate the cost of an idle worker processing a batch. We compared that estimate with [nine fresh processes](admission.txt), three per model. Values are MiB. The RSS column gives the median maximum resident set size and the range across launches. Footprint is the median of macOS's separate peak memory footprint counter.
+
+| Model | Resident | Scratch | Request | Estimated peak | RSS (range) | Footprint |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3 Embedding | 610 | 920 | 1 | 1,531 | 1,046.0 (1,045.0–1,046.4) | 480.5 |
+| EmbeddingGemma | 296 | 830 | 1 | 1,127 | 540.3 (539.6–541.9) | 291.0 |
+| BGE reranker | 419 | 840 | 1 | 1,260 | 630.7 (630.6–632.2) | 249.8 |
+
+The [estimator](../../../../src/api/embed/memory.rs) allows for a full context with sequence padding, native workspace and the model's output width before truncation. It reuses the GGUF memory estimate with a 500 MiB workspace floor. The margin can cause Gen2 to refuse a batch that would fit. These workloads leave considerable headroom. They cannot bound other model families, tokenizer expansion, concurrent workloads or GPU allocations.
+
+The [tests](../../../../tests/embedding_batches.rs) compared eight packed vectors against independent calls and checked ordering and scores on two ranking documents. All 48 vector comparisons exceeded 0.999 cosine similarity. All three rankings put the relevant document first. After each batch the ledger held the model charge alone. After dropping the handle it returned to zero.
+
+Use the launch procedure above with the two pinned embedding files. For ranking, set `GEN2_TEST_RERANKER` to `bge-reranker-v2-m3-Q4_K_M.gguf` (SHA-256 `e186a244ed455b4ab66ec64339ce7427a6ae13f5c0b5e544de96e50f0f8b3673`) and run the following in the same shell.
+
+```sh
+export GEN2_TEST_RERANKER
+/usr/bin/time -l "$stage/${exe##*/}" --ignored --nocapture --test-threads=1 \
+  --exact ranking_releases_work_before_returning_scores
+```
+
+Repeat Qwen, Gemma and BGE in order three times. This series used one debug executable (SHA-256 `53b07cb2710e80a2af6f3ca324ab83a97d4e28f761b67096dcae859277626a9c`) on the same shared M4 Pro during other tests and builds. Each process includes startup, model loading, all calls and teardown. Use these samples for the memory comparison only.

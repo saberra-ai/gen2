@@ -1,0 +1,239 @@
+qwen launch 1
+running 1 test
+test packed_documents_match_independent_embeddings ... memory {"resident_mb":610,"scratch_mb":920,"request_mb":1,"peak_mb":1531}
+documents=8 width=768 packed_ms=781 min_cosine=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 1.78s
+
+        2.53 real         0.23 user         0.11 sys
+          1096810496  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              103391  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   4  voluntary context switches
+                1375  involuntary context switches
+          4401679392  instructions retired
+          1387105810  cycles elapsed
+           503891552  peak memory footprint
+
+qwen launch 2
+running 1 test
+test packed_documents_match_independent_embeddings ... memory {"resident_mb":610,"scratch_mb":920,"request_mb":1,"peak_mb":1531}
+documents=8 width=768 packed_ms=609 min_cosine=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 1.45s
+
+        1.46 real         0.22 user         0.09 sys
+          1095778304  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              103235  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                 747  involuntary context switches
+          4353326756  instructions retired
+          1242320844  cycles elapsed
+           502842952  peak memory footprint
+
+qwen launch 3
+running 1 test
+test packed_documents_match_independent_embeddings ... memory {"resident_mb":610,"scratch_mb":920,"request_mb":1,"peak_mb":1531}
+documents=8 width=768 packed_ms=661 min_cosine=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 1.73s
+
+        1.74 real         0.22 user         0.09 sys
+          1097269248  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              103409  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                 827  involuntary context switches
+          4343610906  instructions retired
+          1268820867  cycles elapsed
+           504333896  peak memory footprint
+
+gemma launch 1
+running 1 test
+test packed_documents_match_independent_embeddings ... memory {"resident_mb":296,"scratch_mb":830,"request_mb":1,"peak_mb":1127}
+documents=8 width=768 packed_ms=263 min_cosine=0.9999999628565535
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.95s
+
+        0.97 real         0.40 user         0.06 sys
+           566591488  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               40850  page reclaims
+                 132  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   1  voluntary context switches
+                 671  involuntary context switches
+          6325531412  instructions retired
+          1859206286  cycles elapsed
+           305169656  peak memory footprint
+
+gemma launch 2
+running 1 test
+test packed_documents_match_independent_embeddings ... memory {"resident_mb":296,"scratch_mb":830,"request_mb":1,"peak_mb":1127}
+documents=8 width=768 packed_ms=264 min_cosine=0.9999999628565535
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.96s
+
+        0.97 real         0.40 user         0.06 sys
+           565788672  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               41467  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                 679  involuntary context switches
+          6341756320  instructions retired
+          1859619967  cycles elapsed
+           304317592  peak memory footprint
+
+gemma launch 3
+running 1 test
+test packed_documents_match_independent_embeddings ... memory {"resident_mb":296,"scratch_mb":830,"request_mb":1,"peak_mb":1127}
+documents=8 width=768 packed_ms=316 min_cosine=0.9999999628565535
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 1.13s
+
+        1.15 real         0.45 user         0.07 sys
+           568213504  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               41375  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                 727  involuntary context switches
+          6345481462  instructions retired
+          2084518246  cycles elapsed
+           306758856  peak memory footprint
+
+bge launch 1
+running 1 test
+test ranking_releases_work_before_returning_scores ... memory {"resident_mb":419,"scratch_mb":840,"request_mb":1,"peak_mb":1260}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.44s
+
+        0.45 real         0.24 user         0.04 sys
+           662896640  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               41762  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   3  voluntary context switches
+                 420  involuntary context switches
+          3061998284  instructions retired
+          1124592976  cycles elapsed
+           263603520  peak memory footprint
+
+bge launch 2
+running 1 test
+test ranking_releases_work_before_returning_scores ... memory {"resident_mb":419,"scratch_mb":840,"request_mb":1,"peak_mb":1260}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.44s
+
+        0.45 real         0.24 user         0.04 sys
+           661241856  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               41660  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                 384  involuntary context switches
+          3053318545  instructions retired
+          1114601960  cycles elapsed
+           261948736  peak memory footprint
+
+bge launch 3
+running 1 test
+test ranking_releases_work_before_returning_scores ... memory {"resident_mb":419,"scratch_mb":840,"request_mb":1,"peak_mb":1260}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.46s
+
+        0.47 real         0.25 user         0.05 sys
+           661291008  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               41663  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                 481  involuntary context switches
+          3088675702  instructions retired
+          1193151836  cycles elapsed
+           261948712  peak memory footprint

@@ -731,7 +731,28 @@ Dropping an unfinished stream releases its local decoder at a scheduling boundar
 
 `Runtime::builder().queue_limits(32, 8 * 1024 * 1024)` allows each controller up to 32 pending jobs and 8 MiB of queued payloads. The defaults are 512 jobs and 64 MiB per controller. An embedding or reranking request holds its place until the utility worker takes it. The byte count includes the command, the input vector's allocated storage, each string's capacity and any ranking query. A full queue returns `Error::Busy`. Split oversized batches before retrying. Cancellation and shutdown can still reach the controller.
 
-These limits cover waiting work. Account separately for active model memory, temporary native buffers and returned vectors. The llama.cpp embedder requests at most 2,048 tokens across a batch of up to eight documents. Longer documents reduce how many fit together. Each input still uses up to the lesser of 2,048 tokens and the model's training context.
+The llama.cpp embedder requests at most 2,048 tokens across a batch of up to eight documents. Longer documents reduce how many fit together. Each input still uses up to the lesser of 2,048 tokens and the model's training context.
+
+### Budget embedding and reranking
+
+Handles from `Runtime::load_embedder` and `Runtime::load_reranker` keep the weights charged until the last clone drops. Preview the estimated peak for a batch on an idle worker without reserving space.
+
+```rust
+pub fn index(
+    runtime: &gen2::Runtime,
+    path: &std::path::Path,
+    docs: &[String],
+) -> gen2::Result<Vec<Vec<f32>>> {
+    let model = runtime.load_embedder(path)?;
+    let plan = model.memory_plan(docs);
+    eprintln!("Estimated peak including weights is {} MiB", plan.peak_mb);
+    model.embed(docs)
+}
+```
+
+Use `reranker.memory_plan(query, docs)` for ranking. The peak includes `resident_mb` for the model, `scratch_mb` for the native context and workspace, and `request_mb` for inputs, tokens and results. Overlapping calls to clones share one worker's scratch charge. Each pays for its own request. Empty batches need only the resident model.
+
+After collecting a bounded batch, Gen2 checks the current budget before submission. A refusal returns `Error::ResourceLimit`. Actual charges can differ from the preview because owned inputs may have spare capacity. Gen2 holds the reservation through the worker's reply. Budget retained results in the application after return. The [measured peaks](../benches/results/embedded/utility/README.md#memory-admission) show how the estimates compare with process memory on three models. Device and allocator overhead can vary.
 
 ### Slow stream readers
 

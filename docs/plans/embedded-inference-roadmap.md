@@ -445,6 +445,8 @@ Never change an active model, quantization, exact context, or sampling settings 
 
 Use `Runtime::admission_ledger` as the shared accounting path. It includes resident text and image models, speech, decisions, diarization, and reserved host work. Audit embeddings, reranking, draft contexts, snapshot copies, active media buffers, and utility workers for gaps and double counting. Use `reserve_working_memory` for transient allocations outside an existing plan.
 
+For [managed embedding and reranking](../embedded-runtime.md#budget-embedding-and-reranking), test one shared scratch charge per serial worker and one data charge per waiting or active call. Check exact capacity, rejection under pressure, failed native calls and recovery. Compare [per-model estimates with measured peaks](../../benches/results/embedded/utility/README.md#memory-admission) across input lengths and output widths. Track caller-owned results separately after return.
+
 Pin active work until native cleanup acknowledges release. Distinguish a scheduling permit from a memory reservation. Do not credit an unload request before destruction. Compare predicted and measured peaks by configuration. Keep conservative margins when measurements are unavailable. Record process RSS and GPU allocations separately where the platform allows it.
 
 Extend the runtime race tests and `tests/diarization_mixed_native.rs`. Inject pressure between preview and load, during prefill, while speech finalizes, and during eviction. Simulate failed cleanup, stale readings, rapid power changes, and an app entering the background. Verify a balanced ledger, bounded retries, recovery, and no unrequested foreground eviction.
