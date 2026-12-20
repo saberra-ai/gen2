@@ -1303,9 +1303,14 @@ fn handle_chat_command(
                     && let Some(slot) = slot.as_mut()
                     && slot.may_reuse_context()
                     && matches!(state.engine, crate::backend::Engine::LlamaCpp(_))
-                    && cooperative
                     && pull_spec.temperature == Some(0.0)
-                    && pull_spec.grammar.is_none()
+                    && ((cooperative && pull_spec.grammar.is_none())
+                        || (pull_spec.require_full_context
+                            && matches!(
+                                pull_spec.grammar,
+                                Some(crate::backend::common::grammar::GrammarSpec::JsonSchema(_))
+                            )
+                            && state.engine.supports_cooperative_prefill()))
                     && tools.is_none()
                     && cache.is_none()
                     && prompts.is_none()
@@ -2343,7 +2348,17 @@ pub(super) fn tick_active_chats(
                             && let Some(lease) = chat.slot.as_ref().and_then(|s| s.reusable_context)
                             && lease.settings_version == state.engine.settings_version()
                             && lease.prewarm_generation == state.cache.prewarm_generation()
-                            && chat.session.0.kv_reuse() == crate::kv::KvReuse::Cold
+                            && matches!(
+                                (
+                                    chat.last_gen_spec.require_full_context,
+                                    chat.session.0.kv_reuse()
+                                ),
+                                (false, crate::kv::KvReuse::Cold)
+                                    | (
+                                        true,
+                                        crate::kv::KvReuse::Miss(crate::kv::KvMiss::Unsupported)
+                                    )
+                            )
                             && queue.policy.signals.schedule().prewarm_allowed
                             && state.pressure_allows_spare
                             && let ChatRunState::Generating { puller, .. } = &mut chat.state

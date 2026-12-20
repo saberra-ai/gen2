@@ -656,12 +656,21 @@ impl Engine {
         #[cfg(feature = "backend-llamacpp")] spare: Option<super::llama::SpareContext>,
     ) -> Result<Arc<Session>, ExecError> {
         #[cfg(feature = "backend-llamacpp")]
-        if let Self::LlamaCpp(engine) = self
-            && spec.strict_request.is_none()
-        {
+        if let Self::LlamaCpp(engine) = self {
             ExecError::check_cancelled(cancel)?;
+            let strict = spec.strict_request.is_some();
+            if strict
+                && (spare.is_none()
+                    || cooperative
+                    || !spec.attachments.is_empty()
+                    || !self
+                        .request_capabilities()
+                        .contains(crate::model::RequestCapabilities::EXACT_CONTEXT))
+            {
+                return self.begin_session(spec, cancel, cooperative);
+            }
             let spare = spare.filter(|_| {
-                cooperative
+                (cooperative || strict)
                     && restore.is_none()
                     && spec.cache.is_none()
                     && spec.overrides.is_none()

@@ -20,6 +20,10 @@ const IDS: [&str; 3] = [
 ];
 
 pub fn run(schedule: impl Iterator<Item = (usize, bool, &'static str)>) {
+    measure(schedule, None)
+}
+
+pub fn measure(schedule: impl Iterator<Item = (usize, bool, &'static str)>, reuse: Option<bool>) {
     let pins: Value =
         serde_json::from_str(include_str!("../../benches/fixtures/embedded/models.json")).unwrap();
     let name = env::var("GEN2_FIRST_TEXT_MODEL").unwrap();
@@ -33,6 +37,7 @@ pub fn run(schedule: impl Iterator<Item = (usize, bool, &'static str)>) {
     let mut file = File::create_new(env::var_os("GEN2_GRAMMAR_OUTPUT").unwrap()).unwrap();
     let runtime = Runtime::builder()
         .include_meta(false)
+        .reuse_one_shot_contexts(reuse.unwrap_or(false))
         .catalog([candidate])
         .execution_history(8)
         .build()
@@ -61,6 +66,14 @@ pub fn run(schedule: impl Iterator<Item = (usize, bool, &'static str)>) {
         "executable":hex::encode(Sha256::digest(binary)),
         "offload":device,"debug":cfg!(debug_assertions),"schema_decode":1
     });
+    let header = if let Some(reuse) = reuse {
+        let mut header = header;
+        header["reuse"] = json!(reuse);
+        header["lookahead"] = json!(cfg!(feature = "llama-grammar-lookahead"));
+        header
+    } else {
+        header
+    };
     writeln!(file, "{header}").unwrap();
     for (trial, long, arm) in schedule {
         let (choices, schema) = if long {
@@ -75,16 +88,26 @@ pub fn run(schedule: impl Iterator<Item = (usize, bool, &'static str)>) {
         );
         let mut session = Session::new();
         let start = Instant::now();
-        let checked = model
-            .turn(&mut session)
-            .user(prompt)
-            .greedy()
-            .reasoning(ThinkingMode::Off)
-            .max_tokens(48)
-            .prepare_request(schema)
-            .unwrap()
-            .run()
-            .unwrap();
+        let checked = if reuse.is_some() {
+            model
+                .generate(prompt)
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(48)
+                .validated_request(schema)
+                .unwrap()
+        } else {
+            model
+                .turn(&mut session)
+                .user(prompt)
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(48)
+                .prepare_request(schema)
+                .unwrap()
+                .run()
+                .unwrap()
+        };
         let elapsed = start.elapsed().as_micros();
         let (selected, reply) = checked.into_parts();
         let report = reply.execution_report().unwrap();
@@ -98,6 +121,7 @@ pub fn run(schedule: impl Iterator<Item = (usize, bool, &'static str)>) {
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::yield_now();
         }
+        let released = start.elapsed().as_micros();
         let analysis = runtime.explain_analyze(id).unwrap();
         let validation = analysis.validation.unwrap();
         assert_eq!(validation.kind, ValidationKind::Json);
@@ -128,6 +152,43 @@ pub fn run(schedule: impl Iterator<Item = (usize, bool, &'static str)>) {
             }
             record
         };
-        writeln!(file, "{record}").unwrap();
+        if let Some(reuse) = reuse {
+            use gen2::planning::{ContextPolicy, GenerationContext};
+            let schedule = analysis.schedule.unwrap();
+            assert!(schedule.one_shot);
+            let hit = reuse && (trial > 0 || long);
+            let expected = if hit {
+                GenerationContext::Reused
+            } else {
+                GenerationContext::Created
+            };
+            assert_eq!(
+                schedule.context_policy,
+                Some(if reuse {
+                    ContextPolicy::TryReuse
+                } else {
+                    ContextPolicy::Disabled
+                })
+            );
+            assert_eq!(schedule.expected_context, reuse.then_some(expected));
+            assert_eq!(analysis.generation_context(), Some(expected));
+            assert_eq!(
+                analysis.native[&NativePhase::Prefill].submitted_tokens,
+                report.prompt_tokens.map(u64::from)
+            );
+            assert_eq!(
+                analysis
+                    .native
+                    .get(&NativePhase::ContextReset)
+                    .map(|s| s.calls),
+                reuse.then_some(1)
+            );
+            let mut record = record;
+            record["released_us"] = json!(released);
+            record["native"] = json!(analysis.native);
+            writeln!(file, "{record}").unwrap();
+        } else {
+            writeln!(file, "{record}").unwrap();
+        }
     }
 }

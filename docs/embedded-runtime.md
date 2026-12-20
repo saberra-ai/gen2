@@ -381,16 +381,40 @@ let answer = request.run()?;
 | --- | --- |
 | `Some(TryReuse)` | The controller may try a cleared allocation. A miss creates a context. |
 | `Some(Disabled)` | The runtime has left reuse off. |
-| `Some(Incompatible)` | The request or model cannot use the ordinary text path, or the build lacks llama.cpp. |
+| `Some(Incompatible)` | The request or model cannot reuse a cleared allocation, or the build lacks llama.cpp. |
 | `Some(NonGreedy)` | The planner could not establish greedy sampling. |
 | `Some(Host)` | Current host conditions disallow prewarming. |
 | `None` | This is a turn on a reusable conversation. |
 
-With `TryReuse`, the planner can see whether a cleared context is available now. The [forecast](#forecast-independent-generations) uses that snapshot to choose a measured cost profile. The planner checks again at dispatch. A thermal warning can change `TryReuse` to `Host`. A later `structured` call supplies its schema at dispatch and gets its own decision. With execution history enabled, compare the preview with `analysis.schedule.context_policy`, then check the [native operations](#explain-a-completed-turn) to see what ran. A late host veto, cache conflict or backend limitation can still prevent reuse.
+With `TryReuse`, the planner can see whether a cleared context is available now. For ordinary text, the [forecast](#forecast-independent-generations) uses that snapshot to choose a measured cost profile. The planner checks again at dispatch. A thermal warning can change `TryReuse` to `Host`. A later `structured` call supplies its schema at dispatch and gets its own decision. With execution history enabled, compare the preview with `analysis.schedule.context_policy`, then check the [native operations](#explain-a-completed-turn) to see what ran. A late host veto, cache conflict or backend limitation can still prevent reuse.
 
-For repeated independent prompts, opt in with `Runtime::builder().reuse_one_shot_contexts(true)`. Each llama.cpp controller can keep one [cleared native allocation](../benches/results/embedded/decode/README.md#reuse-a-cleared-context) after a successful greedy text request. This uses memory within the resident session allowance even while `active_sessions` is zero. The next compatible call gets a new sampler and prefills the entire input. Its KV status stays `Cold`. Keep using a `Session` for follow-up questions that can reuse actual conversation history.
+For repeated independent prompts, opt in with `Runtime::builder().reuse_one_shot_contexts(true)`. Each llama.cpp controller can keep one [cleared native allocation](../benches/results/embedded/decode/README.md#reuse-a-cleared-context) after a successful greedy text request. This uses memory within the resident session allowance even while `active_sessions` is zero. The next compatible call gets a new sampler and prefills the entire input. Ordinary text reports `Cold` for KV reuse. Keep using a `Session` for follow-up questions that can reuse actual conversation history.
 
-This option defaults to off. The first call pays for construction. The controller synchronizes and clears KV buffers before handing the allocation to another call. This can delay the next request after the caller has received its answer. Clearing KV provides no guarantee of secure erasure of all native working memory. A host veto on prewarming, observed memory pressure, model eviction or an incompatible session can discard the spare. Strict, speculative, tool, grammar and sampled requests bypass reuse. A cancelled or disconnected request cannot donate a spare while the controller sees cancellation or fails terminal delivery.
+This option defaults to off. The first call pays for construction. The controller synchronizes and clears KV buffers before handing the allocation to another call. This can delay the next request after the caller has received its answer. Clearing KV provides no guarantee of secure erasure of all native working memory. A host veto on prewarming, observed memory pressure, model eviction or an incompatible session can discard the spare. Conversation turns, sampled requests, speculative decoding, tools and legacy structured generation bypass this path. A cancelled or disconnected request cannot donate a spare while the controller sees cancellation or fails terminal delivery.
+
+### Check an independent JSON answer
+
+With the `validation` feature, use `Generation::validated_request` for an independent task with a fixed output domain. This example assumes a resident model and a runtime built with `reuse_one_shot_contexts(true)`.
+
+```rust
+fn classify(model: &gen2::Model, text: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let labels = gen2::RequestSchema::<String>::new()?
+        .string_enum_at("", ["delivery", "billing", "other"])?;
+    let job = model.generate(format!("Classify this support ticket as a JSON string. {text}"))
+        .greedy()
+        .max_tokens(16);
+    let plan = job.explain_checked_schedule();
+    eprintln!("Allocation policy {:?}", plan.context_policy);
+    let answer = job.validated_request(&labels)?;
+    Ok(answer.into_parts().0)
+}
+```
+
+The preview reports allocation eligibility. Submission checks the schema, requires a positive output limit and verifies that the entire prompt and output budget fit the native context. A different allowed set can be supplied each time. The model still has to pick the right label. For follow-up turns, streaming or direct cancellation control, use [a prepared turn](#stream-a-checked-result).
+
+An eligible greedy request can use the same cleared allocation as ordinary text. The controller always prefills every prompt token. A strict request reports KV reuse as unsupported even when `analysis.generation_context()` reports `Reused`. Check `analysis.schedule` for `checked_json`. An ordinary generation forecast on this schedule returns `ForecastMiss::CheckedJson`. A checked task has different costs.
+
+The controller can clear a context after delivering a normal terminal event, even if validation later rejects the answer for reaching its token limit. A request submitted during cleanup may observe a different context from the preview. The [paired measurements](../benches/results/embedded/grammar/context/README.md) include both time to a checked answer and time to slot release.
 
 ### Prepare an empty context before the first request
 

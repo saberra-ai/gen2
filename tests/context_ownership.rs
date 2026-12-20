@@ -344,6 +344,25 @@ fn check_ownership(cpu_only: bool) {
 
         check("green");
         settled(&rt, parked, charge);
+        #[cfg(feature = "validation")]
+        {
+            let before = counts("llama_contexts");
+            for label in ["green", "blue", "alpha-2026-0042"] {
+                let schema = gen2::RequestSchema::<String>::new()
+                    .unwrap()
+                    .string_enum_at("", [label])
+                    .unwrap();
+                let answer = request(label)
+                    .max_tokens(48)
+                    .validated_request(&schema)
+                    .unwrap();
+                assert_eq!(answer.value(), label);
+                assert!(answer.response().execution_report().is_none());
+                settled(&rt, parked, charge);
+            }
+            let created = counts("llama_contexts").created - before.created;
+            assert_eq!(created, if reuse { 0 } else { 3 });
+        }
         publish(&rt, None, Some(Pressure::Constrained));
         assert_eq!(rt.memory_snapshot().pressure, Pressure::Constrained);
         assert!(waiting.explain_schedule().expected_context.is_none());

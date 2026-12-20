@@ -230,6 +230,9 @@ pub struct SchedulePlan {
     pub host: HostState,
     /// Release the session when this invocation finishes.
     pub one_shot: bool,
+    /// A checked one-shot request rebuilds the prompt and its JSON contract.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub checked_json: bool,
     /// One-shot permission at dispatch. Native timings record actual operations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_policy: Option<ContextPolicy>,
@@ -307,6 +310,7 @@ impl HostState {
         SchedulePlan {
             host: self,
             one_shot: false,
+            checked_json: false,
             context_policy: None,
             #[cfg(feature = "llama-prompt-lookup")]
             prompt_lookup: None,

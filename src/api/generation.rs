@@ -12,7 +12,7 @@ use super::session::Session;
 use super::tool_defs::{ToolDefinition, ToolSet};
 #[cfg(feature = "llama-prompt-lookup")]
 use super::turn::PromptLookupRequest;
-use super::turn::{GenerationOptions, InvocationSchedule, ToolChoice, Turn};
+use super::turn::{GenerationOptions, Invocation, InvocationSchedule, ToolChoice, Turn};
 
 /// How tools are introduced to a model that is offered them one-shot. The
 /// same wording the agent loop uses, so a model behaves the same either way.
@@ -253,12 +253,23 @@ impl<'m> Generation<'m> {
     /// Preview the schedule for run or stream without staging input or dispatching.
     /// A later structured request adds a schema and is planned at dispatch.
     pub fn explain_schedule(&self) -> crate::planning::SchedulePlan {
+        self.schedule(Invocation::OneShot)
+    }
+
+    /// Preview the scheduling and allocation policy for [`Self::validated_request`].
+    /// Schema validation and the exact token budget check still run on submission.
+    #[cfg(feature = "validation")]
+    pub fn explain_checked_schedule(&self) -> crate::planning::SchedulePlan {
+        self.schedule(Invocation::CheckedJson)
+    }
+
+    fn schedule(&self, invocation: Invocation) -> crate::planning::SchedulePlan {
         self.options.schedule(
             self.model,
             self.scheduling.current_priority(),
             self.scheduling.prefill_request.as_deref().copied(),
             self.model.loaded().requires_restore(),
-            true,
+            invocation,
             || {
                 (matches!(self.tool_choice, ToolChoice::None)
                     || self.tools.as_ref().is_none_or(ToolSet::is_empty))

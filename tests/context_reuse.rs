@@ -275,3 +275,175 @@ mod prepare;
 
 #[path = "context_reuse/variants.rs"]
 mod variants;
+
+#[cfg(feature = "validation")]
+#[test]
+#[ignore = "requires pinned PIO_TEST_MODEL"]
+fn checked_one_shot_rebuilds_each_contract_and_obeys_host_limits() {
+    use gen2::{
+        RequestSchema, ValidationFailure,
+        planning::{ContextPolicy, GenerationContext, HostSignals, Thermal, ValidationOutcome},
+    };
+    let rt = Runtime::builder()
+        .execution_history(8)
+        .max_active_sessions(1)
+        .include_meta(false)
+        .reuse_one_shot_contexts(true)
+        .build()
+        .unwrap();
+    let model = rt
+        .load_with(env::var_os("PIO_TEST_MODEL").unwrap())
+        .gpu_layers(0)
+        .context(512)
+        .load()
+        .unwrap();
+    let domain = |id: &str| {
+        RequestSchema::<String>::new()
+            .unwrap()
+            .string_enum_at("", [id])
+            .unwrap()
+    };
+    let request = || {
+        model
+            .generate("Return the allowed identifier.")
+            .greedy()
+            .max_tokens(48)
+    };
+    let released = |response: &gen2::Response| {
+        let id = response.execution_report().unwrap().request_id;
+        let start = Instant::now();
+        while rt.controller_timing(id).unwrap().slot_released_us.is_none() {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::yield_now();
+        }
+    };
+    let check = |id: &str, policy: ContextPolicy, hit: bool| {
+        let schema = domain(id);
+        let request = request();
+        let preview = request.explain_checked_schedule();
+        let result = request.validated_request(&schema).unwrap();
+        assert_eq!(result.value(), id);
+        let report = result.response().execution_report().unwrap();
+        released(result.response());
+        let analysis = rt.explain_analyze(report.request_id).unwrap();
+        let plan = analysis.schedule.unwrap();
+        assert_eq!(preview, plan);
+        assert!(plan.one_shot && plan.checked_json);
+        assert_eq!(plan.context_policy, Some(policy));
+        assert_eq!(
+            analysis.validation.unwrap().outcome,
+            ValidationOutcome::Accepted
+        );
+        let actual = if hit {
+            GenerationContext::Reused
+        } else {
+            GenerationContext::Created
+        };
+        assert_eq!(analysis.generation_context(), Some(actual));
+        assert_eq!(
+            plan.expected_context,
+            (policy == ContextPolicy::TryReuse).then_some(actual)
+        );
+        phase_us(
+            &analysis.native,
+            NativePhase::ContextReset,
+            policy == ContextPolicy::TryReuse,
+        );
+        phase_us(&analysis.native, NativePhase::GrammarSetup, true);
+        assert_eq!(
+            analysis.native[&NativePhase::Prefill].submitted_tokens,
+            report.prompt_tokens.map(u64::from)
+        );
+        assert_eq!(rt.stats().active_sessions, 0);
+    };
+    let publish = |thermal| {
+        let mut signals = HostSignals::at(Instant::now());
+        signals.thermal = thermal;
+        assert!(rt.update_host_signals(signals));
+    };
+    let first = "alpha-2026-0042";
+    let second = "bravo-2026-0051";
+    assert!(request().prepare_context().unwrap());
+    check(first, ContextPolicy::TryReuse, true);
+    check(second, ContextPolicy::TryReuse, true);
+    let bad = RequestSchema::<String>::new()
+        .unwrap()
+        .string_enum_at("", std::iter::empty::<String>())
+        .unwrap();
+    let failed = |e: gen2::ValidationError, expected: &str| {
+        let gen2::ValidationError::Generation(error) = e else {
+            panic!("expected {expected}, got {e:?}")
+        };
+        assert_eq!(error.code(), Some(expected));
+        assert_eq!(rt.stats().active_sessions, 0);
+    };
+    failed(
+        request().validated_request(&bad).unwrap_err(),
+        "strict_grammar_construction_failed",
+    );
+    failed(
+        model
+            .generate("no cap")
+            .greedy()
+            .validated_request(&domain(second))
+            .unwrap_err(),
+        "invalid_request",
+    );
+    assert!(request().prepare_context().unwrap());
+    failed(
+        model
+            .generate(" word".repeat(1024))
+            .greedy()
+            .max_tokens(48)
+            .validated_request(&domain(second))
+            .unwrap_err(),
+        "context_overflow",
+    );
+    check(first, ContextPolicy::TryReuse, false);
+    let truncated = request()
+        .max_tokens(1)
+        .validated_request(&domain(second))
+        .unwrap_err();
+    assert_eq!(truncated.reason(), Some(ValidationFailure::Incomplete));
+    released(truncated.response().unwrap());
+    check(second, ContextPolicy::TryReuse, true);
+    publish(Some(Thermal::Fair));
+    check(first, ContextPolicy::Host, false);
+    publish(None);
+    check(second, ContextPolicy::TryReuse, false);
+    let sampled = request().temperature(0.8);
+    let policy = sampled.explain_checked_schedule();
+    assert_eq!(policy.context_policy, Some(ContextPolicy::NonGreedy));
+    let answer = sampled.validated_request(&domain(first)).unwrap();
+    released(answer.response());
+    let id = answer.response().execution_report().unwrap().request_id;
+    let analysis = rt.explain_analyze(id).unwrap();
+    assert_eq!(analysis.schedule, Some(policy));
+    assert_eq!(
+        analysis.generation_context(),
+        Some(GenerationContext::Created)
+    );
+    phase_us(&analysis.native, NativePhase::ContextReset, false);
+    check(first, ContextPolicy::TryReuse, false);
+    let ordinary = request().max_tokens(2).run().unwrap();
+    released(&ordinary);
+    let id = ordinary.execution_report().unwrap().request_id;
+    assert_eq!(
+        rt.explain_analyze(id).unwrap().generation_context(),
+        Some(GenerationContext::Reused)
+    );
+    let mut session = Session::new();
+    let result = model
+        .turn(&mut session)
+        .user("Select the permitted identifier.")
+        .greedy()
+        .max_tokens(48)
+        .validated_request(&domain(first))
+        .unwrap();
+    let id = result.response().execution_report().unwrap().request_id;
+    let session_analysis = rt.explain_analyze(id).unwrap();
+    assert_eq!(session_analysis.generation_context(), None);
+    phase_us(&session_analysis.native, NativePhase::ContextCreate, true);
+    phase_us(&session_analysis.native, NativePhase::ContextReuse, false);
+    check(first, ContextPolicy::TryReuse, false);
+}

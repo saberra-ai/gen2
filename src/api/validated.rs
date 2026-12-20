@@ -247,6 +247,20 @@ fn compile(schema: &Value) -> Result<jsonschema::Validator, ValidationError> {
         .map_err(|_| invalid())
 }
 
+impl super::Generation<'_> {
+    /// Check a single reply against an exact schema with the same completion
+    /// requirements as [`Turn::validated_request`]. Set a positive token limit.
+    pub fn validated_request<T: JsonSchema + DeserializeOwned>(
+        self,
+        schema: &RequestSchema<T>,
+    ) -> Result<Validated<T>, ValidationError> {
+        let (model, mut session, staged) = self.prepare();
+        let result = staged.turn(model, &mut session).validated_request(schema);
+        model.engine().forget(&session);
+        result
+    }
+}
+
 impl Turn<'_> {
     /// Generate strict JSON for a Rust type. Set a positive explicit
     /// [`Turn::max_tokens`] first. Unlike [`Turn::structured`], this requires

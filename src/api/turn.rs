@@ -91,6 +91,13 @@ pub(super) enum PromptLookupRequest {
     Trial(crate::planning::LookupWidth),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Invocation {
+    Conversation,
+    OneShot,
+    CheckedJson,
+}
+
 /// The controls that mean the same thing on every backend (api_spec.md §12).
 ///
 /// Everything here maps onto the sampler every backend exposes. Expert
@@ -202,8 +209,8 @@ impl GenerationOptions {
         priority: crate::Priority,
         request: Option<crate::planning::PrefillRequest>,
         requires_restore: bool,
-        one_shot: bool,
-        ordinary_input: impl FnOnce() -> bool,
+        invocation: Invocation,
+        text_input: impl FnOnce() -> bool,
     ) -> crate::planning::SchedulePlan {
         use crate::planning::PrefillRequest;
         let runtime = model.runtime();
@@ -213,6 +220,8 @@ impl GenerationOptions {
             && !matches!(request, PrefillRequest::Calibrated(r, _) if r.residency_generation != residency_generation)
             && (matches!(request, PrefillRequest::Fixed(_))
                 || (!requires_restore && self.max_tokens.is_some_and(|n| n > 0)));
+        let one_shot = invocation != Invocation::Conversation;
+        let checked = invocation == Invocation::CheckedJson;
         let enabled = one_shot && runtime.reuse_one_shot_contexts();
         #[cfg(feature = "llama-prompt-lookup")]
         let lookup = self.prompt_lookup.is_some();
@@ -222,13 +231,13 @@ impl GenerationOptions {
             && cfg!(feature = "backend-llamacpp")
             && model.loaded().source.is_local()
             && !model.loaded().draft_configured;
-        let spec = ((prefill || candidate) && ordinary_input()).then(|| {
+        let spec = ((prefill || candidate) && !(checked && lookup) && text_input()).then(|| {
             let mut spec = model.engine().default_gen_spec();
             self.apply_to(&mut spec);
             runtime.apply_generation_defaults(&mut spec);
             spec
         });
-        let ordinary = spec.as_ref().is_some_and(|spec| {
+        let plain = spec.as_ref().is_some_and(|spec| {
             spec.grammar.is_none()
                 && spec.output_mode == OutputMode::Text
                 && matches!(
@@ -245,7 +254,8 @@ impl GenerationOptions {
         }
         if one_shot {
             let greedy = spec.as_ref().is_some_and(|s| s.temperature == Some(0.0));
-            plan = plan.for_generation(enabled, candidate && ordinary, greedy);
+            plan = plan.for_generation(enabled, candidate && plain, greedy);
+            plan.checked_json = checked;
             #[cfg(feature = "backend-llamacpp")]
             if plan.context_policy == Some(crate::planning::ContextPolicy::TryReuse) {
                 use crate::planning::GenerationContext;
@@ -280,7 +290,12 @@ impl GenerationOptions {
             }
             plan.prompt_lookup = Some(policy.with_block_budget(plan.lookup_block_budget_us));
         }
-        plan = plan.for_request(request, priority, prefill && ordinary, self.max_tokens);
+        plan = plan.for_request(
+            request,
+            priority,
+            prefill && plain && !checked,
+            self.max_tokens,
+        );
         #[cfg(feature = "llama-prompt-lookup")]
         if let Some(PromptLookupRequest::Measured(profile)) = &self.prompt_lookup {
             profile.apply(&mut plan, priority, self.max_tokens, requires_restore);
@@ -609,9 +624,11 @@ impl<'a> Turn<'a> {
     }
 
     fn ordinary_input(&self) -> bool {
-        !self.require_full_context
-            && self.grammar.is_none()
-            && self.resume_costs.is_none()
+        !self.require_full_context && self.grammar.is_none() && self.text_without_tools()
+    }
+
+    fn text_without_tools(&self) -> bool {
+        self.resume_costs.is_none()
             && (matches!(self.tool_choice, ToolChoice::None)
                 || self
                     .tools_override
@@ -631,18 +648,30 @@ impl<'a> Turn<'a> {
         microphone: bool,
         requires_restore: bool,
     ) -> crate::planning::SchedulePlan {
+        let invocation = if !self.one_shot {
+            Invocation::Conversation
+        } else if self.request_schema && self.require_full_context {
+            Invocation::CheckedJson
+        } else {
+            Invocation::OneShot
+        };
         self.options.schedule(
             self.model,
             priority,
             self.scheduling.prefill_request.as_deref().copied(),
             requires_restore,
-            self.one_shot,
+            invocation,
             || {
                 #[cfg(feature = "llama-prompt-lookup")]
                 if self.options.prompt_lookup.is_some() && self.schema_prepared {
                     return false;
                 }
-                !microphone && self.draft_policy.is_none() && self.ordinary_input()
+                !microphone
+                    && self.draft_policy.is_none()
+                    && match invocation {
+                        Invocation::CheckedJson => self.text_without_tools(),
+                        _ => self.ordinary_input(),
+                    }
             },
         )
     }

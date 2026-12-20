@@ -84,6 +84,7 @@ impl super::PrefillPolicy {
 #[non_exhaustive]
 pub enum ForecastMiss {
     NoContextPlan,
+    CheckedJson,
     PromptLookup,
     ResidencyMismatch,
     ContextMismatch,
@@ -195,6 +196,9 @@ impl super::SchedulePlan {
         table: &Calibration,
         base: CalibrationKey,
     ) -> std::result::Result<ReplyForecast, ForecastMiss> {
+        if self.checked_json {
+            return Err(ForecastMiss::CheckedJson);
+        }
         #[cfg(feature = "llama-prompt-lookup")]
         if self.prompt_lookup.is_some() {
             return Err(ForecastMiss::PromptLookup);
@@ -1356,6 +1360,12 @@ fn generation_forecast_requires_exact_context_and_environment() {
             .unwrap()
             .first_visible_p50,
         Duration::from_micros(20)
+    );
+    let mut checked = plan;
+    checked.checked_json = true;
+    assert_eq!(
+        checked.explain_generation_forecast(&table, base).outcome,
+        Err(ForecastMiss::CheckedJson)
     );
     #[cfg(feature = "llama-prompt-lookup")]
     for policy in [
