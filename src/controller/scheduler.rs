@@ -32,7 +32,12 @@ impl super::ChatRuntime {
     /// Snapshot the scheduling-relevant fields.
     pub(super) fn schedule_view(&self) -> ScheduleView {
         ScheduleView {
-            ephemeral: self.workload.is_system_task() || self.one_shot(),
+            ephemeral: self.workload.is_system_task()
+                || self.one_shot()
+                || matches!(
+                    self.state,
+                    super::ChatRunState::Completed(super::CompletionReason::ReceiverDropped)
+                ),
             background: !matches!(self.workload, super::WorkloadKind::PrimaryChat)
                 && !self.cancel.load(std::sync::atomic::Ordering::Acquire),
             finished: self.state.is_terminal(),

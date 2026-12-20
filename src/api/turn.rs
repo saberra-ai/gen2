@@ -2681,6 +2681,42 @@ mod tests {
     }
 
     #[test]
+    fn dropping_during_decode_releases_the_conversation_before_another_request() {
+        let gate = Gate::new();
+        let script = Script::new().turns([
+            vec![
+                Step::token("first"),
+                Step::Hold(gate.clone()),
+                Step::token("undelivered"),
+                Step::eos(),
+            ],
+            vec![Step::token("next"), Step::eos()],
+        ]);
+        let runtime = Runtime::builder().max_active_sessions(1).build().unwrap();
+        let model = runtime.scripted_in(script.clone(), 1);
+        let mut chat = Session::new();
+        let mut stream = model.turn(&mut chat).user("start").stream().unwrap();
+        assert!(matches!(
+            stream.next().unwrap().unwrap(),
+            crate::Event::TextDelta(_)
+        ));
+        assert!(gate.wait_until_reached());
+        drop(stream);
+        gate.open();
+        let metrics = model
+            .engine()
+            .controller()
+            .get_controller_metrics()
+            .unwrap();
+        assert_eq!(metrics.receiver_disconnects, 1);
+        assert_eq!(script.live_sessions(), 0);
+        assert_eq!(chat.len(), 1);
+        let response = model.turn(&mut chat).user("again").run().unwrap();
+        assert_eq!(response.text(), "next");
+        assert_eq!(script.count("append_messages"), 0);
+    }
+
+    #[test]
     fn dropping_during_final_prefill_counts_one_disconnect_and_releases_the_slot() {
         for (warm, cooperative) in [(false, true), (false, false), (true, false), (true, true)] {
             let gate = Gate::new();
