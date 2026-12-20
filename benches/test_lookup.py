@@ -166,6 +166,55 @@ class TestDelivery(unittest.TestCase):
             self.assertIsNone(lookup.delivery_review(arms, gaps, releases, 10_000)["preferred"])
 
 
+class TestLookupReplies(unittest.TestCase):
+    def test_held_replies_use_the_twenty_ms_review(self):
+        for name, width, fallback, wins, under, p95 in [
+            ("qwen", "Four", None, 24, [23, 24], [81276, 41627]),
+            ("qwen-repeat", "Four", None, 24, [16, 24], [144312, 59608]),
+            ("llama", None, "NoQualifiedWidth", 11, [0, 0], [390311, 342599]),
+        ]:
+            with self.subTest(name=name):
+                result = lookup.replay(read(f"{name}.jsonl", ROOT.parent / "replies"))
+                held = result["held"]
+                self.assertEqual(result["reviews"][20_000]["preferred"], width)
+                self.assertIsNone(result["reviews"][10_000]["preferred"])
+                self.assertEqual((held["width"], held["fallback"]), (width, fallback))
+                self.assertEqual((held["pairs"], held["planned_faster"]), (24, wins))
+                self.assertEqual(held["under_100"], under)
+                self.assertEqual([held[k]["completion_p95_us"] for k in ("control", "challenger")], p95)
+
+    def test_reject_mismatched_replies_or_frozen_selection(self):
+        lines = read("qwen.jsonl", ROOT.parent / "replies")
+        complete, stop = lines[1]["rows"][0], lines[2]["rows"][0]
+        group = next(g for g in lines if g.get("group") == 1)
+        short = next(row for row in group["rows"] if row["arm"] == 2)
+        ordinary, planned = lines[-24]["rows"]
+        for obj, key, value in [
+            (lines[0], "cap", 16),
+            (complete, "outcome", "Length"),
+            (complete, "text", short["text"]),
+            (short, "tokens", 16),
+            (short["draft"], "accepted", 12),
+            (short["draft"], "proposed", 9),
+            (stop, "text", stop["text"] + " the"),
+            (stop, "outcome", "Stop"),
+            (lines[-26]["review"], "reply_cap", 16),
+            (lines[-24], "held", 1),
+            (lines[-23], "rows", lines[-23]["rows"][::-1]),
+            (ordinary, "selection", planned["selection"]),
+            (planned, "arm", (planned["arm"] + 1) % 3),
+            (planned, "text", complete["text"]),
+            (planned["selection"], "reply_cap", 16),
+            (planned["selection"], "two_proposals", None),
+        ]:
+            with self.subTest(key=key, value=value):
+                original = obj[key]
+                obj[key] = value
+                with self.assertRaises(ValueError):
+                    lookup.replay(lines)
+                obj[key] = original
+
+
 class TestLookupPrefixes(unittest.TestCase):
     def test_frozen_profiles_follow_actual_reuse(self):
         for name in ("qwen", "llama", "qwen-repeat"):

@@ -1034,6 +1034,8 @@ The repeats also measured complete replies with the same frozen decisions. On pr
 
 ### Prompt lookup for independent replies
 
+In the [variable-length comparison](../../benches/results/embedded/lookup/replies/README.md), all 48 planned Qwen copies finished under 100 ms, compared with 39 ordinary copies. The two prompts required 13 or 16 output tokens under a cap of 24. Both launches selected four proposals at a 20 ms gap limit and kept ordinary decoding at 10 ms. Llama exceeded the 20 ms block limit. The [retained-session test](../../tests/prompt_lookup/retained.rs) also rejected a mismatched group on both models. These results cover copying on a single Mac.
+
 The experimental [request policy](../embedded-runtime.md#speed-up-copying-and-small-edits) allows a resident llama.cpp controller to verify up to four continuations after the first token. The backend shares the DFlash2 verification loop. The runtime excludes lookup requests from ordinary calibration and checks live host and queue state before allowing more proposals.
 
 Across [90 paired generations](../../benches/results/embedded/lookup/README.md), both pins reproduced the same visible output, token counts and stop reasons as their controls. Copying took six target decode calls in place of 22. Editing took ten. Free writing saved one call and seven of the 18 pairs finished later. The longest measured Llama verification block was 24.9 ms. Automatic selection remains open pending broader quality, cancellation and contention measurements. This test does not qualify DFlash2.

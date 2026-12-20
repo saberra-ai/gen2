@@ -4,6 +4,8 @@ On one M4 Pro, copying the same 22-token passage finished about 49% sooner on Qw
 
 All 90 pairs matched in visible text, token count and termination. Repetition, copying and editing also matched the expected strings. Free writing was a control for low overlap. Qwen answered in one sentence and Llama reached the 32-token limit. Agreement on that control says nothing about instruction quality.
 
+For a workload that stops before its output cap, the [variable-length comparison](replies/README.md) tests whether the planner can select a width across two different answer lengths and preserve each answer on changed inputs.
+
 The [conversation comparison](turn/README.md) tests the same passage on a warm second turn, including preparation before submission and the next ordinary reply.
 
 ## What a caller waited for

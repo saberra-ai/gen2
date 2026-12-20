@@ -11,6 +11,10 @@ ORDERS = [[0, 1, 2], [2, 0, 1], [1, 2, 0], [0, 2, 1], [1, 0, 2], [2, 1, 0]]
 WIDTHS = [None, "Two", "Four"]
 FIRST_US = 100_000
 BLOCK_US = 20_000
+REPLIES = (
+    "The old bridge crosses the river north of the market . At noon we left .".split(),
+    "The bridge crosses the river north of the market . We left .".split(),
+)
 
 
 def change(control, challenger):
@@ -70,9 +74,12 @@ def check_row(row, expected_id, batches, case, cancelled=False):
     require(positive(reading["energy_nj"]) and reading["energy_nj"] >= 500, "energy reading")
     require(0 < reading["footprint_bytes"] <= reading["lifetime_peak_bytes"], "memory reading")
     counts = (row["decodes"], work["accepted"], work["verified"], work["blocks"])
+    long_reply = [(16, 0, 0, 0), (6, 10, 10, 5), (4, 12, 12, 3)]
     expected = {
         "copy": [(15, 0, 0, 0), (6, 10, 10, 5), (4, 12, 12, 3)],
-        "retained": [(16, 0, 0, 0), (6, 10, 10, 5), (4, 12, 12, 3)],
+        "retained": long_reply,
+        "reply": long_reply,
+        "short": [(13, 0, 0, 0), (5, 8, 8, 4), (4, 9, 12, 3)],
         "edit": [(15, 0, 0, 0), (8, 8, 9, 5), (6, 10, 10, 3)],
     }.get(case, [(15, 0, 0, 0), (7, 8, 12, 6), (5, 11, 11, 4)])
     if cancelled:
@@ -80,13 +87,14 @@ def check_row(row, expected_id, batches, case, cancelled=False):
         width = arm * 2
         queued = width if blocks and decodes == blocks + 1 else 0
         advanced = decodes + accepted
+        length = 13 if case == "short" else 16
         visible = row["events"] if case == "retained" else row["text_events"]
         require(positive(visible) and row["tokens"] in (None, visible)
                 and 0 < decodes <= expected[arm][0] and 0 <= blocks <= expected[arm][3]
                 and blocks < decodes and bool(blocks) == bool(arm)
-                and accepted == verified == blocks * width
-                and visible - int(visible == 16 and case != "retained") <= advanced
-                <= min(16, visible + queued + 1), "cancelled lookup work")
+                and verified == blocks * width and accepted == min(verified, expected[arm][1])
+                and visible - int(visible == 16 and case == "copy") <= advanced
+                <= min(length, visible + queued + 1), "cancelled lookup work")
     else:
         require(counts == expected[arm], "lookup work")
     require(work["proposed"] == work["verified"] and "lookup" not in work, "fixed trial")
@@ -108,11 +116,11 @@ def valid_release(release, elapsed, cancelled):
     return type(release) is int and 0 <= release <= elapsed
 
 
-def check_interrupt(row, after, delay):
+def check_interrupt(row, after, delay, length=16):
     release = row["release_us"]
     require(type(row["cancelled"]) is bool and positive(row["text_events"])
-            and after <= row["text_events"] <= 16
-            and (row["cancelled"] or row["tokens"] == row["text_events"] == 16), "cancellation outcome")
+            and after <= row["text_events"] <= length
+            and (row["cancelled"] or row["tokens"] == row["text_events"] == length), "cancellation outcome")
     require(all(type(row[k]) is int and row[k] >= 0 for k in ("pause_us", "cancel_us", "terminal_us"))
             and row["pause_us"] >= delay and row["cancel_us"] <= row["terminal_us"]
             and positive(row["terminal_us"]), "cancellation clock")
@@ -145,9 +153,48 @@ def delivery_review(arms, gaps, releases, limit, *, block=BLOCK_US, cancellation
                               cancellation_groups=60, gap_p95_us=gaps, release_p95_us=releases))
 
 
+def reply_words(index):
+    return REPLIES[(index // 6 + index) % 2]
+
+
+def check_delivery_row(row, request_id, batches, words, *, held=False):
+    cancelled = row.get("cancelled", False)
+    if not words:
+        check_row(row, request_id, batches, "copy", cancelled)
+        require(cancelled or row["tokens"] == row["text_events"] == 16, "completed copy")
+        return
+    check_row(row, request_id, batches, "short" if len(words) == 13 else "reply", cancelled)
+    visible = row["text_events"]
+    require(positive(visible) and visible <= len(words)
+            and (cancelled or row["tokens"] == visible == len(words)), "reply length")
+    text = " ".join(words[:visible]).replace(" .", ".")
+    if held:
+        text = text.replace("market", "castle")
+    require(row["text"] == text and row["outcome"] == ("Cancelled" if cancelled else "Stop"),
+            "reply text or outcome")
+
+
+def held_replies(pairs, ids, batches, choice):
+    arms = [[], []]
+    for i, pair in enumerate(pairs):
+        require(pair["held"] == i and len(pair["rows"]) == 2, "held-out pair")
+        for row, planned in zip(pair["rows"], (i % 2, 1 - i % 2)):
+            require("cancelled" not in row and row["selection"] == (choice if planned else None)
+                    and row["arm"] == (WIDTHS.index(choice["width"]) if planned else 0),
+                    "held-out selection")
+            check_delivery_row(row, next(ids), batches, reply_words(i), held=True)
+            arms[planned].append(row)
+    return dict(**held_out_costs(arms, BLOCK_US), pairs=len(pairs),
+                width=choice["width"], fallback=choice["fallback"],
+                planned_faster=sum(b["completion_us"] < a["completion_us"] for a, b in zip(*arms)))
+
+
 def replay_delivery(lines):
     meta = lines[0]
     require(type(meta["seed"]) is int and 0 <= meta["seed"] < 2**64, "random seed")
+    replies = meta.get("replies") is True
+    if replies:
+        lines, pairs = lines[:-24], lines[-24:]
     groups = lines[1:-2]
     require(60 <= len(groups) - 60 <= 75, "incomplete delivery series")
     batches = [38 if meta["model"] == "qwen3-0.6b" else 61]
@@ -165,11 +212,11 @@ def replay_delivery(lines):
         return group
 
     for i in range(60):
+        words = reply_words(i) if replies else None
         full = next_group(i, False)
         for row in full["rows"]:
-            require("cancelled" not in row and row["tokens"] == row["text_events"] == 16,
-                    "completed copy")
-            check_row(row, next(ids), batches, "copy")
+            require("cancelled" not in row and row.get("selection") is None, "expected trial completion")
+            check_delivery_row(row, next(ids), batches, words)
             arms[row["arm"]].append(row)
 
         trigger = None
@@ -182,8 +229,8 @@ def replay_delivery(lines):
                     and trigger in (None, (after, delay)), "cancellation attempt")
             trigger = after, delay
             for row in group["rows"]:
-                check_row(row, next(ids), batches, "copy", row["cancelled"])
-                check_interrupt(row, after, delay)
+                check_delivery_row(row, next(ids), batches, words)
+                check_interrupt(row, after, delay, len(words) if replies else 16)
             matched = all(r["cancelled"] for r in group["rows"])
             require(group["matched"] is matched, "cancellation match")
             if matched:
@@ -196,9 +243,14 @@ def replay_delivery(lines):
     result = dict(attempts=attempts, gap_p95_us=gaps, release_p95_us=releases, reviews={})
     for limit, record in zip((20_000, 10_000), lines[-2:]):
         review = delivery_review(arms, gaps, releases, limit)
+        if replies:
+            review["reply_cap"] = meta["cap"]
         require(record == dict(review=review), "delivery review")
         result["reviews"][limit] = dict(preferred=review["preferred"],
                                         decisions=[c["decision"] for c in review["comparisons"]])
+    if replies:
+        choice = selection(meta, None, lines[-2]["review"])
+        result["held"] = held_replies(pairs, ids, batches, choice)
     return result
 
 
@@ -290,9 +342,13 @@ def retained_task(meta):
 
 def selection(meta, retained, review):
     width = review["preferred"]
-    result = dict(groups=60, cancellation_groups=60, expected_retained_tokens=retained,
+    result = dict(groups=60, cancellation_groups=60,
                   width=width, fallback=None if width else "NoQualifiedWidth")
-    if meta.get("width_decisions") is True:
+    if retained is not None:
+        result["expected_retained_tokens"] = retained
+    if "reply_cap" in review:
+        result["reply_cap"] = review["reply_cap"]
+    if "reply_cap" in review or meta.get("width_decisions") is True:
         two, four = review["comparisons"]
         result.update(two_proposals=two["decision"], four_proposals=four["decision"])
     return result
@@ -538,8 +594,12 @@ def replay(lines):
     require(meta["model"] in PINS and PINS[meta["model"]]["sha256"] == meta["sha256"]
             and metal(meta["device"]) and "Apple M4 Pro" in meta["device"]
             and meta["native"] == "8642541b255bfb5dc39cd351a178be09013a55d6", "model or device")
-    require(type(meta["offset"]) is int and 0 <= meta["offset"] < 6 and meta["cap"] == 16,
-            "workload settings")
+    replies = meta.get("replies") is True
+    require(type(meta["offset"]) is int and 0 <= meta["offset"] < 6
+            and meta["cap"] == (24 if replies else 16), "workload settings")
+    if replies:
+        require("seed" in meta, "random seed")
+        return replay_delivery(lines)
     if meta.get("prefixes") is True:
         return replay_prefixes(lines)
     if meta.get("retained") is True:

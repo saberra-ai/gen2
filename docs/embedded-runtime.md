@@ -465,11 +465,19 @@ fn record_group(
 }
 ```
 
-Each group must use a fresh set of IDs from the same runtime. The planner checks allocation reuse, prompt batch sizes, host state, residency generation and output length. This comparison requires hitting the cap with one text event per token. A rejected group clears the evidence. `reset()` also discards the measurements. Both keep the latest consumed ID so old turns cannot be reused.
+Each group must use a fresh set of IDs from the same runtime. The planner checks allocation reuse, prompt batch sizes, host state, residency generation and output length. The fixed-length comparison requires hitting the cap with one text event per token. A rejected group clears the evidence. `reset()` also discards the measurements. Both keep the latest consumed ID so old turns cannot be reused.
 
 The review uses two successive windows of 30 groups. Each width must improve completion p95 or mean energy by at least 10% in both windows, with at most 5% regression on the other metric. Missing energy prevents qualification. Each window needs accepted proposals and must meet the first-visible target. The longest completed block must fit the block limit. If both widths qualify, the planner prefers the lower of their worst-window completion p95 values, then two proposals on a tie.
 
 `preferred` is a recommendation. It starts no generations and changes no settings. Check `comparisons` for the costs and vetoes, then try the choice on held-out inputs. A fast reply can still have a long pause between text updates. The [recorded comparison](../benches/results/embedded/lookup/matrix/README.md) shows how this affected both models.
+
+### Calibrate lookup for replies that stop early
+
+For copying and small edits, the answer can end naturally. Use `LookupCalibration::for_replies(&model, 24)?` for independent calls with a 24-token cap, or `LookupCalibration::for_turn_replies(&model, 24)?` for live conversations. Set `.max_tokens(24)` on every trial and measured request. Keep the same prompt batch sizes and retained length.
+
+Use the same three arms and [streaming checks](#apply-a-measured-lookup-width). Within each group the answers must agree on their token count and stop reason. A normal stop can occur anywhere up to the cap. A length stop must reach the cap. The comparison still needs one text event per token and a measurable delivery gap. A group with mismatched lengths or stop reasons clears prior evidence. Reject incorrect answers even if counts and stop reasons match.
+
+Choose a representative mix of lengths in both windows. The planner compares complete reply times and energy over that mix. It makes no extrapolation to a different cap. Check `reply_cap` in the review and schedule selection. Fixed-length profiles omit this field. Both profiles in a prepared-prefix comparison must use the same kind and cap. See the [variable-length copy runs](../benches/results/embedded/lookup/replies/README.md).
 
 ### Apply a measured lookup width
 
