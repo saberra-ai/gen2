@@ -11,6 +11,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     ptr::NonNull,
+    sync::Arc,
     time::Instant,
 };
 pub const MODEL_REPOSITORY: &str = "ggerganov/whisper.cpp";
@@ -187,6 +188,7 @@ impl Bundle {
 pub struct Transcriber {
     context: Option<NonNull<c_void>>,
     api: ffi::Api,
+    signals: Arc<crate::api::runtime::host::Signals>,
     _reservation: Box<dyn Send>,
 }
 /// Keeps the original peak admission occupied after native context close, while
@@ -200,6 +202,7 @@ impl Transcriber {
         bundle: Bundle,
         options: LoadOptions,
         reservation: Box<dyn Send>,
+        signals: Arc<crate::api::runtime::host::Signals>,
     ) -> Result<Self> {
         let profile = bundle.profile;
         let bytes = bundle.read_verified()?;
@@ -213,6 +216,7 @@ impl Transcriber {
         Ok(Self {
             context: Some(context),
             api: api.with_threads(options.threads as i32),
+            signals,
             _reservation: reservation,
         })
     }
@@ -242,6 +246,7 @@ impl Transcriber {
                 execution_micros: started.elapsed().as_micros().min(u64::MAX as u128) as u64,
             });
         }
+        crate::speech::check_transcription_start(&self.signals)?;
         // SAFETY: context is uniquely borrowed, callbacks cannot unwind, samples and
         // callback data remain live until the synchronous native call returns.
         let status = unsafe {

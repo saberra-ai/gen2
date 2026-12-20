@@ -461,6 +461,7 @@ impl Runtime {
             bundle,
             options,
             Box::new(reservation),
+            self.inner.scheduler.signals.clone(),
         )?)
     }
 

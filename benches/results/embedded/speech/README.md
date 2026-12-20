@@ -8,7 +8,7 @@ The [Bark test](../../../../tests/bark_native.rs) ran a 60-second silent recordi
 
 The [worker test](../../../../src/speech/worker.rs) held the activation lock while placing a job in the queue, published the emergency signal, then released the lock. Before the fix that job produced a transcript. It now fails before native execution. The [audio test](../../../../src/speech/audio.rs) gave a 320-sample clip storage for 2,000,000 samples. The clip now retains space for 320. At the 60-second limit the maximum queued and active PCM payload is 65 × 960,000 × 4 bytes. This fits the existing [speech allowance](../../../../tools/bark/README.md). These checks cover normalized inputs inside Gen2. They exclude copies held by the caller and preprocessing before submission.
 
-A separate [finalization test](../../../../src/api/runtime.rs) paused the worker after it dropped native sessions and before it dropped the actual speech reservation. While the worker was stopping, the runtime refused another 1 MiB even before the emergency signal. An emergency trim preserved the full 4,096 MiB charge. Releasing the gate and waiting for shutdown returned the ledger to zero. Emergency pressure continued to block new reservations. This test exercises Bark teardown. Whisper uses the same admission helper but its native finalization still needs its own artifacts.
+A separate [finalization test](../../../../src/api/runtime.rs) paused the worker after it dropped native sessions and before it dropped the actual speech reservation. While the worker was stopping, the runtime refused another 1 MiB even before the emergency signal. An emergency trim preserved the full 4,096 MiB charge. Releasing the gate and waiting for shutdown returned the ledger to zero. Emergency pressure continued to block new reservations. This test exercises Bark teardown.
 
 ## Shared runtime
 
@@ -103,5 +103,35 @@ do
                 --test metal_lifetime -- --ignored --test-threads=1 --nocapture
         done
     done
+done
+```
+
+## Whisper and local generation
+
+The [native pressure test](../../../../tests/whisper_pressure.rs) ran Qwen3 0.6B Q4_K_M on Metal with multilingual Tiny or Base Q5_1 on four CPU threads. Each profile ran in both load orders in separate release processes on the M4 Pro. Before the change the loaded Tiny handle failed to refuse an 11-second recording after emergency pressure. All four runs now refused native inference during pressure and the five-second recovery hold. Cancellation and deadline errors retained their precedence. Exact digital silence still returned immediately without a native call.
+
+Each run checked that the transcript contained “country”, then matched both the full transcript and chat reply after recovery. The four runs had the same managed charges and Metal readings. The runtime held 2,228 MiB for chat and 384 MiB for speech. Emergency trimming removed chat alone. After recovery the test evicted chat, closed the Whisper context and reserved the other 3,712 MiB for host work. The finalization guard still blocked one more MiB and a new speech load. Dropping the guard on a different thread allowed a fresh load. Releasing everything brought the ledger to zero. Metal showed 737,280 bytes at that point, up from 81,920 with an empty runtime.
+
+| First load | Second load | Peak process RSS in bytes |
+| --- | --- | ---: |
+| Qwen | Tiny | 1,147,092,992 |
+| Tiny | Qwen | 1,142,800,384 |
+| Qwen | Base | 1,218,985,984 |
+| Base | Qwen | 1,219,870,720 |
+
+RSS comes from `/usr/bin/time -l` on each test executable. It includes the whole process. This experiment cannot establish a smaller speech budget, isolate ownership of Metal allocations, qualify phone memory or estimate speech accuracy.
+
+Build the [pinned shim](../../../../native/whisper/README.md) twice using the same clean upstream checkout. Use the current sources and the archived `native/whisper` directory from commit `6c55187b`. On macOS, `nm -gUj` matched all eight current exports and seven legacy exports to their respective headers. The only added symbol was `_gen2_whisper_open_tiny_v1`. Both linked only system libraries. The [compatibility test](../../../../src/whisper/mod.rs) verified the old shim rejected Tiny and released the reservation.
+
+Set `GEN2_WHISPER_NATIVE_LIBRARY` and `GEN2_WHISPER_LEGACY_LIBRARY` to those dylibs. Set `GEN2_WHISPER_TINY_MODEL` and `GEN2_WHISPER_BASE_MODEL` to the pinned weights. Use the upstream `samples/jfk.wav` from that same checkout. Convert each mono 16 kHz signed little-endian 16-bit sample to a little-endian float divided by 32,768. Point `GEN2_WHISPER_TEST_PCM` at the 176,000 raw floats. The PCM SHA-256 was `ebd52851100536db02d12c49fddd010372dcdc70243562e057553d476b706ae0`. Set `PIO_TEST_MODEL` to the Qwen GGUF with SHA-256 `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a`.
+
+```sh
+cargo test --locked --offline --no-default-features --features backend-asr-whisper \
+  --lib whisper::tests -- --include-ignored --test-threads=1
+for test in chat_then_tiny base_then_chat chat_then_base tiny_then_chat
+do
+  cargo test --locked --offline --release --no-default-features \
+    --features backend-llamacpp,backend-asr-whisper --test whisper_pressure \
+    -- --ignored --exact "$test" --nocapture --test-threads=1
 done
 ```

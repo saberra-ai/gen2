@@ -146,7 +146,7 @@ pub trait RemoteBackend: Backend {
 /// controller can hold heterogeneous sessions in a single map.
 ///
 /// Not `Send + Sync` — the llama backend holds raw FFI pointers via
-/// [`llama_cpp_2::context::LlamaContext`]. Sessions are thread-confined to
+/// `llama_cpp_2::context::LlamaContext`. Sessions are thread-confined to
 /// the controller's `run_loop`, which matches existing dispatch enum
 /// semantics.
 pub trait BackendSession: std::fmt::Debug {

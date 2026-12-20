@@ -287,6 +287,8 @@ Local text turns and Bark share the planner's emergency pressure check. Bark che
 
 In [eight mixed launches](../../benches/results/embedded/speech/README.md) speech shutdown released 4,096 MiB in each load order. With Laya English the total charge fell from 9,216 to 5,120 MiB. Each run restored the original chat reply after recovery and reached zero managed memory after cleanup. The Metal allocation after dropping the runtime remained 640 KiB above the initial sample. The [fresh-process controls](../../benches/results/embedded/speech/README.md#metal-allocation-after-unloading) reproduced the same increase in direct llama.cpp. Native allocation ownership and long-run stability remain open.
 
+[Whisper and local generation](../../benches/results/embedded/speech/README.md#whisper-and-local-generation) ran together in four fresh processes with both load orders. Tiny and Base refused new inference through emergency pressure and recovery, then reproduced their transcripts. Both held 384 MiB after native close through finalization. The older base-only shim refused Tiny and released its reservation. These CPU speech tests used one English clip on macOS.
+
 ## Foreground generation during retrieval
 
 The default still permits independent execution. [Shared GPU scheduling](../embedded-runtime.md#inspect-shared-gpu-scheduling) can now include each managed GPU embedding batch and reranking document. The [native probe](../../tests/utility_scheduling.rs) checked three batches, three documents, invalid input and subsequent recovery.

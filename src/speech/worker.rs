@@ -136,12 +136,7 @@ impl State {
         if self.stop.load(Ordering::Acquire) {
             return Err(SpeechError::Unloaded);
         }
-        if !self.signals.schedule().host.allows_local_start() {
-            return Err(SpeechError::ResourceLimit(
-                "emergency memory pressure prevents starting transcription".into(),
-            ));
-        }
-        Ok(())
+        super::check_transcription_start(&self.signals)
     }
 }
 

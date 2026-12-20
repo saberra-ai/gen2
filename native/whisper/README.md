@@ -42,6 +42,13 @@ admission through shutdown. Inputs are finite normalized mono16kHz,1800–480000
 frames (112.5ms–30s). The host must partition longer recordings with complete
 frame coverage; unsupported short tails must stay with preceding real audio.
 
+Gen2 checks host pressure before starting native transcription on a loaded
+handle. Emergency pressure and the recovery hold return
+`SpeechError::ResourceLimit` for new inference. A running call retains its
+cancellation token and deadline. Exact digital silence skips native work.
+Keep the guard from `close_native()` until durable output and cleanup finish.
+See the [mixed chat tests](../../benches/results/embedded/speech/README.md#whisper-and-local-generation).
+
 Select English, Spanish or Auto explicitly. Native abort callbacks check the
 host token/deadline; cancellation is checked again after return because upstream
 can return success when an encoder callback aborts. Results carry exact input
