@@ -1,5 +1,7 @@
 //! Local shadow comparisons. The host supplies qualified outcomes and owns persistence.
 mod evidence;
+mod input_size;
+pub use input_size::InputSizeEstimate;
 mod retained;
 use super::{Costs, ExecutionReport, Outcome};
 use crate::{Error, Result};
@@ -10,7 +12,7 @@ pub use retained::RetainedForecast;
 pub(crate) use retained::RetainedWatch;
 pub use retained::{RetainedBoundary, RetainedInput};
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, num::NonZeroU32, time::Duration};
 
 pub(super) const WINDOW: usize = 30;
 pub(super) const HISTORY: usize = 2 * WINDOW;
@@ -123,6 +125,22 @@ pub struct GenerationForecast {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<usize>,
     pub outcome: std::result::Result<ReplyForecast, ForecastMiss>,
+    /// Additional whole-reply estimate from trials with input sizes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_estimate: Option<InputSizeEstimate>,
+}
+
+impl GenerationForecast {
+    /// Prefer a size estimate validated in both windows, otherwise use the
+    /// observed median. A forecast miss has no completion estimate.
+    pub fn estimated_completion(&self) -> Option<Duration> {
+        let median = self.outcome.ok()?.completion_p50;
+        Some(
+            self.size_estimate
+                .filter(|e| e.applied)
+                .map_or(median, |e| e.completion),
+        )
+    }
 }
 
 impl std::fmt::Display for GenerationForecast {
@@ -138,6 +156,22 @@ impl std::fmt::Display for GenerationForecast {
         }
         if let Some(cap) = self.max_tokens {
             writeln!(f, "Max tokens  {cap}")?;
+        }
+        if let Some(e) = self.size_estimate {
+            writeln!(
+                f,
+                "Input size estimate  {:?} ({} samples, applied {})",
+                e.completion, e.samples, e.applied
+            )?;
+            writeln!(
+                f,
+                "Median error (bps)  baseline {:?}, local {:?}",
+                e.baseline_error_bps, e.local_error_bps
+            )?;
+            match e.forward_error_bps {
+                Some(bps) => writeln!(f, "Forward error  {bps} bps")?,
+                None => writeln!(f, "Forward error  insufficient coverage")?,
+            }
         }
         match self.outcome {
             Ok(cost) => write!(
@@ -214,12 +248,19 @@ impl super::SchedulePlan {
         table: &Calibration,
         base: CalibrationKey,
         max_tokens: Option<usize>,
+        input_bucket: Option<NonZeroU32>,
     ) -> GenerationForecast {
         let key = match max_tokens {
             Some(cap) if cap > 0 => self.generation_key(base).map(|key| key.for_reply(cap)),
             _ => Err(ForecastMiss::OutputLimit),
         };
-        self.explain_profile(table, max_tokens, key)
+        let mut forecast = self.explain_profile(table, max_tokens, key);
+        if forecast.outcome.is_ok()
+            && let (Ok(key), Some(bucket)) = (key, input_bucket)
+        {
+            forecast.size_estimate = table.input_size_estimate(key, bucket);
+        }
+        forecast
     }
 
     fn explain_profile(
@@ -233,6 +274,7 @@ impl super::SchedulePlan {
             verified_load: self.calibration_variant.is_some(),
             expected_context: self.expected_context,
             max_tokens,
+            size_estimate: None,
             outcome: key.and_then(|key| {
                 let samples = table.samples(key).unwrap_or_default();
                 samples
@@ -662,6 +704,12 @@ enum Record {
     Reply {
         reply: CostSample,
         peaks: MemoryPeaks,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "input_size::deserialize_present_bucket"
+        )]
+        input_bucket: Option<NonZeroU32>,
     },
     Scoped {
         sample: CostSample,
@@ -738,8 +786,16 @@ impl Calibration {
         key: CalibrationKey,
         reply: CostSample,
         peaks: MemoryPeaks,
+        input_bucket: Option<NonZeroU32>,
     ) -> Result<()> {
-        self.push(key, Record::Reply { reply, peaks })
+        self.push(
+            key,
+            Record::Reply {
+                reply,
+                peaks,
+                input_bucket,
+            },
+        )
     }
 
     /// Independent maxima across the retained observations for this profile.
@@ -1070,6 +1126,10 @@ impl Calibration {
             .map(|row| match row {
                 Record::Plain(_) => 1,
                 Record::Scoped { .. } => 2,
+                Record::Reply {
+                    input_bucket: Some(_),
+                    ..
+                } => 4,
                 Record::Reply { .. } => 3,
             })
             .max()
@@ -1093,7 +1153,7 @@ impl Calibration {
         }
         let archive: Archive<VecDeque<Profile>> =
             serde_json::from_slice(data).map_err(|_| invalid())?;
-        if !matches!(archive.version, 1..=3) || archive.entries.len() > table.capacity {
+        if !matches!(archive.version, 1..=4) || archive.entries.len() > table.capacity {
             return Err(invalid());
         }
         for p in archive.entries {

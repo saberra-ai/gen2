@@ -1,7 +1,7 @@
 use super::{Error, Model, Power, Request, Result};
 use crate::planning::{
-    Calibration, CalibrationKey, ExecutionAnalysis, GenerationContext, Measurement, MemoryPeaks,
-    ReplyCatalogReview, ReplyReview, RequestId,
+    Calibration, CalibrationKey, ExecutionAnalysis, GenerationContext, InputSizeEstimate,
+    Measurement, MemoryPeaks, ReplyCatalogReview, ReplyReview, RequestId,
 };
 use sha2::{Digest, Sha256};
 
@@ -334,16 +334,25 @@ enum TrialKind {
     Reply,
     Retained,
     Generation,
-    GenerationReply,
+    GenerationReply(Option<std::num::NonZeroU32>),
 }
 
 impl TrialKind {
     fn one_shot(self) -> bool {
-        matches!(self, Self::Generation | Self::GenerationReply)
+        matches!(self, Self::Generation | Self::GenerationReply(_))
+    }
+
+    fn input_bucket(self, analysis: &ExecutionAnalysis) -> Option<std::num::NonZeroU32> {
+        match self {
+            Self::GenerationReply(bucket) if analysis.schedule?.expected_context.is_some() => {
+                bucket
+            }
+            _ => None,
+        }
     }
 
     fn whole_reply(self) -> bool {
-        matches!(self, Self::Reply | Self::GenerationReply)
+        matches!(self, Self::Reply | Self::GenerationReply(_))
     }
 }
 
@@ -471,7 +480,22 @@ impl CalibrationTrial {
         &mut self,
         input: impl Into<crate::Input>,
     ) -> Result<crate::model::Generation<'_>> {
-        let id = self.issue(TrialKind::GenerationReply)?;
+        let id = self.issue(TrialKind::GenerationReply(None))?;
+        Ok(self.model.generate(input).with_request_id(id))
+    }
+
+    /// Like [Self::generate_reply], also record the user text length rounded
+    /// up to a 16-byte UTF-8 bucket on success. Calibration exports include
+    /// that bucket. Empty or unrepresentable inputs omit it. Only one-shot
+    /// schedules with an expected context retain size information.
+    pub fn generate_reply_with_input_size(
+        &mut self,
+        input: impl Into<String>,
+    ) -> Result<crate::model::Generation<'_>> {
+        let input = input.into();
+        let id = self.issue(TrialKind::GenerationReply(InputSizeEstimate::bucket(
+            input.len(),
+        )))?;
         Ok(self.model.generate(input).with_request_id(id))
     }
 
@@ -492,9 +516,11 @@ impl CalibrationTrial {
                 "trial has no outstanding turn".into(),
             ));
         };
+        let mut bucket = None;
         let (key, outcome) = if !table.enabled() {
             (self.key, Skipped(TrialSkip::Disabled))
         } else if let Some(a) = self.model.runtime().explain_analyze(id) {
+            bucket = kind.input_bucket(&a);
             self.profile(kind, &a, accepted, energy_microjoules)
         } else {
             (self.key, Skipped(TrialSkip::MissingHistory))
@@ -502,7 +528,7 @@ impl CalibrationTrial {
         match outcome {
             Pending => return Ok(Pending),
             Recorded(Measurement::Success(cost)) if kind.whole_reply() => {
-                table.record_reply(key, cost, peaks)?
+                table.record_reply(key, cost, peaks, bucket)?
             }
             Recorded(Measurement::Success(cost)) if peaks != MemoryPeaks::default() => {
                 table.record_with_memory(key, cost, peaks)?
@@ -533,7 +559,7 @@ impl CalibrationTrial {
         };
         let base = match kind {
             TrialKind::Turn | TrialKind::Generation => return (key, outcome),
-            TrialKind::Reply | TrialKind::GenerationReply => {
+            TrialKind::Reply | TrialKind::GenerationReply(_) => {
                 let Some(cap) = a.report.plan.max_tokens.filter(|&n| n > 0) else {
                     return (key, TrialOutcome::Skipped(TrialSkip::Unsupported));
                 };
@@ -742,7 +768,7 @@ mod tests {
                         table.record(key, Measurement::Success(cost)).unwrap();
                     } else {
                         table
-                            .record_reply(key, cost, MemoryPeaks::default())
+                            .record_reply(key, cost, MemoryPeaks::default(), None)
                             .unwrap();
                     }
                 }
@@ -849,6 +875,7 @@ mod tests {
                     managed_bytes: Some(u64::MAX),
                     process_bytes: None,
                 },
+                None,
             )
             .unwrap();
         let limited = review(request(), &peaks).explain().unwrap();
@@ -1017,7 +1044,7 @@ mod tests {
         };
         for _ in 0..30 {
             assert!(table.reply_forecast(key).is_none());
-            table.record_reply(key, cost, peaks).unwrap();
+            table.record_reply(key, cost, peaks, None).unwrap();
         }
         for (outcome, expected) in [
             (Outcome::Length, Measurement::Failed),
@@ -1350,7 +1377,7 @@ mod tests {
         a.report.text_events = 1;
         a.report.plan.max_tokens = Some(16);
         a.native.clear();
-        let observe = |a: &_| trial.profile(TrialKind::GenerationReply, a, true, None);
+        let observe = |a: &_| trial.profile(TrialKind::GenerationReply(None), a, true, None);
         assert_eq!(observe(&a).1, Skipped(TrialSkip::Unsupported));
         a.native.insert(
             NativePhase::ContextCreate,
@@ -1371,7 +1398,7 @@ mod tests {
         let mut table = Calibration::new(1);
         for _ in 0..30 {
             table
-                .record_reply(key, cost, MemoryPeaks::default())
+                .record_reply(key, cost, MemoryPeaks::default(), None)
                 .unwrap();
         }
         assert_eq!(table.estimate(key), None);
@@ -1380,14 +1407,15 @@ mod tests {
             table.reply_forecast(plan.prefill_key(base).for_reply(16)),
             None
         );
-        let preview = plan.explain_reply_forecast(&table, base, Some(16));
+        let preview = plan.explain_reply_forecast(&table, base, Some(16), None);
         assert_eq!(preview.max_tokens, Some(16));
         assert_eq!(
             preview.outcome.unwrap().completion_p95,
             std::time::Duration::from_micros(102)
         );
         assert!(matches!(
-            plan.explain_reply_forecast(&table, base, Some(17)).outcome,
+            plan.explain_reply_forecast(&table, base, Some(17), None)
+                .outcome,
             Err(ForecastMiss::InsufficientEvidence {
                 successes: 0,
                 required: 30
@@ -1399,6 +1427,48 @@ mod tests {
             a.report.plan.max_tokens = cap;
             assert_eq!(observe(&a).1, Skipped(TrialSkip::Unsupported));
         }
+    }
+
+    #[test]
+    fn incompatible_generation_does_not_train_a_text_size_estimate() {
+        let (_, mut a) = fixture();
+        let bucket = std::num::NonZeroU32::new(4);
+        let kind = TrialKind::GenerationReply(bucket);
+        let plan = a.schedule.unwrap().host.schedule();
+        a.schedule = Some(plan.for_generation(true, false, true));
+        assert_eq!(kind.input_bucket(&a), None);
+        let mut eligible = plan.for_generation(true, true, true);
+        eligible.expected_context = Some(GenerationContext::Created);
+        a.schedule = Some(eligible);
+        assert_eq!(kind.input_bucket(&a), bucket);
+        assert_eq!(TrialKind::GenerationReply(None).input_bucket(&a), None);
+    }
+
+    #[test]
+    fn only_opted_in_trials_retain_the_user_byte_bucket() {
+        for (input, expected) in [("", None), ("éééééééé!", std::num::NonZeroU32::new(2))] {
+            let mut trial = ready();
+            drop(trial.generate_reply_with_input_size(input).unwrap());
+            let TrialState::Issued {
+                kind: TrialKind::GenerationReply(bucket),
+                ..
+            } = trial.state
+            else {
+                panic!("expected one-shot reply")
+            };
+            assert_eq!(bucket, expected);
+            assert!(trial.generate_reply("again").is_err());
+        }
+        let mut trial = ready();
+        drop(trial.generate_reply("ordinary").unwrap());
+        assert!(matches!(
+            trial.state,
+            TrialState::Issued {
+                kind: TrialKind::GenerationReply(None),
+                ..
+            }
+        ));
+        assert!(trial.generate_reply_with_input_size("again").is_err());
     }
 
     #[test]

@@ -291,8 +291,14 @@ impl<'m> Generation<'m> {
         table: &crate::planning::Calibration,
         base: crate::planning::CalibrationKey,
     ) -> crate::planning::GenerationForecast {
+        let bucket = match self.input.parts() {
+            [super::input::InputPart::Text(text)] => {
+                crate::planning::InputSizeEstimate::bucket(text.len())
+            }
+            _ => None,
+        };
         self.explain_schedule()
-            .explain_reply_forecast(table, base, self.options.max_tokens)
+            .explain_reply_forecast(table, base, self.options.max_tokens, bucket)
     }
 
     /// Preview the scheduling and allocation policy for [`Self::validated_request`].
