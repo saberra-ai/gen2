@@ -349,3 +349,191 @@ fn resident_prefix() {
         cases.rotate_left(1);
     }
 }
+
+#[test]
+#[ignore = "requires a pinned local Metal GGUF"]
+fn resident_prefix_lifecycle() {
+    use gen2::planning::{HostSignals, PromptStatus::*};
+    let (model, _, _) = warm_model(1);
+    let runtime = model.runtime();
+    let fresh = || history(&model, 96).0;
+    let hint = || model.resident_prompt_hint().reasoning(ThinkingMode::Off);
+    let draft = " apple".repeat(30);
+    let mut chat = fresh();
+    assert_eq!(hint().explain(&chat), Ineligible);
+    assert_eq!(hint().explain_user_prefix(&chat.fork(), &draft), Ineligible);
+    assert_eq!(hint().explain_user_prefix(&chat, ""), Ineligible);
+    assert_eq!(
+        hint()
+            .ready_by(Instant::now())
+            .explain_user_prefix(&chat, &draft),
+        DeadlineExceeded
+    );
+    assert_eq!(
+        hint()
+            .reasoning(ThinkingMode::Auto)
+            .explain_user_prefix(&chat, &draft),
+        Ineligible
+    );
+    let before = serde_json::to_vec(&chat).unwrap();
+    let initial = hint();
+    let mut pending = initial.start_user_prefix(&chat, &draft);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let ready = loop {
+        if let Some(report) = pending.try_finish() {
+            break report;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    };
+    assert_eq!(ready.status, Prepared);
+    assert_eq!(pending.try_finish(), Some(ready));
+    assert_eq!(pending.wait(), ready);
+    assert_eq!(
+        initial.extend().explain_user_prefix(&chat, &draft),
+        Ineligible
+    );
+    assert_eq!(hint().prepare_user_prefix(&chat, &draft).status, Ineligible);
+    initial.revoke();
+    let next = hint();
+    assert_eq!(next.prepare_user_prefix(&chat, &draft), ready);
+    drop(next);
+    let accepted = hint();
+    assert_eq!(accepted.prepare_user_prefix(&chat, &draft), ready);
+    assert_eq!(serde_json::to_vec(&chat).unwrap(), before);
+    let baseline = accepted.restored_tokens();
+    let response = foreground(&model, &mut chat, 0, "prepared");
+    assert_eq!(response.reuse, Some(KvReuse::WarmAppend(ready.tokens)));
+    let expected = response.text;
+    let continue_reply = |session: &mut Session| {
+        let response = model
+            .turn(session)
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(4)
+            .run()
+            .unwrap();
+        (
+            response.text(),
+            response.usage().prompt_tokens,
+            response.execution_report().unwrap().outcome,
+        )
+    };
+    let control = continue_reply(&mut fresh());
+    for revoke in [false, true] {
+        let mut chat = fresh();
+        let prepared = hint();
+        assert_eq!(prepared.prepare_user_prefix(&chat, &draft), ready);
+        if revoke {
+            prepared.revoke();
+        }
+        assert_eq!(continue_reply(&mut chat), control);
+    }
+    let mut chat = fresh();
+    let cleared = hint();
+    assert_eq!(cleared.prepare_user_prefix(&chat, &draft), ready);
+    runtime.clear_kv_cache().unwrap();
+    let result = foreground(&model, &mut chat, 0, "cleared");
+    assert_eq!(result.reuse, Some(KvReuse::WarmAppend(baseline)));
+    assert_eq!(result.text, expected);
+    for action in ["drop", "cancel", "submit"] {
+        let mut chat = fresh();
+        let work = hint();
+        let task = work.start_user_prefix(&chat, &" apple".repeat(1024));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while work.timing().cooperative_steps == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let before = work.timing();
+        assert!(before.slot_released_us.is_none());
+        let remaining = match action {
+            "drop" => {
+                drop(task);
+                None
+            }
+            "cancel" => {
+                work.revoke();
+                assert_eq!(task.wait().status, Revoked);
+                None
+            }
+            _ => Some(task),
+        };
+        let result = foreground(&model, &mut chat, 0, action);
+        if let Some(pending) = remaining {
+            assert_eq!(pending.wait().status, Busy);
+        }
+        assert!(work.timing().slot_released_us.is_some());
+        assert_eq!(
+            result.reuse,
+            Some(KvReuse::WarmAppend(baseline)),
+            "{action}"
+        );
+        assert_eq!(result.text, expected);
+        println!("{action} {:?} reuse {:?}", work.timing(), result.reuse);
+    }
+    let mut chat = fresh();
+    let prepared = hint();
+    assert_eq!(prepared.prepare_user_prefix(&chat, &draft), ready);
+    let mut power = HostSignals::at(Instant::now());
+    power.power_saving = Some(true);
+    assert!(runtime.update_host_signals(power));
+    assert_eq!(hint().explain_user_prefix(&chat, &draft), HostBusy);
+    let response = foreground(&model, &mut chat, 0, "power");
+    assert_eq!(response.reuse, Some(KvReuse::WarmAppend(baseline)));
+    assert_eq!(response.text, expected);
+    assert_eq!(runtime.kv_cache_stats().memory_bytes, 0);
+}
+
+#[test]
+#[ignore = "requires a pinned local Metal GGUF and a new GEN2_LATENCY_OUTPUT file"]
+fn resident_prefix_interruptions() {
+    let mut output = File::create_new(env::var_os("GEN2_LATENCY_OUTPUT").unwrap()).unwrap();
+    let trials: usize = env::var("PIO_SCHEDULER_TRIALS").map_or(20, |n| n.parse().unwrap());
+    assert!(trials > 0);
+    let (model, profile, repeats) = warm_model(1);
+    let (mut chat, tokens) = history(&model, repeats);
+    assert_eq!(tokens, HISTORY);
+    let before = serde_json::to_vec(&chat).unwrap();
+    let draft = " apple".repeat(30);
+    for trial in 0..=trials {
+        for interrupt in [true, false] {
+            let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
+            let start = Instant::now();
+            let pending = hint.start_user_prefix(&chat, &draft);
+            let cancel = interrupt.then(|| {
+                while hint.timing().cooperative_steps == 0 {
+                    assert!(start.elapsed() < Duration::from_secs(15));
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_micros(131 * trial as u64 % 2500));
+                let t = Instant::now();
+                hint.revoke();
+                t
+            });
+            let result = pending.wait();
+            let end = Instant::now();
+            let stats = hint.prefill_stats().unwrap();
+            let clock = hint.timing();
+            let sample = json!({"trial":trial, "profile":profile, "interrupt":interrupt,
+                "status":format!("{:?}",result.status),"tokens":result.tokens,
+                "restored":hint.restored_tokens(), "worker_us":(end-start).as_micros(),
+                "cancel_to_wait_us":cancel.map(|t| (end-t).as_micros()),
+                "stats":stats,"timing":clock});
+            writeln!(output, "{sample}").unwrap();
+            assert!((1..=8).contains(&stats.max_limited_tokens), "{sample}");
+            assert_eq!(serde_json::to_vec(&chat).unwrap(), before);
+            if interrupt {
+                assert_eq!(result.status, PromptStatus::Revoked, "{sample}");
+                assert!(clock.cancel_to_release_us.is_some());
+            } else {
+                assert_eq!(result.status, PromptStatus::Prepared, "{sample}");
+                if trial == trials {
+                    let response = foreground(&model, &mut chat, trial, "prepared");
+                    assert_eq!(response.reuse, Some(KvReuse::WarmAppend(result.tokens)));
+                    assert_eq!(response.sample["correct"], true);
+                }
+            }
+        }
+    }
+}

@@ -153,6 +153,15 @@ impl PromptRequest {
         }
     }
 
+    pub(crate) fn owns_suffix(&self) -> bool {
+        self.report()
+            .is_some_and(|r| r.status == PromptStatus::Prepared)
+            && matches!(
+                self.status(),
+                PromptStatus::Eligible | PromptStatus::CacheBusy
+            )
+    }
+
     pub(crate) fn take_suffix(&self) -> Option<Vec<i32>> {
         let tokens = self.suffix.lock().take()?;
         (self.report()?.status == PromptStatus::Prepared && self.status() == PromptStatus::Eligible)
@@ -202,7 +211,7 @@ impl PromptRequest {
         {
             return Revoked;
         }
-        if self.report.get().is_none()
+        if (!self.resident || self.report.get().is_none())
             && self.deadline.get().is_some_and(|d| Instant::now() >= d.at)
         {
             return DeadlineExceeded;
@@ -495,6 +504,56 @@ mod tests {
             buf.copy_from_slice(b"test");
             buf.len()
         });
+    }
+
+    #[test]
+    fn resident_tokens_are_single_use_and_not_shared_checkpoints() {
+        let cache = Cache::new(Some(KvCachePolicy::disabled())).unwrap();
+        for action in ["submit", "revoke", "clear", "interrupt"] {
+            let r = cache.new_prompt_request(true);
+            assert_eq!(r.status(), PromptStatus::Eligible);
+            r.stage(100, vec![1, 2, 3]);
+            r.publish_resident();
+            let ready = r.report().unwrap();
+            assert_eq!(ready.status, PromptStatus::Prepared);
+            assert_eq!((ready.tokens, ready.bytes), (103, 0));
+            assert!(r.owns_suffix());
+            match action {
+                "submit" => assert_eq!(r.take_suffix().unwrap(), [1, 2, 3]),
+                "revoke" => r.revoke(),
+                "clear" => cache.clear().unwrap(),
+                _ => cache.interrupt_prewarm(),
+            }
+            assert!(r.take_suffix().is_none());
+            assert_eq!(r.report(), Some(ready));
+            assert_eq!(cache.stats().prompt, PromptStats::default());
+            assert_eq!(cache.stats().memory_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn resident_preparation_fences_late_and_interrupted_publication() {
+        let (cache, _) = fixture();
+        for (status, late) in [
+            (PromptStatus::Revoked, false),
+            (PromptStatus::DeadlineExceeded, true),
+        ] {
+            let r = cache.new_prompt_request(true);
+            r.stage(100, vec![7, 8]);
+            if late {
+                assert!(
+                    r.deadline
+                        .set(crate::planning::PromptDeadline::new(Instant::now(), 1, 1))
+                        .is_ok()
+                );
+            } else {
+                cache.interrupt_prewarm();
+            }
+            r.publish_resident();
+            assert_eq!(r.report().unwrap().status, status);
+            assert!(!r.owns_suffix());
+            assert!(r.take_suffix().is_none());
+        }
     }
 
     #[test]

@@ -1279,6 +1279,10 @@ fn refresh_active_turns(state: &mut ControllerState, _queued: bool) {
             .as_ref()
             .is_some_and(|receiver| receiver.strong_count() == 0)
         {
+            #[cfg(feature = "backend-llamacpp")]
+            if chat.restore_resident() {
+                return false;
+            }
             return true;
         }
         if let Some(output) = &mut chat.output {

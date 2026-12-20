@@ -154,35 +154,39 @@ impl Session {
             || state
                 .staged
                 .as_ref()
-                .and_then(std::sync::Weak::upgrade)
-                .is_some_and(|owner| {
-                    owner.prompt.get().is_some_and(|hint| {
-                        hint.status() == PromptStatus::Eligible
-                            && hint
-                                .report()
-                                .is_some_and(|r| r.status == PromptStatus::Prepared)
-                    })
-                })
+                .and_then(|staged| staged.owner.upgrade())
+                .is_some_and(|owner| owner.prompt.get().is_some_and(|hint| hint.owns_suffix()))
             || state.prefill.is_some()
             || state.cur_pos <= 0
         {
             return Err(Ineligible);
         }
-        let kept = super::TextPrompt::matching_prefix(
-            &prompt.prefilled.lock(),
-            &state.generated,
-            state.cur_pos as usize,
-            &tokens,
-        );
-        if kept == 0 || kept >= boundary || request.status() != PromptStatus::Eligible {
+        let previous = prompt.prefilled.lock();
+        let committed = previous.len() + state.generated.len();
+        if state.staged.is_none() && committed != state.cur_pos as usize {
+            return Err(Ineligible);
+        }
+        let common =
+            super::TextPrompt::matching_prefix(&previous, &state.generated, committed, &tokens);
+        drop(previous);
+        let retained = state
+            .staged
+            .as_ref()
+            .map_or(common, |s| s.retained.min(common));
+        if retained == 0 || retained >= boundary || request.status() != PromptStatus::Eligible {
+            return Err(Ineligible);
+        }
+        let restored = state.retain_kv(retained);
+        state.staged = Some(super::StagedPrefix {
+            retained: restored,
+            owner: Arc::downgrade(clock),
+        });
+        if restored == 0 {
             return Err(Ineligible);
         }
         tokens.truncate(boundary);
-        let suffix = prompt.retain_prefix(state, tokens);
-        let restored = state.cur_pos as usize;
-        prompt.prefilled.lock().truncate(restored);
+        let suffix = tokens.split_off(restored);
         request.stage(restored, suffix.iter().map(|t| t.0).collect());
-        state.staged = Some(Arc::downgrade(clock));
         state.queue_text(
             self.id,
             &self.hooks,
@@ -347,4 +351,118 @@ fn prepared_boundary_interleaves_with_ordinary_checkpoints() {
     assert_eq!(keys(Some(384)), [384, 256, 128, 64, 32]);
     assert_eq!(keys(Some(192)), [256, 192, 128, 64, 32]);
     assert_eq!(keys(Some(128)), keys(None));
+}
+
+#[cfg(test)]
+fn small_context() -> crate::backend::llama::Engine {
+    use crate::backend::llama::Engine;
+    use crate::engine::{LoadRequest, Settings};
+    let engine = Engine::new();
+    let mut settings = Settings::default();
+    settings.system.ctx_size = Some(512);
+    engine.upload_settings(settings).unwrap();
+    engine
+        .load_model(LoadRequest {
+            model_path: std::env::var_os("PIO_TEST_MODEL").unwrap().into(),
+            ..Default::default()
+        })
+        .unwrap();
+    engine
+}
+
+#[test]
+#[ignore = "requires a local text GGUF in PIO_TEST_MODEL"]
+fn a_staged_input_is_never_a_conversation_snapshot() {
+    use crate::Message;
+    use crate::engine::ExecError;
+    use crate::kv::{Cache, KvLoadSpec, KvSaveSpec};
+    use crate::session_rt::SessionSpec;
+
+    let engine = small_context();
+    let session = engine
+        .start_session(SessionSpec {
+            messages: vec![Message::user("Name one fruit.")],
+            ..Default::default()
+        })
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("committed.kv");
+    session
+        .save_cache(KvSaveSpec::ToPath(path.clone()))
+        .unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let clock = Arc::new(crate::planning::ControllerClock::default());
+    let request = Cache::default().new_prompt_request(true);
+    request.user_prefix.set(()).unwrap();
+    clock.prompt.set(request.clone()).unwrap();
+    let mut messages = vec![
+        Message::assistant_structured("apple", None),
+        Message::user("What other fruits are in season?"),
+    ];
+    session
+        .stage_resident_prefix(messages.clone(), &clock)
+        .unwrap();
+    session.finish_prefill(&Default::default()).unwrap();
+    request.publish_resident();
+    assert_eq!(request.report().unwrap().status, PromptStatus::Prepared);
+    for revoke in [false, true] {
+        if revoke {
+            request.revoke();
+        }
+        assert!(session.snapshot_size().is_none());
+        assert!(matches!(
+            session.save_cache(KvSaveSpec::ToPath(path.clone())),
+            Err(ExecError::FeatureUnsupported(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(matches!(
+            session.load_cache(KvLoadSpec::Strict(path.clone())),
+            Err(ExecError::FeatureUnsupported(_))
+        ));
+        assert!(session.pull(Default::default()).is_err());
+    }
+    messages[1] = Message::user("What color is it?");
+    session.append_messages(messages).unwrap();
+    assert!(session.snapshot_size().is_some());
+    session.save_cache(KvSaveSpec::InMemory).unwrap();
+}
+
+#[test]
+#[ignore = "requires a local text GGUF in PIO_TEST_MODEL"]
+fn resident_continuation_reserves_the_new_output_limit() {
+    use crate::Message;
+    use crate::session_rt::SessionSpec;
+    let engine = small_context();
+    let session = engine
+        .start_session(SessionSpec {
+            messages: vec![
+                Message::user(" apple".repeat(214)),
+                Message::assistant_structured("Fruit.", None),
+                Message::user("Name a color."),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+    let clock = Arc::new(crate::planning::ControllerClock::default());
+    let request = crate::kv::Cache::default().new_prompt_request(true);
+    request.user_prefix.set(()).unwrap();
+    clock.prompt.set(request.clone()).unwrap();
+    let reply = Message::assistant_structured("Red.", None);
+    session
+        .stage_resident_prefix(
+            vec![reply.clone(), Message::user("What other colors are there?")],
+            &clock,
+        )
+        .unwrap();
+    session.finish_prefill(&Default::default()).unwrap();
+    request.publish_resident();
+    assert_eq!(request.report().unwrap().status, PromptStatus::Prepared);
+    let dropped = session
+        .append_turn(vec![reply], &Default::default(), false, Some(256))
+        .unwrap();
+    assert!(dropped > 0);
+    assert_eq!(
+        session.kv_reuse(),
+        KvReuse::Miss(crate::kv::KvMiss::Truncated)
+    );
 }

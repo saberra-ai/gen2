@@ -421,10 +421,14 @@ impl TextPrompt {
 
     fn retain_prefix(&self, state: &mut DecodeState, tokens: Vec<LlamaToken>) -> Vec<LlamaToken> {
         let mut previous = self.prefilled.lock();
-        if let Some(owner) = state.staged.take().and_then(|owner| owner.upgrade())
-            && let Some(tokens) = owner.prompt.get().and_then(|request| request.take_suffix())
-        {
-            previous.extend(tokens.into_iter().map(LlamaToken));
+        if let Some(staged) = state.staged.take() {
+            previous.append(&mut state.generated);
+            previous.truncate(staged.retained);
+            if let Some(owner) = staged.owner.upgrade()
+                && let Some(suffix) = owner.prompt.get().and_then(|request| request.take_suffix())
+            {
+                previous.extend(suffix.into_iter().map(LlamaToken));
+            }
         }
         let limit = Self::matching_prefix(
             &previous,
@@ -432,25 +436,8 @@ impl TextPrompt {
             state.cur_pos.max(0) as usize,
             &tokens,
         );
-        let kept = state.ctx_cell.with_dependent_mut(|_, ctx| {
-            #[cfg(feature = "llama-dflash2")]
-            if matches!(ctx, DepCtx::DFlash2(_)) {
-                ctx.clear_kv_cache();
-                return 0;
-            }
-            let plain = ctx.deref_mut();
-            if limit > 0
-                && (limit == state.cur_pos as usize
-                    || plain.kv_cache_seq_rm(0, Some(limit as u32), None).is_ok())
-                && plain.kv_cache_seq_pos_max(0) == limit as i32 - 1
-            {
-                return limit;
-            }
-            ctx.clear_kv_cache();
-            0
-        });
+        let kept = state.retain_kv(limit);
         state.generated.clear();
-        state.cur_pos = kept as i32;
         *previous = tokens;
         previous[kept..].to_vec()
     }
@@ -549,13 +536,41 @@ pub(crate) struct DecodeState {
     pub(super) generated: Vec<LlamaToken>,
     pub logits_i: i32,
     microphone: Option<MicrophoneCapture>,
-    staged: Option<std::sync::Weak<crate::planning::ControllerClock>>,
+    staged: Option<StagedPrefix>,
     prefill: Option<TextPrefill>,
     /// Timestamp (ggml_time_us) when prefill started, for accurate TTFT.
     pub prefill_start_us: u64,
 }
 
+#[derive(Debug)]
+struct StagedPrefix {
+    retained: usize,
+    owner: std::sync::Weak<crate::planning::ControllerClock>,
+}
+
 impl DecodeState {
+    fn retain_kv(&mut self, limit: usize) -> usize {
+        let kept = self.ctx_cell.with_dependent_mut(|_, ctx| {
+            #[cfg(feature = "llama-dflash2")]
+            if matches!(ctx, DepCtx::DFlash2(_)) {
+                ctx.clear_kv_cache();
+                return 0;
+            }
+            let plain = ctx.deref_mut();
+            if limit > 0
+                && (limit == self.cur_pos as usize
+                    || plain.kv_cache_seq_rm(0, Some(limit as u32), None).is_ok())
+                && plain.kv_cache_seq_pos_max(0) == limit as i32 - 1
+            {
+                return limit;
+            }
+            ctx.clear_kv_cache();
+            0
+        });
+        self.cur_pos = kept as i32;
+        kept
+    }
+
     pub(super) fn ready(
         ctx_cell: SessionCtxCell,
         cur_pos: i32,
@@ -2192,6 +2207,28 @@ impl Session {
         self.append_messages_cancellable(new_messages, &self.stopped)
     }
 
+    fn restore_committed(&self, state: &mut DecodeState) {
+        if let Some(prompt) = &self.text_prompt
+            && let Some(staged) = state.staged.take()
+        {
+            let mut original = prompt.prefilled.lock().clone();
+            original.extend_from_slice(&state.generated);
+            let kept = state.retain_kv(staged.retained.min(original.len().saturating_sub(1)));
+            if kept > 0 {
+                *self.reuse.lock() = KvReuse::WarmAppend(kept);
+            }
+            state.queue_text(
+                self.id,
+                &self.hooks,
+                original.split_off(kept),
+                self.settings
+                    .system
+                    .batch_size
+                    .unwrap_or(DEFAULT_BATCH_SIZE),
+            );
+        }
+    }
+
     fn queue_append(
         &self,
         new_messages: Vec<Message>,
@@ -2204,13 +2241,10 @@ impl Session {
         if self.strict_request.is_some() {
             return Err(ExecError::FeatureUnsupported("strict session append"));
         }
-        if new_messages.is_empty()
-            && !self
-                .state
-                .lock()
-                .as_ref()
-                .is_some_and(|st| st.staged.is_some())
-        {
+        if new_messages.is_empty() {
+            if let Some(state) = self.state.lock().as_mut() {
+                self.restore_committed(state);
+            }
             return Ok(0);
         }
 
@@ -2310,7 +2344,7 @@ impl Session {
         }
 
         if let Some(prompt) = &self.text_prompt
-            && (st.staged.is_some() || new_messages.iter().any(|m| m.role != "assistant"))
+            && new_messages.iter().any(|m| m.role != "assistant")
         {
             let suffix = prompt.retain_prefix(st, full_tokens);
             if st.cur_pos > 0 {
@@ -2336,9 +2370,7 @@ impl Session {
             .collect();
 
         if to_render.is_empty() {
-            // Pure assistant message append — nothing to prefill, but
-            // the transcript was already extended above so future calls
-            // see it.
+            self.restore_committed(st);
             return Ok(0);
         }
 

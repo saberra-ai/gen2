@@ -431,3 +431,53 @@ fn a_tight_budget_keeps_the_last_usable_prefix() {
         (1, 0, 0, 1)
     );
 }
+
+#[test]
+#[ignore = "requires a local llama.cpp GGUF in PIO_TEST_MODEL"]
+fn edited_resident_input_preserves_the_reply_and_following_turn() {
+    let model = load(LIMIT);
+    let chat = || {
+        let mut session = Session::new().with_system("Answer concisely.");
+        submit(&model, &mut session, "Name one fruit.");
+        session
+    };
+    let input = "Use digits separated by commas. List the numbers from 1 to 10.";
+    let next = "Write that same list in reverse.";
+    let compare = |r: &gen2::Response| {
+        let report = r.execution_report().unwrap();
+        assert!(r.usage().completion_tokens > 1);
+        (
+            r.text(),
+            report.prompt_tokens,
+            report.completion_tokens,
+            report.outcome,
+        )
+    };
+    let expected = {
+        let mut original = chat();
+        (
+            compare(&submit(&model, &mut original, input)),
+            compare(&submit(&model, &mut original, next)),
+        )
+    };
+    for draft in [
+        "Use digits separated by commas. List the numbers",
+        "Use digits separated by commas. Return only the word café.",
+    ] {
+        let mut session = chat();
+        let before = serde_json::to_vec(&session).unwrap();
+        let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
+        let result = hint.prepare_user_prefix(&session, draft);
+        assert_eq!(result.status, PromptStatus::Prepared);
+        assert_eq!(serde_json::to_vec(&session).unwrap(), before);
+        let response = submit(&model, &mut session, input);
+        let Some(KvReuse::WarmAppend(n)) = response.execution_report().unwrap().kv_reuse else {
+            panic!("expected the retained session");
+        };
+        assert!(hint.restored_tokens() < n && n <= result.tokens);
+        assert_eq!(n == result.tokens, input.starts_with(draft));
+        assert_eq!(compare(&response), expected.0);
+        assert_eq!(compare(&submit(&model, &mut session, next)), expected.1);
+        assert!(!serde_json::to_string(&session).unwrap().contains("café"));
+    }
+}

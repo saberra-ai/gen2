@@ -19,7 +19,7 @@ impl ControllerCmd {
 pub(crate) struct Retained {
     tx: std::sync::mpsc::SyncSender<super::ControllerEvent>,
     workload: WorkloadKind,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
+    native_cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ChatRuntime {
@@ -37,7 +37,7 @@ impl ChatRuntime {
         self.session.0.withdraw_prefix();
         self.state = ChatRunState::Completed(super::CompletionReason::Eos);
         self.receiver = None;
-        self.cancel = old.cancel;
+        self.cancel = old.native_cancel;
         self.workload = old.workload;
         self.slot = None;
         self.tx = old.tx;
@@ -125,9 +125,7 @@ pub(super) fn start(state: &mut ControllerState, cmd: ControllerCmd, request: Ar
             *retained = Some(Box::new(Retained {
                 tx: std::mem::replace(&mut chat.tx, tx),
                 workload: std::mem::replace(&mut chat.workload, WorkloadKind::BackgroundChat),
-                // Observe hint revocation between batches. Aborting native decode
-                // would invalidate the conversation's committed context too.
-                cancel: std::mem::take(&mut chat.cancel),
+                native_cancel: std::mem::take(&mut chat.cancel),
             }));
         }
         return;

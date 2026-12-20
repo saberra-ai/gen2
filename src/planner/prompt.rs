@@ -9,7 +9,7 @@ use crate::{Message, Model, Priority, Session};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Instant;
 
-/// A single opportunity to prepare an input-only checkpoint. Keep the hint
+/// A single opportunity to prepare input without sampling. Keep the hint
 /// alive until the real turn consumes it. Dropping it withdraws unused work.
 #[must_use]
 pub struct PromptHint {
@@ -21,10 +21,70 @@ pub struct PromptHint {
     result: OnceLock<PromptReport>,
 }
 
+/// A queued prefix preparation. It borrows the hint only. The application can
+/// submit the real session immediately. An uncollected handle keeps the
+/// model pinned. Dropping the handle before collection withdraws its work.
+#[must_use]
+pub struct PromptPreparation<'a> {
+    hint: &'a PromptHint,
+    state: Preparation,
+}
+
+enum Preparation {
+    Ready(PromptReport),
+    Pending {
+        rx: mpsc::Receiver<crate::controller::ControllerEvent>,
+        _pin: crate::api::runtime::ResidencyPin,
+        _receiver: Arc<OnceLock<crate::kv::KvReuse>>,
+    },
+}
+
+impl PromptPreparation<'_> {
+    /// Return the same report on each poll after controller release.
+    pub fn try_finish(&mut self) -> Option<PromptReport> {
+        match &self.state {
+            Preparation::Ready(report) => return Some(*report),
+            Preparation::Pending { rx, .. } => loop {
+                match rx.try_recv() {
+                    Ok(_) => continue,
+                    Err(mpsc::TryRecvError::Empty) => return None,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            },
+        }
+        Some(self.finish())
+    }
+
+    /// Wait for the controller to release the preparation.
+    pub fn wait(mut self) -> PromptReport {
+        match &self.state {
+            Preparation::Ready(report) => return *report,
+            Preparation::Pending { rx, .. } => for _ in rx {},
+        }
+        self.finish()
+    }
+
+    fn finish(&mut self) -> PromptReport {
+        let report = self.hint.complete(PromptStatus::Failed);
+        self.state = Preparation::Ready(report);
+        report
+    }
+}
+
+impl Drop for PromptPreparation<'_> {
+    fn drop(&mut self) {
+        if matches!(self.state, Preparation::Pending { .. }) {
+            self.hint.revoke();
+            self.hint.complete(PromptStatus::Revoked);
+        }
+    }
+}
+
 impl Model {
     /// Prepare part of the next user message on this session's idle text
-    /// context. Use prepare_user_prefix on a worker and keep the hint until
-    /// submission. The hint cannot be shared, saved or extended.
+    /// context. Queue it with [`PromptHint::start_user_prefix`] and keep the
+    /// hint through submission. Only this session can consume it. No snapshot
+    /// is made and extensions are ineligible.
     pub fn resident_prompt_hint(&self) -> PromptHint {
         self.new_hint(true)
     }
@@ -56,7 +116,7 @@ impl PromptHint {
         self
     }
 
-    /// Opt this preparation into local forecasts and a publication deadline.
+    /// Set a publication deadline. Shared checkpoints also use local forecasts.
     /// The controller checks between batches and at publication. A running
     /// native call can finish later. Each extension needs its own deadline.
     pub fn ready_by(mut self, deadline: Instant) -> Self {
@@ -144,40 +204,49 @@ impl PromptHint {
     /// output is sampled. A repeated call returns the original result or Busy
     /// while the first call runs. A fresh hint is required for a new prediction.
     pub fn prepare(&self, session: &Session) -> PromptReport {
-        self.run(session, None)
+        self.start(session, None).wait()
     }
 
     /// Prepare an authorized prefix of a future user message on a worker.
     /// Supply the entire known text, including any part already prepared by
     /// the parent. This neither submits the turn nor changes the session.
     pub fn prepare_user_prefix(&self, session: &Session, text: &str) -> PromptReport {
-        self.run(session, Some(text))
+        self.start_user_prefix(session, text).wait()
     }
 
-    fn run(&self, session: &Session, text: Option<&str>) -> PromptReport {
-        use PromptStatus::*;
-        if self.clock.dispatch.set(Instant::now()).is_err() {
-            return self.result.get().copied().unwrap_or(PromptReport {
-                status: Busy,
+    /// Queue the authorized text without waiting for native prefill. Keep the
+    /// hint alive until the actual turn uses the prepared prefix.
+    pub fn start_user_prefix(&self, session: &Session, text: &str) -> PromptPreparation<'_> {
+        self.start(session, Some(text))
+    }
+
+    fn start(&self, session: &Session, text: Option<&str>) -> PromptPreparation<'_> {
+        let state = if self.clock.dispatch.set(Instant::now()).is_err() {
+            Preparation::Ready(self.result.get().copied().unwrap_or(PromptReport {
+                status: PromptStatus::Busy,
                 tokens: 0,
                 bytes: 0,
-            });
-        }
-        let status = self.dispatch(session, text);
-        self.request.finish(status);
+            }))
+        } else {
+            self.dispatch(session, text)
+                .unwrap_or_else(|reason| Preparation::Ready(self.complete(reason)))
+        };
+        PromptPreparation { hint: self, state }
+    }
+
+    fn complete(&self, fallback: PromptStatus) -> PromptReport {
+        self.request.finish(fallback);
         let result = self.request.report().expect("finished prompt request");
         let _ = self.result.set(result);
         result
     }
 
-    fn dispatch(&self, session: &Session, text: Option<&str>) -> PromptStatus {
+    fn dispatch(&self, session: &Session, text: Option<&str>) -> Result<Preparation, PromptStatus> {
         use PromptStatus::*;
-        let Ok(_pin) = self.model.loaded().pin() else {
-            return Busy;
-        };
+        let pin = self.model.loaded().pin().map_err(|_| Busy)?;
         let status = self.eligibility(session, text);
         if status != Eligible {
-            return status;
+            return Err(status);
         }
         if let Some(at) = self.deadline {
             let _ = self.request.deadline.set(PromptDeadline::new(
@@ -196,9 +265,7 @@ impl PromptHint {
             let _ = self.request.user_prefix.set(());
         }
         let chat_id = if self.request.resident {
-            let Some(owner) = &session.lifetime else {
-                return Ineligible;
-            };
+            let owner = session.lifetime.as_ref().ok_or(Ineligible)?;
             let _ = self.clock.session_owner.set(Arc::downgrade(owner));
             session.id().to_string()
         } else {
@@ -221,16 +288,15 @@ impl PromptHint {
             tx,
             cancel: self.request.cancel(),
         };
-        match self.model.engine().send(cmd) {
-            Err(crate::Error::Busy) => return Busy,
-            Err(_) => return Failed,
-            Ok(()) => {}
-        }
-        // The final sender belongs to the controller. Keep the residency pin
-        // and receiver alive until that owner releases the temporary session.
-        for _ in rx {}
-        drop(lifetime);
-        self.request.report().map_or(Failed, |result| result.status)
+        self.model.engine().send(cmd).map_err(|err| match err {
+            crate::Error::Busy => Busy,
+            _ => Failed,
+        })?;
+        Ok(Preparation::Pending {
+            rx,
+            _pin: pin,
+            _receiver: lifetime,
+        })
     }
 
     /// Timing and completed batch count for this hint alone.
@@ -238,9 +304,18 @@ impl PromptHint {
         self.clock.snapshot()
     }
 
+    /// Completed work after slot release. Compare max_step_us with the
+    /// delay the host can tolerate before a foreground request takes over.
+    pub fn prefill_stats(&self) -> Option<super::PrefillStats> {
+        self.clock.prefill.get().map(|s| **s)
+    }
+
     /// Revoke this hint, including an unused checkpoint. A running native
     /// batch may still need to finish before its context is released.
     pub fn revoke(&self) {
+        if self.clock.dispatch.get().is_some() {
+            let _ = self.clock.cancel.set(Instant::now());
+        }
         self.request.revoke();
     }
 }
