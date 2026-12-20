@@ -150,7 +150,10 @@ test('slow consumption, break, abort, and reuse share one bounded native stream'
   assert.equal((await chat.report()).outcome, 'Cancelled')
 
   const stale = new AbortController()
-  for await (const text of chat.stream('Count from 1 to 1000 in full.', { ...options, signal: stale.signal })) {
+  const numbers = Array.from({ length: 100 }, (_, i) => i + 1).join(', ')
+  const slow = chat.stream(`Copy every number exactly as written, with no extra words: ${numbers}`,
+    { ...options, signal: stale.signal })
+  for await (const text of slow) {
     assert.ok(text.length)
     await delay(100)
     assert.equal(await chat.report(), null)
