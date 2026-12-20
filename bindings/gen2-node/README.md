@@ -110,6 +110,43 @@ including any approved retry window. Unlisted windows get `UnqualifiedContext`.
   load can delay shutdown. Closing again is safe. The library stays mapped for
   Rust thread cleanup. Restart the process before replacing it.
 
+## Rank models by expected response time
+
+Set a completion target in milliseconds and supply cold estimates in
+microseconds. This CPU example uses illustrative costs for a 10-token reply.
+
+```js
+const chat = await open({
+  models: [
+    { id: 'fast', path: process.env.PIO_TEST_MODEL, quality: 85,
+      cold_costs: { first_visible_us: 20_000, per_token_us: 5_000 } },
+    { id: 'quality', path: process.env.PIO_TEST_SECOND_MODEL, quality: 95,
+      cold_costs: { first_visible_us: 10_000, per_token_us: 20_000 } }
+  ],
+  gpu_layers: 0,
+  expected_output_tokens: 10,
+  completion_target_ms: 100
+}, { context: 2048, budgetMb: 8192 })
+try {
+  const { selected, completion } = await chat.explain()
+  console.log(selected, completion)
+} finally {
+  await chat.close()
+}
+```
+
+If both models qualify, Rust selects `fast`. Its first token takes an estimated
+20 ms and the next nine add 45 ms. The estimate for `quality` is 190 ms.
+Set `first_visible_target_ms: 15` to prioritize the first visible text.
+Then `quality` wins. A `min_quality: 90` floor excludes `fast` altogether.
+
+Targets guide selection. Set `stream`'s `tokens` option to limit generation.
+With a completion target, `(await chat.explain()).completion` gives
+the target and an estimate per eligible model. Each `Linear` or `MeasuredP95`
+duration uses `{ secs, nanos }`. A missing or zero expected length yields
+`"Unknown"` for cold estimates. Check `loadReport()` under `commits` or
+`explainAnalyze()` under `load.commits` for the same comparison on each commit.
+
 ## Prepare input before confirmation
 
 After a completed turn, queue one authorized message on the same conversation.
@@ -144,12 +181,12 @@ after submission. A library with only message preparation rejects
 
 From the repository root, set `GEN2_LIBRARY` and run
 `sh bindings/gen2-node/tests/run.sh`. This packs, installs offline into a
-temporary app and tests the public API. Without models it exercises seven
-cases including ABI mismatch, declined loads, input validation and queue
+temporary app and tests the public API. Without models it checks
+ABI mismatch, declined loads, input validation and queue
 pressure. For the full suite set `PIO_TEST_MODEL` to Qwen3 0.6B Q4_K_M and
 `PIO_TEST_SECOND_MODEL` to Llama 3.2 3B Instruct Q4_K_M. The live cases
-exercise cancellation before and after output, reuse, pressure denial and
-one explicitly authorized context reduction.
+exercise cancellation before and after output, reuse, pressure denial,
+completion ranking, and one explicitly authorized context reduction.
 
 To check task accuracy separately, copy [check-orders.mjs](examples/check-orders.mjs)
 into the installed app and run `node check-orders.mjs`. It sends five requests

@@ -61,11 +61,43 @@ test('the loader checks the ABI and all required symbols before opening a handle
 test('catalog serialization cannot silently discard a constraint', async () => {
   const models = [{ id: 'a', path: 'missing' }]
   for (const field of [
+    { completion_target_ms: 1.5 },
+    { models: [{ ...models[0], cold_costs: { first_visible_us: 20, per_token_us: 0.5 } }] },
     { min_quality: NaN }, { min_quality: Object(NaN) }, { min_quality: new Date(NaN) },
     { gpu_layers: Infinity }, { unknown: undefined }, { models: [{ ...models[0], quality: Object(NaN) }] }
   ]) {
     await assert.rejects(open({ models, ...field }).then(chat => chat.close()), TypeError)
   }
+})
+
+test('invalid duration targets and cold costs fail at open', async () => {
+  const model = { id: 'a', path: 'missing' }
+  const costs = { first_visible_us: 20, per_token_us: 5 }
+  for (const fields of [
+    { expected_output_tokens: null }, { expected_output_tokens: 2 ** 32 },
+    { first_visible_target_ms: -1 },
+    { completion_target_ms: null }, { first_visible_target_ms: null }
+  ]) {
+    await assert.rejects(open({ models: [model], ...fields }), status(-1))
+  }
+  for (const cold_costs of [
+    null, [20, 5], { first_visible_us: 20 }, { ...costs, typo: 1 },
+    { ...costs, first_visible_us: -1 },
+    { ...costs, energy_microjoules: null }
+  ]) {
+    await assert.rejects(open({ models: [{ ...model, cold_costs }] }), status(-1))
+  }
+})
+
+test('duration targets survive a preview without eligible models', async t => {
+  const chat = await conversation(t, {
+    models: [{ id: 'a', path: 'missing', cold_costs: { first_visible_us: 20, per_token_us: 5 } }],
+    expected_output_tokens: 10, first_visible_target_ms: 15, completion_target_ms: 1250
+  })
+  const plan = await chat.explain()
+  assert.equal(plan.requirements.expected_output_tokens, 10)
+  assert.deepEqual(plan.requirements.first_visible_target, { secs: 0, nanos: 15_000_000 })
+  assert.deepEqual(plan.completion, { target: { secs: 1, nanos: 250_000_000 }, estimates: {} })
 })
 
 test('context approval requires an exact match even without a quality floor', async t => {
@@ -86,6 +118,7 @@ test('a refused load has a stable plan and a content-free report', async t => {
   assert.equal(await chat.explainAnalyze(), null)
   assert.equal(await chat.loadReport(), null)
   const plan = await chat.explain()
+  assert.ok(!('completion' in plan))
   assert.equal(plan.selected, null)
   assert.ok(plan.candidates[0].reasons.includes('MissingEvidence'))
   assert.ok(plan.candidates[1].reasons.includes('BelowQualityFloor'))
@@ -253,6 +286,56 @@ test('host pressure can deny admission before native loading', { skip: !small },
   assert.ok(attempts[0].explanation.candidates[0].reasons.includes('MemoryPressure'))
   assert.equal(await chat.report(), null)
 })
+
+test('cold completion estimates rank eligible models and survive execution',
+  { skip: !small || !large }, async t => {
+    const catalog = {
+      models: [
+        { id: 'fast', path: small, quality: 85,
+          cold_costs: { first_visible_us: 20_000, per_token_us: 5_000, energy_microjoules: 100 } },
+        { id: 'quality', path: large, quality: 95,
+          cold_costs: { first_visible_us: 10_000, per_token_us: 20_000 } }
+      ],
+      gpu_layers: 0, completion_target_ms: 100
+    }
+    const options = { context: 2048, budgetMb: 8192 }
+    for (const fields of [{}, { expected_output_tokens: 0 }]) {
+      const chat = await conversation(t, { ...catalog, ...fields }, options)
+      const plan = await chat.explain()
+      assert.deepEqual(plan.completion.estimates, { fast: 'Unknown', quality: 'Unknown' })
+      await chat.close()
+    }
+    for (const fields of [
+      { expected_output_tokens: 1 },
+      { expected_output_tokens: 10, first_visible_target_ms: 15 },
+      { expected_output_tokens: 10, min_quality: 90 }
+    ]) {
+      const chat = await conversation(t, { ...catalog, ...fields }, options)
+      const plan = await chat.explain()
+      assert.equal(plan.selected, 'quality')
+      if (fields.min_quality) assert.ok(!('fast' in plan.completion.estimates))
+      await chat.close()
+    }
+
+    const chat = await conversation(t, { ...catalog, expected_output_tokens: 10 }, options)
+    const plan = await chat.explain()
+    assert.equal(plan.selected, 'fast')
+    assert.deepEqual(plan.completion, {
+      target: { secs: 0, nanos: 100_000_000 },
+      estimates: {
+        fast: { Linear: { secs: 0, nanos: 65_000_000 } },
+        quality: { Linear: { secs: 0, nanos: 190_000_000 } }
+      }
+    })
+    await chat.load()
+    const load = await chat.loadReport()
+    assert.equal(load.attempts[0].explanation.selected, 'fast')
+    assert.deepEqual(load.commits[0].completion, plan.completion)
+    await collect(chat.stream('Count from 1 to 1000 in full.', { tokens: 24 }))
+    const analysis = await chat.explainAnalyze()
+    assert.equal(analysis.report.plan.max_tokens, 24)
+    assert.deepEqual(analysis.load.commits[0].completion, plan.completion)
+  })
 
 test('the Rust planner enforces quality, budgets, and authorized context recovery',
   { skip: !small || !large }, async t => {

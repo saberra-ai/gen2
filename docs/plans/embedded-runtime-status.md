@@ -1102,6 +1102,10 @@ The [admission fixture](../../benches/fixtures/embedded/admission-v1.json) conta
 
 The [C ABI](../../bindings/gen2-ffi/README.md) at `3d054825` adds `gen2_v1_explain_analyze`. A short read holds the same serialized bytes for the retry. C11 and C++17 consumers on macOS compared the embedded report with the original for completion and cancellation. They tested pending, idle, stale and undersized reads. The external-only build passed the model-free checks. Swift and JNI clients at `b1776709` also compared the reports. The updated Swift probe passed in the iOS simulator with SDK 26.5. The stripped arm64 iOS device executable measured 46,755,600 bytes. The unsigned Android arm64 APK measured 47,323,613 bytes. Neither contains weights. No physical device was exercised.
 
+### Planning response time from a host
+
+The [catalog comparison](../../bindings/gen2-ffi/README.md#rank-models-by-response-time) used Qwen3 0.6B and Llama 3.2 3B Q4_K_M on CPU. C11, C++17, Python 3.13 and 3.14 and Node 25.9 selected Qwen for a 100 ms goal at ten expected tokens. The [Python](../../bindings/gen2-python/tests/test_gen2.py) and [Node](../../bindings/gen2-node/tests/consumer.test.cjs) tests also selected Llama with a 15 ms first-text target and checked that the generation limit survived dispatch. Python checked that a denied 16K preview had no estimates and only the 2K retry committed. These timings are synthetic ranking inputs. The tests measure selection and reporting.
+
 ### Preparing complete input from a host
 
 The [ABI v1 extension](../../bindings/gen2-ffi/README.md#prepare-the-next-message) at `742f70a9` transfers a single queued hint from the idle conversation to a successfully started worker. The previous report survives preparation. C11 and C++17 consumers on Qwen and Llama checked exact reuse, edits, withdrawal, a rejected start, immediate submission, power saving and shutdown. Older v1 libraries can still serve the existing Python and Node methods.

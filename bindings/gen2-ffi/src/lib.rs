@@ -296,7 +296,7 @@ pub unsafe extern "C" fn gen2_v1_explain(id: u64, out: *mut c_char, cap: usize) 
     boundary(|| {
         access(id, |c| {
             let buf = unsafe { Buffer::new(out, cap) }?;
-            let plan = c.plan.request.explain().map_err(failure)?;
+            let plan = c.plan.request.explain_detailed().map_err(failure)?;
             Ok(buf.write(OK, &serde_json::to_string(&plan).map_err(failure)?))
         })
     })

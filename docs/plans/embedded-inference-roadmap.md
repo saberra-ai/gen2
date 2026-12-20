@@ -567,6 +567,8 @@ Create a clean external Rust consumer for the default build, minimal local text,
 
 Build an optional precompiled native package for Apple silicon first. Include matching generated bindings, native libraries, required resources, licenses, checksums, and a manifest keyed by target, deployment version, native commit, wrapper revision, compiler ABI, and features. Accept an explicit local artifact directory. Verify identity and fail clearly on a mismatched explicit package. Preserve the existing source build. Test source and prebuilt outputs on the same fixtures before expanding the matrix.
 
+Check that [host catalogs](../../bindings/gen2-ffi/README.md#rank-models-by-response-time) select the same model as Rust for first-text and completion targets. Compare the frozen preview with the load commit and the executed turn, including a retry at a smaller window.
+
 ### 7.2 Deliver offline and mobile examples
 
 Add an offline bundle example that prepares pinned weights, tokenizer, template, optional projector or draft, runtime libraries, and license metadata. Verify each artifact before use. Install atomically with a rollback path. Exercise a first launch with networking disabled, a missing artifact, checksum failure, interrupted install, and low disk space. Keep network acquisition an explicit host action.

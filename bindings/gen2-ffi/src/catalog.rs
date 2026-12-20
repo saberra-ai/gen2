@@ -1,6 +1,7 @@
 use super::{Candidate, DegradationPolicy, INVALID, Request, Result, Runtime, Task, failure};
-use gen2::planning::Degradation;
+use gen2::planning::{Costs, Degradation};
 use serde::{Deserialize, Deserializer};
+use std::time::Duration;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -10,6 +11,12 @@ pub(super) struct Catalog {
     gpu_layers: Option<u32>,
     #[serde(default)]
     fallback: Vec<Fallback>,
+    #[serde(default, deserialize_with = "present")]
+    expected_output_tokens: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    first_visible_target_ms: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    completion_target_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -22,6 +29,19 @@ struct Entry {
     sha256: Option<String>,
     #[serde(default, deserialize_with = "present")]
     quality_by_context: Option<Vec<ContextScore>>,
+    #[serde(default, deserialize_with = "present")]
+    cold_costs: Option<ColdCosts>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ColdCosts {
+    Estimate {
+        first_visible_us: u64,
+        per_token_us: u64,
+        #[serde(default, deserialize_with = "present")]
+        energy_microjoules: Option<u64>,
+    },
 }
 
 // Legacy catalogs can set quality to null. It still counts as a supplied field.
@@ -66,6 +86,7 @@ impl Catalog {
                 path,
                 quality: None,
                 quality_by_context: None,
+                cold_costs: None,
                 sha256: None,
             }],
             ..Self::default()
@@ -147,6 +168,18 @@ impl Catalog {
                 (Some(Some(score)), None) => model.quality(Task::Assistant, score),
                 _ => model,
             };
+            let model = match entry.cold_costs {
+                Some(ColdCosts::Estimate {
+                    first_visible_us,
+                    per_token_us,
+                    energy_microjoules,
+                }) => model.cold_costs(Costs {
+                    first_visible: Duration::from_micros(first_visible_us),
+                    per_token: Duration::from_micros(per_token_us),
+                    energy_microjoules,
+                }),
+                None => model,
+            };
             models.push(model);
         }
         let runtime = Runtime::builder()
@@ -168,6 +201,15 @@ impl Catalog {
         }
         if let Some((prompt, output)) = window {
             request = request.context_window(context, prompt, output);
+        }
+        if let Some(tokens) = self.expected_output_tokens {
+            request = request.expected_output_tokens(tokens);
+        }
+        if let Some(ms) = self.first_visible_target_ms {
+            request = request.first_visible_target(Duration::from_millis(ms));
+        }
+        if let Some(ms) = self.completion_target_ms {
+            request = request.completion_target(Duration::from_millis(ms));
         }
         Ok(Plan {
             runtime,

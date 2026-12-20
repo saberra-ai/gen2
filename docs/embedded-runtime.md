@@ -121,6 +121,8 @@ Supply an approved catalog with task scores and cold or resident costs. For meas
 | `Linear` | First visible time plus the remaining token intervals and validation. Include setup in cold catalog costs. |
 | `Unknown` | Missing costs, absent or zero expected length, or arithmetic overflow. If all timings are unknown, the target cannot separate the candidates. |
 
+The [C, Python and Node catalogs](../bindings/gen2-ffi/README.md#rank-models-by-response-time) accept both targets and cold estimates. Each handle starts a separate runtime.
+
 Give each prompt template and length range a distinct workload label. A fresh template can take longer even with the same output schema. The two targets compare separate estimates. Use the [deadline report](#check-two-latency-targets-together) to count requests that actually met both. See the [CPU extraction experiment](../benches/results/embedded/energy/deadlines/README.md) for a complete selection and validation run.
 
 ### Offer multiple ways to run one model

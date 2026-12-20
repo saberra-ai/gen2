@@ -63,6 +63,28 @@ class CatalogTests(unittest.TestCase):
                 self.ai.open({"models": [dict(model, quality=score, quality_by_context=[row])]})
             self.assertEqual(exc.exception.code, -1)
 
+    def test_invalid_duration_inputs_reject_the_catalog(self):
+        model = {"id": "a", "path": "/private/a.gguf"}
+        costs = {"first_visible_us": 20_000, "per_token_us": 5_000}
+
+        def reject(catalog):
+            with self.subTest(catalog=catalog):
+                with self.assertRaises(Gen2Error) as exc:
+                    self.ai.open(catalog)
+                self.assertEqual(exc.exception.code, -1)
+                self.assertNotIn("private", str(exc.exception))
+
+        for field in ("expected_output_tokens", "first_visible_target_ms", "completion_target_ms"):
+            bits = 32 if field == "expected_output_tokens" else 64
+            for bad in (None, -1, 1.5, True, "10", 2**bits):
+                reject({"models": [model], field: bad})
+        for bad in (None, [20_000, 5_000], {"first_visible_us": 1}, {"per_token_us": 1},
+                    dict(costs, unknown=1)):
+            reject({"models": [dict(model, cold_costs=bad)]})
+        for field in ("first_visible_us", "per_token_us", "energy_microjoules"):
+            for bad in (None, -1, 1.5, True, "10", 2**64):
+                reject({"models": [dict(model, cold_costs={**costs, field: bad})]})
+
     def test_exact_context_score(self):
         catalog = {"models": [{"id": "a", "path": "/missing/a.gguf", "quality_by_context": [
             {"context": 2048, "score": 90}, {"context": 1024, "score": 70}]}], "min_quality": 80}
@@ -81,6 +103,7 @@ class CatalogTests(unittest.TestCase):
             self.assertIsNone(chat.report())
             self.assertFalse(chat.cancel())
             plan = chat.explain()
+            self.assertNotIn("completion", plan)
             self.assertIsNone(plan["selected"])
             self.assertIn("MissingEvidence", plan["candidates"][0]["reasons"])
             self.assertIn("BelowQualityFloor", plan["candidates"][1]["reasons"])
@@ -104,6 +127,56 @@ class CatalogTests(unittest.TestCase):
             entry["sha256"] = hashlib.sha256(b"bad").hexdigest()
             with self.ai.open({"models": [entry]}) as chat:
                 self.assertIsNone(chat.explain()["selected"])
+
+    @unittest.skipUnless(MODEL and SECOND, "requires two local GGUFs")
+    def test_live_cold_load_targets(self):
+        catalog = {
+            "models": [
+                {"id": "fast", "path": MODEL, "quality": 85,
+                 "cold_costs": {"first_visible_us": 20_000, "per_token_us": 5_000,
+                                "energy_microjoules": 500}},
+                {"id": "quality", "path": SECOND, "quality": 95,
+                 "cold_costs": {"first_visible_us": 10_000, "per_token_us": 20_000}},
+            ],
+            "gpu_layers": 0,
+            "completion_target_ms": 100,
+        }
+        for options in ({}, {"expected_output_tokens": 0}, {"expected_output_tokens": 1},
+                        {"expected_output_tokens": 10, "first_visible_target_ms": 15},
+                        {"expected_output_tokens": 10, "min_quality": 90}):
+            with self.subTest(options=options), self.ai.open(
+                {**catalog, **options}, budget_mb=8192, context=2048
+            ) as chat:
+                plan = chat.explain()
+                self.assertEqual(plan["selected"], "quality")
+                estimates = plan["completion"]["estimates"]
+                if not options.get("expected_output_tokens"):
+                    self.assertEqual(estimates, {"fast": "Unknown", "quality": "Unknown"})
+                if options.get("expected_output_tokens") == 1:
+                    self.assertEqual(estimates["quality"], {"Linear": {"secs": 0, "nanos": 10_000_000}})
+                if "min_quality" in options:
+                    self.assertNotIn("fast", estimates)
+
+        with self.ai.open(dict(catalog, expected_output_tokens=10), budget_mb=8192, context=2048) as chat:
+            plan = chat.explain()
+            self.assertEqual(plan["selected"], "fast")
+            self.assertEqual(plan["completion"], {
+                "target": {"secs": 0, "nanos": 100_000_000},
+                "estimates": {
+                    "fast": {"Linear": {"secs": 0, "nanos": 65_000_000}},
+                    "quality": {"Linear": {"secs": 0, "nanos": 190_000_000}},
+                },
+            })
+            chat.load()
+            load = chat.load_report()
+            self.assertEqual(load["commits"][0]["completion"], plan["completion"])
+            chat.start("Count from one to one hundred in words.", 32)
+            self.assertTrue(drain(chat))
+            analysis = chat.explain_analyze()
+            for field in ("id", "attempts", "commits"):
+                self.assertEqual(analysis["load"][field], load[field])
+            self.assertEqual(analysis["load"]["attempts"][0]["explanation"]["selected"], "fast")
+            self.assertEqual(analysis["report"]["plan"]["max_tokens"], 32)
 
     @unittest.skipUnless(MODEL and SECOND, "requires two local GGUFs")
     def test_live_quality_budget_and_context_recovery(self):
@@ -132,13 +205,22 @@ class CatalogTests(unittest.TestCase):
                 chat.load()
             self.assertEqual(len(chat.load_report()["attempts"]), 1)
         scores.append({"context": 2048, "score": 80})
+        config.update(expected_output_tokens=10, completion_target_ms=100)
+        config["models"][0]["cold_costs"] = {"first_visible_us": 20_000, "per_token_us": 5_000}
         with self.ai.open(config, budget_mb=budget, context=16384) as chat:
-            self.assertIsNone(chat.explain()["selected"])
+            plan = chat.explain()
+            self.assertIsNone(plan["selected"])
+            self.assertEqual(plan["completion"]["estimates"], {})
             chat.load()
             load = chat.load_report()
             first, retry = load["attempts"]
             self.assertEqual(first["status"], "Denied")
             self.assertEqual(retry["action"], "ReduceContext")
+            commit, = load["commits"]
+            self.assertEqual(commit["attempt"], retry["attempt"])
+            self.assertEqual(commit["completion"]["estimates"], {
+                "small": {"Linear": {"secs": 0, "nanos": 65_000_000}},
+            })
             self.assertEqual(retry["explanation"]["selected"], "small")
             for attempt, score in ((first, 95), (retry, 80)):
                 candidates = attempt["explanation"]["candidates"]

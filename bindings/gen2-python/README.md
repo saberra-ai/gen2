@@ -114,6 +114,40 @@ The first preview freezes the primary selection. Open a new conversation
 to refresh it. Only an authorized retry gets a fresh observation.
 The returned reports include catalog IDs, so keep identifiers safe to log.
 
+## Set timing targets for a cold load
+
+Add estimates to each model and set targets on the catalog. This example
+uses illustrative CPU timings for the two models above.
+
+```python
+catalog["gpu_layers"] = 0
+catalog["models"][0]["cold_costs"] = {"first_visible_us": 20_000, "per_token_us": 5_000}
+catalog["models"][1]["cold_costs"] = {"first_visible_us": 10_000, "per_token_us": 20_000}
+catalog["expected_output_tokens"] = 10
+catalog["completion_target_ms"] = 100
+with ai.open(catalog, budget_mb=8192, context=2048) as chat:
+    plan = chat.explain()
+    print(plan["selected"], plan["completion"]["estimates"])
+```
+
+If both models qualify, the planner picks `small`. Its first token takes
+20 ms and nine more take 45 ms, for 65 ms total. The estimate for `large`
+is 190 ms. Set `first_visible_target_ms` to 15 to favor `large` instead.
+The planner compares lateness for first visible text, then completion,
+then prefers higher quality. Targets guide selection. Pass the actual
+generation limit to `start()` or `stream()`.
+
+Use unsigned integers for all fields. The expected token count fits in
+32 bits. Targets in milliseconds and costs in microseconds take 64 bits.
+Each `cold_costs` dictionary requires both timings and accepts an optional
+64-bit `energy_microjoules`. Omit unused fields instead of passing `None`.
+
+With a completion target, `plan["completion"]` shows the target and estimates
+for eligible models. Durations use `secs` and `nanos`. A linear estimate
+appears under `Linear`. Missing costs or a missing or zero expected token
+count yield `"Unknown"`. The same comparison appears in the corresponding
+`load_report()["commits"]` entry and in `explain_analyze()["load"]` after a turn.
+
 ## Integrate with a host loop
 
 - `start(prompt, tokens)` sets up one turn. `poll()` returns `None` while

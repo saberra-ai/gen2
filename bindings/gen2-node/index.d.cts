@@ -3,7 +3,16 @@ export class Gen2Error extends Error {
   readonly code: number
 }
 
-type CatalogModel = { id: string, path: string, sha256?: string } & (
+type CatalogModel = {
+  id: string
+  path: string
+  sha256?: string
+  cold_costs?: {
+    first_visible_us: number
+    per_token_us: number
+    energy_microjoules?: number
+  }
+} & (
   | { quality?: number, quality_by_context?: never }
   | { quality?: never, quality_by_context: readonly { context: number, score: number }[] }
 )
@@ -11,16 +20,32 @@ type CatalogModel = { id: string, path: string, sha256?: string } & (
 export interface Catalog {
   models: readonly CatalogModel[]
   min_quality?: number
+  expected_output_tokens?: number
+  first_visible_target_ms?: number
+  completion_target_ms?: number
   gpu_layers?: number
   fallback?: readonly ('cpu' | 'smaller_model' | {
     reduce_context: { prompt_tokens: number, output_tokens: number }
   })[]
 }
 
+type Duration = { secs: number, nanos: number }
+
+export interface CompletionRanking {
+  target: Duration
+  estimates: Record<string, 'Unknown' | { Linear: Duration } | { MeasuredP95: Duration }>
+}
+
 export interface Plan {
   version: number
   selected: string | null
-  requirements: { context: number | null, [key: string]: unknown }
+  requirements: {
+    context: number | null
+    expected_output_tokens: number | null
+    first_visible_target: Duration | null
+    [key: string]: unknown
+  }
+  completion?: CompletionRanking
   candidates: {
     id: string
     quality: number | null
@@ -39,7 +64,12 @@ export interface LoadTrace {
     action: string | null
     explanation: Plan
   }[]
-  commits: { attempt: number, elapsed_us: number, admission: unknown }[]
+  commits: {
+    attempt: number
+    elapsed_us: number
+    admission: unknown
+    completion?: CompletionRanking
+  }[]
 }
 
 export interface LoadReport extends LoadTrace {

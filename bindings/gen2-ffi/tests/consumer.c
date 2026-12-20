@@ -66,6 +66,16 @@ static void shutdown_race(uint64_t h) {
 
 static void catalog_contract(void) {
     const char *bad[] = {
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\",\"cold_costs\":null}]}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\",\"cold_costs\":[1,2]}]}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\",\"cold_costs\":{}}]}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\",\"cold_costs\":{\"first_visible_us\":1,\"per_token_us\":2,\"per_token_us\":3}}]}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\",\"cold_costs\":{\"first_visible_us\":1,\"per_token_us\":2,\"energy_microjoules\":null}}]}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\",\"cold_costs\":{\"first_visible_ms\":1,\"per_token_us\":2}}]}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\"}],\"expected_output_tokens\":4294967296}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\"}],\"completion_target_ms\":1,\"completion_target_ms\":2}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\"}],\"first_visible_target_ms\":-1}",
+        "{\"models\":[{\"id\":\"a\",\"path\":\"x\"}],\"completion_target_ms\":null}",
         NULL, "", "{}", "{\"models\":[]}", "{\"models\":[],\"models\":[]}",
         "{\"models\":[{\"id\":\"a\",\"path\":\"private\",\"extra\":1}]}",
         "{\"models\":[{\"id\":\"a\",\"path\":\"x\\u0000y\"}]}",
@@ -81,6 +91,21 @@ static void catalog_contract(void) {
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
         assert(gen2_v1_open_catalog(bad[i], 2048, 2048).code == GEN2_INVALID);
+    const char *timed = "{\"models\":[{\"id\":\"a\",\"path\":\"/missing/private.gguf\","
+        "\"cold_costs\":{\"first_visible_us\":20000,\"per_token_us\":5000,\"energy_microjoules\":1500}}],"
+        "\"expected_output_tokens\":10,\"first_visible_target_ms\":15,\"completion_target_ms\":100}";
+    gen2_result handle = gen2_v1_open_catalog(timed, 2048, 2048);
+    assert(handle.code == GEN2_OK);
+    gen2_result size = gen2_v1_explain(handle.value, NULL, 0);
+    char preview[16384];
+    assert(size.code == GEN2_SHORT && size.value <= sizeof preview);
+    assert(gen2_v1_explain(handle.value, preview, size.value).code == GEN2_OK);
+    assert(strstr(preview, "\"selected\":null") && !strstr(preview, "private.gguf"));
+    assert(strstr(preview, "\"expected_output_tokens\":10"));
+    assert(strstr(preview, "\"first_visible_target\":{\"secs\":0,\"nanos\":15000000}"));
+    assert(strstr(preview, "\"completion\":{\"target\":{\"secs\":0,\"nanos\":100000000}"));
+    assert(strstr(preview, "\"estimates\":{}"));
+    assert(gen2_v1_close(handle.value).code == GEN2_OK);
     const char *json = "{\"models\":[{\"id\":\"small\",\"path\":\"/missing/first.gguf\",\"quality\":70},"
         "{\"id\":\"large\",\"path\":\"/missing/second.gguf\",\"quality\":95}],"
         "\"min_quality\":80,\"fallback\":[\"smaller_model\",\"cpu\"]}";

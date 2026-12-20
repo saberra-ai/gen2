@@ -181,6 +181,45 @@ the action, status and explanation with its own `selected` field. An
 authorized recovery can differ from the primary preview. The binding
 never retries a generation or downloads a missing model.
 
+### Rank models by response time
+
+Each handle starts a new runtime. Give the planner cold estimates for this
+device and workload, including model setup in time to first visible text.
+The estimates apply to every allowed context and placement for the entry.
+Use one configuration when the costs differ substantially.
+
+```json
+{
+  "models": [
+    {"id":"fast","path":"/models/fast.gguf","quality":85,
+     "cold_costs":{"first_visible_us":20000,"per_token_us":5000}},
+    {"id":"quality","path":"/models/quality.gguf","quality":95,
+     "cold_costs":{"first_visible_us":10000,"per_token_us":20000}}
+  ],
+  "gpu_layers":0,
+  "expected_output_tokens":10,
+  "completion_target_ms":100
+}
+```
+
+With these illustrative inputs, only `fast` meets the 100 ms target.
+Its estimate is 20 ms plus nine more tokens at 5 ms each. The other
+estimate is 190 ms. Adding `first_visible_target_ms` of 15 selects
+`quality` because the planner minimizes first-text lateness first.
+Admission and quality constraints still apply. Targets guide selection
+without setting a timeout. Keep passing the generation limit at start.
+
+Use unsigned integers. The expected length takes 32 bits. Both target
+fields, both required timings inside `cold_costs` and the optional
+`energy_microjoules` there take 64 bits. Omit unused inputs.
+
+When `completion_target_ms` is set, `gen2_v1_explain` adds `completion`
+with a target and estimates keyed by eligible ID. Durations have `secs`
+and `nanos` fields. Missing costs or a missing or zero expected length
+give `"Unknown"` in place of a `Linear` duration. Check each load
+commit's `completion` for the actual attempt, including a recovery.
+An attempt denied at preview has no commit.
+
 ## Compatibility
 
 | ABI | Host | Backend | Coverage |
