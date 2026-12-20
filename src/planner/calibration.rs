@@ -523,7 +523,6 @@ impl Calibration {
         self.push(key, Record::Scoped { sample, peaks })
     }
 
-    #[cfg(feature = "backend-llamacpp")]
     pub(crate) fn record_reply(
         &mut self,
         key: CalibrationKey,
