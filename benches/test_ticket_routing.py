@@ -4,6 +4,7 @@ import shutil
 from tempfile import TemporaryDirectory
 import unittest
 
+from hosts.deployed_tickets import replay as replay_consumer
 from hosts.route_tickets import approvals, results
 
 
@@ -22,6 +23,30 @@ class TicketRouting(unittest.TestCase):
             self.assertTrue(words["meets_floor"])
         self.assertEqual(report["words prepared"]["correct_under_100ms"], 6)
         self.assertEqual(report["words prepared"]["serial_correct_under_100ms"], 0)
+
+    def test_reviewed_catalog_preserves_decisions_but_misses_the_consumer_floor(self):
+        for archive in ("repeat", "optimized"):
+            with self.subTest(archive=archive):
+                self.check_consumer(SAVED / archive)
+
+    def check_consumer(self, directory):
+        lines = (directory / "consumer.jsonl").read_text().splitlines()
+        runs = replay_consumer(directory, lines)
+        self.assertEqual([r["correct"] for r in runs], [2, 2, 2, 2])
+        with self.assertRaisesRegex(ValueError, "missed the quality floor"):
+            replay_consumer(directory, lines, require_floor=True)
+        for key, value in (("quality", 85), ("verified_sha256", "0" * 64), ("gpu_layers", 1)):
+            other = json.loads(lines[1])
+            other["plan"]["candidates"][0][key] = value
+            other["trace"]["attempts"][0]["explanation"] = other["plan"]
+            with self.assertRaisesRegex(ValueError, "changed score, file or configuration"):
+                replay_consumer(directory, [lines[0], json.dumps(other)] + lines[2:])
+        other = json.loads(lines[1])
+        other["rows"][0]["reply"] = "billing"
+        with self.assertRaisesRegex(ValueError, "changed answer"):
+            replay_consumer(directory, [lines[0], json.dumps(other)] + lines[2:])
+        with self.assertRaisesRegex(ValueError, "expected two pairs"):
+            replay_consumer(directory, lines[:-1])
 
     def test_new_selection_requires_every_measured_digest(self):
         with self.assertRaisesRegex(ValueError, "digest mismatch"):

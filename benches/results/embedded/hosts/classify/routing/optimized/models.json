@@ -1,0 +1,4 @@
+{
+  "qwen3-0.6b": {"quantization":"Q4_K_M","sha256":"ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a","repeat":450},
+  "llama-3.2-3b-instruct": {"quantization":"Q4_K_M","sha256":"6c99cc00ae910f6a532a80022cb4bc1939094527a089c29294b841c0bd87f74d","repeat":436}
+}

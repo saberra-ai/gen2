@@ -73,3 +73,59 @@ cd benches
 } > "$out/qualification.jsonl"
 python3 -B -m hosts.route_tickets "$out" --measure --require-floor
 ```
+
+## Consumer check
+
+**Neither format qualifies for distribution.** The word catalog passed its six held-out cases. When asked to route a request for a receipt, Llama answered `access`. The expected answer was `billing`. The two other new requests received the correct labels. Two correct answers out of three miss the required 80 points. These small synthetic sets expose a failure and cannot establish a population accuracy estimate.
+
+The [review helper](../../../../../../bindings/gen2-python/README.md#review-a-selected-workload) checked each condition separately and exported only the selected Llama file, its digest, the word workload and its original score of 91 at 2,048 tokens. That file was a test candidate. Its local path stays outside the archive. The letter trial failed before export. A different native library, a changed model file, missing measured digests and an existing output file also prevented export.
+
+The [consumer](../../../../../hosts/deployed_tickets.py) opened the full and reduced catalogs in both orders. All four runs matched on model, seed, replies, token counts and stop reasons. The [earlier binary](repeat/consumer.jsonl) and [updated development build](optimized/consumer.jsonl) each failed all four accuracy checks. The installed Node package also returned `access` for the receipt. Separate C11 and C++17 callers checked the workload, selection, score and successful load.
+
+The updated binary ran a fresh [qualification](optimized/qualification.jsonl) using the [pinned models](optimized/models.json) before [selection](optimized/held.jsonl). On the shared M4 Pro, the slowest of the six held-out category names took 91.352 ms from submission through natural stop on an ordinary warm turn. Preparing the exact message in advance brought the maximum first text to 2.694 ms and completion to 15.344 ms. Counting preparation gave a maximum of 113.105 ms. Three of those six serial requests finished under 100 ms. The separate consumer probes took up to 25.776 ms after preparation and 158.079 ms including preparation. Fast wrong answers still count as failures.
+
+To replay from the repository root, run the following. The last command should fail.
+
+```sh
+cd benches
+archive=results/embedded/hosts/classify/routing
+for run in repeat optimized
+do
+  python3 -B -m hosts.route_tickets "$archive/$run"
+  python3 -B -m hosts.deployed_tickets "$archive/$run" --replay "$archive/$run/consumer.jsonl"
+done
+python3 -B -m hosts.deployed_tickets "$archive/optimized" \
+  --replay "$archive/optimized/consumer.jsonl" --require-floor
+```
+
+For a new measurement, follow the collection instructions above through the qualification step. Run these commands in `benches` with the same Python installation, native library, model files and fresh output directory. The first review checks the word workload alone so that a failed letter test cannot mask the word result. Treat a failed final command as a veto on distribution.
+
+```sh
+python3 -B -m hosts.route_tickets "$out" --measure
+python3 -B -m hosts.route_tickets "$out" --export words \
+  --model-path "$LLAMA" --output "$out/words.json"
+python3 -B -m hosts.deployed_tickets "$out" --catalog "$out/words.json" > "$out/consumer.jsonl"
+python3 -B -m hosts.deployed_tickets "$out" --replay "$out/consumer.jsonl" --require-floor
+```
+
+## Opening a verified catalog
+
+A [paired comparison](optimized/open.jsonl) timed only `ai.open(catalog)` for the same single-model Llama catalog, in a fresh Python process per sample. Both builds used the default FFI features, `CARGO_INCREMENTAL=0` and a development build. Each read and verified the same GGUF. Only the development optimization level of the existing `sha2` dependency changed. The control used level 0. The new default uses level 3. Run order was control, optimized, optimized, control.
+
+| Build | First open | Second open |
+| --- | ---: | ---: |
+| Control | 10,264.1 ms | 10,250.6 ms |
+| Optimized verification | 903.2 ms | 871.1 ms |
+
+Mean open time fell by 91.4% in these two pairs. The configured binary rejected a deliberately wrong digest and returned the original selection and score for the correct file. Reproduce the control with `cargo build --manifest-path bindings/gen2-ffi/Cargo.toml --offline --locked --config 'profile.dev.package.sha2.opt-level=0'`. Save that library separately before rebuilding without the override. Time each open with the host monotonic clock and check the selected model after stopping the clock. These observations include no guarantee about cold storage or release performance.
+
+The separate consumer runs include both catalog sizes. Times below are milliseconds. Opening includes verification. Load includes the preview and load call. The first full-catalog load on the earlier binary was unusually slow. Its cause is unknown.
+
+| Native library | Catalog | Open, in run order | Load, in run order |
+| --- | --- | ---: | ---: |
+| Earlier | Both models | 12,398 / 12,417 | 10,906 / 437 |
+| Earlier | Llama | 10,297 / 10,438 | 382 / 402 |
+| Updated | Both models | 1,072 / 1,088 | 543 / 417 |
+| Updated | Llama | 927 / 929 | 421 / 399 |
+
+The updated native library SHA-256 is `385f8326faf5a392a7b3b05d653a54f79d1b6c2228071d56092ade889abd700a`. Collection used wheel `fec3ca9df1e92eaf2200093a28b3cd14988807fbc32a8cdcb0ed63c86e72f60c`. After tightening report checks, wheel `195be768ede1dffabf1cf3e2b459936f4a717ae4f963ff165af861f238b18960` produced byte-identical candidate JSON and repeated the 2/3 consumer result.

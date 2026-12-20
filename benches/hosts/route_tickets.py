@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from hosts.classify import CASES, classify, digest
-from hosts.ticket_results import check_turn, replay, score
+from hosts.ticket_results import check_turn, correct, replay, score
 
 HELD = json.loads((Path(__file__).resolve().parents[1] / "fixtures/embedded/ticket-holdout.json").read_text())
 TASKS = {"letters": "45d1d352-623c-46ab-a26d-adae50e5701c",
@@ -60,8 +60,8 @@ async def measure(directory):
                                           seed=seed, prepared=prepared, rows=rows)), file=stream, flush=True)
 
 
-def results(directory):
-    binary, models = approvals(directory)
+def evaluate(directory, *, require_digests=False):
+    binary, models = approvals(directory, require_digests=require_digests)
     if {t for t, _ in HELD} & {t for t, _ in CASES}:
         raise ValueError("overlapping fixtures")
     with (directory / "held.jsonl").open() as stream:
@@ -108,7 +108,36 @@ def results(directory):
                                              meets_floor=quality >= req["min_quality"], **measured)
         if responses[0] != responses[1]:
             raise ValueError("paired replies differ")
-    return summary
+    return summary, runs
+
+
+def results(directory):
+    return evaluate(directory)[0]
+
+
+def candidate_catalog(directory, label, model_path):
+    from gen2.qualification import reviewed_catalog
+    _, runs = evaluate(directory, require_digests=True)
+    task = TASKS[label]
+    names = [f"ticket-{i}" for i in range(len(HELD))]
+    checks = []
+    for run in runs:
+        if run["plan"]["requirements"]["task"] == {"Workload": task}:
+            verdicts = {name: correct(row, label == "words", HELD)
+                        for name, row in zip(names, run["rows"])}
+            checks.append((run["trace"], verdicts))
+    catalog = reviewed_catalog(task, model_path, cases=names, checks=checks)
+    if digest(os.environ["GEN2_LIBRARY"]) != runs[0]["binary"]:
+        raise ValueError("qualification used a different library")
+    if digest(model_path) != catalog["models"][0]["sha256"]:
+        raise ValueError("selected model file changed")
+    return catalog
+
+
+def export_catalog(directory, label, model_path, output):
+    catalog = candidate_catalog(directory, label, model_path)
+    with output.open("x") as stream:
+        print(json.dumps(catalog, indent=2), file=stream)
 
 
 if __name__ == "__main__":
@@ -117,7 +146,20 @@ if __name__ == "__main__":
     parser.add_argument("--measure", action="store_true")
     parser.add_argument("--require-floor", action="store_true",
                         help="fail if any held-out run misses the planner quality floor")
+    parser.add_argument("--export", choices=TASKS, help="export a candidate for independent consumer testing")
+    parser.add_argument("--model-path", type=Path)
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.export:
+        if not args.model_path or not args.output or args.measure or args.require_floor:
+            parser.error("--export needs --model-path and --output, separately from measurement and replay")
+        try:
+            export_catalog(args.directory, args.export, args.model_path, args.output)
+        except (OSError, ValueError, KeyError) as error:
+            parser.error(str(error))
+        raise SystemExit(0)
+    if args.model_path or args.output:
+        parser.error("--model-path and --output require --export")
     if args.measure:
         asyncio.run(asyncio.wait_for(measure(args.directory), 180))
     report = results(args.directory)

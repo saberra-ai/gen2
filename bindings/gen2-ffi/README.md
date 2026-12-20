@@ -234,6 +234,8 @@ Supply a non-nil UUID in `workload_id` to select a versioned task. Models need a
 
 On workload requests the planner ignores model-level assistant scores and general costs. Missing scores exclude a model even with no floor. An unverified approval produces `UnverifiedWorkload`. With no `workload_id`, selection retains the original assistant behavior. Omit the field for that behavior. JSON null is invalid. The preview and load attempt store the UUID under `requirements.task.Workload`. The host owns the ID and the approved execution settings. See the [Rust contract](../../docs/embedded-runtime.md#approve-a-specific-workload).
 
+The [Python review helper](../gen2-python/README.md#review-a-selected-workload) can produce a single-model catalog for any v1 host. Open it with the tested context. The host still supplies its runtime budget and checks the deployment environment. The [consumer example](../../benches/results/embedded/hosts/classify/routing/README.md#consumer-check) tests an exported candidate against the original catalog.
+
 ### Rank models by response time
 
 Each handle starts a new runtime. Give the planner cold estimates for this

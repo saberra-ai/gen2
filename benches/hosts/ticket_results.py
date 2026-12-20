@@ -26,21 +26,23 @@ def check_turn(row, index, prepared):
         raise ValueError("missing warm input")
 
 
-def score(rows, words, cases=CASES):
-    def correct(row):
-        letter = cases[row["index"]][1]
-        expected = LABELS[letter] if words else letter
-        return row["outcome"] == "Stop" and row["reply"].strip() == expected
+def correct(row, words, cases):
+    letter = cases[row["index"]][1]
+    expected = LABELS[letter] if words else letter
+    return row["outcome"] == "Stop" and row["reply"].strip() == expected
 
+
+def score(rows, words, cases=CASES):
     def p95(samples):
         return sorted(samples)[ceil(0.95 * len(rows)) - 1]
 
+    passed = [correct(r, words, cases) for r in rows]
     totals = [r["finish_us"] + r["prepare_us"] for r in rows]
-    return dict(turns=len(rows), correct=sum(map(correct, rows)),
+    return dict(turns=len(rows), correct=sum(passed),
                 first_us=p95(r["first_us"] for r in rows),
                 finish_us=p95(r["finish_us"] for r in rows), serial_us=p95(totals),
-                correct_under_100ms=sum(correct(r) and r["finish_us"] < 100_000 for r in rows),
-                serial_correct_under_100ms=sum(correct(r) and t < 100_000 for r, t in zip(rows, totals)))
+                correct_under_100ms=sum(ok and r["finish_us"] < 100_000 for ok, r in zip(passed, rows)),
+                serial_correct_under_100ms=sum(ok and t < 100_000 for ok, t in zip(passed, totals)))
 
 
 def replay(stream, *, models=MODELS, require_digests=False):

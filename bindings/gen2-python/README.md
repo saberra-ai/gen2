@@ -148,6 +148,38 @@ The first preview freezes the primary selection. Open a new conversation
 to refresh it. Only an authorized retry gets a fresh observation.
 The returned reports include catalog IDs, so keep identifiers safe to log.
 
+## Review a selected workload
+
+Use independent cases that played no part in ranking. Supply one load report
+and a complete map of boolean verdicts for each condition you tested. Include
+errors, refusals and wrong answers as `False`. Each condition must independently
+meet the explicit floor in its plan.
+
+```python
+from gen2.qualification import reviewed_catalog
+
+candidate = reviewed_catalog(
+    workload_id, local_path,
+    cases=["login", "payment", "delivery"],
+    checks=[(ordinary_load_report, ordinary_verdicts),
+            (prepared_load_report, prepared_verdicts)],
+)
+with ai.open(candidate, context=2048, budget_mb=4096) as chat:
+    chat.load()
+```
+
+Collect each report with `chat.load_report()` after a successful load. The
+helper accepts a single direct load per report, an exact context and optional
+GPU layer count. It keeps the verified digest, original score and floor for
+the selected workload and window. It drops other models and fallback actions.
+Supply the same context when reopening. Opening verifies the file again.
+
+The host owns the verdicts and coverage. Keep the build, device, template,
+sampling settings and test records alongside the catalog. Repeat the review
+when they change. Test the output in the consuming app before distributing it.
+The [ticket example](../../benches/results/embedded/hosts/classify/routing/README.md#consumer-check)
+shows a candidate that passed its first review and failed on new requests.
+
 ## Set timing targets for a cold load
 
 Add estimates to each model and set targets on the catalog. This example

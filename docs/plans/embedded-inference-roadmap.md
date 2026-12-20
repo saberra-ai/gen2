@@ -335,6 +335,8 @@ Scope approval to the [exact configured context](../embedded-runtime.md#limit-ta
 
 When a host supplies a [versioned workload](../embedded-runtime.md#approve-a-specific-workload), require its own score and verified files. Separate cold and resident estimates, retain the task on retries and reject calibration from another workload. Run an independent [held-out check](../../benches/results/embedded/hosts/classify/routing/README.md) after the planner chooses a candidate. Keep the original scores fixed throughout the check.
 
+Export a [reviewed candidate](../../bindings/gen2-python/README.md#review-a-selected-workload) with its original score, exact window and verified digest. Reopen it through the consuming client and compare decisions, replies, stop reasons and timings against the original catalog. Require the same quality floor on [independent consumer requests](../../benches/results/embedded/hosts/classify/routing/README.md#consumer-check) before distribution. Record verification time separately from load, preparation, first text and completion.
+
 ### 2.4 Commit the selected configuration safely
 
 Have `Runtime::load_plan` verify the runtime identity, artifact version, and live budget under the existing admission protocol. Reject a stale selection with a fresh report before evicting anything when possible. Recheck after any authorized eviction. Store the effective settings on the loaded target for restoration. Confirm actual backend, offload, and context against the plan. Surface any deviation.
