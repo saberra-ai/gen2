@@ -255,6 +255,9 @@ impl fmt::Display for ExecutionAnalysis {
                 plan.target_step_us,
                 plan.background_allowed
             )?;
+            if let Some(limit) = plan.adaptive_prefill_limit {
+                writeln!(f, "Adaptive prompt batch limit {limit} tokens at dispatch")?;
+            }
             if plan.one_shot {
                 writeln!(f, "One-shot generation   Release session after turn")?;
             }

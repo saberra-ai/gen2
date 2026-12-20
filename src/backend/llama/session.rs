@@ -494,6 +494,9 @@ impl TextPrefill {
         }
         let start = Instant::now();
         ctx.with_dependent_mut(|_, ctx| {
+            if metal && pos > 0 && self.cursor == 0 && matches!(batch, Batch::Interruptible(_)) {
+                super::timed(NativePhase::PrefillWait, || ctx.synchronize());
+            }
             ctx.decode(&mut self.batch, cancel, NativePhase::Prefill)?;
             // Bound speculative work between yields. Ordinary aligned capture
             // needs one synchronization to measure the complete prefix.

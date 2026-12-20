@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 pub(super) enum Batch {
     Fixed,
     Responsive(Option<NonZeroUsize>),
+    Interruptible(NonZeroUsize),
     FirstText,
 }
 
@@ -12,6 +13,7 @@ impl Batch {
     pub(super) fn scheduled(plan: SchedulePlan) -> Self {
         match (plan.prefill_policy, plan.adaptive_prefill_limit) {
             (PrefillPolicy::FirstText, None) => Self::FirstText,
+            (PrefillPolicy::Interruptible, Some(n)) => Self::Interruptible(n),
             (_, limit) => Self::Responsive(limit),
         }
     }
@@ -28,6 +30,7 @@ impl Batch {
         match self {
             Self::Fixed => responsive,
             Self::FirstText => capacity.min(FIRST_TEXT_BATCH),
+            Self::Interruptible(n) => responsive.min(n.get()),
             Self::Responsive(limit) => limit.map_or(responsive, |n| responsive.min(n.get())),
         }
     }
@@ -42,7 +45,7 @@ impl Batch {
         match self {
             Self::Fixed => capacity,
             Self::FirstText => PROBE_TOKENS.min(capacity),
-            Self::Responsive(_) => {
+            Self::Responsive(_) | Self::Interruptible(_) => {
                 let next = next_limit(count, elapsed, capacity);
                 if metal {
                     next.max(PROBE_TOKENS.min(capacity))

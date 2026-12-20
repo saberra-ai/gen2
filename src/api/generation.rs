@@ -243,13 +243,20 @@ impl<'m> Generation<'m> {
         self
     }
 
+    /// Override the runtime's prefill preference for this text generation.
+    pub fn prefill_policy(mut self, policy: crate::planning::PrefillPolicy) -> Self {
+        self.scheduling.prefill_request =
+            Some(Box::new(crate::planning::PrefillRequest::Fixed(policy)));
+        self
+    }
+
     /// Preview the schedule for run or stream without staging input or dispatching.
     /// A later structured request adds a schema and is planned at dispatch.
     pub fn explain_schedule(&self) -> crate::planning::SchedulePlan {
         self.options.schedule(
             self.model,
             self.scheduling.current_priority(),
-            None,
+            self.scheduling.prefill_request.as_deref().copied(),
             self.model.loaded().requires_restore(),
             true,
             || {

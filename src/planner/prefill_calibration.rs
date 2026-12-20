@@ -338,6 +338,7 @@ fn fully_measured(stats: PrefillStats, policy: PrefillPolicy, remaining: u32) ->
         && stats.measured_tokens == remaining as usize
         && match policy {
             PrefillPolicy::Responsive => stats.first_text_requests == 0 && stats.steps > 1,
+            PrefillPolicy::Interruptible => false,
             PrefillPolicy::FirstText => {
                 stats.first_text_requests == stats.steps
                     && stats.max_adaptive_tokens == (remaining as usize).min(FIRST_TEXT_BATCH)

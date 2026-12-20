@@ -22,13 +22,24 @@ const ADDITION: usize = 32;
 mod forecast;
 #[path = "warm_history/growing.rs"]
 mod growing;
+#[path = "warm_history/stops.rs"]
+mod stops;
 
 fn history(model: &Model, repeats: usize) -> (Session, usize) {
+    seed_history(model, repeats, gen2::planning::PrefillPolicy::Responsive)
+}
+
+fn seed_history(
+    model: &Model,
+    repeats: usize,
+    policy: gen2::planning::PrefillPolicy,
+) -> (Session, usize) {
     let mut session = Session::new();
     let seed = "Identify the repeated fruit in one word.".to_owned() + &" apple".repeat(repeats);
     let reply = model
         .turn(&mut session)
         .user(seed)
+        .prefill_policy(policy)
         .greedy()
         .reasoning(ThinkingMode::Off)
         .max_tokens(1)

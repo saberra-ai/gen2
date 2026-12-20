@@ -134,6 +134,7 @@ impl CalibrationKey {
             hash.update([match input.prefill_policy {
                 PrefillPolicy::Responsive => 1,
                 PrefillPolicy::FirstText => 2,
+                PrefillPolicy::Interruptible => 3,
             }]);
         }
         self.workload = hash.finalize().into();

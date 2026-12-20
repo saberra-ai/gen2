@@ -53,6 +53,10 @@ pub enum PrefillPolicy {
     /// Favor earlier text on an uncontended foreground turn. Adaptive Metal
     /// batches can use up to 64 tokens even when that exceeds the step target.
     FirstText,
+    /// Ask adaptive text backends to yield after at most four prompt tokens,
+    /// even on short warm turns. This can delay the first token. Native calls
+    /// and fixed batches have no wall-time guarantee.
+    Interruptible,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -321,6 +325,13 @@ impl SchedulePlan {
 
     pub(crate) fn for_prefill(mut self, policy: PrefillPolicy, priority: Priority) -> Self {
         self.requested = policy;
+        if policy == PrefillPolicy::Interruptible {
+            self.prefill_policy = policy;
+            let limit = NonZeroUsize::new(4).unwrap();
+            self.adaptive_prefill_limit =
+                Some(self.adaptive_prefill_limit.map_or(limit, |v| v.min(limit)));
+            return self;
+        }
         self.prefill_policy =
             if priority == Priority::Foreground && self.adaptive_prefill_limit.is_none() {
                 policy
@@ -356,7 +367,7 @@ impl SchedulePlan {
                 PrefillPolicy::FirstText
             }
         };
-        self.prefill_fallback = if !eligible {
+        self.prefill_fallback = if !eligible || policy == PrefillPolicy::Interruptible {
             Some(Incompatible)
         } else if priority != Priority::Foreground || self.adaptive_prefill_limit.is_some() {
             Some(Host)
@@ -484,7 +495,7 @@ impl PrefillStats {
     ) -> SchedulePlan {
         use PrefillFallback::*;
         if let PrefillRequest::Fixed(policy) = request {
-            return if quiet {
+            return if quiet || policy == PrefillPolicy::Interruptible {
                 plan.for_prefill(policy, Priority::Foreground)
             } else {
                 plan

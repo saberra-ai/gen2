@@ -318,6 +318,7 @@ enum DraftPolicy {
 
 #[derive(Default)]
 pub(super) struct InvocationSchedule {
+    pub(super) prefill_request: Option<Box<crate::planning::PrefillRequest>>,
     priority: crate::Priority,
     priority_handle: std::sync::OnceLock<crate::planning::PriorityHandle>,
     pub(super) start_before: Option<std::time::Instant>,
@@ -368,7 +369,6 @@ pub struct Turn<'a> {
     session: &'a mut Session,
     resume_costs: Option<crate::planning::ResumeCosts>,
     draft_policy: Option<DraftPolicy>,
-    prefill_request: Option<Box<crate::planning::PrefillRequest>>,
     staged: Vec<Message>,
     options: GenerationOptions,
     tool_choice: ToolChoice,
@@ -410,7 +410,6 @@ impl<'a> Turn<'a> {
             one_shot: false,
             resume_costs: None,
             draft_policy: None,
-            prefill_request: None,
             observation: model
                 .history()
                 .map(|h| (request_id.unwrap_or_else(|| h.next()), Arc::default())),
@@ -487,11 +486,21 @@ impl<'a> Turn<'a> {
         self
     }
 
-    /// Run one arm of a prefill comparison on resident ordinary text with
-    /// a positive explicit output cap. Scheduling constraints still apply.
+    /// Override the runtime's prefill preference for this text turn.
+    /// The last prefill builder wins.
+    pub fn prefill_policy(mut self, policy: crate::planning::PrefillPolicy) -> Self {
+        self.scheduling.prefill_request =
+            Some(Box::new(crate::planning::PrefillRequest::Fixed(policy)));
+        self
+    }
+
+    /// Compare Responsive and FirstText on resident ordinary text with
+    /// a positive explicit output cap. Interruptible is ineligible for
+    /// this comparison. Scheduling constraints still apply.
     /// The last prefill builder on this turn wins.
     pub fn prefill_trial(mut self, policy: crate::planning::PrefillPolicy) -> Self {
-        self.prefill_request = Some(Box::new(crate::planning::PrefillRequest::Trial(policy)));
+        self.scheduling.prefill_request =
+            Some(Box::new(crate::planning::PrefillRequest::Trial(policy)));
         self
     }
 
@@ -504,10 +513,9 @@ impl<'a> Turn<'a> {
         profile: &crate::planning::PrefillCalibration,
         max_step: std::time::Duration,
     ) -> Self {
-        self.prefill_request = Some(Box::new(crate::planning::PrefillRequest::Calibrated(
-            profile.snapshot(self.model),
-            max_step,
-        )));
+        self.scheduling.prefill_request = Some(Box::new(
+            crate::planning::PrefillRequest::Calibrated(profile.snapshot(self.model), max_step),
+        ));
         self
     }
 
@@ -618,7 +626,7 @@ impl<'a> Turn<'a> {
         self.options.schedule(
             self.model,
             priority,
-            self.prefill_request.as_deref().copied(),
+            self.scheduling.prefill_request.as_deref().copied(),
             requires_restore,
             self.one_shot,
             || {
