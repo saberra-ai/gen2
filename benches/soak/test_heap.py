@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import unittest
 
-from check import Audit, check
+from check import Audit, check, read_checkpoints
 
 
 HEAP = Path(__file__).resolve().parents[1] / "results/embedded/soak/heap"
@@ -33,6 +33,21 @@ class HeapEvidence(unittest.TestCase):
         self.assertEqual({r["empty_regions"]["large_pages"] for r in samples}, {1198})
         self.assertEqual(last["empty_regions"]["small_pages"] - first["empty_regions"]["small_pages"], 401)
         self.assertEqual(last["empty_regions"]["page_bytes"], 16384)
+
+    def test_cpu_pilot_flags_rss_even_with_stable_live_heap(self):
+        with gzip.open(HEAP / "f69e562c-prefix.jsonl.gz", "rt") as stream:
+            audit, end, regions, low, high = read_checkpoints(
+                stream, require_one_shot=True, require_context_reuse=True,
+                require_pressure=True, require_analysis=True, require_gpu_layers=0,
+                require_regions=True, require_heap=True,
+            )
+        self.assertEqual(audit.last["cycle"], 1844)
+        self.assertEqual(audit.growth, {"rss_kib": (0, (161552, 178160, 181888, 184128))})
+        self.assertEqual((low, high), (34330672, 34333456))
+        self.assertEqual((regions.count, regions.last - regions.first), (18, 28256))
+        self.assertEqual(audit.last["rss_kib"] - audit.baseline["rss_kib"], 32576)
+        with self.assertRaisesRegex(ValueError, "incomplete run"):
+            audit.finish(end, 72)
 
     def test_old_token_leak_is_visible_with_flat_rss(self):
         runs = json.loads((HEAP / "cooldown.json").read_text())

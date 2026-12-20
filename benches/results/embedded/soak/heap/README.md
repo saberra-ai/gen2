@@ -1,6 +1,6 @@
 # Live heap under repeated memory pressure
 
-The three Qwen pilots crossed the four-hour RSS growth threshold. The allocator samples help separate live allocations from resident pages. The raw RSS rule still applies in full.
+Four Qwen pilots crossed the four-hour RSS growth threshold. The allocator samples help separate live allocations from resident pages. The raw RSS rule still applies in full.
 
 ## First growth warning with region samples
 
@@ -58,6 +58,21 @@ The revised probe requests cancellation on the first text delta and reports cont
 The [CPU smoke](qualified-smoke/summary.json) used the release example with default features and `resource-audit` on an M4 Pro running macOS 26.3. The [profile](qualified-smoke/profile.json) pins Qwen and the executable. The [process](qualified-smoke/process.json) exited successfully after [33,781 ms](qualified-smoke/exit.json), including warmup and teardown. The [timed portion](qualified-smoke/run.jsonl) lasted 14,528 ms with six analyses, eight temporary calls and two trims. The checker rejected this log at both duration thresholds.
 
 A separate 72-hour run with that executable started at 14:11:52 UTC on December 20, 2026. Three older pilots shared this host. This is a diagnostic run. Qualification on an isolated host remains open. See the [runner](../../../../soak/README.md#record-a-pinned-process) for replay.
+
+### Four-hour warning on the pinned CPU process
+
+The [first 1,844 cycles](f69e562c-prefix.jsonl.gz) triggered the RSS growth rule at 14,401,687 ms. This disqualifies the shared-host run. The [replay](../../../../soak/test_heap.py) also checks that this partial log cannot pass without teardown. The uncompressed prefix including the warmed baseline has SHA-256 `712e98b5c07333c7cb38ba122e506f2d17cc70f1c8740fcd9629b82e58371133`.
+
+| Elapsed hours | Cycles | Minimum RSS KiB | Minimum live blocks | Minimum live bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 0–1 | 494 | 161,552 | 28,380 | 34,330,672 |
+| 1–2 | 485 | 178,160 | 28,438 | 34,333,392 |
+| 2–3 | 453 | 181,888 | 28,438 | 34,333,392 |
+| 3–4 | 411 | 184,128 | 28,438 | 34,333,392 |
+
+Cycle 1,844 closes the fourth interval. At that point RSS was 32,576 KiB above the warmed baseline. Across 18 region samples, resident pages in empty allocator regions ended 28,256 KiB above baseline. The range of live heap bytes across timed checkpoints was only 2,784 bytes. These measurements are consistent with allocator retention. They cannot rule out a leak. The gate uses the full RSS measurements.
+
+All 9,225 tracked llama contexts and 12,915 backend sessions had matching releases at the last checkpoint. Each idle charge was zero. The controller, runtime, model handle and utility worker were still live.
 
 ## Reproduce
 
