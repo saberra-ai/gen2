@@ -1196,6 +1196,12 @@ The [installed client measurements](../../benches/results/embedded/hosts/README.
 
 One Node slow-reader run observed natural completion before cancellation during a 100 ms pause. Both the original prompt and an explicit copy request passed ten subsequent cancellation checks. At `0cb57777` the test uses the copy request and still requires cancellation. Three independent installations passed all 12 tests each. A model can still finish before an interruption. The Python wheel passed nine tests.
 
+### Waiting for native output in Python
+
+The optional v1 wait lets the Python client receive events without a fixed polling interval. Only poll consumes output. Cancellation drains independently of the Python executor. With the earlier library at `68266431`, ordinary streaming still uses timers.
+
+Across [800 installed-wheel turns](../../benches/results/embedded/hosts/wait/README.md), the median gap to first text on fresh conversations fell from 2.77 to 0.28 ms on Qwen and 3.36 to 0.31 ms on Llama. Prepared first text reached Python in 1.92 and 1.78 ms at the median after submission. Preparation took 28.55 and 73.61 ms at the median. Qwen's prepared p95 finish rose from 53.05 to 71.73 ms. The results cover a ten-token copy on a shared Mac.
+
 ### Regression results for the analysis changes
 
 These configurations overlap. The Rust runtime was unchanged from `d83bdc90` through the package checks at `c2b69e4b`. The replay tests added at `34275ede` ran separately.

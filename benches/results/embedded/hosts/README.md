@@ -2,6 +2,8 @@
 
 Preparing a confirmed draft while the application waits for the user reduced the delay **after submission**. Starting that work at submission would have increased p95 time to text in all four final runs. The scripts wait for the receipt to measure the two intervals separately. An application should submit immediately when the user is ready.
 
+The [native wait comparison](wait/README.md) measures the current Python client against its timer fallback on fresh and prepared inputs. The timer measurements below predate that extension.
+
 For time to the last token, the [warm copy comparison](lookup/README.md) measures target-verified prompt lookup in the installed Python package.
 
 For unrelated inputs, [share the loaded model across fresh conversations](sessions/README.md). Each turn processes a full prompt and keeps its own report.
@@ -38,7 +40,7 @@ The prototype polled after three short 1 ms sleeps before reverting to 5 ms. Eac
 | Llama 1 | [6.465](base-1-llama.jsonl) | [2.694](early-1-llama.jsonl) | 4.532 | 1.027 |
 | Llama 2 | [6.486](base-2-llama.jsonl) | [2.725](early-2-llama.jsonl) | 4.546 | 0.890 |
 
-Ordinary first text varied in both directions, including a Llama increase from 72.429 to 90.269 ms. The final client only checks sooner when the native worker takes a hint. Ordinary starts, later deltas and cancellation drains keep the original interval. A handoff can still result in a miss. Read the execution report to see what ran.
+Ordinary first text varied in both directions, including a Llama increase from 72.429 to 90.269 ms. The timer client in these trials only checked sooner when the native worker takes a hint. Ordinary starts, later deltas and cancellation drains keep the original interval. A handoff can still result in a miss. Read the execution report to see what ran.
 
 ## Reproduce
 
