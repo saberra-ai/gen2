@@ -620,10 +620,13 @@ impl BatchSizes {
         self.len == 0
     }
 
-    fn push(&mut self, count: usize) {
+    fn push(&mut self, count: usize) -> Option<usize> {
         if let Some(slot) = self.counts.get_mut(self.len) {
             *slot = count;
             self.len += 1;
+            None
+        } else {
+            Some(count)
         }
     }
 
@@ -659,6 +662,8 @@ pub struct PrefillStats {
     pub adaptive_steps: u64,
     #[serde(skip_serializing_if = "BatchSizes::is_empty")]
     pub(super) batch_tokens: BatchSizes,
+    #[serde(rename = "last_batch_tokens", skip_serializing_if = "Option::is_none")]
+    pub(super) overflow_batch_tokens: Option<usize>,
     pub max_adaptive_tokens: usize,
     /// Adaptive batches with token counts while a limit was requested.
     pub limited_steps: u64,
@@ -686,6 +691,13 @@ impl PrefillStats {
     /// Compare the length with `adaptive_steps` to detect truncation.
     pub fn batch_tokens(&self) -> &[usize] {
         self.batch_tokens.as_slice()
+    }
+
+    /// Most recent reported adaptive batch size, even when [`Self::batch_tokens()`]
+    /// is truncated. Returns `None` if no batch reported a token count.
+    pub fn last_batch_tokens(&self) -> Option<usize> {
+        self.overflow_batch_tokens
+            .or_else(|| self.batch_tokens().last().copied())
     }
 
     fn matches_prompt(&self, review: PrefillReview, position: usize, remaining: usize) -> bool {
@@ -784,7 +796,7 @@ impl PrefillStats {
         if let Some(tokens) = tokens {
             self.adaptive_steps += 1;
             self.spaced_steps += u64::from(plan.spaced_prefill);
-            self.batch_tokens.push(tokens);
+            self.overflow_batch_tokens = self.batch_tokens.push(tokens);
             self.max_adaptive_tokens = self.max_adaptive_tokens.max(tokens);
             if limited {
                 self.limited_steps += 1;
@@ -897,6 +909,35 @@ fn prefill_batch_history_is_bounded_and_keeps_the_first_split() {
         serde_json::to_value(stats).unwrap()["batch_tokens"],
         serde_json::json!(stats.batch_tokens())
     );
+}
+
+#[test]
+fn last_adaptive_batch_uses_the_history_until_it_overflows() {
+    let mut stats = PrefillStats::default();
+    let plan = HostState::default().schedule();
+    for count in std::iter::once(None).chain((1..=8).map(Some)) {
+        stats.observe(plan, 500, count);
+        stats.observe(plan, 500, None);
+        assert_eq!(stats.last_batch_tokens(), count);
+        assert!(
+            serde_json::to_value(stats)
+                .unwrap()
+                .get("last_batch_tokens")
+                .is_none()
+        );
+    }
+    for count in [2, 1, 0] {
+        stats.observe(plan, 500, Some(count));
+        stats.observe(plan, 500, None);
+        assert_eq!(stats.last_batch_tokens(), Some(count));
+        assert_eq!(
+            serde_json::to_value(stats).unwrap()["last_batch_tokens"],
+            count
+        );
+    }
+    assert_eq!(stats.batch_tokens(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(stats.adaptive_steps, 11);
+    assert_eq!(stats.max_adaptive_tokens, 8);
 }
 
 #[test]

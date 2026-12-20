@@ -433,6 +433,9 @@ impl fmt::Display for ExecutionAnalysis {
                     stats.batch_tokens().len(),
                     stats.adaptive_steps
                 )?;
+                if let Some(n) = stats.overflow_batch_tokens {
+                    writeln!(f, "Last reported adaptive batch {n} tokens")?;
+                }
             }
             if stats.measured_steps > 0 {
                 writeln!(
