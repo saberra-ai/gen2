@@ -4,6 +4,56 @@ use gen2::{
     planning::{LookupFallback, LookupLimits},
 };
 
+const SEED: u64 = 9217;
+
+fn prepare(model: &Model, chat: &Session, input: &str) -> gen2::planning::PromptHint {
+    let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
+    assert_eq!(
+        hint.prepare_user_prefix(chat, input).status,
+        gen2::planning::PromptStatus::Prepared
+    );
+    hint
+}
+
+fn measure(model: &Model, meter: &Meter, file: &mut File, prepared: bool) -> LookupCalibration {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    let mut rng = StdRng::seed_from_u64(SEED);
+    let mut trials = LookupCalibration::for_turns(model, CAP as u32).unwrap();
+    let mut independent = LookupCalibration::new(model, CAP as u32).unwrap();
+    for arm in 0..3 {
+        sample(model, meter, arm, None, prepared);
+    }
+    for group in 0..60 {
+        let trigger = (rng.random_range(4..=6), rng.random_range(0..=2500));
+        for stop in [None, Some(trigger)] {
+            let order = ORDERS[(group + usize::from(stop.is_some())) % ORDERS.len()];
+            for attempt in 0..4 {
+                let mut entries = order.map(|arm| sample(model, meter, arm, stop, prepared));
+                let record = json!({
+                    "group":group,"stop":stop,"attempt":attempt,
+                    "rows":entries.each_ref().map(|e| &e.2)
+                });
+                writeln!(file, "{record}").unwrap();
+                entries.sort_by_key(|e| e.2["arm"].as_u64().unwrap());
+                let ids = entries.each_ref().map(|e| e.0);
+                if stop.is_some() {
+                    if entries.iter().any(|e| e.2["cancelled"] != true) {
+                        assert!(attempt < 3);
+                        continue;
+                    }
+                    trials.record_cancellations(ids, true).unwrap();
+                } else {
+                    let energy = entries.each_ref().map(|e| e.1);
+                    assert!(independent.record_trials(ids, true, Some(energy)).is_err());
+                    trials.record_trials(ids, true, Some(energy)).unwrap();
+                }
+                break;
+            }
+        }
+    }
+    trials
+}
+
 fn seeded(model: &Model) -> Session {
     let mut chat = Session::new();
     let reply = model
@@ -32,9 +82,11 @@ fn sample(
     meter: &Meter,
     arm: usize,
     stop: Option<(usize, u64)>,
+    prepared: bool,
 ) -> (RequestId, u64, Value) {
     let (input, expected) = task("copy");
     let mut chat = seeded(model);
+    let _hint = prepared.then(|| prepare(model, &chat, &input));
     let turn = request(model, &mut chat, input);
     let turn = if let Some(width) = WIDTHS[arm] {
         turn.prompt_lookup_trial(width)
@@ -115,9 +167,7 @@ fn sample(
 #[test]
 #[ignore = "requires a pinned local Metal GGUF and a fresh GEN2_LOOKUP_OUTPUT"]
 fn retained_delivery() {
-    use rand::{RngExt, SeedableRng, rngs::StdRng};
-    let seed = 9217;
-    let mut rng = StdRng::seed_from_u64(seed);
+    let seed = SEED;
     let mut file = File::create_new(env::var_os("GEN2_LOOKUP_OUTPUT").unwrap()).unwrap();
     let meter = Meter::open();
     let (model, capture) = pinned_with_history(1, 6);
@@ -126,39 +176,7 @@ fn retained_delivery() {
         "device": capture.device, "cap": CAP, "seed": seed, "offset": 0, "retained": true
     });
     writeln!(file, "{metadata}").unwrap();
-    let mut trials = LookupCalibration::for_turns(&model, CAP as u32).unwrap();
-    let mut independent = LookupCalibration::new(&model, CAP as u32).unwrap();
-    for arm in 0..3 {
-        sample(&model, &meter, arm, None);
-    }
-    for group in 0..60 {
-        let trigger = (rng.random_range(4..=6), rng.random_range(0..=2500));
-        for stop in [None, Some(trigger)] {
-            let order = ORDERS[(group + usize::from(stop.is_some())) % ORDERS.len()];
-            for attempt in 0..4 {
-                let mut entries = order.map(|arm| sample(&model, &meter, arm, stop));
-                let record = json!({
-                    "group":group,"stop":stop,"attempt":attempt,
-                    "rows":entries.each_ref().map(|e| &e.2)
-                });
-                writeln!(file, "{record}").unwrap();
-                entries.sort_by_key(|e| e.2["arm"].as_u64().unwrap());
-                let ids = entries.each_ref().map(|e| e.0);
-                if stop.is_some() {
-                    if entries.iter().any(|e| e.2["cancelled"] != true) {
-                        assert!(attempt < 3);
-                        continue;
-                    }
-                    trials.record_cancellations(ids, true).unwrap();
-                } else {
-                    let energy = entries.each_ref().map(|e| e.1);
-                    assert!(independent.record_trials(ids, true, Some(energy)).is_err());
-                    trials.record_trials(ids, true, Some(energy)).unwrap();
-                }
-                break;
-            }
-        }
-    }
+    let trials = measure(&model, &meter, &mut file, false);
     for ms in [20, 100] {
         let budget = Duration::from_millis(ms);
         let first = Duration::from_millis(100);
@@ -254,4 +272,128 @@ fn check_held_out(
                "batches":stats.batch_tokens(),"accepted":draft.accepted,"text":reply.text()})
     };
     ["matched", "prepared", "cold", "edited"].map(check)
+}
+
+#[test]
+#[ignore = "requires a pinned local Metal GGUF and a fresh GEN2_LOOKUP_OUTPUT"]
+fn prefix_delivery() {
+    let mut file = File::create_new(env::var_os("GEN2_LOOKUP_OUTPUT").unwrap()).unwrap();
+    let meter = Meter::open();
+    let (model, capture) = pinned_with_history(1, 6);
+    let metadata = json!({
+        "model":capture.model, "sha256":capture.sha256, "native":capture.native,
+        "device":capture.device, "cap":CAP, "seed":SEED, "offset":0, "prefixes":true,
+        "timed_preview":true
+    });
+    writeln!(file, "{metadata}").unwrap();
+    let ordinary = measure(&model, &meter, &mut file, false);
+    writeln!(file, "{}", json!({"prepared":true})).unwrap();
+    let prepared = measure(&model, &meter, &mut file, true);
+    for ms in [20, 100] {
+        let budget = Duration::from_millis(ms);
+        let first = Duration::from_millis(100);
+        let limits = LookupLimits {
+            first_visible: first,
+            block: budget,
+            gap: budget,
+            cancellation: budget,
+        };
+        let reviews =
+            [&ordinary, &prepared].map(|p| p.stream_review(first, budget, budget, budget));
+        let (source, answer) = task("copy");
+        let answer = answer.replace("market", "castle");
+        let input = source.replace("market", "castle");
+        let run = |case: &str, measured: bool| {
+            let mut chat = if case == "cold" {
+                Session::new()
+            } else {
+                seeded(&model)
+            };
+            let hint = match case {
+                "withdrawn" | "prepared" => Some(prepare(&model, &chat, &input)),
+                "partial" => Some(prepare(
+                    &model,
+                    &chat,
+                    input.split_once("castle").unwrap().0,
+                )),
+                _ => None,
+            };
+            let text = if case == "edited" {
+                input.replace("Copy the passage", "Please copy the passage")
+            } else {
+                input.clone()
+            };
+            let turn = request(&model, &mut chat, text);
+            let preview = Instant::now();
+            let turn = if measured {
+                turn.calibrated_prompt_lookup_with_preparation(&ordinary, &prepared, limits)
+                    .unwrap()
+            } else {
+                turn
+            };
+            let plan = turn.explain_schedule();
+            let preview_ns = preview.elapsed().as_nanos() as u64;
+            if case == "withdrawn" {
+                hint.as_ref().unwrap().revoke();
+            }
+            let window = meter.start();
+            let stream = turn.stream().unwrap();
+            let handle = stream.canceller();
+            let reply = stream.finish().unwrap();
+            let start = Instant::now();
+            while handle
+                .controller_timing()
+                .unwrap()
+                .slot_released_us
+                .is_none()
+            {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::yield_now();
+            }
+            let reading = window.finish();
+            let r = reply.execution_report().unwrap();
+            assert_eq!(r.outcome, Outcome::Length);
+            assert_eq!(r.completion_tokens, Some(CAP as u32));
+            assert_eq!(reply.text(), answer);
+            let a = model.runtime().explain_analyze(r.request_id).unwrap();
+            assert_eq!(a.schedule, Some(plan));
+            let p = a.prefill.unwrap();
+            let draft = a.decode.unwrap().draft.unwrap_or_default();
+            let width = match case {
+                "prepared" if measured => reviews[1].preferred,
+                "ordinary" | "withdrawn" if measured => reviews[0].preferred,
+                _ => None,
+            };
+            assert_eq!(p.lookup_width, width, "{case} {a:?}");
+            assert_eq!(draft.accepted > 0, width.is_some());
+            if let Some(width) = width {
+                assert!(
+                    a.to_string()
+                        .contains(&format!("Matched width {} proposals", width.proposals()))
+                );
+            }
+            let managed = model.runtime().stats().estimated_resident_mb;
+            assert!(managed <= 4096);
+            json!({"id":r.request_id,"case":case,"measured":measured,
+                "preview_ns":preview_ns,
+                "selection":[plan.lookup_selection, plan.lookup_prepared],
+                "fallback":p.lookup_fallback, "width":p.lookup_width,"reuse":r.kv_reuse,
+                "arm":width.map_or(0, |w| w.proposals()/2), "prompt":r.prompt_tokens,
+                "batches":p.batch_tokens(),"tokens":r.completion_tokens,
+                "first_us":r.first_visible_us,"completion_us":r.elapsed_us,
+                "longest_gap_us":r.longest_text_gap_us,"managed_mb":managed,"reading":reading,
+                "draft":draft, "text":reply.text(),"decodes":a.native[&NativePhase::Decode].calls,
+                "events":r.text_events})
+        };
+        let probes = ["partial", "cold", "edited"].map(|case| run(case, true));
+        let mut pairs = Vec::new();
+        for i in 0..30 {
+            for case in ["ordinary", "prepared", "withdrawn"] {
+                pairs.push([i % 2 == 0, i % 2 == 1].map(|measured| run(case, measured)));
+            }
+        }
+        let record = json!({"ms":ms,"reviews":reviews,"probes":probes,"pairs":pairs});
+        writeln!(file, "{record}").unwrap();
+        println!("{ms} ms selected {:?}", reviews.map(|r| r.preferred));
+    }
 }

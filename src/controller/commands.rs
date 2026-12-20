@@ -1053,7 +1053,6 @@ fn attach_user_turn(
             .slot
             .as_mut()
             .and_then(|slot| slot.lookup_at_decode(|| chat.session.0.kv_reuse()))
-            .copied()
             .filter(|_| {
                 use crate::planning::PromptLookupPolicy;
                 PromptLookupPolicy::for_spec(&spec, spec.max_tokens, true)
@@ -1079,12 +1078,9 @@ fn attach_user_turn(
             if !chat.one_shot() {
                 puller.0.retain_prompt_lookup();
             }
-            if let Some(width) = plan
-                .lookup_trial
-                .or_else(|| plan.lookup_selection.and_then(|s| s.width))
-            {
+            if let Some(width) = plan.width {
                 puller.0.set_prompt_lookup_width(width);
-            } else if let Some(us) = plan.lookup_block_budget_us {
+            } else if let Some(us) = plan.block_budget_us {
                 puller.0.set_prompt_lookup_budget(us);
             }
         }

@@ -46,6 +46,7 @@ pub(crate) struct LookupSnapshot {
     tokens: usize,
     scope: Option<Scope>,
     selection: LookupSelection,
+    prepared: Option<(Scope, LookupSelection)>,
 }
 
 impl LookupCalibration {
@@ -66,6 +67,7 @@ impl LookupCalibration {
             host: self.host,
             tokens: self.tokens as usize,
             scope: self.scope.clone(),
+            prepared: None,
             selection: LookupSelection {
                 groups: review.groups,
                 cancellation_groups: review.delivery.unwrap().cancellation_groups,
@@ -82,6 +84,32 @@ impl LookupCalibration {
 }
 
 impl LookupSnapshot {
+    pub(crate) fn with_prepared(mut self, other: Self) -> Result<Self> {
+        let incompatible = || {
+            Error::InvalidRequest(
+                "expected matched lookup trials for ordinary and longer prepared prefixes".into(),
+            )
+        };
+        let ordinary = self.scope.as_ref().ok_or_else(incompatible)?;
+        let prepared = other.scope.ok_or_else(incompatible)?;
+        let total = |s: &Scope| s.retained + s.batches.iter().sum::<usize>();
+        if self.one_shot
+            || other.one_shot
+            || !self.same_model
+            || !other.same_model
+            || self.generation != other.generation
+            || self.host != other.host
+            || self.tokens != other.tokens
+            || ordinary.policy != prepared.policy
+            || ordinary.retained >= prepared.retained
+            || total(ordinary) != total(&prepared)
+        {
+            return Err(incompatible());
+        }
+        self.prepared = Some((prepared, other.selection));
+        Ok(self)
+    }
+
     pub(crate) fn apply(
         &self,
         plan: &mut SchedulePlan,
@@ -90,8 +118,7 @@ impl LookupSnapshot {
         requires_restore: bool,
     ) {
         use LookupFallback::*;
-        let mut choice = self.selection;
-        choice.fallback = if plan.prompt_lookup != Some(PromptLookupPolicy::TryLookup) {
+        let veto = if plan.prompt_lookup != Some(PromptLookupPolicy::TryLookup) {
             Some(Ineligible)
         } else if !self.same_model {
             Some(Model)
@@ -108,8 +135,6 @@ impl LookupSnapshot {
             || (self.one_shot && plan.expected_context != Some(GenerationContext::Reused))
         {
             Some(Context)
-        } else if choice.width.is_none() {
-            Some(NoQualifiedWidth)
         } else if self
             .scope
             .as_ref()
@@ -119,11 +144,23 @@ impl LookupSnapshot {
         } else {
             None
         };
-        if choice.fallback.is_some() {
-            choice.width = None;
-            if plan.prompt_lookup == Some(PromptLookupPolicy::TryLookup) {
-                plan.prompt_lookup = Some(PromptLookupPolicy::Unqualified);
+        let decide = |mut choice: LookupSelection| {
+            choice.fallback = match (veto, choice.width) {
+                (Some(Prefill) | None, None) => Some(NoQualifiedWidth),
+                _ => veto,
+            };
+            if choice.fallback.is_some() {
+                choice.width = None;
             }
+            choice
+        };
+        let choice = decide(self.selection);
+        plan.lookup_prepared = self.prepared.as_ref().map(|(_, other)| decide(*other));
+        if choice.width.is_none()
+            && plan.lookup_prepared.and_then(|p| p.width).is_none()
+            && plan.prompt_lookup == Some(PromptLookupPolicy::TryLookup)
+        {
+            plan.prompt_lookup = Some(PromptLookupPolicy::Unqualified);
         }
         plan.lookup_selection = Some(choice);
     }
@@ -133,9 +170,15 @@ impl LookupSnapshot {
         stats: &PrefillStats,
         native: &NativeTimings,
         reuse: KvReuse,
-    ) -> Option<LookupFallback> {
-        let Some(scope) = &self.scope else {
-            return Some(LookupFallback::Context);
+    ) -> std::result::Result<LookupWidth, LookupFallback> {
+        let (scope, choice) = match &self.prepared {
+            Some((scope, choice)) if reuse == KvReuse::WarmAppend(scope.retained) => {
+                (scope, choice)
+            }
+            _ => (
+                self.scope.as_ref().ok_or(LookupFallback::Context)?,
+                &self.selection,
+            ),
         };
         let matched = if self.one_shot {
             reuse == KvReuse::Cold
@@ -146,12 +189,12 @@ impl LookupSnapshot {
             reuse == KvReuse::WarmAppend(scope.retained) && retained_context(native)
         };
         if !matched {
-            return Some(LookupFallback::Context);
+            return Err(LookupFallback::Context);
         }
         if !scope.matches_prefill(stats, native) {
-            return Some(LookupFallback::Prefill);
+            return Err(LookupFallback::Prefill);
         }
-        None
+        choice.width.ok_or(LookupFallback::NoQualifiedWidth)
     }
 }
 
@@ -162,6 +205,7 @@ mod tests {
     fn qualified(plan: SchedulePlan, retained: usize) -> LookupSnapshot {
         LookupSnapshot {
             same_model: true,
+            prepared: None,
             one_shot: plan.one_shot,
             generation: plan.residency_generation,
             host: plan.host,
@@ -178,6 +222,87 @@ mod tests {
                 width: Some(LookupWidth::Four),
                 fallback: None,
             },
+        }
+    }
+
+    #[test]
+    fn prepared_width_depends_on_the_actual_prefix_and_its_own_evidence() {
+        use crate::planning::NativeTiming;
+        let mut plan = HostState::default().schedule();
+        plan.prompt_lookup = Some(PromptLookupPolicy::TryLookup);
+        for (short, long) in [
+            (Some(LookupWidth::Two), Some(LookupWidth::Four)),
+            (None, Some(LookupWidth::Two)),
+            (Some(LookupWidth::Four), None),
+            (None, None),
+        ] {
+            let mut ordinary = qualified(plan, 13);
+            ordinary.selection.width = short;
+            let mut prepared = qualified(plan, 45);
+            prepared.selection.width = long;
+            prepared.scope.as_mut().unwrap().batches = vec![6];
+            let profile = ordinary.with_prepared(prepared).unwrap();
+            let mut dispatch = plan;
+            profile.apply(&mut dispatch, Priority::Foreground, Some(16), false);
+            assert_eq!(dispatch.lookup_selection.unwrap().width, short);
+            assert_eq!(dispatch.lookup_prepared.unwrap().width, long);
+            assert_eq!(
+                dispatch.prompt_lookup == Some(PromptLookupPolicy::TryLookup),
+                short.or(long).is_some()
+            );
+            for (kept, pending, expected) in [
+                (13, 38, short.ok_or(LookupFallback::NoQualifiedWidth)),
+                (45, 6, long.ok_or(LookupFallback::NoQualifiedWidth)),
+                (45, 38, Err(LookupFallback::Prefill)),
+                (33, 18, Err(LookupFallback::Context)),
+            ] {
+                let mut stats = PrefillStats::default();
+                stats.observe(dispatch, 100, Some(pending));
+                let mut native = NativeTimings::new();
+                native.insert(
+                    NativePhase::Prefill,
+                    NativeTiming {
+                        calls: 1,
+                        submitted_tokens: Some(pending as u64),
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    profile.check_execution(&stats, &native, KvReuse::WarmAppend(kept)),
+                    expected
+                );
+            }
+            profile.apply(&mut dispatch, Priority::Background, Some(16), false);
+            assert!(dispatch.lookup_selection.unwrap().width.is_none());
+            assert!(dispatch.lookup_prepared.unwrap().width.is_none());
+        }
+    }
+
+    #[test]
+    fn incompatible_prefix_profiles_cannot_be_combined() {
+        let plan = HostState::default().schedule();
+        let ordinary = || qualified(plan, 13);
+        let prepared = || {
+            let mut p = qualified(plan, 45);
+            p.scope.as_mut().unwrap().batches = vec![6];
+            p
+        };
+        assert!(ordinary().with_prepared(prepared()).is_ok());
+        assert!(ordinary().with_prepared(ordinary()).is_err());
+        assert!(prepared().with_prepared(ordinary()).is_err());
+        for change in [
+            |p: &mut LookupSnapshot| p.same_model = false,
+            |p: &mut LookupSnapshot| p.generation += 1,
+            |p: &mut LookupSnapshot| p.host.paused = true,
+            |p: &mut LookupSnapshot| p.one_shot = true,
+            |p: &mut LookupSnapshot| p.tokens += 1,
+            |p: &mut LookupSnapshot| p.scope.as_mut().unwrap().batches[0] += 1,
+            |p: &mut LookupSnapshot| p.scope.as_mut().unwrap().policy = PrefillPolicy::FirstText,
+            |p: &mut LookupSnapshot| p.scope = None,
+        ] {
+            let mut p = prepared();
+            change(&mut p);
+            assert!(ordinary().with_prepared(p).is_err());
         }
     }
 
@@ -257,7 +382,10 @@ mod tests {
             },
         );
         let warm = KvReuse::WarmAppend(13);
-        assert_eq!(conversation.check_execution(&stats, &native, warm), None);
+        assert_eq!(
+            conversation.check_execution(&stats, &native, warm),
+            Ok(LookupWidth::Four)
+        );
         for reuse in [
             KvReuse::Cold,
             KvReuse::WarmAppend(12),
@@ -266,7 +394,7 @@ mod tests {
         ] {
             assert_eq!(
                 conversation.check_execution(&stats, &native, reuse),
-                Some(LookupFallback::Context)
+                Err(LookupFallback::Context)
             );
         }
         for phase in [
@@ -278,7 +406,7 @@ mod tests {
             native.insert(phase, NativeTiming::default());
             assert_eq!(
                 conversation.check_execution(&stats, &native, warm),
-                Some(LookupFallback::Context)
+                Err(LookupFallback::Context)
             );
             native.remove(&phase);
         }
@@ -287,12 +415,12 @@ mod tests {
         split.observe(plan, 100, Some(19));
         assert_eq!(
             conversation.check_execution(&split, &native, warm),
-            Some(LookupFallback::Prefill)
+            Err(LookupFallback::Prefill)
         );
         native.clear();
         assert_eq!(
             conversation.check_execution(&stats, &native, warm),
-            Some(LookupFallback::Prefill)
+            Err(LookupFallback::Prefill)
         );
     }
 }

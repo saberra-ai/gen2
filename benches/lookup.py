@@ -197,16 +197,8 @@ def replay_delivery(lines):
     return result
 
 
-def replay_retained(lines):
-    meta = lines[0]
-    require(meta["seed"] == 9217 and meta["offset"] == 0, "retained trial settings")
-    retained, batch, prepared, cold = {
-        "qwen3-0.6b": (13, 42, 45, 38),
-        "llama-3.2-3b-instruct": (42, 36, 72, 61),
-    }[meta["model"]]
-    answer = "The old bridge crosses the river north of the market. At noon we left."
-    records = iter(lines[1:-2])
-    ids = count(8, 2)
+def retained_measurements(groups, ids, retained, batch, answer):
+    records = iter(groups)
     arms, stops = [[], [], []], [[], [], []]
     for index in range(60):
         for interrupt in (False, True):
@@ -247,6 +239,22 @@ def replay_retained(lines):
     require(next(records, None) is None, "extra group")
     gaps = window_p95(arms, "longest_gap_us")
     releases = window_p95(stops, "release_us")
+    return arms, gaps, releases
+
+
+def retained_task(meta):
+    require(meta["seed"] == 9217 and meta["offset"] == 0, "retained trial settings")
+    retained, batch, prepared, cold = {
+        "qwen3-0.6b": (13, 42, 45, 38),
+        "llama-3.2-3b-instruct": (42, 36, 72, 61),
+    }[meta["model"]]
+    answer = "The old bridge crosses the river north of the market. At noon we left."
+    return retained, batch, prepared, cold, answer
+
+
+def replay_retained(lines):
+    retained, batch, prepared, cold, answer = retained_task(lines[0])
+    arms, gaps, releases = retained_measurements(lines[1:-2], count(8, 2), retained, batch, answer)
     result = dict(first_us=window_p95(arms, "first_us"), completion_us=window_p95(arms, "completion_us"),
                   gap_us=gaps, release_us=releases, reviews={})
     for ms, record in zip((20, 100), lines[-2:]):
@@ -277,6 +285,96 @@ def replay_retained(lines):
     return result
 
 
+def held_out_costs(arms, limit):
+    result = window(*arms)
+    gaps = [p95([r["longest_gap_us"] for r in arm]) for arm in arms]
+    blocks = [max(r["draft"]["max_block_us"] for r in arm) for arm in arms]
+    faster = result["latency"] == "MeetsGain" and result["energy"] != "ExceedsLimit"
+    cheaper = result["energy"] == "MeetsGain" and result["latency"] != "ExceedsLimit"
+    return dict(**result, gap_us=gaps, longest_block_us=blocks,
+                meets_cost_goal=faster or cheaper,
+                within_delivery_limits=(result["challenger"]["first_visible_p95_us"] <= FIRST_US
+                                        and max(gaps[1], blocks[1]) <= limit),
+                under_100=[sum(r["completion_us"] < FIRST_US for r in arm) for arm in arms])
+
+
+def replay_prefixes(lines):
+    retained, batch, prepared, cold, answer = retained_task(lines[0])
+    timed = lines[0].get("timed_preview", False)
+    require(type(timed) is bool, "preview settings")
+    prompt = retained + batch
+    boundary = lines.index({"prepared": True})
+    ids = count(8, 2)
+    shorter = retained_measurements(lines[1:boundary], ids, retained, batch, answer)
+    for _ in range(3):
+        next(ids)
+    longer = retained_measurements(lines[boundary + 1:-2], ids, prepared, prompt - prepared, answer)
+    last = next(ids) - 2
+    result = {}
+    for ms, record in zip((20, 100), lines[-2:]):
+        limit = ms * 1000
+        reviews = [delivery_review(*rows, limit, block=limit, cancellation=limit)
+                   for rows in (shorter, longer)]
+        require(record["ms"] == ms and record["reviews"] == reviews, "prefix reviews")
+        widths = [review["preferred"] for review in reviews]
+        choices = [dict(groups=60, cancellation_groups=60, expected_retained_tokens=n,
+                        width=w, fallback=None if w else "NoQualifiedWidth")
+                   for n, w in zip((retained, prepared), widths)]
+
+        def check(row, case, measured):
+            nonlocal last
+            last += 1 if case == "cold" else 2
+            require(row["case"] == case and row["measured"] is measured, "submission order")
+            require(positive(row.get("preview_ns")) if timed else "preview_ns" not in row,
+                    "preview duration")
+            require(row["selection"] == (choices if measured else [None, None]), "prefix selection")
+            total = cold if case == "cold" else prompt + int(case == "edited")
+            kept = retained
+            reason = None
+            if case == "partial":
+                kept = row["reuse"]["WarmAppend"]
+                require(retained < kept < prepared, "partial prefix")
+                reason = "Context"
+            elif case == "cold":
+                kept, reason = 0, "Context"
+            elif case == "edited":
+                reason = "Prefill"
+            elif case == "prepared":
+                kept = prepared
+            require(row["reuse"] == ({"WarmAppend": kept} if kept else "Cold")
+                    and row["prompt"] == total, "actual input")
+            width = widths[int(case == "prepared")] if measured and not reason else None
+            fallback = (reason or "NoQualifiedWidth") if measured and any(widths) and not width else None
+            require(row["width"] == width and row["arm"] == WIDTHS.index(width)
+                    and row["fallback"] == fallback, "matched width")
+            check_row(row, last, [total - kept], "retained")
+            require(row["tokens"] == row["events"] == 16
+                    and row["text"] == answer.replace("market", "castle"), "held-out copy")
+
+        require(len(record["probes"]) == 3 and len(record["pairs"]) == 90, "held-out sample count")
+        for row, case in zip(record["probes"], ("partial", "cold", "edited")):
+            check(row, case, True)
+        samples = {case: [[], []] for case in ("ordinary", "prepared", "withdrawn")}
+        pairs = iter(record["pairs"])
+        for i in range(30):
+            for case, arms in samples.items():
+                pair = next(pairs)
+                require(len(pair) == 2, "held-out pair")
+                for row, measured in zip(pair, (i % 2 == 0, i % 2 == 1)):
+                    check(row, case, measured)
+                    arms[int(measured)].append(row)
+        result[ms] = dict(widths=widths, decisions=[[c["decision"] for c in r["comparisons"]]
+                                                   for r in reviews],
+                          cases={case: held_out_costs(arms, limit)
+                                 for case, arms in samples.items()})
+        if timed:
+            result[ms]["preview_p95_ns"] = [
+                p95([r["preview_ns"] for arms in samples.values() for r in arms[i]])
+                for i in (0, 1)
+            ]
+    return result
+
+
 def replay(lines):
     require(lines, "expected complete series")
     meta = lines[0]
@@ -285,6 +383,8 @@ def replay(lines):
             and meta["native"] == "8642541b255bfb5dc39cd351a178be09013a55d6", "model or device")
     require(type(meta["offset"]) is int and 0 <= meta["offset"] < 6 and meta["cap"] == 16,
             "workload settings")
+    if meta.get("prefixes") is True:
+        return replay_prefixes(lines)
     if meta.get("retained") is True:
         return replay_retained(lines)
     if "seed" in meta:

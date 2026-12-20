@@ -448,6 +448,30 @@ The first group fixes the retained token count and the sizes of the batches that
 
 In `lookup_selection`, compare `expected_retained_tokens` with the final report's `kv_reuse`. A cold start, restore or changed prefix length can invalidate a selected width after dispatch. Different batches can do the same. Gen2 keeps the prepared prompt, uses ordinary decoding and records the reason in `analysis.prefill.lookup_fallback`. See the [measured examples](../benches/results/embedded/lookup/retained/README.md).
 
+### Choose lookup after prefix preparation
+
+An editor can submit a draft with preparation still in flight, completed or withdrawn. To cover both the ordinary and fully prepared paths, collect two independent `LookupCalibration::for_turns` profiles for the same fixed-length copy task. Use the same committed history on every arm. For the second profile, prepare the same input before **every** complete and cancelled request. Keep the hint alive through dispatch.
+
+```rust
+use gen2::{Model, Session, model::ThinkingMode, planning::{LookupCalibration, LookupLimits}};
+
+fn copy_with_preparation(
+    model: &Model, chat: &mut Session, input: &str,
+    ordinary: &LookupCalibration, prepared: &LookupCalibration, limits: LookupLimits,
+) -> gen2::Result<String> {
+    let turn = model.turn(chat).user(input)
+        .greedy().reasoning(ThinkingMode::Off).max_tokens(16)
+        .calibrated_prompt_lookup_with_preparation(ordinary, prepared, limits)?;
+    let plan = turn.explain_schedule();
+    eprintln!("{:?} {:?}", plan.lookup_selection, plan.lookup_prepared);
+    turn.run().map(|reply| reply.text())
+}
+```
+
+The builder freezes both reviews. Pass the shorter prefix first. Each profile needs at least one recorded group to establish its shape. Gen2 rejects incompatible pairs, including different total prompt lengths, host observations, prefill policies, output caps or model residencies. If only one shape is known, use `calibrated_prompt_lookup`. The application still confirms the task is equivalent.
+
+Gen2 checks the live prefix and remaining native batches after prefill. A withdrawal can match the ordinary profile. A partial match, cold start or changed batch falls back to ordinary decoding. A profile with too few samples or no qualified width never inherits the other profile's recommendation. Check `analysis.prefill` for `lookup_width` and `lookup_fallback`, and `analysis.decode` for the proposals actually verified. Host pressure and contention can still suppress individual blocks. See the [paired measurements](../benches/results/embedded/lookup/prefixes/README.md).
+
 ## Handle resource changes
 
 - Use `.priority(Priority::Background)` on a turn or one-shot generation for disposable work. A full queue returns a retryable busy error. A start deadline limits waiting to begin work. Native calls can delay cancellation.

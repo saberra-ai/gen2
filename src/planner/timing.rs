@@ -161,6 +161,12 @@ pub(crate) struct Slot {
     yields: YieldStats,
 }
 
+#[cfg(feature = "llama-prompt-lookup")]
+pub(crate) struct LookupConfig {
+    pub(crate) width: Option<super::LookupWidth>,
+    pub(crate) block_budget_us: Option<u64>,
+}
+
 impl Slot {
     #[cfg(feature = "backend-llamacpp")]
     pub(crate) fn observe_append(
@@ -202,17 +208,31 @@ impl Slot {
     pub(crate) fn lookup_at_decode(
         &mut self,
         reuse: impl FnOnce() -> crate::kv::KvReuse,
-    ) -> Option<&super::SchedulePlan> {
-        if self.lookup_plan()?.lookup_selection.is_some() {
-            self.prefill.lookup_fallback =
-                match (self.clock.lookup_profile.get(), self.clock.native.get()) {
-                    (Some(profile), Some(recorder)) => {
-                        profile.check_execution(&self.prefill, &recorder.snapshot(), reuse())
-                    }
-                    _ => Some(super::LookupFallback::Context),
-                };
+    ) -> Option<LookupConfig> {
+        let plan = self.lookup_plan()?;
+        let mut config = LookupConfig {
+            width: plan.lookup_trial,
+            block_budget_us: plan.lookup_block_budget_us,
+        };
+        if plan.lookup_selection.is_some() {
+            let decision = match (self.clock.lookup_profile.get(), self.clock.native.get()) {
+                (Some(profile), Some(recorder)) => {
+                    profile.check_execution(&self.prefill, &recorder.snapshot(), reuse())
+                }
+                _ => Err(super::LookupFallback::Context),
+            };
+            match decision {
+                Ok(width) => {
+                    self.prefill.lookup_width = Some(width);
+                    config.width = Some(width);
+                }
+                Err(why) => {
+                    self.prefill.lookup_fallback = Some(why);
+                    return None;
+                }
+            }
         }
-        self.lookup_plan()
+        Some(config)
     }
 
     #[cfg(feature = "llama-prompt-lookup")]

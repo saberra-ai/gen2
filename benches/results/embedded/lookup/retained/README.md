@@ -40,6 +40,8 @@ A second set of three fresh conversations tested cancellation. Each group used t
 
 Each process scored two consecutive 30-group windows. The planner requires a 10% improvement in completion p95 or process energy in both windows, with at most 5% regression on the other measure. Energy is the change in the macOS process counter through slot release, rounded to microjoules per observation. This excludes whole-device power. The planner also checks actual acceptance, first visible text p95 at most 100 ms, each completed verification block at most 20 ms, gap p95 at most 20 ms and release p95 strictly below 20 ms. It prefers the lower worst-window completion p95, breaking ties toward two. A second review of the same samples raises the block, gap and cancellation limits to 100 ms to exercise a different host policy.
 
+The [two-profile follow-up](../prefixes/README.md) trains the prepared path separately. It compares the planner against ordinary decoding after the hint succeeds or is withdrawn, and checks that unknown prefixes still fall back.
+
 ## Held-out checks
 
 We changed “market” to “castle” after freezing each review. The ordinary control and all four checked cases had to return the edited sentence. In the matching case, Qwen reused 13 tokens and processed 42. Llama reused 42 and processed 36. When a width qualified, the following three changes withdrew it before the first proposal.

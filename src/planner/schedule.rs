@@ -216,6 +216,10 @@ pub struct SchedulePlan {
     #[cfg(feature = "llama-prompt-lookup")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lookup_selection: Option<super::LookupSelection>,
+    /// Second measured path for a longer prepared prefix of the same task.
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup_prepared: Option<super::LookupSelection>,
     /// Requested soft limit for proposing and verifying one lookup block,
     /// in whole microseconds. Zero declines lookup.
     #[cfg(feature = "llama-prompt-lookup")]
@@ -263,6 +267,8 @@ impl HostState {
             lookup_trial: None,
             #[cfg(feature = "llama-prompt-lookup")]
             lookup_selection: None,
+            #[cfg(feature = "llama-prompt-lookup")]
+            lookup_prepared: None,
             #[cfg(feature = "llama-prompt-lookup")]
             lookup_block_budget_us: None,
             expected_context: None,
@@ -450,6 +456,10 @@ pub struct PrefillStats {
     #[cfg(feature = "llama-prompt-lookup")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lookup_fallback: Option<super::LookupFallback>,
+    /// Measured width matched after checking native prefix and prefill work.
+    #[cfg(feature = "llama-prompt-lookup")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookup_width: Option<LookupWidth>,
 }
 
 impl PrefillStats {

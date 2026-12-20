@@ -462,6 +462,23 @@ impl<'a> Turn<'a> {
         self
     }
 
+    /// Choose a measured width after matching the actual prefix. Supply two
+    /// profiles for the same task and prompt length, shorter prefix first.
+    /// Neither profile can lend its width to the other.
+    #[cfg(feature = "llama-prompt-lookup")]
+    pub fn calibrated_prompt_lookup_with_preparation(
+        mut self,
+        ordinary: &crate::planning::LookupCalibration,
+        prepared: &crate::planning::LookupCalibration,
+        limits: crate::planning::LookupLimits,
+    ) -> Result<Self> {
+        let profile = ordinary
+            .snapshot(self.model, limits)
+            .with_prepared(prepared.snapshot(self.model, limits))?;
+        self.options.prompt_lookup = Some(PromptLookupRequest::Measured(Arc::new(profile)));
+        Ok(self)
+    }
+
     /// Like [Self::prompt_lookup], with a soft time limit on each block.
     /// A slow block reduces the next proposal limit. The last lookup setting wins.
     #[cfg(feature = "llama-prompt-lookup")]

@@ -261,7 +261,10 @@ impl fmt::Display for ExecutionAnalysis {
             #[cfg(feature = "llama-prompt-lookup")]
             if let Some(policy) = plan.prompt_lookup {
                 writeln!(f, "Prompt lookup policy {policy:?}")?;
-                if let Some(selection) = plan.lookup_selection {
+                for selection in [plan.lookup_selection, plan.lookup_prepared]
+                    .into_iter()
+                    .flatten()
+                {
                     writeln!(
                         f,
                         "Lookup calibration   {} groups   {} with cancellation",
@@ -273,12 +276,15 @@ impl fmt::Display for ExecutionAnalysis {
                     if let Some(width) = selection.width {
                         writeln!(f, "Measured width {} proposals", width.proposals())?;
                     }
-                    if let Some(why) = selection
-                        .fallback
-                        .or_else(|| self.prefill.and_then(|p| p.lookup_fallback))
-                    {
+                    if let Some(why) = selection.fallback {
                         writeln!(f, "Lookup fallback {why:?}")?;
                     }
+                }
+                if let Some(why) = self.prefill.and_then(|p| p.lookup_fallback) {
+                    writeln!(f, "Lookup fallback {why:?}")?;
+                }
+                if let Some(width) = self.prefill.and_then(|p| p.lookup_width) {
+                    writeln!(f, "Matched width {} proposals", width.proposals())?;
                 }
                 if let Some(width) = plan.lookup_trial {
                     writeln!(f, "Lookup trial width {} proposals", width.proposals())?;

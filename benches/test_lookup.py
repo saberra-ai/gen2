@@ -166,6 +166,62 @@ class TestDelivery(unittest.TestCase):
             self.assertIsNone(lookup.delivery_review(arms, gaps, releases, 10_000)["preferred"])
 
 
+class TestLookupPrefixes(unittest.TestCase):
+    def test_frozen_profiles_follow_actual_reuse(self):
+        for name in ("qwen", "llama", "qwen-repeat"):
+            records = read(name + ".jsonl", ROOT.parent / "prefixes")
+            result = lookup.replay(records)
+            for policy in (20, 100):
+                self.assertEqual(set(result[policy]["cases"]), {"ordinary", "prepared", "withdrawn"})
+            if name == "qwen":
+                self.assertEqual(result[100]["widths"], ["Four", "Two"])
+                for case in result[20]["cases"].values():
+                    self.assertTrue(case["meets_cost_goal"])
+                    self.assertTrue(case["within_delivery_limits"])
+            if name == "qwen-repeat":
+                self.assertEqual(result[20]["widths"], [None, "Four"])
+                withdrawn = records[-2]["pairs"][2][0]
+                self.assertEqual(withdrawn["fallback"], "NoQualifiedWidth")
+                self.assertEqual(withdrawn["draft"]["verified"], 0)
+                self.assertEqual(len(result[20]["preview_p95_ns"]), 2)
+                del records[-1]["pairs"][0][0]["preview_ns"]
+                with self.assertRaisesRegex(ValueError, "preview duration"):
+                    lookup.replay(records)
+
+    def test_withdrawal_must_use_the_shorter_profile(self):
+        records = read("qwen.jsonl", ROOT.parent / "prefixes")
+        withdrawn = records[-1]["pairs"][2][0]
+        self.assertEqual(withdrawn["width"], "Four")
+        withdrawn["width"] = "Two"
+        withdrawn["arm"] = 1
+        with self.assertRaisesRegex(ValueError, "matched width"):
+            lookup.replay(records)
+
+    def test_reject_mismatched_evidence_or_output(self):
+        records = read("qwen.jsonl", ROOT.parent / "prefixes")
+        result = records[-2]
+        prepared, control = result["pairs"][1]
+        partial, cold, edited = result["probes"]
+        training = records[records.index({"prepared": True}) + 1]["rows"][0]
+        for obj, key, value, reason in [
+            (training, "reuse", {"WarmAppend": 13}, "retained prefix"),
+            (result["reviews"][1], "preferred", "Four", "prefix reviews"),
+            (prepared["selection"][1], "groups", 59, "prefix selection"),
+            (partial, "reuse", prepared["reuse"], "partial prefix"),
+            (cold, "fallback", None, "matched width"),
+            (edited, "fallback", "Context", "matched width"),
+            (prepared, "batches", [42], "prefill shape"),
+            (control, "text", "different answer", "held-out copy"),
+            (control, "measured", True, "submission order"),
+            (prepared, "decodes", 16, "lookup work"),
+        ]:
+            with self.subTest(key=key):
+                old, obj[key] = obj[key], value
+                with self.assertRaisesRegex(ValueError, reason):
+                    lookup.replay(records)
+                obj[key] = old
+
+
 class TestRetainedLookup(unittest.TestCase):
     def test_cold_start_cannot_substitute_for_a_prepared_prefix(self):
         rows = read("llama.jsonl", ROOT.parent / "retained")
