@@ -196,6 +196,9 @@ mockito = "1"
 # reply-part scanner): generate + shrink, rather than hand-fed cases only.
 proptest = "1"
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLBuffer", "MTLAllocation"] }
+
 [build-dependencies]
 # Optional, pinned-source libsoxr/PFFFT build; never enabled by core ASR.
 cmake = { version = "0.1", optional = true }

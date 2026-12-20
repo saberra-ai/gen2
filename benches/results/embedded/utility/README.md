@@ -74,3 +74,45 @@ export GEN2_TEST_RERANKER
 ```
 
 Repeat Qwen, Gemma and BGE in order three times. This series used one debug executable (SHA-256 `53b07cb2710e80a2af6f3ca324ab83a97d4e28f761b67096dcae859277626a9c`) on the same shared M4 Pro during other tests and builds. Each process includes startup, model loading, all calls and teardown. Use these samples for the memory comparison only.
+
+## Concurrent embedding and reranking
+
+The [native test](../../../../tests/utility_memory.rs) submitted two 512-document batches to one embedding worker and eight long documents to a separate BGE ranking worker. All [six launches](concurrent.txt) reached the predicted managed charge. While those reservations overlapped, a separate request that would exceed the 4,096 MiB budget by 1 MiB failed with `ResourceLimit`. After the calls returned, only the model charges remained. Dropping both handles returned the ledger to zero.
+
+All values below are MiB. Each row covers three launches. RSS shows the median process maximum and range from `/usr/bin/time -l`. The Metal columns show device allocations after loading, the highest value sampled during the three requests and the reading after dropping both handles. Each device reading was the same across the three launches for that model pair.
+
+| Models | Managed peak | RSS (range) | Metal loaded | Metal peak | Metal after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3 Embedding and BGE | 2,797 | 1,582.1 (1,576.6–1,583.3) | 783.7 | 1,121.5 | 0.7 |
+| EmbeddingGemma and BGE | 2,391 | 1,082.9 (1,080.1–1,085.4) | 324.6 | 417.1 | 0.7 |
+
+Qwen used 610 MiB for the loaded model, 920 MiB of shared scratch and two 3 MiB request charges. Gemma used 296, 830 and two 2 MiB charges respectively. BGE added 419 MiB of model memory, 840 MiB of scratch and 2 MiB for the request. The ledger includes waiting work. The embedding worker processes one batch at a time.
+
+Each embedding batch alternated two words. Every returned vector had 768 elements and cosine similarity above 0.999 to the matching independent embedding. The two reference vectors also had to differ. The ranking fixture repeated each of two sentences 4,096 times per document to exercise input storage and truncation. All four relevant documents outranked the others. These checks cover 6,144 vectors and 48 ranking results.
+
+On macOS the test first observed an increase of 4,194,304 bytes for a known shared buffer and released it. The sampler reads the runtime ledger, process RSS and the default Metal device's `currentAllocatedSize` with a 1 ms sleep between iterations. The three readings are sequential. The sampled RSS peak was within 64 KiB of the process maximum in these runs. Brief peaks can escape sampling. Process RSS and device allocations can overlap on this machine, so adding them would double-count some memory. A low final Metal reading alone cannot establish leak freedom.
+
+### Repeat the concurrent test
+
+Set `QWEN_EMBEDDER`, `GEMMA_EMBEDDER` and `GEN2_TEST_RERANKER` to the pinned files above. From the repository root on macOS, run the following in a fresh shell. The recorded debug runs shared the M4 Pro with other builds, tests and soak processes.
+
+```sh
+set -eu
+export GEN2_TEST_RERANKER
+exe=$(cargo test --locked --offline --test utility_memory --no-run --message-format=json |
+  python3 -c 'import json,sys
+for line in sys.stdin:
+    item = json.loads(line)
+    if item.get("executable") and item["target"]["name"] == "utility_memory":
+        print(item["executable"])')
+stage=$(mktemp -d)
+cp "$exe" "$stage/measured"
+shasum -a 256 "$QWEN_EMBEDDER" "$GEMMA_EMBEDDER" "$GEN2_TEST_RERANKER" "$stage/measured"
+for round in 1 2 3; do
+  for model in "$QWEN_EMBEDDER" "$GEMMA_EMBEDDER"; do
+    echo "Launch $round with ${model##*/}"
+    GEN2_TEST_EMBEDDER="$model" /usr/bin/time -l "$stage/measured" \
+      --ignored --exact concurrent_utility_peaks --test-threads=1 --nocapture
+  done
+done
+```

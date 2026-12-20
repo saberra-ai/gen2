@@ -754,7 +754,9 @@ pub fn index(
 
 Use `reranker.memory_plan(query, docs)` for ranking. The peak includes `resident_mb` for the model, `scratch_mb` for the native context and workspace, and `request_mb` for inputs, tokens and results. Overlapping calls to clones share one worker's scratch charge. Each pays for its own request. Empty batches need only the resident model.
 
-After collecting a bounded batch, Gen2 checks the current budget before submission. A refusal returns `Error::ResourceLimit`. Actual charges can differ from the preview because owned inputs may have spare capacity. Gen2 holds the reservation through the worker's reply. Budget retained results in the application after return. The [measured peaks](../benches/results/embedded/utility/README.md#memory-admission) show how the estimates compare with process memory on three models. Device and allocator overhead can vary.
+Gen2 reserves space for the input vector before allocating it. As the iterator yields strings, Gen2 charges their allocated capacity before retaining them. A memory refusal returns `Error::ResourceLimit` and stops iteration. The runtime checks pressure again and reserves the remaining token and result space before submission. It holds the reservation through the worker's reply. An owned input with spare capacity can change the charge compared with the preview.
+
+Budget for storage inside the application's iterator, the item currently being converted and results retained after return. A call may consume part of an iterator before it fails. See the [single-worker measurements](../benches/results/embedded/utility/README.md#memory-admission) and [concurrent measurements](../benches/results/embedded/utility/README.md#concurrent-embedding-and-reranking) for process and device observations.
 
 ### Slow stream readers
 

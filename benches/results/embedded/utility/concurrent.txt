@@ -1,0 +1,173 @@
+ProductName:		macOS
+ProductVersion:		26.3
+BuildVersion:		25D125
+Apple M4 Pro
+68719476736
+rustc 1.98.0 (88d9e12ae 2026-08-18)
+8642541b255bfb5dc39cd351a178be09013a55d6
+06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439  Qwen3-Embedding-0.6B-Q8_0.gguf
+6f1bd4ac6c5df7444f9cca7ca36cafe6cfa34cd6f49fefb1e0b4be8143aed8bc  embeddinggemma-2-Q8_0.gguf
+e186a244ed455b4ab66ec64339ce7427a6ae13f5c0b5e544de96e50f0f8b3673  bge-reranker-v2-m3-Q4_K_M.gguf
+8c8d401f19166401b75dce19f81a01b8b548f3ab335d4fb993be98ed3d600e77  measured
+
+qwen launch 1
+running 1 test
+test concurrent_utility_peaks ... device Apple M4 Pro probe_bytes=4194304
+memory {"embedding":{"resident_mb":610,"scratch_mb":920,"request_mb":3,"peak_mb":1533},"ranking":{"resident_mb":419,"scratch_mb":840,"request_mb":2,"peak_mb":1261},"expected_mb":2797,"peaks":{"managed_bytes":2932867072,"process_bytes":1653129216},"metal_loaded":821723136,"metal_peak":1175977984,"metal_after":737280,"overlap":2018,"samples":5346,"denied":true}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.72s
+
+        9.46 real         1.91 user         0.41 sys
+          1653161984  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              108644  page reclaims
+               15323  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                  32  voluntary context switches
+               17727  involuntary context switches
+         29204623030  instructions retired
+          8963019084  cycles elapsed
+           633014312  peak memory footprint
+
+gemma launch 1
+running 1 test
+test concurrent_utility_peaks ... device Apple M4 Pro probe_bytes=4194304
+memory {"embedding":{"resident_mb":296,"scratch_mb":830,"request_mb":2,"peak_mb":1128},"ranking":{"resident_mb":419,"scratch_mb":840,"request_mb":2,"peak_mb":1261},"expected_mb":2391,"peaks":{"managed_bytes":2507145216,"process_bytes":1132527616},"metal_loaded":340393984,"metal_peak":437321728,"metal_after":737280,"overlap":2287,"samples":3426,"denied":true}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.01s
+
+        6.02 real         0.99 user         0.18 sys
+          1132527616  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               64461  page reclaims
+                9085  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   8  voluntary context switches
+                7497  involuntary context switches
+         14306529090  instructions retired
+          4501528167  cycles elapsed
+           442615512  peak memory footprint
+
+qwen launch 2
+running 1 test
+test concurrent_utility_peaks ... device Apple M4 Pro probe_bytes=4194304
+memory {"embedding":{"resident_mb":610,"scratch_mb":920,"request_mb":3,"peak_mb":1533},"ranking":{"resident_mb":419,"scratch_mb":840,"request_mb":2,"peak_mb":1261},"expected_mb":2797,"peaks":{"managed_bytes":2932867072,"process_bytes":1660108800},"metal_loaded":821723136,"metal_peak":1175977984,"metal_after":737280,"overlap":2108,"samples":5553,"denied":true}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.03s
+
+        9.05 real         1.96 user         0.39 sys
+          1660174336  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              124180  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+               17245  involuntary context switches
+         29033079972  instructions retired
+          8607772041  cycles elapsed
+           636110984  peak memory footprint
+
+gemma launch 2
+running 1 test
+test concurrent_utility_peaks ... device Apple M4 Pro probe_bytes=4194304
+memory {"embedding":{"resident_mb":296,"scratch_mb":830,"request_mb":2,"peak_mb":1128},"ranking":{"resident_mb":419,"scratch_mb":840,"request_mb":2,"peak_mb":1261},"expected_mb":2391,"peaks":{"managed_bytes":2507145216,"process_bytes":1138049024},"metal_loaded":340393984,"metal_peak":437321728,"metal_after":737280,"overlap":2663,"samples":3651,"denied":true}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.33s
+
+        6.35 real         1.06 user         0.19 sys
+          1138081792  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               73573  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                7632  involuntary context switches
+         14245764710  instructions retired
+          4418384102  cycles elapsed
+           445810392  peak memory footprint
+
+qwen launch 3
+running 1 test
+test concurrent_utility_peaks ... device Apple M4 Pro probe_bytes=4194304
+memory {"embedding":{"resident_mb":610,"scratch_mb":920,"request_mb":3,"peak_mb":1533},"ranking":{"resident_mb":419,"scratch_mb":840,"request_mb":2,"peak_mb":1261},"expected_mb":2797,"peaks":{"managed_bytes":2932867072,"process_bytes":1658961920},"metal_loaded":821723136,"metal_peak":1175977984,"metal_after":737280,"overlap":2253,"samples":6003,"denied":true}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.67s
+
+        9.69 real         2.00 user         0.37 sys
+          1658994688  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              124231  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+               17543  involuntary context switches
+         29094744769  instructions retired
+          8124509711  cycles elapsed
+           634865704  peak memory footprint
+
+gemma launch 3
+running 1 test
+test concurrent_utility_peaks ... device Apple M4 Pro probe_bytes=4194304
+memory {"embedding":{"resident_mb":296,"scratch_mb":830,"request_mb":2,"peak_mb":1128},"ranking":{"resident_mb":419,"scratch_mb":840,"request_mb":2,"peak_mb":1261},"expected_mb":2391,"peaks":{"managed_bytes":2507145216,"process_bytes":1135493120},"metal_loaded":340393984,"metal_peak":437321728,"metal_after":737280,"overlap":2830,"samples":3745,"denied":true}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.48s
+
+        6.50 real         1.04 user         0.18 sys
+          1135509504  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               73555  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   4  voluntary context switches
+                7635  involuntary context switches
+         14189622736  instructions retired
+          4366296775  cycles elapsed
+           443303640  peak memory footprint

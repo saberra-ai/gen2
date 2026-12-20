@@ -2774,6 +2774,7 @@ dependencies = [
  "mistralrs",
  "mlx-rs",
  "mockito",
+ "objc2-metal",
  "once_cell",
  "ort",
  "parking_lot",
