@@ -162,8 +162,11 @@ class Conversation:
         return self._stop("withdraw")
 
     def start(self, prompt, tokens=128):
+        self._start(prompt, tokens)
+
+    def _start(self, prompt, tokens):
         result = self._native.gen2_v1_start(self._handle, _encode(prompt), _positive(tokens, 32))
-        _check(result, "start")
+        return _check(result, "start")
 
     def poll(self):
         """Return a text or finish event, or None while inference is pending."""
@@ -179,18 +182,23 @@ class Conversation:
         _check(result, operation)
         return True
 
-    async def _next_event(self):
+    async def _next_event(self, early_checks=0):
+        for _ in range(early_checks):
+            if (event := self.poll()) is not None:
+                return event
+            await asyncio.sleep(0.001)
         while (event := self.poll()) is None:
             await asyncio.sleep(0.005)
         return event
 
     async def stream(self, prompt, tokens=128):
         """Yield text deltas. Use contextlib.aclosing when exiting early."""
-        self.start(prompt, tokens)
+        early_checks = 3 if self._start(prompt, tokens) == 1 else 0
         finished = False
         try:
             while True:
-                event = await self._next_event()
+                event = await self._next_event(early_checks)
+                early_checks = 0
                 if "finish" in event:
                     finished = True
                     return

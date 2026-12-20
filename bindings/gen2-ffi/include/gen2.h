@@ -65,7 +65,9 @@ gen2_result gen2_v1_explain_analyze(uint64_t handle, char *out, size_t cap);
 gen2_result gen2_v1_prepare_message(uint64_t handle, const char *prompt);
 gen2_result gen2_v1_preparation(uint64_t handle, char *out, size_t cap);
 gen2_result gen2_v1_withdraw(uint64_t handle);
-/* Start returns after worker setup. Poll never waits for inference.
+/* Start returns after worker setup. On success value is 1 if a hint was
+ * handed to the turn, otherwise 0. Only the report establishes reuse.
+ * Poll never waits for inference.
  * EVENT carries {"text":"..."}. DONE carries {"finish":"..."}.
  * Drain until DONE or negative failure before starting another turn.
  * IDLE means no turn, or start before load. Cancel requests a cooperative

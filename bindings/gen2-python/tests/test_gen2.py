@@ -6,6 +6,7 @@ import time
 import unittest
 from contextlib import aclosing
 from pathlib import Path
+from unittest.mock import patch
 
 from gen2 import Gen2, Gen2Error
 
@@ -18,6 +19,19 @@ class CatalogTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.ai = Gen2(os.environ["GEN2_LIBRARY"])
+
+    def test_early_checks_end_after_the_first_event(self):
+        with self.ai.open("missing") as chat:
+            async def collect():
+                return [text async for text in chat.stream("draft")]
+
+            for handed, expected in ((0, [5] * 5), (1, [1, 1, 1, 5, 5])):
+                events = [None] * 4 + [{"text": "OK"}, None, {"finish": "stop"}]
+                with (patch.object(chat, "_start", return_value=handed),
+                      patch.object(chat, "poll", side_effect=events),
+                      patch("asyncio.sleep") as sleep):
+                    self.assertEqual(asyncio.run(collect()), ["OK"])
+                    self.assertEqual([call.args[0] * 1000 for call in sleep.await_args_list], expected)
 
     def test_invalid_input_never_wraps_or_truncates(self):
         for bad in ("x\0y", "", {"models": []}, {"models": [], "unknown": 1}):

@@ -28,8 +28,9 @@ static void receipt(uint64_t h, const char *status) {
     puts(buf);
 }
 
-static void answer(uint64_t h, const char *text, int exact) {
-    assert(gen2_v1_start(h, text, 8).code == GEN2_OK);
+static void answer(uint64_t h, const char *text, uint64_t handed, int exact) {
+    gen2_result start = gen2_v1_start(h, text, 8);
+    assert(start.code == GEN2_OK && start.value == handed);
     assert(gen2_v1_preparation(h, NULL, 0).code == GEN2_IDLE);
     assert(gen2_v1_withdraw(h).code == GEN2_IDLE);
     int events = 0;
@@ -60,7 +61,7 @@ int main(int argc, char **argv) {
     assert(gen2_v1_prepare_message(h, draft).code == GEN2_OK);
     receipt(h, "Ineligible");
     assert(gen2_v1_report(h, NULL, 0).code == GEN2_IDLE);
-    answer(h, "Name a red fruit.", 0);
+    answer(h, "Name a red fruit.", 1, 0);
     char previous[sizeof buf];
     strcpy(previous, buf);
     assert(gen2_v1_prepare_message(h, draft).code == GEN2_OK);
@@ -70,22 +71,22 @@ int main(int argc, char **argv) {
     assert(gen2_v1_report(h, buf, sizeof buf).code == GEN2_OK && !strcmp(previous, buf));
     assert(gen2_v1_start(h, draft, 0).code == GEN2_INVALID);
     receipt(h, "Prepared");
-    answer(h, draft, 1);
+    answer(h, draft, 1, 1);
     assert(gen2_v1_prepare_message(h, draft).code == GEN2_OK);
     receipt(h, "Prepared");
-    answer(h, "A private question. Name a pink fruit.", 0);
+    answer(h, "A private question. Name a pink fruit.", 1, 0);
     assert(gen2_v1_prepare_message(h, draft).code == GEN2_OK);
     receipt(h, "Prepared");
     assert(gen2_v1_withdraw(h).code == GEN2_OK);
     assert(gen2_v1_withdraw(h).code == GEN2_IDLE);
-    answer(h, draft, 0);
+    answer(h, draft, 0, 0);
     assert(gen2_v1_prepare_message(h, draft).code == GEN2_OK);
-    answer(h, draft, -1);
+    answer(h, draft, 1, -1);
     gen2_host_signals power = { GEN2_MEMORY_NORMAL, GEN2_THERMAL_NOMINAL, 1, 1, 0 };
     assert(gen2_v1_prepare_message(h, draft).code == GEN2_OK);
     receipt(h, "Prepared");
     assert(gen2_v1_signals(h, power).code == GEN2_OK);
-    answer(h, draft, 0);
+    answer(h, draft, 1, 0);
     assert(gen2_v1_prepare_message(h, draft).code == GEN2_OK);
     receipt(h, "HostBusy");
     assert(gen2_v1_withdraw(h).code == GEN2_OK);

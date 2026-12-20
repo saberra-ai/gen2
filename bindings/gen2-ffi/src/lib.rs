@@ -128,7 +128,7 @@ struct Conversation {
 }
 struct Worker {
     #[cfg(feature = "llama")]
-    _preparation: Option<Box<gen2::planning::QueuedMessage>>,
+    preparation: Option<Box<gen2::planning::QueuedMessage>>,
     request_id: Option<RequestId>,
     cancel: Canceller,
     events: Receiver<(i32, String)>,
@@ -178,7 +178,7 @@ impl Worker {
         };
         Ok(Self {
             #[cfg(feature = "llama")]
-            _preparation: conversation.preparation.take(),
+            preparation: conversation.preparation.take(),
             request_id,
             cancel,
             events,
@@ -518,10 +518,14 @@ pub unsafe extern "C" fn gen2_v1_start(id: u64, prompt: *const c_char, tokens: u
                 ));
             }
             let worker = Worker::start(model.clone(), c, unsafe { text(prompt) }?, tokens)?;
+            #[cfg(feature = "llama")]
+            let value = u64::from(worker.preparation.is_some());
+            #[cfg(not(feature = "llama"))]
+            let value = 0;
             c.latest = worker.request_id;
             c.pending_analysis = None;
             c.active = Some(worker);
-            Ok(status(OK))
+            Ok(Reply { code: OK, value })
         })
     })
 }

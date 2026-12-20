@@ -86,7 +86,9 @@ the receipt releases the worker's residency pin. Submit immediately once
 the user decides. Waiting on the receipt then would add preparation time.
 
 The previous execution report stays available until a successful start.
-A rejected start keeps the hint. An accepted start consumes it, so reading
+A rejected start keeps the hint. On success, `value` is 1 if the turn took a
+hint and 0 otherwise. A hint can be pending, ineligible or stale at this
+point. An accepted start consumes it, so reading
 or withdrawing it returns `GEN2_IDLE`. Once the turn drains, look for
 `kv_reuse.PreparedMessage` in its report. Edits, eviction or a host veto
 can invalidate the prepared scores. `gen2_v1_cancel` applies to the real

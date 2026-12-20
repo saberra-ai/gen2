@@ -67,6 +67,9 @@ async def confirm(chat, draft, wait_for_confirmation):
 ```
 
 `chat.preparation()` returns a receipt or `None` while pending or idle.
+When a stream takes a hint, Python checks for the first event at 1 ms
+intervals up to three times, then returns to its normal 5 ms interval.
+The event loop can delay any of these checks.
 Submit the real text as soon as it is available. The receipt records work
 done before submission. Check `chat.report()["kv_reuse"]` after completion
 for the actual reuse. Only one hint can be outstanding. Older native v1
