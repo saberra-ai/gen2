@@ -56,6 +56,17 @@ def check_foreground(row, reused):
             and report["outcome"] == "Stop" and report["text_events"] == 1
             and report["first_reasoning_us"] is report["first_tool_call_us"] is None
             and decode["pulls"] == 2, "unexpected answer or decode work")
+    check_times(row)
+    adaptive_steps(stats, 0)
+    require(stats["steps"] == 1 and stats["batch_tokens"] == [2090 - reused]
+            and stats["measured_steps"] == stats["measured_tokens"] == stats["first_text_requests"] == 0
+            and stats["max_step_us"] == row["controller"]["cooperative_prefill_us"],
+            "wrong foreground work")
+    check_controller(row["controller"], row["caller_release_us"])
+
+
+def check_times(row):
+    report, decode = row["report"], row["decode"]
     visible, complete, release = (row[k] for k in ("caller_visible_us", "caller_complete_us", "caller_release_us"))
     backend, first, elapsed = (report[k] for k in ("backend_first_token_us", "first_visible_us", "elapsed_us"))
     sample = decode["first_sample"]
@@ -66,12 +77,6 @@ def check_foreground(row, reused):
             <= decode["max_us"] <= decode["total_us"] <= elapsed <= complete
             and decode["first_us"] <= backend <= first <= visible <= complete <= release
             and first <= elapsed, "invalid foreground timing")
-    adaptive_steps(stats, 0)
-    require(stats["steps"] == 1 and stats["batch_tokens"] == [2090 - reused]
-            and stats["measured_steps"] == stats["measured_tokens"] == stats["first_text_requests"] == 0
-            and stats["max_step_us"] == row["controller"]["cooperative_prefill_us"],
-            "wrong foreground work")
-    check_controller(row["controller"], release)
 
 
 def metric(times, baseline):
@@ -123,14 +128,18 @@ def replay(rows, model, trials=20, single_batch=False):
 
 def check_profile(rows, model):
     profile = rows[0]["profile"]
+    check_device(profile, model)
+    require(profile["history"] == 2048 and profile["addition"] == 32, "unexpected history or addition")
+    return profile
+
+
+def check_device(profile, model):
     offload = profile["offload"]
     require(profile["model"] == model and profile["sha256"] == PINS[model]["sha256"]
             and profile["native"] == NATIVE and profile["debug"] is False
             and offload["backend"] == "MTL" and offload["device"] == "Apple M4 Pro" and offload["layers"] == 29
             and offload["layers"] == offload["total"]
-            and profile["attention"] == "auto" and profile["history"] == 2048
-            and profile["addition"] == 32, "expected pinned release Metal workload")
-    return profile
+            and profile["attention"] == "auto", "expected pinned release Metal workload")
 
 
 def interruptions(rows, model, trials=20):

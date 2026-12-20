@@ -150,15 +150,7 @@ impl Session {
         let boundary = self.stable_boundary(messages, &tokens, true)?;
         let mut guard = self.state.lock();
         let state = guard.as_mut().ok_or(Ineligible)?;
-        if state.microphone.is_some()
-            || state
-                .staged
-                .as_ref()
-                .and_then(|staged| staged.owner.upgrade())
-                .is_some_and(|owner| owner.prompt.get().is_some_and(|hint| hint.owns_suffix()))
-            || state.prefill.is_some()
-            || state.cur_pos <= 0
-        {
+        if state.microphone.is_some() || state.prefill.is_some() || state.cur_pos <= 0 {
             return Err(Ineligible);
         }
         let previous = prompt.prefilled.lock();
@@ -169,10 +161,25 @@ impl Session {
         let common =
             super::TextPrompt::matching_prefix(&previous, &state.generated, committed, &tokens);
         drop(previous);
-        let retained = state
-            .staged
-            .as_ref()
-            .map_or(common, |s| s.retained.min(common));
+        let staged = state.staged.as_ref();
+        let owner = staged.and_then(|s| s.owner.upgrade());
+        let parent = owner.as_ref().and_then(|clock| clock.prompt.get());
+        let retained = if request.extending() {
+            let base = staged.ok_or(PromptStatus::Revoked)?.retained;
+            if base > common || base == 0 {
+                return Err(Ineligible);
+            }
+            request.extension_boundary(
+                parent.ok_or(PromptStatus::Revoked)?,
+                base,
+                tokens[base..].iter().map(|t| t.0),
+            )?
+        } else {
+            if parent.is_some_and(|hint| hint.owns_suffix()) {
+                return Err(Ineligible);
+            }
+            staged.map_or(common, |s| s.retained.min(common))
+        };
         if retained == 0 || retained >= boundary || retained > state.cur_pos as usize {
             return Err(Ineligible);
         }
@@ -183,10 +190,15 @@ impl Session {
             state.cur_pos as usize - retained,
         )?;
         let restored = state.retain_kv(retained);
-        state.staged = Some(super::StagedPrefix {
-            retained: restored,
-            owner: Arc::downgrade(clock),
-        });
+        if request.extending() && restored > 0 {
+            state.staged.as_mut().ok_or(Ineligible)?.extension = Some(Arc::downgrade(clock));
+        } else {
+            state.staged = Some(super::StagedPrefix {
+                retained: restored,
+                owner: Arc::downgrade(clock),
+                extension: None,
+            });
+        }
         if restored == 0 {
             return Err(Ineligible);
         }
@@ -399,7 +411,7 @@ fn a_staged_input_is_never_a_conversation_snapshot() {
     let original = std::fs::read(&path).unwrap();
     let clock = Arc::new(crate::planning::ControllerClock::default());
     let request = Cache::default().new_prompt_request(true);
-    request.user_prefix.set(()).unwrap();
+    request.user_prefix.set(1).unwrap();
     clock.prompt.set(request.clone()).unwrap();
     let mut messages = vec![
         Message::assistant_structured("apple", None),
@@ -451,7 +463,7 @@ fn resident_continuation_reserves_the_new_output_limit() {
         .unwrap();
     let clock = Arc::new(crate::planning::ControllerClock::default());
     let request = crate::kv::Cache::default().new_prompt_request(true);
-    request.user_prefix.set(()).unwrap();
+    request.user_prefix.set(1).unwrap();
     clock.prompt.set(request.clone()).unwrap();
     let reply = Message::assistant_structured("Red.", None);
     session

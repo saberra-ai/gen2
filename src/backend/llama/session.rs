@@ -546,6 +546,7 @@ pub(crate) struct DecodeState {
 struct StagedPrefix {
     retained: usize,
     owner: std::sync::Weak<crate::planning::ControllerClock>,
+    extension: Option<std::sync::Weak<crate::planning::ControllerClock>>,
 }
 
 impl DecodeState {
@@ -2472,8 +2473,16 @@ impl BackendSession for Session {
 
     fn withdraw_prefix(&self) {
         if let Some(state) = self.state.lock().as_mut()
-            && state.staged.is_some()
+            && let Some(staged) = &mut state.staged
         {
+            if let Some(next) = staged.extension.take()
+                && next
+                    .upgrade()
+                    .and_then(|clock| clock.prompt.get()?.report())
+                    .is_some_and(|r| r.status == crate::kv::PromptStatus::Prepared)
+            {
+                staged.owner = next;
+            }
             state.prefill = None;
         }
     }

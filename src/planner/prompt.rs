@@ -84,7 +84,7 @@ impl Model {
     /// Prepare part of the next user message on this session's idle text
     /// context. Queue it with [`PromptHint::start_user_prefix`] and keep the
     /// hint through submission. Only this session can consume it. No snapshot
-    /// is made and extensions are ineligible.
+    /// is made. Use [PromptHint::extend] for a longer authorized draft.
     pub fn resident_prompt_hint(&self) -> PromptHint {
         self.new_hint(true)
     }
@@ -189,12 +189,14 @@ impl PromptHint {
         {
             return Ineligible;
         }
-        if self.request.resident
-            && (text.is_none()
-                || self.request.extending()
-                || !session.can_prepare_on(self.model.engine(), self.thinking))
-        {
-            return Ineligible;
+        if self.request.resident {
+            let Some(text) = text else { return Ineligible };
+            if !session.can_prepare_on(self.model.engine(), self.thinking) {
+                return Ineligible;
+            }
+            if let Err(status) = self.request.check_growth(text.len()) {
+                return status;
+            }
         }
         self.request.status()
     }
@@ -262,7 +264,7 @@ impl PromptHint {
         };
         if let Some(text) = text {
             messages.push(Message::user(text));
-            let _ = self.request.user_prefix.set(());
+            let _ = self.request.user_prefix.set(text.len());
         }
         let chat_id = if self.request.resident {
             let owner = session.lifetime.as_ref().ok_or(Ineligible)?;

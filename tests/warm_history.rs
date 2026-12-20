@@ -18,6 +18,9 @@ use std::{
 const HISTORY: usize = 2048;
 const ADDITION: usize = 32;
 
+#[path = "warm_history/growing.rs"]
+mod growing;
+
 fn history(model: &Model, repeats: usize) -> (Session, usize) {
     let mut session = Session::new();
     let seed = "Identify the repeated fruit in one word.".to_owned() + &" apple".repeat(repeats);
@@ -45,13 +48,32 @@ struct Measurement {
 
 fn foreground(model: &Model, session: &mut Session, trial: usize, case: &str) -> Measurement {
     let input = " apple".repeat(ADDITION);
+    let mut result = measure_response(model, session, trial, case, input, 4);
+    result.sample["correct"] = json!(
+        result
+            .text
+            .trim()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("apple")
+    );
+    result
+}
+
+fn measure_response(
+    model: &Model,
+    session: &mut Session,
+    trial: usize,
+    case: &str,
+    input: String,
+    limit: usize,
+) -> Measurement {
     let start = Instant::now();
     let mut stream = model
         .turn(session)
         .user(input)
         .greedy()
         .reasoning(ThinkingMode::Off)
-        .max_tokens(4)
+        .max_tokens(limit)
         .stream()
         .unwrap();
     assert!(stream.any(|e| matches!(e.unwrap(), Event::TextDelta(t) if !t.is_empty())));
@@ -86,7 +108,6 @@ fn foreground(model: &Model, session: &mut Session, trial: usize, case: &str) ->
         "caller_complete_us":complete,"caller_release_us":released,
         "prefill":runtime.prefill_stats(report.request_id),
         "decode":decode,
-        "correct":text.trim().trim_end_matches('.').eq_ignore_ascii_case("apple"),
     });
     Measurement {
         text,

@@ -756,22 +756,24 @@ pub fn reply(model: &Model, chat: &mut Session, draft: &str,
 
 Use the same reasoning mode on the previous turn, hint and submission. `explain_user_prefix` checks eligibility. The controller checks the live owner, available slot and rendered input. A fork, evicted session, dropped history, media, tools or draft model can make the hint ineligible. Send the real request normally in every case.
 
-- Keep both handles until the turn starts, or collect the result earlier with `work.try_finish()` and keep the hint. An uncollected handle keeps the model pinned. Collect it promptly or drop it to withdraw the work. Call `hint.revoke()` if the prediction changes. Start a fresh hint after withdrawal. Only shared checkpoints support `extend()`.
+- Keep both handles until the turn starts, or collect the result earlier with `work.try_finish()` and keep the hint. An uncollected handle keeps the model pinned. Collect it promptly or drop it to withdraw the work. Call `hint.revoke()` if the prediction changes. Start a fresh hint after withdrawal. For a longer draft, keep the last completed hint alive and call [`extend()`](#prepare-text-while-the-input-grows).
 - A foreground request can interrupt preparation between batches of up to eight tokens. The worker can return `Busy`. A native call already in progress may delay takeover. Use [`ready_by`](#decide-whether-a-hint-has-time-to-finish) to set a publication cutoff and let the planner skip a likely late update before it changes the live context.
 - `Prepared` means Gen2 evaluated a candidate prefix without sampling a reply. Its byte count is zero because Gen2 copied no snapshot. The context still occupies memory. A staged context cannot be saved as a KV snapshot until a real turn reconciles it. The saved conversation contains only committed messages.
-- The next append compares actual token IDs and reuses only the matching prefix. Check `KvReuse::WarmAppend(n)` on the turn. Compare it with `hint.restored_tokens()` for the original boundary. An edit can preserve part of the gain. A withdrawal, cache clear or host veto prevents use of the draft. Continuing without any new user message restores the previous input and sampled tokens.
+- The next append compares actual token IDs and reuses only the matching prefix. Check `KvReuse::WarmAppend(n)` on the turn. The first hint's `restored_tokens()` gives the committed boundary. Each successful extension reports the previous hint's prepared boundary. An edit can preserve part of the gain. A withdrawal, cache clear or host veto prevents use of the draft. Continuing without any new user message restores the previous input and sampled tokens.
 
 Compare `hint.prefill_stats()` after release with the time available before submission. The [paired Metal trials](../benches/results/embedded/latency/resident/README.md) include waiting for preparation, hiding it behind user input, editing, withdrawing and interrupting the worker. If the user has already submitted, start the real turn directly.
 
 ### Prepare text while the input grows
 
-An editor can prepare a long, stable part of the next user message on a worker. Pass only text the app is authorized to process before submission. Use a private shared-prompt cache and a spare session slot as above. Keep the hint alive through the real turn. The app still submits the entire message.
+An editor can prepare the stable part of an authorized draft on a worker. Send the entire known input with each update. Keep the previous hint alive until the update succeeds. Submit the complete message immediately when the user is ready, even during an update.
+
+Use `resident_prompt_hint()` on a warm conversation with one slot. For a shared checkpoint, use `prompt_hint()` instead in `first_draft` and supply a private cache and a spare slot. These functions block their worker until preparation finishes. Use `start_user_prefix` and poll `try_finish` for an event loop.
 
 ```rust
 use gen2::{Model, Session, model::ThinkingMode, planning::{PromptHint, PromptStatus}};
 
 fn first_draft(model: &Model, chat: &Session, text: &str) -> Option<PromptHint> {
-    let hint = model.prompt_hint().reasoning(ThinkingMode::Off);
+    let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
     let result = hint.prepare_user_prefix(chat, text);
     (result.status == PromptStatus::Prepared).then_some(hint)
 }
@@ -786,7 +788,13 @@ fn longer_draft(hint: &mut PromptHint, chat: &Session, text: &str) -> PromptStat
 }
 ```
 
-Pass the full known text on each update. An empty conversation is fine. Use `explain_user_prefix` to check eligibility before scheduling the worker. Tokenization, available slots and final checkpoint size are checked during preparation. A small edit may leave the last whole batch unchanged and return `Resident`. Coalesce edits before starting more work.
+For a live session, coalesce edits until the input grows in bytes. The planner checks the actual rendered tokens, live owner and new boundary before queuing more tokens. An edit within the prepared prefix or no advance can return `Ineligible`. Revoke an obsolete hint and start fresh if needed. The worker only evaluates the new suffix. The committed history stays intact. A foreground request that interrupts an extension can reuse the last completed prefix if still authorized and matching. A successful update transfers ownership to the new hint. Revoking that hint discards the entire draft.
+
+On the [16-token writing workload](../benches/results/embedded/latency/resident/growing/README.md), both models needed 23 new tokens per update. The first hint and each extension still take time. Start them during idle time and use a fresh `ready_by` deadline per update. If the message is already complete, submit it directly.
+
+#### Shared checkpoints
+
+With `prompt_hint()`, an empty conversation is fine. Use `explain_user_prefix` to check eligibility before scheduling the worker. Tokenization, available slots and final checkpoint size are checked during preparation. A small edit may leave the last whole batch unchanged and return `Resident`. Coalesce edits before starting more work.
 
 The worker renders the message with an additional character to find a candidate boundary before the template closes the user message. Only tokens from the original input enter the native context. An extension must match the saved token prefix, execution configuration and owner, then advance by at least one whole batch. An edit inside that prefix cannot reuse the checkpoint. Revoke an obsolete hint and start a fresh one when appropriate. Neither step appends messages or generates a reply.
 

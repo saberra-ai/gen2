@@ -19,7 +19,7 @@ Each row covers 20 requests after a warmup. All times are **milliseconds**. Firs
 | Llama | revoked | 42 | 83.430 | 92.799 | -7.947 | 106.123 | 122.110 | 212.103 | 20/20 |
 | Llama | edited | 25 | 52.120 | 63.317 | -38.965 | 76.655 | 121.941 | 178.542 | 20/20 |
 
-The foreground always evaluated one batch. All four cases used the same 2,090-token rendered prompt, returned the same one-token answer within each model and stopped on the next pull. Across the 20 matched submissions per model, preparation won 20 times on Qwen and 20 times on Llama. Its effect on [longer replies](../../decode/README.md) remains unmeasured.
+The foreground always evaluated one batch. All four cases used the same 2,090-token rendered prompt, returned the same one-token answer within each model and stopped on the next pull. Across the 20 matched submissions per model, preparation won 20 times on Qwen and 20 times on Llama. The [growing input comparison](growing/README.md) measures a separate 16-token writing task and isolates time after first text.
 
 - Qwen retained 2,043 tokens from history. The worker added 35, leaving 12 for submission. Llama retained 2,048 and added 34, leaving eight. Chat formatting accounts for tokens beyond the 32-token addition.
 - An edit left 2,061 reusable tokens on Qwen and 2,065 on Llama. Both discarded 17 tokens of work. Withdrawal after publication discarded the entire addition. The previous conversation stayed usable. Device activity before submission can affect the withdrawn case even with the same retained token count.

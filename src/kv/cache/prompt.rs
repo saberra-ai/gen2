@@ -4,7 +4,7 @@ use crate::planning::PromptExecution;
 use bytes::Bytes;
 use serde::Serialize;
 use std::sync::{
-    Arc, OnceLock,
+    Arc, OnceLock, Weak,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -68,9 +68,9 @@ pub(crate) struct PromptRequest {
     revoked: Arc<AtomicBool>,
     pub(crate) resident: bool,
     suffix: parking_lot::Mutex<Option<Vec<i32>>>,
-    parent: Option<Arc<AtomicBool>>,
+    parent: Option<Weak<Self>>,
     restored: OnceLock<usize>,
-    pub(crate) user_prefix: OnceLock<()>,
+    pub(crate) user_prefix: OnceLock<usize>,
     pub(crate) deadline: OnceLock<crate::planning::PromptDeadline>,
     report: OnceLock<PromptReport>,
 }
@@ -100,7 +100,7 @@ impl Cache {
 }
 
 impl PromptRequest {
-    pub(crate) fn successor(&self) -> Arc<Self> {
+    pub(crate) fn successor(self: &Arc<Self>) -> Arc<Self> {
         Arc::new(Self {
             cache: self.cache.clone(),
             generation: self.generation,
@@ -108,7 +108,7 @@ impl PromptRequest {
             revoked: Arc::default(),
             resident: self.resident,
             suffix: Default::default(),
-            parent: Some(self.cancel()),
+            parent: Some(Arc::downgrade(self)),
             restored: OnceLock::new(),
             user_prefix: OnceLock::new(),
             deadline: OnceLock::new(),
@@ -118,6 +118,45 @@ impl PromptRequest {
 
     pub(crate) fn extending(&self) -> bool {
         self.parent.is_some()
+    }
+
+    pub(crate) fn check_growth(&self, bytes: usize) -> Result<(), PromptStatus> {
+        if let Some(parent) = &self.parent {
+            let parent = parent.upgrade().ok_or(PromptStatus::Revoked)?;
+            if parent.user_prefix.get().is_none_or(|&n| n >= bytes) {
+                return Err(PromptStatus::Ineligible);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn extension_boundary(
+        &self,
+        owner: &Arc<Self>,
+        base: usize,
+        suffix: impl Iterator<Item = i32>,
+    ) -> Result<usize, PromptStatus> {
+        use PromptStatus::*;
+        if !self
+            .parent
+            .as_ref()
+            .is_some_and(|p| p.ptr_eq(&Arc::downgrade(owner)))
+        {
+            return Err(Revoked);
+        }
+        let tokens = owner
+            .report()
+            .filter(|r| r.status == Prepared)
+            .ok_or(Revoked)?
+            .tokens;
+        let guard = owner.suffix.lock();
+        let previous = guard.as_ref().ok_or(Revoked)?;
+        if base + previous.len() != tokens
+            || !suffix.take(previous.len()).eq(previous.iter().copied())
+        {
+            return Err(Ineligible);
+        }
+        Ok(tokens)
     }
 
     pub(crate) fn restored(&self) -> usize {
@@ -161,6 +200,7 @@ impl PromptRequest {
                 self.status(),
                 PromptStatus::Eligible | PromptStatus::CacheBusy
             )
+            && self.suffix.lock().is_some()
     }
 
     pub(crate) fn take_suffix(&self) -> Option<Vec<i32>> {
@@ -207,7 +247,27 @@ impl PromptRequest {
             self.finish(status);
             return;
         }
-        let Some(length) = self.suffix.lock().as_ref().map(Vec::len) else {
+        let parent;
+        let mut inherited = if let Some(origin) = &self.parent {
+            let Some(owner) = origin.upgrade() else {
+                return self.finish(PromptStatus::Revoked);
+            };
+            parent = owner;
+            let buffer = parent.suffix.lock();
+            if buffer.is_none()
+                || parent.revoked.load(Ordering::Acquire)
+                || !parent.report().is_some_and(|r| {
+                    r.status == PromptStatus::Prepared && r.tokens == self.restored()
+                })
+            {
+                return self.finish(PromptStatus::Revoked);
+            }
+            Some(buffer)
+        } else {
+            None
+        };
+        let mut suffix = self.suffix.lock();
+        let Some(delta) = suffix.as_mut() else {
             self.finish(PromptStatus::Failed);
             return;
         };
@@ -219,13 +279,18 @@ impl PromptRequest {
             .report
             .set(PromptReport {
                 status: PromptStatus::Prepared,
-                tokens: self.restored() + length,
+                tokens: self.restored() + delta.len(),
                 bytes: 0,
             })
             .is_ok()
-            && let Some(deadline) = self.deadline.get()
         {
-            deadline.published(state.signals.schedule().host, 0, at);
+            if let Some(mut previous) = inherited.as_mut().and_then(|guard| guard.take()) {
+                previous.append(delta);
+                *delta = previous;
+            }
+            if let Some(deadline) = self.deadline.get() {
+                deadline.published(state.signals.schedule().host, 0, at);
+            }
         }
     }
 
@@ -261,6 +326,15 @@ impl PromptRequest {
             return DeadlineExceeded;
         }
         if self.resident {
+            if self.report.get().is_none()
+                && self.parent.as_ref().is_some_and(|p| {
+                    p.upgrade().is_none_or(|parent| {
+                        parent.revoked.load(Ordering::Acquire) || parent.suffix.lock().is_none()
+                    })
+                })
+            {
+                return Revoked;
+            }
             return if state.signals.schedule().prewarm_allowed {
                 Eligible
             } else {
@@ -275,7 +349,10 @@ impl PromptRequest {
         }
         let live = state.prepared.as_ref().filter(|p| !p.expired());
         if let Some(parent) = &self.parent {
-            if !live.is_some_and(|p| Arc::ptr_eq(parent, &p.owner)) {
+            if !parent
+                .upgrade()
+                .is_some_and(|r| live.is_some_and(|p| Arc::ptr_eq(&r.revoked, &p.owner)))
+            {
                 return Revoked;
             }
         } else if live.is_some() {
@@ -628,6 +705,64 @@ mod tests {
             assert_eq!(r.report(), Some(ready));
             assert_eq!(cache.stats().prompt, PromptStats::default());
             assert_eq!(cache.stats().memory_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn resident_extensions_transfer_only_the_exact_parent_once() {
+        use PromptStatus::*;
+        let cache = Cache::new(Some(KvCachePolicy::disabled())).unwrap();
+        let parent = cache.new_prompt_request(true);
+        parent.stage(100, vec![1, 2]);
+        parent.publish_resident();
+        let original = parent.report();
+        let next = parent.successor();
+        let sibling = parent.successor();
+        let boundary =
+            |owner, base, ids: [i32; 3]| next.extension_boundary(owner, base, ids.into_iter());
+        assert_eq!(boundary(&sibling, 100, [1, 2, 3]), Err(Revoked));
+        assert_eq!(boundary(&parent, 99, [1, 2, 3]), Err(Ineligible));
+        assert_eq!(boundary(&parent, 100, [1, 4, 3]), Err(Ineligible));
+        assert_eq!(boundary(&parent, 100, [1, 2, 3]), Ok(102));
+        next.stage(102, vec![3]);
+        sibling.stage(102, vec![4]);
+        next.publish_resident();
+        sibling.publish_resident();
+        assert_eq!(sibling.report().unwrap().status, Revoked);
+        assert_eq!(parent.report(), original);
+        assert!(!parent.owns_suffix());
+        parent.revoke();
+        drop(parent);
+        assert!(next.owns_suffix());
+        let third = next.successor();
+        third.stage(103, vec![5]);
+        third.publish_resident();
+        assert!(next.take_suffix().is_none());
+        assert_eq!(third.take_suffix().unwrap(), [1, 2, 3, 5]);
+        assert!(!third.owns_suffix());
+    }
+
+    #[test]
+    fn interrupted_resident_extensions_never_steal_or_resurrect_the_parent() {
+        let cache = Cache::new(Some(KvCachePolicy::disabled())).unwrap();
+        for action in ["cancel", "revoke", "clear"] {
+            let parent = cache.new_prompt_request(true);
+            parent.stage(100, vec![1, 2]);
+            parent.publish_resident();
+            let child = parent.successor();
+            child.stage(102, vec![3]);
+            match action {
+                "cancel" => child.revoke(),
+                "revoke" => parent.revoke(),
+                _ => cache.clear().unwrap(),
+            }
+            child.publish_resident();
+            assert_eq!(child.report().unwrap().status, PromptStatus::Revoked);
+            assert!(child.take_suffix().is_none());
+            assert_eq!(
+                parent.take_suffix(),
+                (action == "cancel").then(|| vec![1, 2])
+            );
         }
     }
 
