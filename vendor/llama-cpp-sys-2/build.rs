@@ -479,6 +479,7 @@ fn main() {
             "GEN2_LLAMA_PREBUILT conflicts with GEN2_LLAMA_EXPORT"
         );
         native_package("consume", &directory);
+        println!("cargo:gen2_metal_checkpoints=1");
         println!("cargo:gen2_lazy_metal=1");
         println!("cargo:gen2_mapped_vocab=1");
         link_apple(&AppleVariant::MacOS);
@@ -1207,6 +1208,12 @@ fn main() {
     if matches!(target_os, TargetOs::Apple(_)) {
         let cache = std::fs::read_to_string(out_dir.join("build/CMakeCache.txt"))
             .expect("cannot read the configured native build");
+        if cache
+            .lines()
+            .any(|line| line == "GEN2_METAL_CHECKPOINTS:INTERNAL=ON")
+        {
+            println!("cargo:gen2_metal_checkpoints=1");
+        }
         if cache
             .lines()
             .any(|line| line == "GEN2_MAPPED_VOCAB:INTERNAL=ON")

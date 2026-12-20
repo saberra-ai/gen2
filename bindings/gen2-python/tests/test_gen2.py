@@ -98,7 +98,8 @@ class CatalogTests(unittest.TestCase):
     @unittest.skipUnless(MODEL, "requires a local GGUF")
     def test_planner_controls_prefill_across_independent_sessions(self):
         for fields, expected in (({}, "Responsive"), ({"prefill_policy": "first_text"}, "FirstText"),
-                                 ({"prefill_policy": "interruptible"}, "Interruptible")):
+                                 ({"prefill_policy": "interruptible"}, "Interruptible"),
+                                 ({"prefill_policy": "graph_checkpoints"}, "GraphCheckpoints")):
             catalog = {"models": [{"id": "local", "path": MODEL}], **fields}
             with self.subTest(policy=expected), self.ai.open(catalog) as root:
                 root.load()
@@ -108,7 +109,11 @@ class CatalogTests(unittest.TestCase):
                         chat.start("Name a city near a mountain.", 4, greedy=True)
                         self.assertTrue(drain(chat))
                         plan = chat.explain_analyze()["schedule"]
-                        active = "Responsive" if saving and expected == "FirstText" else expected
+                        active = expected
+                        if saving and expected in ("FirstText", "GraphCheckpoints"):
+                            active = "Responsive"
+                        if expected == "GraphCheckpoints" and plan.get("prefill_fallback") == "Unsupported":
+                            active = "Responsive"
                         self.assertEqual(plan["prefill_policy"], active)
                         if active == "Interruptible":
                             self.assertLessEqual(plan["adaptive_prefill_limit"], 4)

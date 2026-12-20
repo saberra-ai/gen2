@@ -187,7 +187,8 @@ def retained_stops(rows):
     require(model in ("qwen3-0.6b", "llama-3.2-3b-instruct"), "unexpected model")
     retained, window = (2043, 16000) if model == "qwen3-0.6b" else (2048, 64000)
     require(type(seed) is int and 0 <= seed < 2**32, "invalid stop seed")
-    policies = ("Responsive", "Interruptible")
+    graph = any(row.get("policy") == "GraphCheckpoints" for row in rows)
+    policies = ("Responsive", "GraphCheckpoints" if graph else "Interruptible")
     rng, previous = seed, 0
     for trial in range(trials + 1):
         rng = (1664525 * rng + 1013904223) % 2**32
@@ -197,6 +198,9 @@ def retained_stops(rows):
             require(row["trial"] == trial and row["profile"] == profile and row["seed"] == seed
                     and positive(row["request"]) and previous < row["request"], "mixed trial order")
             previous = row["request"]
+            if graph:
+                require(row.get("policy") == policy and row["prefill"].get("fallback") is None,
+                        "graph policy changed or fell back")
             boundary = row["boundary"]
             require(boundary["input"] == dict(prompt_tokens=2090, retained_tokens=retained,
                     max_tokens=4, prefill_policy=policy), "wrong retained boundary")
@@ -278,6 +282,7 @@ def _stop_times(rows):
     submitted = [r["controller"]["cancel_to_release_us"] for r in stops if "prefill" in r["native"]]
     require(submitted, "no acknowledged cancellations after prompt submission")
     return dict(completed=len(done), cancelled=len(stops), races=len(rows) - len(done) - len(stops),
+                first_median_us=median(r["caller_visible_us"] for r in done),
                 first_p95_us=p95([r["caller_visible_us"] for r in done]),
                 complete_p95_us=p95([r["caller_complete_us"] for r in done]),
                 call_p95_us=p95([r["stop"]["call_us"] for r in stops]),

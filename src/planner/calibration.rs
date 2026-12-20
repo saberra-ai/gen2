@@ -74,6 +74,7 @@ impl super::PrefillPolicy {
             Self::Responsive => 1,
             Self::FirstText => 2,
             Self::Interruptible => 3,
+            Self::GraphCheckpoints => 4,
         }
     }
 }

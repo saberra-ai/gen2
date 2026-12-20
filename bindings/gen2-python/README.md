@@ -84,7 +84,8 @@ with ai.open(catalog) as chat:
 ```
 
 The [available preferences](../gen2-ffi/README.md#choose-a-prompt-processing-policy)
-include `first_text` for earlier output on a quiet Metal device.
+include `first_text` for earlier output on a quiet Metal device and
+`graph_checkpoints` for cancellation inside a prompt batch on macOS.
 The default is `responsive`. Compare both first text and cancellation
 on your workload before changing it.
 

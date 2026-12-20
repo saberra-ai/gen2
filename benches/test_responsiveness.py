@@ -185,6 +185,24 @@ class ResponsivenessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "forecast"):
             responsiveness.digit_completion(rows)
 
+    def test_graph_stops_use_one_prompt_batch_and_no_fallback(self):
+        for model in ("qwen", "llama"):
+            rows = records(f"stops/graph/{model}.jsonl")
+            metrics = responsiveness.retained_stops(rows)
+            self.assertEqual(set(metrics), {"Responsive", "GraphCheckpoints"})
+            for group in metrics.values():
+                self.assertEqual((group["completed"], group["cancelled"], group["races"]),
+                                 (30, 30, 0))
+                self.assertEqual(group["recovery_checks"], 3)
+            row = next(r for r in rows if r["policy"] == "GraphCheckpoints")
+            row["prefill"]["fallback"] = "Contention"
+            with self.assertRaisesRegex(ValueError, "fell back"):
+                responsiveness.retained_stops(rows)
+            del row["prefill"]["fallback"]
+            row["native"]["prefill"]["calls"] = 2
+            with self.assertRaisesRegex(ValueError, "live batch limit"):
+                responsiveness.retained_stops(rows)
+
     def test_retained_cancellations_keep_all_work_and_both_controls(self):
         for model in ("qwen", "llama"):
             for launch, seed in (("", 7462), ("-repeat", 4931)):

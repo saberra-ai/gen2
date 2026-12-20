@@ -78,6 +78,10 @@ pub enum PrefillPolicy {
     /// even on short warm turns. This can delay the first token. Native calls
     /// and fixed batches have no wall-time guarantee.
     Interruptible,
+    /// Request cancellation checks inside ordinary Metal prompt batches on
+    /// supported macOS builds. This adds synchronization. Adaptive batch
+    /// sizes stay responsive and each GPU section can still overrun a deadline.
+    GraphCheckpoints,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -490,6 +494,19 @@ impl SchedulePlan {
 
     pub(crate) fn for_prefill(mut self, policy: PrefillPolicy, priority: Priority) -> Self {
         self.requested = policy;
+        if policy == PrefillPolicy::GraphCheckpoints {
+            self.prefill_fallback = if option_env!("GEN2_METAL_CHECKPOINTS").is_none() {
+                Some(PrefillFallback::Unsupported)
+            } else if priority != Priority::Foreground || self.adaptive_prefill_limit.is_some() {
+                Some(PrefillFallback::Host)
+            } else {
+                None
+            };
+            if self.prefill_fallback.is_some() {
+                self.prefill_policy = PrefillPolicy::Responsive;
+                return self;
+            }
+        }
         if policy == PrefillPolicy::Interruptible {
             self.prefill_policy = policy;
             let limit = NonZeroUsize::new(4).unwrap();
@@ -532,7 +549,9 @@ impl SchedulePlan {
                 PrefillPolicy::FirstText
             }
         };
-        self.prefill_fallback = if !eligible || policy == PrefillPolicy::Interruptible {
+        self.prefill_fallback = if !eligible
+            || !matches!(policy, PrefillPolicy::Responsive | PrefillPolicy::FirstText)
+        {
             Some(Incompatible)
         } else if priority != Priority::Foreground || self.adaptive_prefill_limit.is_some() {
             Some(Host)
@@ -669,6 +688,22 @@ impl PrefillStats {
     ) -> SchedulePlan {
         use PrefillFallback::*;
         if let PrefillRequest::Fixed(policy) = request {
+            if policy == PrefillPolicy::GraphCheckpoints {
+                let mut step = plan.for_prefill(policy, Priority::Foreground);
+                step.prefill_fallback = self.fallback.or(step.prefill_fallback).or_else(|| {
+                    if !quiet {
+                        Some(Contention)
+                    } else if plan.cpu_prefill || window().is_none() {
+                        Some(Unsupported)
+                    } else {
+                        None
+                    }
+                });
+                if step.prefill_fallback.is_some() {
+                    step.prefill_policy = PrefillPolicy::Responsive;
+                }
+                return step;
+            }
             return if quiet || policy == PrefillPolicy::Interruptible {
                 plan.for_prefill(policy, Priority::Foreground)
             } else {
@@ -741,6 +776,68 @@ impl PrefillStats {
                 self.max_limited_tokens = self.max_limited_tokens.max(tokens);
             }
         }
+    }
+}
+
+#[test]
+fn graph_checkpoints_require_a_supported_uncontended_foreground_batch() {
+    use PrefillFallback::*;
+    use PrefillPolicy::*;
+    let normal = HostState::default().schedule();
+    let request = PrefillRequest::Fixed(GraphCheckpoints);
+    let available = option_env!("GEN2_METAL_CHECKPOINTS").is_some();
+    let stats = PrefillStats::default();
+    let step = |plan, quiet, window| stats.at_boundary(plan, request, quiet, || window);
+    let warm = Some((2048, 42));
+    let live = step(normal, true, warm);
+    assert_eq!(
+        live.prefill_policy,
+        if available {
+            GraphCheckpoints
+        } else {
+            Responsive
+        }
+    );
+    assert_eq!(live.prefill_fallback, (!available).then_some(Unsupported));
+    let mut interrupted = stats;
+    interrupted.observe(step(normal, false, warm), 1, Some(8));
+    let resumed = interrupted.at_boundary(normal, request, true, || warm);
+    assert_eq!(resumed.prefill_policy, Responsive);
+    assert_eq!(resumed.prefill_fallback, interrupted.fallback);
+    assert_eq!(
+        normal
+            .for_request(
+                PrefillRequest::Trial(GraphCheckpoints),
+                Priority::Foreground,
+                true,
+                Some(4)
+            )
+            .prefill_fallback,
+        Some(Incompatible)
+    );
+    let mut cpu = normal;
+    cpu.cpu_prefill = true;
+    let restricted = HostState {
+        thermal: Some(Thermal::Fair),
+        ..Default::default()
+    }
+    .schedule();
+    for (plan, reason) in [
+        (step(cpu, true, warm), Unsupported),
+        (step(normal, true, None), Unsupported),
+        (step(normal, false, warm), Contention),
+        (step(restricted, true, warm), Host),
+        (
+            normal.for_prefill(GraphCheckpoints, Priority::Background),
+            Host,
+        ),
+    ] {
+        assert_eq!(plan.prefill_policy, Responsive);
+        assert_eq!(
+            plan.prefill_fallback,
+            Some(if available { reason } else { Unsupported })
+        );
+        assert_eq!(plan.prefill_request(), PrefillRequest::default());
     }
 }
 

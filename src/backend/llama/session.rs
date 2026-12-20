@@ -164,6 +164,16 @@ impl<'a> DepCtx<'a> {
         cancel: &AtomicBool,
         phase: NativePhase,
     ) -> Result<(), ExecError> {
+        self.submit(batch, cancel, phase, false)
+    }
+
+    fn submit(
+        &mut self,
+        batch: &mut LlamaBatch<'_>,
+        cancel: &AtomicBool,
+        phase: NativePhase,
+        checkpoints: bool,
+    ) -> Result<(), ExecError> {
         ExecError::check_cancelled(cancel)?;
         let result = super::timed_submission(phase, |timing| {
             let submitted = if timing && matches!(phase, NativePhase::Prefill | NativePhase::Decode)
@@ -173,7 +183,9 @@ impl<'a> DepCtx<'a> {
                 None
             };
             let result = match self {
-                Self::Plain { ctx, cpu: true, .. } => ctx.decode_cancellable(batch, cancel),
+                Self::Plain { ctx, cpu, .. } if *cpu || checkpoints => {
+                    ctx.decode_cancellable(batch, cancel)
+                }
                 _ => self.deref_mut().decode(batch),
             };
             (result, submitted)
@@ -567,7 +579,12 @@ impl TextPrefill {
             if metal && pos > 0 && self.cursor == 0 && matches!(batch, Batch::Interruptible(_)) {
                 super::timed(NativePhase::PrefillWait, || ctx.synchronize());
             }
-            ctx.decode(&mut self.batch, cancel, NativePhase::Prefill)?;
+            ctx.submit(
+                &mut self.batch,
+                cancel,
+                NativePhase::Prefill,
+                metal && batch == Batch::GraphCheckpoints,
+            )?;
             // Bound speculative work between yields. Ordinary aligned capture
             // needs one synchronization to measure the complete prefix.
             if metal

@@ -1,3 +1,4 @@
+unset(GEN2_METAL_CHECKPOINTS CACHE)
 unset(GEN2_LAZY_METAL CACHE)
 unset(GEN2_MAPPED_VOCAB CACHE)
 if(CMAKE_VERSION VERSION_LESS 3.19)
@@ -156,6 +157,47 @@ macro(gen2_edit_vocab)
     gen2_replace("std::vector<std::string> cache" "gen2_vocab::table<std::string> cache")
 endmacro()
 
+macro(gen2_edit_metal_registry)
+    gen2_replace([=[    if (strcmp(name, "ggml_backend_get_features") == 0) {]=]
+                 [=[    if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
+        return (void *)ggml_backend_metal_set_abort_callback;
+    }
+    if (strcmp(name, "ggml_backend_get_features") == 0) {]=])
+endmacro()
+
+macro(gen2_edit_metal_graph)
+    gen2_replace("enum ggml_status ggml_metal_graph_compute("
+                 "static enum ggml_status gen2_metal_submit(")
+    string(APPEND content [=[
+
+enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    if (!ctx->abort_callback) {
+        return gen2_metal_submit(ctx, gf);
+    }
+
+    const int max_nodes = 96;
+    for (int start = 0; start < gf->n_nodes; ) {
+        if (ctx->abort_callback(ctx->abort_callback_data)) {
+            return GGML_STATUS_ABORTED;
+        }
+        const int end = start + MIN(max_nodes, gf->n_nodes - start);
+        struct ggml_cgraph view = ggml_graph_view(gf, start, end);
+        enum ggml_status status = gen2_metal_submit(ctx, &view);
+        ggml_metal_synchronize(ctx);
+        ctx->gf = NULL;
+        if (status != GGML_STATUS_SUCCESS) {
+            return status;
+        }
+        if (ctx->has_error) {
+            return GGML_STATUS_FAILED;
+        }
+        start = end;
+    }
+    return GGML_STATUS_SUCCESS;
+}
+]=])
+endmacro()
+
 function(gen2_apple)
     if(GEN2_MACOS_VOCAB)
         configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/macos-vocab.h" macos-vocab.h COPYONLY)
@@ -171,6 +213,11 @@ function(gen2_apple)
         gen2_precompile_metal()
     endif()
     if(TARGET ggml-metal AND GGML_METAL_EMBED_LIBRARY)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+            gen2_derive(ggml-metal ggml-metal.cpp gen2-metal.cpp gen2_edit_metal_registry)
+            gen2_derive(ggml-metal ggml-metal-context.m gen2-metal-context.m gen2_edit_metal_graph)
+            set(GEN2_METAL_CHECKPOINTS ON CACHE INTERNAL "Poll cancellation between Metal graph views")
+        endif()
         gen2_derive(ggml-metal ggml-metal-device.m gen2-metal-device.m gen2_edit_metal)
         set(GEN2_LAZY_METAL ON CACHE INTERNAL "Compile Metal on first use")
     endif()

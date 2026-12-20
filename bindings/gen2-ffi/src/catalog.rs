@@ -57,6 +57,7 @@ fn prefill_policy<'de, D: Deserializer<'de>>(
         "responsive" => Ok(PrefillPolicy::Responsive),
         "first_text" => Ok(PrefillPolicy::FirstText),
         "interruptible" => Ok(PrefillPolicy::Interruptible),
+        "graph_checkpoints" => Ok(PrefillPolicy::GraphCheckpoints),
         _ => Err(serde::de::Error::custom("invalid prefill policy")),
     }
 }

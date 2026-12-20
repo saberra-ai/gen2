@@ -55,10 +55,16 @@ fn retained_cancellation() {
     };
     let seed = env::var("GEN2_STOP_SEED").map_or(7462_u32, |s| s.parse().unwrap());
     let mut rng = seed;
+    let alternative = if env::var_os("GEN2_GRAPH_CHECKPOINTS").is_some() {
+        assert_eq!(option_env!("GEN2_METAL_CHECKPOINTS"), Some("1"));
+        GraphCheckpoints
+    } else {
+        Interruptible
+    };
     let mut reference = None;
     for trial in 0..=trials {
         rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-        let mut arms = [Responsive, Interruptible];
+        let mut arms = [Responsive, alternative];
         if trial % 2 != seed as usize % 2 {
             arms.reverse();
         }
@@ -123,6 +129,9 @@ fn retained_cancellation() {
                 assert_eq!(boundary.input.prompt_tokens, 2090);
                 let plan = a.schedule.unwrap();
                 assert_eq!(plan.prefill_policy, policy);
+                if policy == GraphCheckpoints && report.outcome != Outcome::Cancelled {
+                    assert_eq!(a.prefill.as_ref().unwrap().fallback, None);
+                }
                 assert_eq!(boundary.input.retained_tokens, retained);
                 if report.outcome != Outcome::Cancelled || report.kv_reuse.is_some() {
                     assert_eq!(
@@ -152,7 +161,7 @@ fn retained_cancellation() {
                         "terminal_us":(end-sent).as_micros()
                     })
                 });
-                let row = json!({"trial":trial,"profile":profile,"stop":stop_data,
+                let row = json!({"trial":trial,"profile":profile,"stop":stop_data, "policy":policy,
                     "seed":seed,"recovery":follow,"limit":plan.adaptive_prefill_limit,
                     "visible_us":report.first_visible_us, "request":report.request_id,
                     "caller_visible_us":visible,"caller_complete_us":(end-start).as_micros(),

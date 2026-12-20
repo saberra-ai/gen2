@@ -75,7 +75,8 @@ def export(out, dest, metadata):
     lines = (out / "build/CMakeCache.txt").read_text().splitlines()
     cache = {re.sub(r"^([A-Z0-9_]+):[A-Z]+=", r"\1=", line) for line in lines}
     precompile = "ON" if metadata["precompiled_metal"] else "OFF"
-    for flag in [f"GEN2_PRECOMPILE_METAL={precompile}", "GEN2_MAPPED_VOCAB=ON", "GEN2_LAZY_METAL=ON", "GGML_METAL_EMBED_LIBRARY=ON", "GGML_METAL=ON",
+    for flag in [f"GEN2_PRECOMPILE_METAL={precompile}", "GEN2_MAPPED_VOCAB=ON", "GEN2_LAZY_METAL=ON",
+                 "GEN2_METAL_CHECKPOINTS=ON", "GGML_METAL_EMBED_LIBRARY=ON", "GGML_METAL=ON",
                  "GGML_NATIVE=OFF", "GGML_OPENMP_ENABLED=OFF",
                  "CMAKE_OSX_DEPLOYMENT_TARGET=" + metadata["deployment"],
                  "CMAKE_CXX_COMPILER=/usr/bin/c++", "CMAKE_BUILD_TYPE=Release"]:

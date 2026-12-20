@@ -469,6 +469,13 @@ impl CalibrationTrial {
         if !matches!(m, Measurement::Success(_)) {
             return Recorded(m);
         }
+        if a.schedule
+            .is_some_and(|s| s.prefill_policy == crate::planning::PrefillPolicy::GraphCheckpoints)
+            && a.prefill
+                .is_none_or(|stats| stats.fallback.is_some() || stats.adaptive_steps == 0)
+        {
+            return Skipped(TrialSkip::Unsupported);
+        }
         if matches!(kind, TrialKind::Generation) {
             let context = a
                 .generation_context()
@@ -998,9 +1005,15 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut table = Calibration::new(3);
+        let mut table = Calibration::new(4);
         let mut previews = vec![];
-        for policy in [Responsive, Interruptible, FirstText] {
+        let checkpoints = option_env!("GEN2_METAL_CHECKPOINTS")
+            .is_some()
+            .then_some(GraphCheckpoints);
+        for policy in [Responsive, Interruptible, FirstText]
+            .into_iter()
+            .chain(checkpoints)
+        {
             let mut plan = a
                 .schedule
                 .unwrap()
@@ -1011,6 +1024,16 @@ mod tests {
             plan.expected_context = Some(GenerationContext::Created);
             a.schedule = Some(plan);
             assert_eq!(plan.generation_forecast(&table, trial.key()), None);
+            if policy == GraphCheckpoints {
+                let stats = a.prefill.get_or_insert_default();
+                stats.adaptive_steps = 1;
+                stats.fallback = Some(crate::planning::PrefillFallback::Unsupported);
+                assert_eq!(
+                    trial.profile(TrialKind::Generation, &a, true, None).1,
+                    TrialOutcome::Skipped(TrialSkip::Unsupported)
+                );
+                a.prefill.as_mut().unwrap().fallback = None;
+            }
             let (key, result) = trial.profile(TrialKind::Generation, &a, true, None);
             let TrialOutcome::Recorded(sample) = result else {
                 panic!("{result:?}")

@@ -122,7 +122,8 @@ another row in that approval supplies one.
 
 Add `prefill_policy: 'interruptible'` to a catalog to request smaller
 prompt batches. Use `'first_text'` when earlier output on Metal is worth
-potentially slower cancellation. The default is `'responsive'`. Inspect
+potentially slower cancellation. On macOS, `'graph_checkpoints'` lets Metal
+check for a stop during a prompt batch. The default is `'responsive'`. Inspect
 `(await chat.explainAnalyze())?.schedule?.prefill_policy` after the stream
 ends. The [planner](../gen2-ffi/README.md#choose-a-prompt-processing-policy)
 can adjust the preference when the host is busy.

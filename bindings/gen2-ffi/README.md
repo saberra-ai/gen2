@@ -87,9 +87,12 @@ Older libraries that lack the field reject the catalog at open.
 | `responsive` | Default. Adapt prompt batches to the scheduler's step target. |
 | `first_text` | Allow up to 64 tokens per adaptive batch on a quiet Metal device. A running batch can delay cancellation. CPU batch sizing stays unchanged. |
 | `interruptible` | Ask for at most four tokens per adaptive batch when the user is likely to interrupt. This can delay first text. |
+| `graph_checkpoints` | [Check for cancellation inside a Metal prompt batch](../../docs/embedded-runtime.md#stop-inside-a-metal-prompt-batch) on a quiet Mac. This adds synchronization. |
 
 Read `schedule.prefill_policy` in `gen2_v1_explain_analyze` for the dispatch
-decision. Power saving can change `FirstText` to `Responsive`. Check
+decision. Power saving can change `FirstText` or `GraphCheckpoints` to
+`Responsive`. For graph checkpoints, check `schedule.prefill_fallback`
+at dispatch and `prefill.fallback` after release for a live veto. Check
 `prefill.max_adaptive_tokens` after slot release for actual batch sizes.
 Fixed batches can keep their existing sizes. The preference sets no time
 guarantee. Check answer quality when changing batch sizes.

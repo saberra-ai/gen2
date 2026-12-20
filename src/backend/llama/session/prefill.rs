@@ -7,11 +7,13 @@ pub(super) enum Batch {
     Responsive(Option<NonZeroUsize>),
     Interruptible(NonZeroUsize),
     FirstText(usize),
+    GraphCheckpoints,
 }
 
 impl Batch {
     pub(super) fn scheduled(plan: SchedulePlan) -> Self {
         match (plan.prefill_policy, plan.adaptive_prefill_limit) {
+            (PrefillPolicy::GraphCheckpoints, None) => Self::GraphCheckpoints,
             (PrefillPolicy::FirstText, None) => Self::FirstText(plan.first_text_batch),
             (PrefillPolicy::Interruptible, Some(n)) => Self::Interruptible(n),
             (_, limit) => Self::Responsive(limit),
@@ -28,7 +30,7 @@ impl Batch {
 
     pub(super) fn limit(self, capacity: usize, responsive: usize) -> usize {
         match self {
-            Self::Fixed => responsive,
+            Self::Fixed | Self::GraphCheckpoints => responsive,
             Self::FirstText(limit) => capacity.min(limit),
             Self::Interruptible(n) => responsive.min(n.get()),
             Self::Responsive(limit) => limit.map_or(responsive, |n| responsive.min(n.get())),
@@ -45,7 +47,7 @@ impl Batch {
         match self {
             Self::Fixed => capacity,
             Self::FirstText(_) => PROBE_TOKENS.min(capacity),
-            Self::Responsive(_) | Self::Interruptible(_) => {
+            Self::Responsive(_) | Self::Interruptible(_) | Self::GraphCheckpoints => {
                 let next = next_limit(count, elapsed, capacity);
                 if metal {
                     next.max(PROBE_TOKENS.min(capacity))

@@ -114,6 +114,18 @@ test('the catalog rejects invalid prompt policies', async () => {
   }
 })
 
+test('a CPU catalog reports why Metal graph checkpoints did not run', { skip: !small }, async t => {
+  const chat = await conversation(t, {
+    models: [{ id: 'local', path: small }],
+    gpu_layers: 0,
+    prefill_policy: 'graph_checkpoints'
+  })
+  await chat.load()
+  await collect(chat.stream('Name a city.', { tokens: 4, greedy: true }))
+  const { schedule, prefill } = await chat.explainAnalyze()
+  assert.equal(schedule.prefill_fallback ?? prefill?.fallback, 'Unsupported')
+})
+
 test('power saving overrides a request for earlier text', { skip: !small }, async t => {
   const chat = await conversation(t, {
     models: [{ id: 'local', path: small }],

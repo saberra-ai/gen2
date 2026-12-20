@@ -38,8 +38,26 @@ fn params() -> LlamaContextParams {
 #[ignore = "requires a local CPU GGUF in PIO_TEST_MODEL and a fresh process"]
 fn native_abort_is_scoped_to_one_decode() {
     let backend = LlamaBackend::init().unwrap();
-    let model = load_cpu(&backend);
-    let mut ctx = model.new_context(&backend, params()).unwrap();
+    check_native_abort(&backend, load_cpu(&backend));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires an embedded Metal build, a pinned GGUF and a fresh process"]
+fn metal_abort_is_scoped_to_one_decode() {
+    assert_eq!(option_env!("GEN2_METAL_CHECKPOINTS"), Some("1"));
+    let backend = LlamaBackend::init().unwrap();
+    let model = LlamaModel::load_from_file(
+        &backend,
+        env::var_os("PIO_TEST_MODEL").unwrap(),
+        &LlamaModelParams::default().with_n_gpu_layers(99),
+    )
+    .unwrap();
+    check_native_abort(&backend, model);
+}
+
+fn check_native_abort(backend: &LlamaBackend, model: LlamaModel) {
+    let mut ctx = model.new_context(backend, params()).unwrap();
     let tokens = model
         .str_to_token(&" apple".repeat(64), AddBos::Always)
         .unwrap();

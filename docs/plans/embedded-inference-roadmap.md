@@ -361,6 +361,8 @@ For [CPU graph cancellation](../../benches/results/embedded/latency/cpu/README.m
 
 On retained sessions, signal after the backend publishes the reuse boundary. Compare [ordinary and interruptible batches](../../benches/results/embedded/latency/stops/README.md) on the 2,048-token history fixture. Count stops before any new submission separately. Report the cost to first text and completion on matched uninterrupted turns. Retain the default until both responsiveness and delivery meet their targets.
 
+For [Metal graph checkpoints](../embedded-runtime.md#stop-inside-a-metal-prompt-batch), compare the same warm append and stop offsets in one native batch per policy. Prove that stopping inside a graph skips later work and a retry succeeds after detaching the callback. Verify the CPU and host fallbacks, next-turn reconstruction, first text and completion alongside the cancellation clock.
+
 ### 3.2 Let the controller yield between batches
 
 Add an optional incremental preparation operation in `src/backend/traits.rs` and `src/backend/facade.rs`. Default other backends to their current synchronous behavior. Implement it first in `src/backend/llama/session.rs`. Store the token buffer, cursor, native context, and progress on the owning controller thread. Replace repeated front drains with indexed slices. Keep the last-token logits and position rules unchanged.

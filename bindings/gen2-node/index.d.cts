@@ -34,7 +34,7 @@ export interface Catalog {
   first_visible_target_ms?: number
   completion_target_ms?: number
   gpu_layers?: number
-  prefill_policy?: 'responsive' | 'first_text' | 'interruptible'
+  prefill_policy?: 'responsive' | 'first_text' | 'interruptible' | 'graph_checkpoints'
   fallback?: readonly ('cpu' | 'smaller_model' | {
     reduce_context: { prompt_tokens: number, output_tokens: number }
   })[]
@@ -106,12 +106,14 @@ export interface ExecutionAnalysis {
   version: number
   report: ExecutionReport
   schedule: {
-    prefill_policy: 'Responsive' | 'FirstText' | 'Interruptible'
+    prefill_policy: 'Responsive' | 'FirstText' | 'Interruptible' | 'GraphCheckpoints'
+    prefill_fallback?: string
     adaptive_prefill_limit: number | null
     prompt_lookup?: string
     lookup_block_budget_us?: number
     [key: string]: unknown
   } | null
+  prefill?: { fallback?: string, [key: string]: unknown } | null
   decode?: {
     draft?: {
       blocks: number

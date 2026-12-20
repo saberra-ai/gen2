@@ -125,7 +125,7 @@ impl<'model> LlamaContext<'model> {
         self.finish_decode(batch, result)
     }
 
-    /// Decodes the batch while the CPU backend polls `cancel`.
+    /// Decodes while supported backends poll `cancel` between operations or graph sections.
     /// Waits for native work to finish and clears the callback before returning.
     ///
     /// # Errors
