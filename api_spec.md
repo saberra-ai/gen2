@@ -395,6 +395,8 @@ let response = model
     .run()?;
 ```
 
+Independent calls accept the same scheduling controls as a conversation turn. The default priority is foreground. `priority_handle()` controls only the invocation that created it and remains usable after `stream()` starts. A `start_before` deadline limits the wait to begin inference. Use the stream's canceller to interrupt active work. See the [scheduling example](docs/embedded-runtime.md#change-the-priority-of-one-turn).
+
 ### 6.2 Tools in one-shot inference
 
 Tool declarations are valid even without a persistent session:

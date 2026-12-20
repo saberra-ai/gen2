@@ -10,7 +10,7 @@ use super::model::Model;
 use super::response::Response;
 use super::session::Session;
 use super::tool_defs::{ToolDefinition, ToolSet};
-use super::turn::{GenerationOptions, ToolChoice, Turn};
+use super::turn::{GenerationOptions, InvocationSchedule, ToolChoice, Turn};
 
 /// How tools are introduced to a model that is offered them one-shot. The
 /// same wording the agent loop uses, so a model behaves the same either way.
@@ -40,6 +40,7 @@ pub(crate) const TOOL_PROMPT: &str =
 pub struct Generation<'m> {
     model: &'m Model,
     request_id: Option<RequestId>,
+    scheduling: InvocationSchedule,
     input: Input,
     system: Option<String>,
     options: GenerationOptions,
@@ -52,6 +53,7 @@ impl<'m> Generation<'m> {
         Self {
             model,
             request_id: None,
+            scheduling: InvocationSchedule::default(),
             input,
             system: None,
             options: GenerationOptions::default(),
@@ -182,12 +184,31 @@ impl<'m> Generation<'m> {
         self
     }
 
+    /// Schedule this generation as foreground (default) or background work.
+    pub fn priority(mut self, priority: crate::Priority) -> Self {
+        self.scheduling.set_priority(priority);
+        self
+    }
+
+    /// Change this generation's priority while queued or running.
+    /// Take the handle before consuming the builder. Later calls are independent.
+    pub fn priority_handle(&self) -> crate::planning::PriorityHandle {
+        self.scheduling.priority_handle()
+    }
+
+    /// Refuse to begin work at or after this monotonic deadline.
+    /// The deadline does not interrupt inference once it starts.
+    pub fn start_before(mut self, deadline: std::time::Instant) -> Self {
+        self.scheduling.start_before = Some(deadline);
+        self
+    }
+
     /// Preview the schedule for run or stream without staging input or dispatching.
     /// A later structured request adds a schema and is planned at dispatch.
     pub fn explain_schedule(&self) -> crate::planning::SchedulePlan {
         self.options.schedule(
             self.model,
-            crate::Priority::default(),
+            self.scheduling.current_priority(),
             None,
             self.model.loaded().requires_restore(),
             true,
@@ -315,6 +336,7 @@ impl<'m> Generation<'m> {
         }
         let staged = Staged {
             request_id: self.request_id,
+            scheduling: self.scheduling,
             message: self.input.into_message(),
             options: self.options,
             tool_choice: self.tool_choice,
@@ -326,6 +348,7 @@ impl<'m> Generation<'m> {
 /// What a one-shot call stages on its turn.
 pub(crate) struct Staged {
     request_id: Option<RequestId>,
+    scheduling: InvocationSchedule,
     message: crate::types::message::Message,
     options: GenerationOptions,
     tool_choice: ToolChoice,
@@ -334,7 +357,7 @@ pub(crate) struct Staged {
 impl Staged {
     pub(crate) fn turn<'a>(self, model: &'a Model, session: &'a mut Session) -> Turn<'a> {
         Turn::new(model, session, self.request_id)
-            .one_shot()
+            .one_shot(self.scheduling)
             .message(self.message)
             .options(self.options)
             .tool_choice(self.tool_choice)
@@ -374,6 +397,69 @@ mod tests {
     use crate::api::output::FinishReason;
     use crate::api::runtime::Runtime;
     use crate::test_support::{Gate, Script, Step};
+
+    #[test]
+    fn priority_preview_matches_dispatch_and_promotion_reaches_the_next_batch() {
+        use crate::{Priority, planning::PrefillPolicy};
+
+        let runtime = Runtime::builder()
+            .prefill_policy(PrefillPolicy::FirstText)
+            .execution_history(4)
+            .build()
+            .unwrap();
+        let script = Script::new().say(["ok"]);
+        let gate = Gate::new();
+        script.block_next_prefill(gate.clone());
+        let model = runtime.scripted_in(script, 1);
+        let generation = model.generate("hello");
+        let handle = generation.priority_handle();
+        let generation = generation
+            .priority(Priority::Background)
+            .options(GenerationOptions::new().max_tokens(8));
+        assert_eq!(handle.get(), Priority::Background);
+        let plan = generation.explain_schedule();
+        assert_eq!(plan.prefill_policy, PrefillPolicy::Responsive);
+        let stream = generation.stream().unwrap();
+        assert!(gate.wait_until_reached());
+        handle.set(Priority::Foreground);
+        gate.open();
+        let response = stream.finish().unwrap();
+        assert_eq!(response.text(), "ok");
+        let report = response.execution_report().unwrap();
+        assert_eq!(report.plan.priority, Priority::Background);
+        assert_eq!(runtime.schedule_plan(report.request_id), Some(plan));
+        let stats = runtime.prefill_stats(report.request_id).unwrap();
+        assert_eq!(stats.steps, 2);
+        assert_eq!(stats.first_text_requests, 1);
+    }
+
+    #[test]
+    fn refused_generations_leave_the_next_call_independent() {
+        use crate::{Error, Priority, planning::HostSignals};
+        use std::time::Instant;
+
+        let runtime = Runtime::builder().execution_history(0).build().unwrap();
+        let script = Script::new().say(["ok"]);
+        let model = runtime.scripted_in(script.clone(), 1);
+        let mut host = HostSignals::at(Instant::now());
+        host.paused = true;
+        crate::api::runtime::host::publish_host_sample(&runtime, host);
+
+        let generation = model.generate("deferred");
+        let handle = generation.priority_handle();
+        handle.set(Priority::Background);
+        assert!(matches!(generation.run(), Err(Error::Busy)));
+        let expired = model
+            .generate("expired")
+            .start_before(Instant::now())
+            .options(GenerationOptions::new());
+        assert!(matches!(
+            expired.structured::<Invoice>(),
+            Err(Error::DeadlineExceeded)
+        ));
+        assert!(script.specs_seen().is_empty());
+        assert_eq!(model.generate("fresh").text().unwrap(), "ok");
+    }
 
     #[cfg(feature = "llama-prompt-lookup")]
     #[test]

@@ -295,6 +295,34 @@ enum DraftPolicy {
     },
 }
 
+#[derive(Default)]
+pub(super) struct InvocationSchedule {
+    priority: crate::Priority,
+    priority_handle: std::sync::OnceLock<crate::planning::PriorityHandle>,
+    pub(super) start_before: Option<std::time::Instant>,
+}
+
+impl InvocationSchedule {
+    pub(super) fn set_priority(&mut self, priority: crate::Priority) {
+        self.priority = priority;
+        if let Some(handle) = self.priority_handle.get() {
+            handle.set(priority);
+        }
+    }
+
+    pub(super) fn priority_handle(&self) -> crate::planning::PriorityHandle {
+        self.priority_handle
+            .get_or_init(|| crate::planning::PriorityHandle::new(self.priority))
+            .clone()
+    }
+
+    pub(super) fn current_priority(&self) -> crate::Priority {
+        self.priority_handle
+            .get()
+            .map_or(self.priority, |handle| handle.get())
+    }
+}
+
 /// One invocation of a model against a session, being configured.
 ///
 /// Built by [`Model::turn`]. Stage messages, set controls, then
@@ -335,9 +363,7 @@ pub struct Turn<'a> {
         crate::planning::RequestId,
         Arc<crate::planning::ControllerClock>,
     )>,
-    priority: crate::Priority,
-    priority_handle: std::sync::OnceLock<crate::planning::PriorityHandle>,
-    start_before: Option<std::time::Instant>,
+    scheduling: InvocationSchedule,
     cancel: Arc<AtomicBool>,
 }
 
@@ -367,14 +393,13 @@ impl<'a> Turn<'a> {
             observation: model
                 .history()
                 .map(|h| (request_id.unwrap_or_else(|| h.next()), Arc::default())),
-            priority: crate::Priority::default(),
-            priority_handle: Default::default(),
-            start_before: None,
+            scheduling: InvocationSchedule::default(),
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub(super) fn one_shot(mut self) -> Self {
+    pub(super) fn one_shot(mut self, scheduling: InvocationSchedule) -> Self {
+        self.scheduling = scheduling;
         self.one_shot = true;
         self
     }
@@ -577,7 +602,7 @@ impl<'a> Turn<'a> {
     /// revise this plan at a safe boundary if the host updates its signals.
     pub fn explain_schedule(&self) -> crate::planning::SchedulePlan {
         self.schedule_at(
-            self.current_priority(),
+            self.scheduling.current_priority(),
             false,
             self.model.loaded().requires_restore(),
         )
@@ -586,7 +611,7 @@ impl<'a> Turn<'a> {
     /// Preview the request without restoring weights, staging input, or invoking the controller.
     pub fn explain(&self) -> crate::planning::TurnPlan {
         self.explain_at(
-            self.current_priority(),
+            self.scheduling.current_priority(),
             self.model.loaded().requires_restore(),
         )
     }
@@ -598,7 +623,7 @@ impl<'a> Turn<'a> {
     ) -> crate::planning::TurnPlan {
         crate::planning::TurnPlan {
             priority,
-            has_start_deadline: self.start_before.is_some(),
+            has_start_deadline: self.scheduling.start_before.is_some(),
             version: 1,
             model_id: self.model.id().0,
             session_revision: self.session.revision().as_u64(),
@@ -797,10 +822,7 @@ impl<'a> Turn<'a> {
     /// Schedule this turn as foreground (default) or background work.
     /// Background turns remain eligible for service while foreground turns run.
     pub fn priority(mut self, priority: crate::Priority) -> Self {
-        self.priority = priority;
-        if let Some(handle) = self.priority_handle.get() {
-            handle.set(priority);
-        }
+        self.scheduling.set_priority(priority);
         self
     }
 
@@ -808,22 +830,14 @@ impl<'a> Turn<'a> {
     /// Take the handle before consuming the turn. A new turn gets its own
     /// priority even when it continues the same session.
     pub fn priority_handle(&self) -> crate::planning::PriorityHandle {
-        self.priority_handle
-            .get_or_init(|| crate::planning::PriorityHandle::new(self.priority))
-            .clone()
-    }
-
-    fn current_priority(&self) -> crate::Priority {
-        self.priority_handle
-            .get()
-            .map_or(self.priority, |handle| handle.get())
+        self.scheduling.priority_handle()
     }
 
     /// Refuse to begin work at or after this monotonic deadline.
     /// A queued refusal leaves staged input out of the session history.
     /// Once inference starts, use cancellation to interrupt it.
     pub fn start_before(mut self, deadline: std::time::Instant) -> Self {
-        self.start_before = Some(deadline);
+        self.scheduling.start_before = Some(deadline);
         self
     }
 
@@ -908,7 +922,7 @@ impl<'a> Turn<'a> {
     }
 
     fn dispatch(self, microphone: bool) -> Result<Dispatch<'a>> {
-        let priority = self.current_priority();
+        let priority = self.scheduling.current_priority();
         // Pin before freezing the plan. Defer a pin error to the usual
         // admission point so rejected turns still get a report.
         let residency = DispatchResidency {
@@ -986,6 +1000,7 @@ impl<'a> Turn<'a> {
         // transparently (api_spec.md §4.2). Before validation, so an
         // evicted model's capabilities are read from a loaded one.
         if self
+            .scheduling
             .start_before
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
         {
@@ -1164,7 +1179,7 @@ impl<'a> Turn<'a> {
             mark,
             clock: clock.get_or_insert_with(Arc::default).clone(),
         });
-        if let Some(handle) = self.priority_handle.into_inner() {
+        if let Some(handle) = self.scheduling.priority_handle.into_inner() {
             let _ = clock.get_or_insert_with(Arc::default).priority.set(handle);
         }
         if let Some(costs) = self.resume_costs {
@@ -1177,7 +1192,7 @@ impl<'a> Turn<'a> {
         }
         let schedule = super::chat::Schedule {
             priority,
-            start_before: self.start_before,
+            start_before: self.scheduling.start_before,
             clock,
         };
         let (stream, session) = if microphone {
