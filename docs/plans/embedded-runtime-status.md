@@ -778,6 +778,12 @@ An eligible [one-shot generation](../embedded-runtime.md#prepare-an-empty-contex
 
 On [three launches per model plus six on-demand first-use controls](../../benches/results/embedded/generation/README.md#prepare-the-empty-context-before-submission), all 420 replies matched. Excluding preparation from the caller’s wait saved a median of 31.1 ms per paired completion for Qwen and 31.5 ms for Llama. Counting it left less than 0.4 ms of median paired difference on each model. Preparation is explicit and needs idle time. These four-token independent calls do not qualify the 2K retained-history target.
 
+## Complete replies across text deliveries
+
+A [reply trial](../embedded-runtime.md#measure-replies-with-merged-text-or-reasoning) records elapsed time when several tokens produce one visible event or reasoning precedes visible text. Live appends and complete messages use their verified retained boundaries. The planner will not infer a token rate from these timings. Matched Metal prefill trials can also compare elapsed times across merged text events. Their reasoning exclusion still applies.
+
+In the [writing experiment](../../benches/results/embedded/latency/resident/writing/README.md), the planner could forecast Qwen with Korean instructions using 40 accepted turns per arm. The one-token-per-event check would have kept 20. With English instructions Qwen had only 20 accepted turns even after including merged events. Gen2 withheld that forecast. Llama had enough evidence in both cases. First text arrived within 1.53 ms at p95 after complete preparation on all four workloads. Counting preparation, every total p95 exceeded the corresponding ordinary turn. These are short, repeated writing samples on one M4 Pro. Broader quality, device, energy and hidden-reasoning measurements remain open.
+
 ## Verified independent generations
 
 A [trial](../embedded-runtime.md#forecast-independent-generations) can issue a one-shot generation or a conversation turn. It keeps its original planning key and records the exact observation key after a write. The [CPU tests](../../tests/verified_calibration.rs) on Qwen and Llama covered a later unrelated conversation, missing history, preview without execution, cancellation and single use. No report was substituted for a missing request.

@@ -641,6 +641,8 @@ For a hard response deadline, measure the full output at the required length. Th
 
 A 64-token batch can shorten the wait for text and delay cancellation. With a measured profile, the planner can decline that tradeoff on a slow device. This option applies to ordinary foreground llama.cpp Metal text. Keep the default scheduling policy for other workloads.
 
+A delivery can contain text from several tokens. Both arms still need matching completion counts and stop reasons. The planner compares the actual first visible text and terminal times. Reasoning and tool calls remain outside this prefill comparison.
+
 1. Enable execution history with room for both reports. Create `PrefillCalibration::new(&model)?` after loading the model. Keep one profile per task, input shape, power mode and sampling configuration.
 2. On a separate evaluation workload, run matched turns with `prefill_trial(PrefillPolicy::Responsive)` and `prefill_trial(PrefillPolicy::FirstText)`. Alternate which runs first. Use identical initial histories, input and explicit output caps. Both arms synchronize Metal through the last prompt batch. Wait for each controller slot to be released.
 3. Call `profile.record_pair(responsive_id, first_text_id, accepted, energy)?` before the reports expire. Check output quality, equivalence and memory use in the host. Pass `false` if either trial fails those checks. This clears previous observations. For energy, supply `Some([responsive_uj, first_text_uj])` for the two complete turns, or `None` for observation only.
@@ -1263,6 +1265,24 @@ Use `table.estimate(key).and_then(|e| e.expected_duration(tokens))` to extrapola
 
 If the model is already loaded, use `table.turn_forecast(key)` for the wait from dispatch. Gen2 removes setup from each observation before ranking first text and completion. This preserves the association between queueing, prompt work and decoding on the same request.
 
+### Measure replies with merged text or reasoning
+
+A tokenizer can split a character across several tokens. A model can also spend time reasoning before it emits visible text. Use `trial.reply_turn(&mut session)?` for these workloads. Set an explicit positive output limit, finish the turn and [record the task verdict](#record-a-verified-trial). Keep reasoning settings, template and input family fixed in the workload label.
+
+```rust
+use gen2::planning::{Calibration, CalibrationTrial, ReplyForecast};
+
+fn measured_wait(trial: &CalibrationTrial, table: &Calibration) -> Option<ReplyForecast> {
+    table.turn_forecast(trial.recorded_key()?)
+}
+```
+
+First text includes any wait for reasoning. A visible answer is required. A tool proposal, raw grammar or validated request cannot supply a successful observation here. The stored zero interval count means the token rate is unknown. Both `estimate` and `expected_visible_tokens` return `None` for this profile. The ordinary `turn` trial retains its one-token-per-delivery requirement.
+
+Gen2 separates the actual output cap and prefill policy. A live append also needs [verified reuse](#forecast-a-live-conversation). For its next preview, pass `trial.key().for_reply(cap)` to `turn.retained_forecast` or `turn.prepared_message_forecast`. Gen2 adds the retained boundary to that key. After recording, use `recorded_key()` directly for either table forecast. An archive containing these observations uses version 3. The reader still accepts versions 1 and 2.
+
+The [writing trials](../benches/results/embedded/latency/resident/writing/README.md) measure first text, backend work and completion on both paths. Compare the total including preparation when the application cannot start early.
+
 ## Evaluate the policy
 
 [The embedded benchmark](../benches/results/embedded/README.md) records paired attempts. [The synthetic scorecard](../benches/fixtures/quality/v1.jsonl) separates qualification from held-out tasks. Run `python3 benches/quality.py run.json --baseline previous-score.json` to require review of changed answers. Each run supplies a `variant` with `sha256`, `template_sha256`, `quantization`, `backend`, `reasoning`, and `native_revision`. Supply one `answers` entry per case ID with a status and the completed value. Valid statuses are `completed`, `refused`, `invalid`, `cancelled` and `failed`. A completed null tool proposal means the model correctly abstained when no action was warranted.
@@ -1290,7 +1310,7 @@ Use a new request for each trial. After consuming the response, call `trial.reco
 
 | Result | What to do |
 | --- | --- |
-| `Recorded(Measurement::Success(cost))` | Look up `table.estimate(trial.key())`. Setup includes the committed load and any measured schema preparation. The sample counts validation once. |
+| `Recorded(Measurement::Success(cost))` | Use `table.reply_forecast(trial.recorded_key().unwrap())` for the recorded profile. Setup includes the committed load and any measured schema preparation. The sample counts validation once. |
 | `Recorded(Measurement::Failed)` or `Recorded(Measurement::Cancelled)` | The dispatched outcome counts toward reliability. It contributes no latency or energy observation. |
 | `Pending` | Retain the trial and poll again with the same inputs after controller teardown or validation. |
 | `Skipped(reason)` | The table is unchanged. Inspect the reason and use a fresh trial. |
