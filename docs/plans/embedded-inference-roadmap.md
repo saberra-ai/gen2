@@ -363,6 +363,8 @@ Start with one native batch per step. Tune the batch token limit from measured d
 
 #### Reduce the wait for the first useful answer
 
+When no text is available, a host can request [the next turn's template opening](../embedded-runtime.md#prepare-the-opening-before-typing) on an idle conversation. Keep this optional. Count the tokens verified at submission and compare [worker time and foreground latency](../../benches/results/embedded/latency/resident/opening/README.md) with ordinary append before recommending it for any device.
+
 Keep `Responsive` as the default. The [paired Metal runs](../../benches/results/embedded/latency/README.md#time-to-first-text) show where the opt-in `FirstText` policy helps. Longer prompts need fewer synchronization points. A short warm append already fits in one batch. The cost of a larger batch is the time a new request or cancellation can spend waiting for it to finish.
 
 When the host already has permission to process the entire message, the [complete-message path](../embedded-runtime.md#prepare-a-complete-message) can finish prompt evaluation on the idle session. Require an exact rendered match before using the scores. Keep this opt-in and account for worker time separately. The [writing trials](../../benches/results/embedded/latency/resident/message/README.md) show why first text and time to a complete reply need separate gates.

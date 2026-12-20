@@ -345,6 +345,8 @@ Verified workload keys now include the runtime prefill policy. The [CPU generati
 
 ## Preparing input on the current session
 
+Before the host knows the text, Rust, C, Node and Python can request [the next user turn's opening](../embedded-runtime.md#prepare-the-opening-before-typing) on a warm session. In [130 measured pairs](../../benches/results/embedded/latency/resident/opening/README.md), Qwen moved six tokens and Llama five into idle time. Final first-text p95 went from 58.7 to 44.1 ms on Qwen and 146.0 to 119.0 ms on Llama. Charging the worker time raised p95 on both models in every launch. This is optional and the Llama result still misses 100 ms.
+
 For a [live text session](../embedded-runtime.md#prepare-input-on-a-live-conversation), the caller can queue an authorized draft and submit the full turn without waiting for the worker. The planner limits preparation to eight tokens per step. The controller uses the original idle slot, retains the last committed token sequence and validates the rendered prefix again on submission. There is no snapshot copy. The default request path does no speculative input work.
 
 On the [growing input writing workload](../../benches/results/embedded/latency/resident/growing/README.md), `extend()` reused the last published draft on one live slot. Matched updates saved a median 35.5 ms on Qwen and 136.9 ms on Llama compared with rebuilding. All 48 extended turns matched ordinary generation across two launches per model. The benefit comes from doing prompt work before submission. Median time after first text was still about 54 ms on Qwen and 171 ms on Llama for the remaining 15 tokens. This is a single-device observation with a fixed output cap.

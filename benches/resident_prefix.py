@@ -42,6 +42,13 @@ def check_hint(row, model, steps):
 
 
 def check_foreground(row, reused):
+    require(row["prompt_tokens"] == row["report"]["prompt_tokens"]
+            and positive(row["completion_tokens"])
+            and row["completion_tokens"] == row["report"]["completion_tokens"], "inconsistent counts")
+    check_append(row, reused)
+
+
+def check_append(row, reused):
     report, decode, stats = row["report"], row["decode"], row["prefill"]
     plan = report["plan"]
     memory = plan["load"]["snapshot"]["memory"]
@@ -49,10 +56,9 @@ def check_foreground(row, reused):
             and plan["priority"] == "Foreground" and plan["max_tokens"] == 4
             and plan["active_messages"] == plan["session_revision"] == 2
             and plan["staged_messages"] == 1 and plan["grammar"] is False
-            and row["prompt_tokens"] == report["prompt_tokens"] == 2090,
+            and report["prompt_tokens"] == 2090,
             "unexpected session or templated prompt")
-    require(row["correct"] is True and positive(row["completion_tokens"])
-            and positive(report["completion_tokens"]) and row["completion_tokens"] == report["completion_tokens"] == 1
+    require(row["correct"] is True and positive(report["completion_tokens"]) and report["completion_tokens"] == 1
             and report["outcome"] == "Stop" and report["text_events"] == 1
             and report["first_reasoning_us"] is report["first_tool_call_us"] is None
             and decode["pulls"] == 2, "unexpected answer or decode work")

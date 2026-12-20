@@ -36,7 +36,7 @@ Measure from submission to the first visible text and to the finished reply. A p
 
 | What the app knows | What to try |
 | --- | --- |
-| A request is likely, but the input is unknown | Keep the approved model resident within budget. For independent requests, [prepare a cleared context](#prepare-an-empty-context-before-the-first-request). |
+| A request is likely, but the input is unknown | Keep the approved model resident within budget. For a warm chat, [prepare the opening](#prepare-the-opening-before-typing). For an independent request, [prepare a cleared context](#prepare-an-empty-context-before-the-first-request). |
 | The user is still editing | With permission, [prepare the stable prefix](#prepare-text-while-the-input-grows) when idle. Submit immediately on confirmation. |
 | The exact message is ready before submission | [Prepare the complete message](#prepare-a-complete-message) and stream the real turn. Use the [live forecast](#refresh-the-forecast-during-a-live-turn) if the input changes. |
 | Most output repeats the input | [Measure prompt lookup](#compare-prompt-lookup-widths) and check cancellation through slot release. |
@@ -841,6 +841,31 @@ Use the same reasoning mode on the previous turn, hint and submission. `explain_
 - The next append compares actual token IDs and reuses only the matching prefix. Check `KvReuse::WarmAppend(n)` on the turn. The first hint's `restored_tokens()` gives the committed boundary. Each successful extension reports the previous hint's prepared boundary. An edit can preserve part of the gain. A withdrawal, cache clear or host veto prevents use of the draft. Continuing without any new user message restores the previous input and sampled tokens.
 
 Compare `hint.prefill_stats()` after release with the time available before submission. The [paired Metal trials](../benches/results/embedded/latency/resident/README.md) include waiting for preparation, hiding it behind user input, editing, withdrawing and interrupting the worker. If the user has already submitted, start the real turn directly.
+
+### Prepare the opening before typing
+
+An app can signal that a user has returned to a warm chat without sharing any keystrokes. With permission to do idle work, use the same session and reasoning mode as the last turn.
+
+```rust
+use gen2::{Model, Session, model::ThinkingMode};
+
+pub fn resume(model: &Model, chat: &mut Session,
+              on_submit: impl FnOnce() -> String) -> gen2::Result<String> {
+    let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
+    let pending = hint.start_user_opening(chat);
+    let submitted = on_submit();
+    let answer = model.turn(chat).user(submitted)
+        .reasoning(ThinkingMode::Off).run()?;
+    let _ = pending.wait();
+    Ok(answer.text())
+}
+```
+
+`explain_user_opening(chat)` checks eligibility. The template may have no stable opening. Gen2 stages only a candidate prefix and checks the actual rendered tokens on submission. Look for `KvReuse::WarmAppend(n)` in the report. The opening alone cannot supply the scores for the first reply token.
+
+Use `hint.queue_user_opening(chat)` if the host needs one movable handle. The same [withdrawal and deadline rules](#prepare-input-on-a-live-conversation) apply. In Rust, once the opening is prepared, keep the hint alive and call `hint.extend()` to prepare an authorized prefix or complete message. An empty string passed to the ordinary text methods is still ineligible.
+
+The [paired measurements](../benches/results/embedded/latency/resident/opening/README.md) moved only five or six tokens into idle time. Skip this step when the user has already submitted.
 
 ### Prepare a complete message
 
