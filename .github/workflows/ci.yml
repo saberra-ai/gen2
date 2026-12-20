@@ -183,6 +183,7 @@ jobs:
           python3 -B -m unittest discover -s benches -p test_quality.py
           python3 -B -m unittest discover -s benches -p test_sampled.py
           python3 -B -m unittest discover -s benches -p test_controller.py
+          python3 -B -m unittest discover -s benches -p test_lookup.py
           python3 -B -m unittest discover -s benches -p test_responsiveness.py
           python3 -B benches/responsiveness.py benches/results/embedded/latency/*.jsonl
           python3 -B -m unittest discover -s tools/hosts -p test_paired.py

@@ -305,3 +305,115 @@ fn review(
         preferred,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use LookupDecision::*;
+    use LookupWidth::*;
+
+    fn observation(total: u64, energy: u64) -> Observation {
+        Observation {
+            cost: CostSample {
+                setup_us: 0,
+                queue_us: 1,
+                first_visible_us: 19,
+                remaining_decode_us: total - 20,
+                decode_intervals: 15,
+                validation_us: 0,
+                peak_bytes: 0,
+                energy_microjoules: Some(energy),
+            },
+            accepted: 5,
+            verified: 8,
+            block_us: 10,
+        }
+    }
+
+    fn summarize(rows: &VecDeque<[Observation; 3]>) -> LookupReview {
+        review(rows, Duration::from_micros(20), Duration::from_micros(10))
+    }
+
+    #[test]
+    fn both_windows_must_meet_the_same_gate() {
+        let mut rows = VecDeque::from(
+            [[
+                observation(100, 100),
+                observation(90, 105),
+                observation(105, 90),
+            ]; HISTORY],
+        );
+        let result = summarize(&rows);
+        assert_eq!(result.preferred, Some(Two));
+        assert!(result.comparisons.iter().all(|c| c.decision == Qualified));
+        rows[0][1].cost.energy_microjoules = Some(106);
+        assert_eq!(summarize(&rows).preferred, Some(Four));
+        for row in rows.iter_mut().skip(WINDOW) {
+            row[2] = observation(90, 105);
+        }
+        let result = summarize(&rows);
+        assert!(
+            result
+                .comparisons
+                .iter()
+                .all(|c| c.decision == Costs(Recommendation::KeepControl))
+        );
+        assert_eq!(result.preferred, None);
+    }
+
+    #[test]
+    fn width_selection_uses_the_slower_window_then_breaks_ties_toward_two() {
+        let mut rows = VecDeque::from(
+            [[
+                observation(100, 100),
+                observation(80, 100),
+                observation(60, 100),
+            ]; HISTORY],
+        );
+        assert_eq!(summarize(&rows).preferred, Some(Four));
+        for row in rows.iter_mut().take(WINDOW) {
+            row[2] = observation(80, 100);
+        }
+        assert_eq!(summarize(&rows).preferred, Some(Two));
+        rows[0][2] = observation(81, 100);
+        rows[1][2] = observation(81, 100);
+        assert_eq!(summarize(&rows).preferred, Some(Two));
+    }
+
+    #[test]
+    fn vetoes_do_not_leak_across_widths() {
+        let mut rows = VecDeque::from(
+            [[
+                observation(100, 100),
+                observation(80, 100),
+                observation(60, 100),
+            ]; HISTORY],
+        );
+        rows[59][2].block_us = 11;
+        assert_eq!(summarize(&rows).preferred, Some(Two));
+        for row in rows.iter_mut().take(WINDOW) {
+            row[1].accepted = 0;
+        }
+        let result = summarize(&rows);
+        assert_eq!(result.preferred, None);
+        assert_eq!(result.comparisons[0].decision, NoAcceptance);
+        assert_eq!(result.comparisons[1].decision, BlockLimit);
+        rows[0][1].accepted = 2;
+        for row in rows.iter_mut().skip(WINDOW) {
+            row[1].cost.first_visible_us += 1;
+        }
+        assert_eq!(summarize(&rows).comparisons[0].decision, FirstVisibleLimit);
+        rows[4][1].cost.energy_microjoules = None;
+        assert_eq!(
+            summarize(&rows).comparisons[0].decision,
+            Costs(Recommendation::UnmeasuredEnergy)
+        );
+        rows.pop_back();
+        assert!(
+            summarize(&rows)
+                .comparisons
+                .iter()
+                .all(|c| c.decision == Costs(Recommendation::InsufficientEvidence))
+        );
+    }
+}

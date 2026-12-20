@@ -340,6 +340,35 @@ Check `explain_analyze` after controller release. With history enabled, `decode.
 
 The [paired measurements](../benches/results/embedded/lookup/README.md) show shorter completion times on copying and edits, longer gaps between updates and little benefit for free writing. The [cancellation comparison](../benches/results/embedded/lookup/stops/README.md) found higher p95 time to release on both models. Changes in batch shape can change greedy answers. Check answer quality, gaps and cancellation on the target device before enabling lookup.
 
+### Compare prompt lookup widths
+
+Use the `llama-prompt-lookup` feature for a local comparison. The [three-arm probe](../tests/prompt_lookup/matrix.rs) shows the complete setup. Keep a model resident, enable `reuse_one_shot_contexts(true)` and retain at least three execution reports. Prepare a cleared context before measuring. Use one `LookupCalibration::new(&model, 16)?` per task, model and fixed reply length.
+
+Run the same greedy generation three times with a 16-token cap. Rotate the run order. Use ordinary decoding once and call `.prompt_lookup_trial(LookupWidth::Two)` and `.prompt_lookup_trial(LookupWidth::Four)` on the other two requests. Each trial replaces earlier lookup settings. Inspect `explain_schedule().lookup_trial` for the requested width and `prompt_lookup` for eligibility. A trial still yields to competing work.
+
+Wait for each controller slot to be released. Pass request IDs and process energy readings in **ordinary, two, four** order. Pass `accepted = true` only after checking that inputs and settings match, all three answers are correct and equivalent, and memory stayed within budget. Gen2 retains no prompt or output text for this comparison.
+
+```rust
+use gen2::planning::{LookupCalibration, LookupReview, RequestId};
+use std::time::Duration;
+
+fn record_group(
+    trials: &mut LookupCalibration,
+    ids: [RequestId; 3],
+    accepted: bool,
+    energy_microjoules: Option<[u64; 3]>,
+) -> gen2::Result<LookupReview> {
+    trials.record_trials(ids, accepted, energy_microjoules)?;
+    Ok(trials.review(Duration::from_millis(100), Duration::from_millis(20)))
+}
+```
+
+Each group must use a fresh set of IDs from the same runtime. The planner checks allocation reuse, prompt batch sizes, host state, residency generation and output length. This comparison requires hitting the cap with one text event per token. A rejected group clears the evidence. `reset()` also discards the measurements. Both keep the latest consumed ID so old turns cannot be reused.
+
+The review uses two successive windows of 30 groups. Each width must improve completion p95 or mean energy by at least 10% in both windows, with at most 5% regression on the other metric. Missing energy prevents qualification. Each window needs accepted proposals and must meet the first-visible target. The longest completed block must fit the block limit. If both widths qualify, the planner prefers the lower of their worst-window completion p95 values, then two proposals on a tie.
+
+`preferred` is a recommendation. It starts no generations and changes no settings. Check `comparisons` for the costs and vetoes, then try the choice on held-out inputs. A fast reply can still have a long pause between text updates. The [recorded comparison](../benches/results/embedded/lookup/matrix/README.md) shows how this affected both models.
+
 ## Handle resource changes
 
 - Use `.priority(Priority::Background)` on a turn or one-shot generation for disposable work. A full queue returns a retryable busy error. A start deadline limits waiting to begin work. Native calls can delay cancellation.

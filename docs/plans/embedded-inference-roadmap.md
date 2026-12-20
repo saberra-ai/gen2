@@ -482,6 +482,8 @@ Use conservative defaults for unknown devices. Require enough matched observatio
 
 For [adaptive Metal prefill](../embedded-runtime.md#choose-a-batch-size-from-measured-turns), retain the complete visible turn and evaluate both time to first text and time to completion on the same pairs. Record the chosen objective in the schedule. Replay both p95 values and the energy totals for each window. Check that an earlier first token alone cannot qualify a batch that misses the completion and energy criteria.
 
+For [prompt lookup trials](../embedded-runtime.md#compare-prompt-lookup-widths), compare ordinary decoding and both proposal widths against the same control. Freeze the recommendation before changing the input family. Include verification time, delivery gaps, cancellation and first visible latency in the release decision. Keep these profiles separate from paired-model drafting and ordinary generation forecasts.
+
 ### 6.2 Decide when to use DFlash2
 
 Use the [historical 27B measurements](dflash2-inprocess.md) for a deterministic scoring test. With `N` output tokens, assume the first visible event contains one token and subsequent tokens arrive at a constant rate.

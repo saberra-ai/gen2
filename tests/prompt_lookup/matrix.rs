@@ -128,3 +128,35 @@ fn compare_lookup_widths() {
         frozen = review.preferred;
     }
 }
+
+#[test]
+#[ignore = "requires a pinned Metal GGUF"]
+fn trial_groups_cannot_reuse_rejected_evidence() {
+    let meter = Meter::open();
+    let (model, _) = pinned(1);
+    model
+        .generate("warm")
+        .greedy()
+        .max_tokens(CAP)
+        .prepare_context()
+        .unwrap();
+    let mut trials = LookupCalibration::new(&model, CAP as u32).unwrap();
+    let count = |table: &LookupCalibration| table.review(Duration::MAX, Duration::MAX).groups;
+    let group = || [0, 1, 2].map(|i| measure(&model, &meter, "apple", i).0);
+    let first = group();
+    assert!(trials.record_trials([first[0]; 3], true, None).is_err());
+    assert!(trials.record_trials(first, true, Some([0, 1, 2])).is_err());
+    assert_eq!(count(&trials), 0);
+    trials.record_trials(first, true, None).unwrap();
+    assert_eq!(count(&trials), 1);
+    let next = group();
+    assert!(trials.record_trials(next, false, None).is_err());
+    assert_eq!(count(&trials), 0);
+    assert!(trials.record_trials(next, true, None).is_err());
+    let last = group();
+    trials.record_trials(last, true, None).unwrap();
+    assert_eq!(count(&trials), 1);
+    trials.reset();
+    assert_eq!(count(&trials), 0);
+    assert!(trials.record_trials(last, true, None).is_err());
+}
