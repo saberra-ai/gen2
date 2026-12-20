@@ -4,6 +4,7 @@ use gen2::{
     planning::{Candidate, PrefillPolicy},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::File,
@@ -127,6 +128,7 @@ fn run(model: &Model, arm: Arm) -> gen2::Result<(String, Value)> {
         );
     }
     let mut run = json!({
+        "reply_sha256":hex::encode(Sha256::digest(reply.text().as_bytes())),
         "defer":defer, "outcome":report.outcome,"tokens":report.completion_tokens,
         "prompt":report.prompt_tokens, "release_us":timing().slot_released_us,
         "prefill":stats, "decode":decode, "waits":waits, "windows":windows
@@ -193,6 +195,88 @@ fn periodic_host_deferrals() -> gen2::Result<()> {
         });
         writeln!(file, "{row}").unwrap();
         assert!(matched, "response changed in pair {pair}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a local GGUF whose one-token step exceeds 3 ms"]
+fn spaced_background_prefill_honors_cancellation_and_priority() -> gen2::Result<()> {
+    use gen2::planning::Outcome;
+    let period = Duration::from_millis(20);
+    let gap = Duration::from_millis(3);
+    for promote in [false, true] {
+        let rt = Runtime::builder()
+            .execution_history(4)
+            .prefill_policy(PrefillPolicy::Interruptible)
+            .build()?;
+        let model = rt
+            .load_with(env::var_os("PIO_TEST_MODEL").unwrap())
+            .context(2048)
+            .load()?;
+        let mut peer = Session::new();
+        let job = model
+            .turn(&mut peer)
+            .user(" apple".repeat(1024))
+            .priority(Priority::Background)
+            .reasoning(ThinkingMode::Off)
+            .greedy()
+            .max_tokens(8);
+        let id = job.request_id().unwrap();
+        let priority = job.priority_handle();
+        let stop = job.canceller();
+        let stream = job.stream()?;
+        let timing = || stop.controller_timing().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while timing().cooperative_steps == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_micros(200));
+        }
+        let mut tick = Instant::now() + period;
+        for _ in 0..20 {
+            assert!(rt.defer_background_between(tick, tick + period - gap));
+            wait_until(tick);
+            tick += period;
+        }
+        let until = Instant::now() + Duration::from_secs(2);
+        assert!(rt.defer_background_until(until));
+        model.info();
+        let held = timing().cooperative_steps;
+        if promote {
+            priority.set(Priority::Foreground);
+            while timing().cooperative_steps < held + 2 {
+                assert!(Instant::now() < until);
+                thread::sleep(Duration::from_micros(200));
+            }
+        }
+        stop.cancel();
+        let reply = stream.finish()?;
+        assert_eq!(
+            reply.execution_report().unwrap().outcome,
+            Outcome::Cancelled
+        );
+        while timing().slot_released_us.is_none() {
+            assert!(Instant::now() < until);
+            thread::yield_now();
+        }
+        assert!(rt.host_state().paused);
+        if !promote {
+            assert_eq!(timing().cooperative_steps, held);
+        }
+        let stats = rt.prefill_stats(id).unwrap();
+        assert!(stats.spaced_steps > 0 && stats.spaced_steps <= stats.limited_steps);
+        assert_eq!(stats.limited_steps, stats.adaptive_steps);
+        assert!(stats.max_limited_tokens <= 4);
+        assert!(
+            rt.explain_analyze(id)
+                .unwrap()
+                .to_string()
+                .contains("spaced after one-token overruns")
+        );
+        eprintln!(
+            "{}",
+            json!({"promoted":promote,"held":held,"stats":stats,"timing":timing()})
+        );
     }
     Ok(())
 }

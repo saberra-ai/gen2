@@ -140,7 +140,7 @@ pub(super) enum ChatRunState {
     Idle,
     Preparing {
         started: Instant,
-        window_sample: Option<(usize, u64)>,
+        windows: crate::planning::PrefillWindows,
         delivered: Option<usize>,
         dropped: usize,
         disk_miss: Option<crate::kv::KvMiss>,
@@ -1210,8 +1210,8 @@ impl ChatRuntime {
         self.state.is_runnable()
     }
 
-    fn can_tick(&self, background_allowed: bool) -> bool {
-        self.should_tick() && self.blocked_by(background_allowed).is_none()
+    fn can_tick(&self, plan: &crate::planning::SchedulePlan) -> bool {
+        self.should_tick() && self.blocked_by(plan).is_none()
     }
 
     fn waiting_for_consumer(&self) -> bool {
@@ -1222,11 +1222,17 @@ impl ChatRuntime {
                 .is_some_and(|output| output.full_at_tick_start)
     }
 
-    fn blocked_by(&self, background_allowed: bool) -> Option<crate::planning::YieldReason> {
+    fn blocked_by(
+        &self,
+        plan: &crate::planning::SchedulePlan,
+    ) -> Option<crate::planning::YieldReason> {
         use crate::planning::YieldReason;
         let reason = if self.waiting_for_consumer() {
             YieldReason::Consumer
-        } else if !background_allowed && !matches!(self.workload, WorkloadKind::PrimaryChat) {
+        } else if !matches!(self.workload, WorkloadKind::PrimaryChat)
+            && (!plan.background_allowed
+                || matches!(&self.state, ChatRunState::Preparing { windows, .. } if windows.should_wait(plan)))
+        {
             YieldReason::Host
         } else {
             return None;
@@ -1243,7 +1249,7 @@ impl ChatRuntime {
         self.last_used = Instant::now();
         self.state = ChatRunState::Preparing {
             started: self.last_used,
-            window_sample: None,
+            windows: Default::default(),
             delivered,
             dropped,
             disk_miss,
@@ -1312,14 +1318,18 @@ enum SchedulingStep<'a> {
     Tick(Option<&'a str>),
 }
 
-fn record_yields(state: &mut ControllerState, background_allowed: bool, step: SchedulingStep<'_>) {
+fn record_yields(
+    state: &mut ControllerState,
+    plan: &crate::planning::SchedulePlan,
+    step: SchedulingStep<'_>,
+) {
     use crate::planning::YieldReason;
     let mut instant = None;
     for (id, chat) in &mut state.chats {
         if !chat.should_tick() {
             continue;
         }
-        let blocked = chat.blocked_by(background_allowed);
+        let blocked = chat.blocked_by(plan);
         let Some(slot) = chat.slot.as_mut().filter(|slot| slot.observed()) else {
             continue;
         };
@@ -1386,10 +1396,8 @@ fn run_loop_with_engine(
             false
         };
         let (schedule, resume_at) = policy.signals.schedule_at(Instant::now());
-        let background = schedule
-            .for_controller(state.spent_deferral)
-            .background_allowed;
-        let runnable = state.chats.values().any(|chat| chat.can_tick(background));
+        let plan = schedule.for_controller(state.spent_deferral);
+        let runnable = state.chats.values().any(|chat| chat.can_tick(&plan));
         let idle = if !runnable && state.chats.values().any(ChatRuntime::waiting_for_consumer) {
             CONSUMER_POLL_INTERVAL
         } else {
@@ -1405,7 +1413,7 @@ fn run_loop_with_engine(
                 idle.min(deadline.saturating_duration_since(Instant::now()))
             })
         };
-        let admitted = pending.iter().any(|job| job.ready(background));
+        let admitted = pending.iter().any(|job| job.ready(plan.background_allowed));
         if !runnable
             && !admitted
             && let Some(client) = &mut client
@@ -1533,7 +1541,7 @@ fn run_loop_with_engine(
                     state
                         .chats
                         .values()
-                        .filter(|chat| chat.can_tick(background))
+                        .filter(|chat| chat.can_tick(&plan))
                         .map(|chat| matches!(chat.workload, WorkloadKind::PrimaryChat)),
                 )
                 .max();
@@ -1547,7 +1555,7 @@ fn run_loop_with_engine(
                 };
                 permit = client.try_acquire(priority);
                 if permit.is_none() {
-                    record_yields(&mut state, background, SchedulingStep::AwaitPermit);
+                    record_yields(&mut state, &plan, SchedulingStep::AwaitPermit);
                     // A new command and a permit release both unpark us.
                     // Drain commands first, since unpark tokens coalesce.
                     if drained {
@@ -1566,14 +1574,14 @@ fn run_loop_with_engine(
             })
             .or_else(|| {
                 (!state.chats.values().any(|chat| {
-                    chat.can_tick(background) && matches!(chat.workload, WorkloadKind::PrimaryChat)
+                    chat.can_tick(&plan) && matches!(chat.workload, WorkloadKind::PrimaryChat)
                 }))
                 .then(|| pending.iter().position(|job| job.ready(background)))
                 .flatten()
             });
         if let Some(mut job) = first.and_then(|i| pending.remove(i)) {
             job.recheck_draft(plan.host);
-            record_yields(&mut state, background, SchedulingStep::Dispatch);
+            record_yields(&mut state, &plan, SchedulingStep::Dispatch);
             #[cfg(feature = "backend-llamacpp")]
             if let Some(request) = job.cmd.prompt().cloned() {
                 prompt::start(&mut state, job.dequeue(), request);

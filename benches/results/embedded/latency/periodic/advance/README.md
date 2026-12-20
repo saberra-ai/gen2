@@ -25,6 +25,8 @@ In the advance arm a final limited prompt step ran in 20 Qwen and 11 Llama trial
 
 ## Finishing the background turn
 
+These results precede the [follow-up on repeated single-token overruns](../spacing/README.md). It tests a controller that can skip short gaps and reports the new completion cost.
+
 The [periodic probe](../../../../../../tests/host_pressure/periodic.rs) lets a prompt-heavy job run to completion. It requests 8 ms every 16.667 ms, either at the tick or one tick ahead. Each model ran four alternating pairs under responsive sizing. Qwen consumed 1,024 prompt tokens and returned one. Llama consumed 1,038 and returned two. The responses, token counts and stop reasons matched in every pair.
 
 | Model | Notice | Accepted / sent | Share of requested time inside background calls | Total overlap across four turns | Median slot release |

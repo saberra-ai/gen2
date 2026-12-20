@@ -1252,6 +1252,7 @@ def writing_with_peer(rows):
             and profile["attention"] == "auto" and profile["offload"]["backend"] == "MTL"
             and positive(profile["offload"]["layers"]) and profile["debug"] is False
             and re.fullmatch("[0-9a-f]{40}", profile["native"]), "wrong writing configuration")
+    repeated = "prior_periods" in rows[0]["runs"][0]
     arms = {False: [], True: []}
     for trial, row in enumerate(rows):
         require(row["trial"] == trial and row["matched"] is True and len(row["runs"]) == 2
@@ -1262,19 +1263,33 @@ def writing_with_peer(rows):
             advance = (trial + position) % 2 == 1
             require(run["advance"] is advance and run["outcome"] == "Length" and run["tokens"] == 16
                     and positive(run["reuse"].get("PreparedMessage")), "wrong writing path")
+            periods = 12 + trial // 2 % 4 if repeated else 0
+            for key in ("prior_periods", "notice_us", "spaced", "retries"):
+                require((key in run) == repeated, "mixed writing cadences")
+            if repeated:
+                require(run["prior_periods"] == periods
+                        and len(run["notice_us"]) == periods + advance
+                        and all(positive(t) and t <= row["lead_us"] for t in run["notice_us"])
+                        and type(run["retries"]) is int and run["retries"] >= 0
+                        and type(run["spaced"]) is int and 0 <= run["spaced"] <= run["limited"],
+                        "inconsistent writing cadence")
             require(all(positive(run[k]) for k in ("worker_us", "visible_us", "complete_us"))
                     and run["visible_us"] <= run["complete_us"]
                     and all(type(run[k]) is int and run[k] >= 0
                             for k in ("lag_us", "overlap_us", "wait_us", "limited"))
-                    and run["lag_us"] < row["hold_us"] and run["overlap_us"] <= row["hold_us"]
+                    and run["lag_us"] < row["hold_us"] and run["overlap_us"] <= row["hold_us"] + periods * 8000
                     and positive(run["steps"]) and run["steps"] >= 2
-                    and run["limited"] <= int(advance), "inconsistent writing times or peer steps")
+                    and run["limited"] <= min(run["steps"], periods + advance), "inconsistent writing times or peer steps")
             if trial:
                 arms[advance].append(run)
 
     def summary(arm):
         result = {key: p95([r[key] for r in arm])
                   for key in ("visible_us", "complete_us", "worker_us", "overlap_us", "lag_us")}
+        if repeated:
+            result.update(spaced_turns=sum(r["spaced"] > 0 for r in arm),
+                          retries=sum(r["retries"] for r in arm),
+                          shortest_notice_us=min(min(r["notice_us"]) for r in arm))
         combined = [r["worker_us"] + r["complete_us"] for r in arm]
         return dict(**result, after_first_us=p95([r["complete_us"] - r["visible_us"] for r in arm]),
                     worker_plus_completion_us=p95(combined),
@@ -1293,6 +1308,7 @@ def periodic_deferrals(rows):
     model, placement = rows[0]["model"], rows[0]["offload"]
     shape = None
     first = rows[0]["runs"][0]
+    fingerprinted = "reply_sha256" in first
     comparison = "advance" in first
     interruptible = first["prefill"]["limited_steps"] > 0
     arms = {False: [], True: []}
@@ -1302,6 +1318,11 @@ def periodic_deferrals(rows):
         require(row["pair"] == index and row["matched"] is True and len(row["runs"]) == 2,
                 "unmatched pair")
         for position, run in enumerate(row["runs"]):
+            require(("reply_sha256" in run) == fingerprinted, "missing reply fingerprint")
+            if fingerprinted:
+                digest = run["reply_sha256"]
+                require(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)
+                        and digest == row["runs"][0]["reply_sha256"], "different replies")
             arm = (index + position) % 2 == 1
             advance = comparison and arm
             require(("advance" in run) == comparison and run.get("advance", False) is advance,
@@ -1315,6 +1336,9 @@ def periodic_deferrals(rows):
             steps = stats["steps"]
             limited = stats["limited_steps"]
             require(stats["adaptive_steps"] == steps and type(limited) is int, "mixed prefill")
+            spaced = stats.get("spaced_steps", 0)
+            require(type(spaced) is int and 0 <= spaced <= limited <= steps
+                    and (not spaced or advance), "inconsistent spaced steps")
             if interruptible:
                 require(limited == steps and 0 < stats["max_limited_tokens"] <= 4, "mixed prefill")
             elif advance:
@@ -1362,7 +1386,8 @@ def periodic_deferrals(rows):
                           decode_us=decode, scheduled=len(run["windows"]) + advance,
                           accepted=accepted, sampled=valid, progressed=progressed)
             if comparison:
-                record["early"] = early
+                record.update(early=early, steps=steps, spaced_steps=spaced,
+                              max_step_us=stats["max_step_us"])
             arms[arm].append(record)
 
     def summary(arm):
@@ -1373,7 +1398,12 @@ def periodic_deferrals(rows):
         def totals(arm):
             overlap = sum(r["prefill_us"] + r["decode_us"] for r in arm)
             requested = sum(r["accepted"] for r in arm) * 8000
-            return dict(**summary(arm), overlap_us=overlap, requested_us=requested,
+            totals = summary(arm)
+            totals["max_step_us"] = max(r["max_step_us"] for r in arm)
+            return dict(**totals, overlap_us=overlap, requested_us=requested,
+                        release_range_us=[f(r["release_us"] for r in arm) for f in (min, max)],
+                        overlap_range_us=[f(r["prefill_us"] + r["decode_us"] for r in arm)
+                                          for f in (min, max)],
                         overlap_pct=100 * overlap / requested)
         return dict(policy="interruptible" if interruptible else "responsive",
                     reactive=totals(arms[False]), advance=totals(arms[True]))
@@ -1383,6 +1413,22 @@ def periodic_deferrals(rows):
     return dict(policy="interruptible" if interruptible else "responsive",
                 ordinary=summary(arms[False]), deferred=summary(arms[True]),
                 overlap_us=overlap, requested_us=requested, overlap_pct=100 * overlap / requested)
+
+
+def compare_periodic(before, after):
+    base = periodic_deferrals(before)
+    current = periodic_deferrals(after)
+    require("advance" in base and "advance" in current and base["policy"] == current["policy"],
+            "different periodic policies")
+    for left, right in zip(before, after):
+        require(left["model"] == right["model"] and left["offload"] == right["offload"],
+                "different model or placement")
+        for a, b in zip(left["runs"], right["runs"]):
+            require("reply_sha256" in a and "reply_sha256" in b
+                    and all(a[k] == b[k] for k in ("prompt", "tokens", "reply_sha256")),
+                    "response equality not established across revisions")
+    return dict(model=before[0]["model"], checked_replies=2 * len(before),
+                before=base["advance"], after=current["advance"])
 
 
 def summarize(path):
@@ -1433,12 +1479,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("records", nargs="+", type=Path)
     series = parser.add_mutually_exclusive_group()
+    series.add_argument("--compare-periodic", action="store_true",
+                        help="compare earlier and later periodic runs with reply fingerprints")
     series.add_argument("--growth-series", action="store_true",
                         help="pool at least 100 growing user prefix trials from three or more launches")
     series.add_argument("--warm-series", action="store_true",
                         help="pool three or more matched first-sample launches of one model")
     args = parser.parse_args()
-    if args.growth_series:
+    if args.compare_periodic:
+        require(len(args.records) == 2, "expected earlier and later archives")
+        launches = [[json.loads(line) for line in path.read_text().splitlines()] for path in args.records]
+        print(json.dumps(compare_periodic(*launches)))
+    elif args.growth_series:
         launches = [[json.loads(line) for line in path.read_text().splitlines()] for path in args.records]
         require(len(launches) >= 3 and sum(len(rows) - 1 for rows in launches) >= 100,
                 "need three launches and 100 growing prompt comparisons")

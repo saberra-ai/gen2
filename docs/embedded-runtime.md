@@ -633,6 +633,14 @@ A timed pause stops optional work at cooperative boundaries. A complete message 
 
 Use advance notice when foreground latency matters more than the background job’s completion time. Check [the paired measurements](../benches/results/embedded/latency/periodic/advance/README.md) before sending repeated deadlines. A lower fraction of busy time can coincide with more total overlap if the background job takes much longer.
 
+### When one token takes too long
+
+After two consecutive single-token batches miss the announced start, the planner compares each new gap against the faster of those two measurements. If the gap is still too short, that prompt yields. Once the next announced start is at least 64 ms beyond the last one it used, it can try a batch of up to eight tokens. Smaller caps still apply. This gives a long-running job a chance to finish even when no gap can fit a single token. A probe can still overrun an entire pause.
+
+A wider gap allows adaptive sizing again. A successful probe or eight spaced probes end the backoff. An ordinary step outside the final window or a foreground step clears this history. The measurements belong to one prompt. A waiting prompt can be cancelled or promoted, and it does not need a GPU permit to wait.
+
+With execution history enabled, check `prefill.spaced_steps` after slot release. It counts adaptive batches sent under this policy, and is omitted from JSON when zero. Compare `yields.host_us`, `prefill.deferral_overlap_us` and total completion. On [a repeated 8 ms pause](../benches/results/embedded/latency/periodic/spacing/README.md), median background release fell from 17.25 to 8.59 seconds on Llama. Qwen showed no clear gain. If the host needs every interval free, wait for a longer idle period before submitting background work.
+
 ### Release snapshot memory under pressure
 
 `update_host_signals` publishes a reading without waiting for native cleanup. While the host schedule defers background work, Gen2 skips optional scoped snapshot saves and shared prompt captures. Check `runtime.kv_cache_stats().skipped_saves` to see how often this happened. An in-progress capture can finish copying. Gen2 rechecks the schedule before retaining the result. A disk write already underway can finish. Existing entries remain available until trim.

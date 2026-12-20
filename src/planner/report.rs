@@ -412,6 +412,13 @@ impl fmt::Display for ExecutionAnalysis {
                     stats.deferral_overlap_us
                 )?;
             }
+            if stats.spaced_steps > 0 {
+                writeln!(
+                    f,
+                    "Background batches spaced after one-token overruns {}",
+                    stats.spaced_steps
+                )?;
+            }
             if !stats.batch_tokens().is_empty() {
                 writeln!(
                     f,

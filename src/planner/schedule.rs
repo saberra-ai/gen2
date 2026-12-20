@@ -265,6 +265,8 @@ pub struct SchedulePlan {
     pub background_window_us: Option<u64>,
     #[serde(skip)]
     pub(crate) next_deferral: Option<Instant>,
+    #[serde(skip)]
+    spaced_prefill: bool,
     /// Advisory for adaptive prompt batches. Fixed and aligned batches keep
     /// their existing shape. None leaves batch sizing to the backend.
     pub adaptive_prefill_limit: Option<NonZeroUsize>,
@@ -318,6 +320,7 @@ impl HostState {
             background_deferred: false,
             background_window_us: None,
             next_deferral: None,
+            spaced_prefill: false,
             adaptive_prefill_limit: if prewarm_allowed {
                 None
             } else {
@@ -335,6 +338,75 @@ impl HostState {
             cpu_prefill: false,
             calibration_variant: None,
             residency_generation: 0,
+        }
+    }
+}
+
+pub(crate) const BACKGROUND_AGE: Duration = Duration::from_millis(64);
+const MAX_SPACED_PROBES: u8 = 8;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum PrefillWindows {
+    #[default]
+    Fresh,
+    Measured(usize, u64),
+    Miss(u64),
+    Spaced {
+        single_us: u64,
+        last: Instant,
+        probes: u8,
+    },
+}
+
+impl PrefillWindows {
+    pub(crate) fn should_wait(&self, plan: &SchedulePlan) -> bool {
+        matches!(*self, Self::Spaced { single_us, last, .. }
+            if plan.background_window_us.is_some_and(|us| us < single_us)
+                && plan.final_background_window().is_some_and(|next|
+                    next.saturating_duration_since(last) < BACKGROUND_AGE))
+    }
+
+    pub(crate) fn plan(&self, mut plan: SchedulePlan) -> SchedulePlan {
+        let sample = match *self {
+            Self::Fresh => None,
+            Self::Measured(tokens, us) => Some((tokens, us)),
+            Self::Miss(us) => Some((1, us)),
+            Self::Spaced { single_us, .. } => {
+                if plan.final_background_window().is_none() {
+                    return plan;
+                }
+                if plan.background_window_us.is_some_and(|us| us < single_us) {
+                    plan.spaced_prefill = true;
+                    None
+                } else {
+                    Some((1, single_us))
+                }
+            }
+        };
+        plan.for_background_step(sample)
+    }
+
+    pub(crate) fn observe(&mut self, plan: &SchedulePlan, tokens: usize, elapsed_us: u64) {
+        let Some(last) = plan.final_background_window() else {
+            *self = Self::Fresh;
+            return;
+        };
+        let missed = plan.background_window_us.is_some_and(|us| elapsed_us > us);
+        *self = match *self {
+            Self::Spaced {
+                single_us, probes, ..
+            } if plan.spaced_prefill && missed && probes + 1 < MAX_SPACED_PROBES => Self::Spaced {
+                single_us,
+                last,
+                probes: probes + 1,
+            },
+            Self::Miss(previous) if tokens == 1 && missed => Self::Spaced {
+                single_us: previous.min(elapsed_us),
+                last,
+                probes: 0,
+            },
+            _ if tokens == 1 && missed => Self::Miss(elapsed_us),
+            _ => Self::Measured(tokens, elapsed_us),
         }
     }
 }
@@ -528,6 +600,9 @@ pub struct PrefillStats {
     /// Background call time inside timed host deferrals, excluding time yielded.
     #[serde(skip_serializing_if = "super::timing::zero")]
     pub deferral_overlap_us: u64,
+    /// Adaptive background batches spaced out after repeated one-token overruns.
+    #[serde(skip_serializing_if = "super::timing::zero")]
+    pub spaced_steps: u64,
     pub steps: u64,
     pub max_step_us: u64,
     pub over_target_steps: u64,
@@ -646,6 +721,7 @@ impl PrefillStats {
         self.limited_requests += u64::from(limited);
         if let Some(tokens) = tokens {
             self.adaptive_steps += 1;
+            self.spaced_steps += u64::from(plan.spaced_prefill);
             self.batch_tokens.push(tokens);
             self.max_adaptive_tokens = self.max_adaptive_tokens.max(tokens);
             if limited {
@@ -957,4 +1033,61 @@ fn upcoming_pause_only_limits_the_final_background_step() {
     );
     assert!(!plan.background_deferred);
     assert!(plan.adaptive_prefill_limit.is_none());
+}
+
+#[test]
+fn recurring_single_token_misses_yield_to_the_host_but_keep_making_progress() {
+    let start = Instant::now();
+    let at = |ms, us| {
+        let mut p = HostState::default().schedule();
+        p.next_deferral = Some(start + Duration::from_millis(ms));
+        p.background_window_us = Some(us);
+        p
+    };
+    let mut windows = PrefillWindows::default();
+    windows.observe(&at(0, 8000), 1, 12000);
+    assert!(!windows.should_wait(&at(16, 8000)));
+    windows.observe(&at(16, 8000), 1, 10000);
+    assert!(windows.should_wait(&at(32, 8000)));
+    assert!(!windows.should_wait(&at(32, 10000)));
+    assert!(!windows.should_wait(&HostState::default().schedule()));
+    assert!(windows.should_wait(&at(79, 8000)));
+    assert!(!windows.should_wait(&at(80, 8000)));
+    let probe = windows.plan(at(80, 8000));
+    assert_eq!(probe.adaptive_prefill_limit.unwrap().get(), PROBE_TOKENS);
+    let bounded =
+        windows.plan(at(80, 8000).for_prefill(PrefillPolicy::Interruptible, Priority::Background));
+    assert_eq!(bounded.adaptive_prefill_limit.unwrap().get(), 4);
+    let mut stats = PrefillStats::default();
+    stats.observe(probe, 21000, Some(8));
+    assert_eq!(stats.spaced_steps, 1);
+    windows.observe(&probe, 8, 21000);
+    assert!(windows.should_wait(&at(96, 8000)));
+    let wider = windows.plan(at(112, 12000));
+    assert_eq!(wider.adaptive_prefill_limit.unwrap().get(), 1);
+    windows.observe(&wider, 1, 6000);
+    assert!(!windows.should_wait(&at(128, 8000)));
+}
+
+#[test]
+fn one_fast_step_breaks_the_miss_streak_and_repeated_probes_expire() {
+    let mut plan = HostState::default().schedule();
+    plan.background_window_us = Some(8000);
+    let mut windows = PrefillWindows::default();
+    let start = Instant::now();
+    for (i, elapsed) in [10000, 7500, 11000, 12000].into_iter().enumerate() {
+        plan.next_deferral = Some(start + Duration::from_millis(i as u64 * 16));
+        assert!(!windows.should_wait(&plan));
+        windows.observe(&plan, 1, elapsed);
+    }
+    for i in 1..=8 {
+        plan.next_deferral = Some(start + Duration::from_millis(48 + i * 64));
+        assert!(!windows.should_wait(&plan));
+        let probe = windows.plan(plan);
+        assert!(probe.spaced_prefill);
+        windows.observe(&probe, 8, 18000);
+    }
+    plan.next_deferral = Some(start + Duration::from_millis(580));
+    assert!(!windows.should_wait(&plan));
+    assert!(!windows.plan(plan).spaced_prefill);
 }

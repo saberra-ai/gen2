@@ -11,6 +11,75 @@ def records(name):
 
 
 class ResponsivenessTests(unittest.TestCase):
+    def test_compare_periodic_replies_across_revisions(self):
+        for model in ("qwen", "llama"):
+            base = records(f"periodic/spacing/repeat/{model}-baseline.jsonl")
+            trial = records(f"periodic/spacing/repeat/{model}-trial.jsonl")
+            comparison = responsiveness.compare_periodic(base, trial)
+            self.assertEqual(comparison["checked_replies"], 8)
+            self.assertEqual(comparison["model"], base[0]["model"])
+        base = records("periodic/spacing/repeat/llama-baseline.jsonl")
+        for mutate in (
+            lambda r: r[1]["runs"][0].pop("reply_sha256"),
+            lambda r: r[1]["runs"][0].update(reply_sha256="x"),
+            lambda r: r[1]["runs"][0].update(reply_sha256="a" * 64),
+            lambda r: [x.update(reply_sha256="b" * 64) for x in r[1]["runs"]],
+            lambda r: [x.update(model="another") for x in r],
+        ):
+            trial = records("periodic/spacing/repeat/llama-trial.jsonl")
+            mutate(trial)
+            with self.assertRaises(ValueError):
+                responsiveness.compare_periodic(base, trial)
+        old = records("periodic/spacing/llama-trial.jsonl")
+        with self.assertRaises(ValueError):
+            responsiveness.compare_periodic(old, old)
+
+    def test_overdue_batches_and_total_overlap_are_measured_together(self):
+        for model in ("llama", "qwen"):
+            base = records(f"periodic/spacing/{model}-baseline.jsonl")
+            after = records(f"periodic/spacing/{model}-trial.jsonl")
+            before = responsiveness.periodic_deferrals(base)["advance"]
+            now = responsiveness.periodic_deferrals(after)["advance"]
+            self.assertEqual(before["spaced_steps"], 0)
+            self.assertEqual(now["max_step_us"], max(run["prefill"]["max_step_us"]
+                                                     for row in after for run in row["runs"]
+                                                     if run["advance"]))
+            if model == "llama":
+                self.assertGreater(now["spaced_steps"], 0)
+                for key in ("release_range_us", "overlap_range_us"):
+                    self.assertLess(now[key][1], 0.8 * before[key][0])
+            else:
+                self.assertLess(before["release_range_us"][0], now["release_range_us"][1])
+                self.assertLess(now["release_range_us"][0], before["release_range_us"][1])
+
+    def test_reject_spaced_batches_outside_eligible_calls(self):
+        for index, value in ((0, 1), (1, -1), (1, True), (1, 1000000)):
+            rows = records("periodic/spacing/llama-trial.jsonl")
+            rows[0]["runs"][index]["prefill"]["spaced_steps"] = value
+            with self.assertRaises(ValueError):
+                responsiveness.periodic_deferrals(rows)
+
+    def test_prior_pauses_require_observed_notice_and_valid_step_counts(self):
+        for model in ("llama", "qwen"):
+            rows = records(f"periodic/spacing/{model}-writing.jsonl")
+            data = responsiveness.writing_with_peer(rows)
+            for arm in ("reactive", "advance"):
+                self.assertGreater(data[arm]["shortest_notice_us"], 0)
+                if model == "llama":
+                    self.assertGreater(data[arm]["spaced_turns"], 0)
+        for mutate in (
+            lambda r: r.pop("notice_us"),
+            lambda r: r["notice_us"].pop(),
+            lambda r: r["notice_us"].__setitem__(0, 16001),
+            lambda r: r.update(prior_periods=9),
+            lambda r: r.update(spaced=r["limited"] + 1),
+            lambda r: r.update(retries=-1),
+        ):
+            rows = records("periodic/spacing/llama-writing.jsonl")
+            mutate(rows[-1]["runs"][1])
+            with self.assertRaises(ValueError):
+                responsiveness.writing_with_peer(rows)
+
     def test_advance_notice_tracks_publication_and_observation_separately(self):
         for name in ("qwen", "llama"):
             rows = records(f"periodic/advance/{name}.jsonl")

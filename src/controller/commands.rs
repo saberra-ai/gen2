@@ -2048,19 +2048,19 @@ pub(super) fn tick_active_chats(
         state.last_background_start,
     )
     .into_iter()
-    .find(|id| state.chats[id].can_tick(plan.background_allowed));
+    .find(|id| state.chats[id].can_tick(&plan));
     super::record_yields(
         state,
-        plan.background_allowed,
+        &plan,
         super::SchedulingStep::Tick(selected.as_deref()),
     );
     let primary_ready = selected
         .as_ref()
         .is_some_and(|id| !matches!(state.chats[id].workload, WorkloadKind::PrimaryChat))
-        && state.chats.values().any(|chat| {
-            matches!(chat.workload, WorkloadKind::PrimaryChat)
-                && chat.can_tick(plan.background_allowed)
-        });
+        && state
+            .chats
+            .values()
+            .any(|chat| matches!(chat.workload, WorkloadKind::PrimaryChat) && chat.can_tick(&plan));
     let quiet = selected.as_ref().is_some_and(|id| {
         let chat = &state.chats[id];
         matches!(chat.state, ChatRunState::Preparing { .. })
@@ -2115,7 +2115,7 @@ pub(super) fn tick_active_chats(
                 state.spent_deferral = plan.final_background_window();
             }
             if let ChatRunState::Preparing {
-                window_sample,
+                windows,
                 delivered,
                 dropped,
                 disk_miss,
@@ -2138,11 +2138,7 @@ pub(super) fn tick_active_chats(
                             chat.session.0.measured_prefill_window()
                         })
                     });
-                    let plan = if background {
-                        plan.for_background_step(window_sample)
-                    } else {
-                        plan
-                    };
+                    let plan = if background { windows.plan(plan) } else { plan };
                     let windowed = background && plan.final_background_window().is_some();
                     let start = (windowed
                         || chat.slot.as_ref().is_some_and(|slot| {
@@ -2157,20 +2153,18 @@ pub(super) fn tick_active_chats(
                                 .is_some_and(crate::planning::Slot::observed),
                         || chat.session.prefill_scheduled(&chat.cancel, plan),
                     );
-                    if let Some(start) = start {
-                        let count = progress.as_ref().ok().and_then(|(_, n)| *n);
-                        if windowed
-                            && let Some(tokens) = count
-                            && let ChatRunState::Preparing { window_sample, .. } = &mut chat.state
-                        {
-                            *window_sample = Some((
-                                tokens,
-                                start.elapsed().as_micros().try_into().unwrap_or(u64::MAX),
-                            ));
+                    let count = progress.as_ref().ok().and_then(|(_, n)| *n);
+                    if let ChatRunState::Preparing { windows, .. } = &mut chat.state {
+                        if !windowed {
+                            *windows = Default::default();
+                        } else if let (Some(start), Some(tokens)) = (start, count) {
+                            let elapsed_us =
+                                start.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
+                            windows.observe(&plan, tokens, elapsed_us);
                         }
-                        if let Some(slot) = &mut chat.slot {
-                            slot.step(start, plan, count, overlap);
-                        }
+                    }
+                    if let (Some(start), Some(slot)) = (start, &mut chat.slot) {
+                        slot.step(start, plan, count, overlap);
                     }
                     let pending = progress?.0.is_pending();
                     #[cfg(feature = "backend-llamacpp")]

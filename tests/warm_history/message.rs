@@ -392,7 +392,18 @@ fn prepared_writing_during_background_prefill() {
     let rt = model.runtime();
     let lead = Duration::from_millis(16);
     let hold = Duration::from_millis(500);
+    let repeated = match env::var("GEN2_WRITING_PERIODIC").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("0") => false,
+        Ok("1") => true,
+        _ => panic!("expected 0 or 1"),
+    };
+    let wait_until = |tick: Instant| {
+        while let Some(left) = tick.checked_duration_since(Instant::now()) {
+            std::thread::sleep(left.min(Duration::from_micros(400)));
+        }
+    };
     for trial in 0..=20 {
+        let periods = if repeated { 12 + trial / 2 % 4 } else { 0 };
         let role = ["the captain", "a diver", "the cook", "the pilot"][trial % 4];
         let input = format!("{story} {role}.");
         let mut runs = Vec::new();
@@ -422,14 +433,25 @@ fn prepared_writing_during_background_prefill() {
                 assert!(waiting.elapsed() < Duration::from_secs(10));
                 std::thread::sleep(Duration::from_micros(200));
             }
-            let tick = Instant::now() + lead;
+            let mut tick = Instant::now() + lead;
+            let mut retries = 0;
+            let mut notice = Vec::new();
+            for _ in 0..periods {
+                while !rt.defer_background_between(tick, tick + lead / 2) {
+                    assert!(Instant::now() < tick);
+                    retries += 1;
+                    std::thread::yield_now();
+                }
+                notice.push(tick.saturating_duration_since(Instant::now()).as_micros());
+                wait_until(tick);
+                tick += lead;
+            }
             let end = tick + hold;
             if advance {
                 assert!(rt.defer_background_between(tick, end));
+                notice.push(tick.saturating_duration_since(Instant::now()).as_micros());
             }
-            while let Some(left) = tick.checked_duration_since(Instant::now()) {
-                std::thread::sleep(left.min(Duration::from_micros(400)));
-            }
+            wait_until(tick);
             if !advance {
                 assert!(rt.defer_background_until(end));
             }
@@ -464,13 +486,20 @@ fn prepared_writing_during_background_prefill() {
             );
             assert!(matches!(report.kv_reuse, Some(KvReuse::PreparedMessage(n)) if n > 0));
             let stats = rt.prefill_stats(id).unwrap();
-            runs.push(json!({
+            let mut run = json!({
                 "advance":advance, "lag_us":lag_us,"worker_us":worker_us,
                 "visible_us":visible_us, "complete_us":complete_us,
                 "tokens": report.completion_tokens, "outcome":report.outcome,
                 "reuse":report.kv_reuse, "steps":stats.steps,"limited":stats.limited_steps,
                 "overlap_us":stats.deferral_overlap_us,"wait_us":rt.yield_stats(id).unwrap().host_us
-            }));
+            });
+            if repeated {
+                run["prior_periods"] = json!(periods);
+                run["notice_us"] = json!(notice);
+                run["retries"] = json!(retries);
+                run["spaced"] = json!(stats.spaced_steps);
+            }
+            runs.push(run);
             answers.push(reply.text());
             std::thread::sleep(end.saturating_duration_since(Instant::now()));
         }

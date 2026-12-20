@@ -399,6 +399,8 @@ Exercise [short host deferrals](../embedded-runtime.md#defer-background-work-unt
 
 Compare [advance notice](../embedded-runtime.md#announce-the-next-busy-interval) with a pause issued at the deadline. Count both aggregate time and the fraction of accepted intervals spent inside backend calls. Measure the effect on a competing foreground request with a previously prepared message. Verify exact reuse, first text, completion, peer cancellation and unchanged output. Keep the background completion cost visible.
 
+Exercise the [single-token overrun policy](../embedded-runtime.md#when-one-token-takes-too-long). Compare total overlap, release time and maximum call duration against the same host cadence without spacing. Check that waiting for a better gap leaves cancellation, foreground priority and smaller token caps intact. Include a prepared foreground request after a sequence of short pauses.
+
 ## M4. Reuse session state
 
 ### 4.1 Measure and expose the existing fast paths

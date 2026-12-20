@@ -70,7 +70,7 @@ pub(super) fn pick_eviction_target(views: &HashMap<String, ScheduleView>) -> Opt
         .map(|(k, _)| k.clone())
 }
 
-pub(super) const BACKGROUND_AGE: std::time::Duration = std::time::Duration::from_millis(64);
+pub(super) use crate::planning::BACKGROUND_AGE;
 
 fn rank<'a>(
     now: Instant,
