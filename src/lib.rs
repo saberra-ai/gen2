@@ -43,8 +43,14 @@
 //!   the controller, and the backend plugin seam.
 //! - [`legacy`] — the previous `Engine`/`Chat`/`Inference` facade, deprecated
 //!   and mapped to the new surface in api_spec.md §27.
-//! - [`agent`] — the loop above the inference core, behind the `agent`
-//!   feature (on by default).
+#![cfg_attr(
+    feature = "agent",
+    doc = "- [`agent`] runs the agent loop above the inference core."
+)]
+#![cfg_attr(
+    not(feature = "agent"),
+    doc = "- Enable the `agent` feature to use the agent loop."
+)]
 //!
 //! See `docs/EXTRACTION.md` for what moved out of `pio-core`, what was
 //! inverted, and the one seam (remote/flock dispatch) a host still supplies.

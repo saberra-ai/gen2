@@ -13,7 +13,7 @@
 //! | `Engine::chat(&mut session)` | [`Model::turn`](crate::Model::turn) |
 //! | `Chat` controls | [`Turn`](crate::Turn), [`GenerationOptions`](crate::GenerationOptions) |
 //! | `Chat::on_tool` loop | your loop over [`Response::tool_calls`](crate::Response::tool_calls) and [`Session::push_tool_result`](crate::Session::push_tool_result) |
-//! | `Engine::agent` | [`gen2::agent`](crate::agent) (feature `agent`) |
+//! | `Engine::agent` | `gen2::agent` (feature `agent`) |
 //! | `Completion`, `Finish` | [`Response`](crate::Response), [`FinishReason`](crate::output::FinishReason) |
 //! | `TokenStream` / `Event::Token` | [`EventStream`](crate::EventStream) of semantic [`Event`](crate::Event)s |
 //! | `OwnedChat::spawn` / `Update` | [`Turn::stream`](crate::Turn::stream) with a [`Canceller`](crate::event::Canceller); `run_async` under `tokio` |
@@ -87,10 +87,10 @@ pub type Event = crate::api::TokenEvent;
     note = "use output::FinishReason; see api_spec.md §27"
 )]
 pub type Finish = crate::api::Finish;
-/// Which agent budget ran out. Lives on in [`gen2::agent`](crate::agent).
+/// Which agent budget ran out. Use `gen2::agent::Budget` with the `agent` feature.
 #[deprecated(since = "0.1.0", note = "use gen2::agent::Budget")]
 pub type Budget = crate::api::Budget;
-/// Why an agent gave up. Lives on in [`gen2::agent`](crate::agent).
+/// Why an agent gave up. Use `gen2::agent::Struggle` with the `agent` feature.
 #[deprecated(since = "0.1.0", note = "use gen2::agent::Struggle")]
 pub type Struggle = crate::api::Struggle;
 /// A spawned turn's handle. Now [`EventStream`](crate::EventStream) and its
@@ -103,8 +103,8 @@ pub type Turn = crate::api::ChatTurn;
 /// Stops a spawned turn. Now [`event::Canceller`](crate::event::Canceller).
 #[deprecated(since = "0.1.0", note = "use event::Canceller; see api_spec.md §27")]
 pub type Canceller = crate::api::ChatCanceller;
-/// Updates from a spawned turn. Now [`Event`](crate::Event); an agent run's
-/// updates are [`gen2::agent::Update`](crate::agent).
+/// Use [`Event`](crate::Event) for a spawned turn and `gen2::agent::Update`
+/// for an agent run with the `agent` feature.
 #[deprecated(
     since = "0.1.0",
     note = "use gen2::Event, or gen2::agent::Update for an agent run"

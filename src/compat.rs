@@ -6,7 +6,7 @@
 //! `use` leaves and 283 inline paths across 132 files (the inventory is
 //! `docs/plans/research/05a-pio-app-import-map.md`). The public API chose a
 //! different shape (api_spec.md §25: the root, [`advanced`](crate::advanced),
-//! [`legacy`](crate::legacy), [`agent`](crate::agent)), and the modules those
+//! [`legacy`](crate::legacy), optional `agent`), and the modules those
 //! paths name are crate-private now.
 //!
 //! This module is the bridge: every one of those paths resolves here, at the
