@@ -116,10 +116,20 @@ impl LookupFeedback {
         }
     }
 
-    pub(crate) fn observe(&mut self, proposed: usize, elapsed_us: u64, budget_us: u64) {
+    pub(crate) fn observe(
+        &mut self,
+        proposed: usize,
+        elapsed_us: u64,
+        budget_us: u64,
+        fixed_width: Option<super::LookupWidth>,
+    ) {
         if self.proposal_limit > 0 && elapsed_us > budget_us {
             self.overruns += 1;
-            self.proposal_limit = if proposed > 2 { 2 } else { 0 };
+            self.proposal_limit = if fixed_width.is_none() && proposed > 2 {
+                2
+            } else {
+                0
+            };
         }
     }
 }
@@ -128,16 +138,16 @@ impl LookupFeedback {
 #[test]
 fn prompt_lookup_only_shrinks_after_a_slow_block() {
     let mut state = LookupFeedback::new(4);
-    state.observe(4, 16, 16);
+    state.observe(4, 16, 16, None);
     assert_eq!(state, LookupFeedback::new(4));
-    state.observe(3, 17, 16);
+    state.observe(3, 17, 16, None);
     assert_eq!((state.overruns, state.proposal_limit), (1, 2));
-    state.observe(2, 10, 16);
+    state.observe(2, 10, 16, None);
     assert_eq!((state.overruns, state.proposal_limit), (1, 2));
-    state.observe(2, u64::MAX, 16);
+    state.observe(2, u64::MAX, 16, None);
     assert_eq!((state.overruns, state.proposal_limit), (2, 0));
     let mut short = LookupFeedback::new(4);
-    short.observe(1, 17, 16);
+    short.observe(1, 17, 16, None);
     assert_eq!((short.overruns, short.proposal_limit), (1, 0));
 }
 

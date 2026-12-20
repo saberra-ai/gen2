@@ -249,7 +249,7 @@ fn retained_delivery() {
     let metadata = json!({
         "model": capture.model, "sha256": capture.sha256, "native": capture.native,
         "device": capture.device, "cap": CAP, "seed": seed, "offset": 0, "retained": true,
-        "width_decisions": true
+        "width_decisions": true, "live_block_budget":true
     });
     writeln!(file, "{metadata}").unwrap();
     let trials = measure(&model, &meter, &mut file, Preparation::Ordinary);
@@ -324,6 +324,7 @@ fn check_held_out(
             .explain_analyze(reply.execution_report().unwrap().request_id)
             .unwrap();
         assert_eq!(a.schedule, Some(plan));
+        check_budget(&a, Some(limits.block));
         let stats = a.prefill.unwrap();
         let retained = choice.expected_retained_tokens.unwrap();
         match case {
@@ -344,7 +345,9 @@ fn check_held_out(
         if let Some(width) = preferred {
             assert!(draft.verified <= draft.blocks * width.proposals() as u64);
         }
-        json!({"case":case,"selection":choice,"fallback":stats.lookup_fallback,"reuse":a.report.kv_reuse,
+        json!({"lookup_block_budget_us":plan.lookup_block_budget_us, "draft":draft,
+               "completion_us":a.report.elapsed_us, "decodes":a.native[&NativePhase::Decode].calls,
+               "case":case,"selection":choice,"fallback":stats.lookup_fallback,"reuse":a.report.kv_reuse,
                "batches":stats.batch_tokens(),"accepted":draft.accepted,"text":reply.text()})
     };
     ["matched", "prepared", "cold", "edited"].map(check)
@@ -393,7 +396,7 @@ fn prefix_trials(preparation: Preparation, interrupt: bool) {
     let metadata = json!({
         "model":capture.model, "sha256":capture.sha256, "native":capture.native,
         "device":capture.device, "cap":CAP, "seed":SEED, "offset":0, "prefixes":true,
-        "timed_preview":true, "width_decisions":true, "interrupt":interrupt,
+        "timed_preview":true, "width_decisions":true, "live_block_budget":true, "interrupt":interrupt,
         "verify_commit":interrupt, "paired_completion":interrupt,
         "complete_message":preparation == Preparation::Message
     });
@@ -521,6 +524,7 @@ fn prefix_trials(preparation: Preparation, interrupt: bool) {
                     )));
                 }
             }
+            check_budget(&a, measured.then_some(limits.block));
             let p = a.prefill.unwrap_or_default();
             let draft = a.decode.unwrap().draft.unwrap_or_default();
             let width = match case {
@@ -539,7 +543,7 @@ fn prefix_trials(preparation: Preparation, interrupt: bool) {
             let managed = model.runtime().stats().estimated_resident_mb;
             assert!(managed <= 4096);
             let mut row = json!({"id":r.request_id,"case":case,"measured":measured,
-                "preview_ns":preview_ns,
+                "preview_ns":preview_ns,"lookup_block_budget_us":plan.lookup_block_budget_us,
                 "selection":[plan.lookup_selection, plan.lookup_prepared],
                 "fallback":p.lookup_fallback, "width":p.lookup_width,"reuse":r.kv_reuse,
                 "arm":width.map_or(0, |w| w.proposals()/2), "prompt":r.prompt_tokens,

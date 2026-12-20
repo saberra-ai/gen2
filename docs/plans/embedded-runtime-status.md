@@ -1098,6 +1098,8 @@ The repeats also measured complete replies with the same frozen decisions. On pr
 
 ### Prompt lookup for independent replies
 
+The planner now [checks verification time during decoding](../../benches/results/embedded/lookup/live/README.md) on calibrated requests. On 24 held-out Qwen copies, calibrated lookup cut completion p95 from 93.3 to 47.5 ms and increased longest-gap p95 from 10.3 to 12.8 ms. These calls stayed under the 20 ms block limit. A separate forced overrun on Qwen and Llama stopped new proposals after one block at both tested widths and preserved the answer.
+
 In the [variable-length comparison](../../benches/results/embedded/lookup/replies/README.md), all 48 planned Qwen copies finished under 100 ms, compared with 39 ordinary copies. The two prompts required 13 or 16 output tokens under a cap of 24. Both launches selected four proposals at a 20 ms gap limit and kept ordinary decoding at 10 ms. Llama exceeded the 20 ms block limit. The [retained-session test](../../tests/prompt_lookup/retained.rs) also rejected a mismatched group on both models. These results cover copying on a single Mac.
 
 The experimental [request policy](../embedded-runtime.md#speed-up-copying-and-small-edits) allows a resident llama.cpp controller to verify up to four continuations after the first token. The backend shares the DFlash2 verification loop. The runtime excludes lookup requests from ordinary calibration and checks live host and queue state before allowing more proposals.

@@ -1090,7 +1090,8 @@ fn attach_user_turn(
             }
             if let Some(width) = plan.width {
                 puller.0.set_prompt_lookup_width(width);
-            } else if let Some(us) = plan.block_budget_us {
+            }
+            if let Some(us) = plan.block_budget_us {
                 puller.0.set_prompt_lookup_budget(us);
             }
         }

@@ -6,6 +6,8 @@ use crate::planning::{NativePhase, NativeTimings, PrefillStats, SchedulePlan};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LookupLimits {
     pub first_visible: Duration,
+    /// Maximum observed proposal and verification time. On a later overrun,
+    /// the request finishes without making further proposals.
     pub block: Duration,
     pub gap: Duration,
     pub cancellation: Duration,
@@ -48,6 +50,7 @@ pub(crate) struct LookupSnapshot {
     same_model: bool,
     one_shot: bool,
     generation: u64,
+    block_budget_us: u64,
     host: HostState,
     output: Output,
     scope: Option<Scope>,
@@ -70,6 +73,7 @@ impl LookupCalibration {
                     .history()
                     .is_some_and(|h| self.history.ptr_eq(&Arc::downgrade(h))),
             generation: self.generation,
+            block_budget_us: limits.block.as_micros().try_into().unwrap_or(u64::MAX),
             host: self.host,
             output: self.output,
             scope: self.scope.clone(),
@@ -107,6 +111,7 @@ impl LookupSnapshot {
             || !self.same_model
             || !other.same_model
             || self.generation != other.generation
+            || self.block_budget_us != other.block_budget_us
             || self.host != other.host
             || self.output != other.output
             || ordinary.policy != prepared.policy
@@ -127,6 +132,10 @@ impl LookupSnapshot {
         requires_restore: bool,
     ) {
         use LookupFallback::*;
+        plan.lookup_block_budget_us = Some(self.block_budget_us);
+        plan.prompt_lookup = plan
+            .prompt_lookup
+            .map(|policy| policy.with_block_budget(plan.lookup_block_budget_us));
         let veto = if plan.prompt_lookup != Some(PromptLookupPolicy::TryLookup) {
             Some(Ineligible)
         } else if !self.same_model {
@@ -215,6 +224,7 @@ mod tests {
             prepared: None,
             one_shot: plan.one_shot,
             generation: plan.residency_generation,
+            block_budget_us: 20_000,
             host: plan.host,
             output: Output::Fixed(16),
             scope: Some(Scope {
@@ -239,6 +249,22 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "backend-llamacpp")]
+    impl LookupSnapshot {
+        pub(crate) fn with_test_budget(
+            control: &crate::planning::ExecutionAnalysis,
+            width: LookupWidth,
+            budget_us: u64,
+        ) -> Self {
+            let mut profile = qualified(control.schedule.unwrap(), 0);
+            profile.scope.as_mut().unwrap().batches =
+                control.prefill.unwrap().batch_tokens().to_vec();
+            profile.selection.width = Some(width);
+            profile.block_budget_us = budget_us;
+            profile
+        }
+    }
+
     #[test]
     fn prepared_width_depends_on_the_actual_prefix_and_its_own_evidence() {
         use crate::planning::NativeTiming;
@@ -258,6 +284,7 @@ mod tests {
             let profile = ordinary.with_prepared(prepared).unwrap();
             let mut dispatch = plan;
             profile.apply(&mut dispatch, Priority::Foreground, Some(16), false);
+            assert_eq!(dispatch.lookup_block_budget_us, Some(20_000));
             assert_eq!(dispatch.lookup_selection.unwrap().width, short);
             assert_eq!(dispatch.lookup_prepared.unwrap().width, long);
             assert_eq!(
@@ -371,6 +398,7 @@ mod tests {
         for change in [
             |p: &mut LookupSnapshot| p.same_model = false,
             |p: &mut LookupSnapshot| p.generation += 1,
+            |p: &mut LookupSnapshot| p.block_budget_us += 1,
             |p: &mut LookupSnapshot| p.host.paused = true,
             |p: &mut LookupSnapshot| p.one_shot = true,
             |p: &mut LookupSnapshot| p.output = Output::Fixed(17),
@@ -393,6 +421,13 @@ mod tests {
         plan.expected_context = Some(GenerationContext::Reused);
         plan.prompt_lookup = Some(PromptLookupPolicy::TryLookup);
         let mut profile = qualified(plan, 0);
+        let mut zero = qualified(plan, 0);
+        zero.block_budget_us = 0;
+        let mut disabled = plan;
+        zero.apply(&mut disabled, Priority::Foreground, Some(16), false);
+        assert_eq!(disabled.lookup_block_budget_us, Some(0));
+        assert_eq!(disabled.prompt_lookup, Some(PromptLookupPolicy::StepBudget));
+        assert_eq!(disabled.lookup_selection.unwrap().width, None);
         let choose = |profile: &LookupSnapshot, mut schedule: SchedulePlan| {
             profile.apply(&mut schedule, Priority::Foreground, Some(16), false);
             let choice = schedule.lookup_selection.unwrap();

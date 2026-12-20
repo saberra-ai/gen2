@@ -14,6 +14,7 @@ pub(super) struct PromptLookup {
     pub(super) allowed: bool,
     pub(super) retained: bool,
     rows: usize,
+    fixed_width: Option<LookupWidth>,
     context: usize,
     budget: Option<(u64, LookupFeedback)>,
 }
@@ -29,6 +30,7 @@ impl PromptLookup {
             allowed: false,
             retained: false,
             rows,
+            fixed_width: None,
             context,
             budget: None,
         }
@@ -39,11 +41,11 @@ impl PromptLookup {
     }
 
     pub(super) fn set_width(&mut self, width: LookupWidth) {
-        self.rows = self.rows.min(1 + width.proposals());
+        self.fixed_width = Some(width);
     }
 
     pub(super) fn set_budget(&mut self, us: u64) {
-        self.budget = Some((us, LookupFeedback::new(self.rows - 1)));
+        self.budget = Some((us, LookupFeedback::new(self.max_proposals())));
     }
 
     pub(super) fn record_block(
@@ -53,16 +55,22 @@ impl PromptLookup {
         elapsed_us: u64,
     ) {
         if let Some((us, feedback)) = &mut self.budget {
-            feedback.observe(proposed, elapsed_us, *us);
+            feedback.observe(proposed, elapsed_us, *us, self.fixed_width);
             stats.lookup = Some(*feedback);
         }
     }
 
+    fn max_proposals(&self) -> usize {
+        let available = self.rows - 1;
+        self.fixed_width
+            .map_or(available, |w| available.min(w.proposals()))
+    }
+
     fn proposal_limit(&self, remaining: usize, pos: usize) -> usize {
-        self.rows
-            .min(remaining)
+        remaining
             .min(self.context.saturating_sub(pos))
             .saturating_sub(1)
+            .min(self.max_proposals())
             .min(
                 self.budget
                     .map_or(usize::MAX, |(_, state)| state.proposal_limit),
@@ -195,6 +203,28 @@ mod tests {
         assert_eq!(stats.lookup.unwrap().overruns, 2);
         let next = PromptLookup::new(&[], LOOKUP_ROWS, 64);
         assert_eq!(next.proposal_limit(10, 4), 4);
+    }
+
+    #[test]
+    fn measured_overrun_stops_proposals_without_switching_width() {
+        for width in [LookupWidth::Two, LookupWidth::Four] {
+            let mut lookup = PromptLookup::new(&[], LOOKUP_ROWS, 64);
+            let mut stats = DraftStats::default();
+            lookup.set_width(width);
+            lookup.set_budget(16);
+            lookup.record_block(&mut stats, width.proposals(), 16);
+            assert_eq!(lookup.proposal_limit(10, 4), width.proposals());
+            assert_eq!(stats.lookup.unwrap().overruns, 0);
+            lookup.record_block(&mut stats, width.proposals(), 17);
+            assert_eq!(lookup.proposal_limit(10, 4), 0);
+            assert_eq!(
+                stats.lookup.unwrap(),
+                LookupFeedback {
+                    overruns: 1,
+                    proposal_limit: 0
+                }
+            );
+        }
     }
 
     #[test]

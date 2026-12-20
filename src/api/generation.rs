@@ -865,6 +865,86 @@ mod tests {
         assert_eq!(script.specs_seen()[0].speculative, None);
     }
 
+    #[cfg(all(feature = "llama-prompt-lookup", feature = "backend-llamacpp"))]
+    #[test]
+    #[ignore = "requires a local Qwen3 or Llama chat GGUF in PIO_TEST_MODEL"]
+    fn injected_lookup_limit_drains_verified_tokens_then_stops_new_blocks() {
+        use crate::planning::{
+            GenerationContext, LookupSnapshot, LookupWidth, NativePhase, PrefillPolicy,
+        };
+        use std::sync::Arc;
+
+        let runtime = Runtime::builder()
+            .execution_history(4)
+            .reuse_one_shot_contexts(true)
+            .include_meta(false)
+            .prefill_policy(PrefillPolicy::FirstText)
+            .build()
+            .unwrap();
+        let model = runtime
+            .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
+            .context(4096)
+            .load()
+            .unwrap();
+        let words = ["apple"; 16].join(" ");
+        let input = format!("Repeat this sequence. Respond with only the sequence.\n{words}");
+        let generate = || {
+            model
+                .generate(input.clone())
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(16)
+        };
+        generate().prepare_context().unwrap();
+        let run = |request: Generation<'_>| {
+            let reply = request.run().unwrap();
+            assert_eq!(reply.text(), words);
+            assert_eq!(runtime.stats().active_sessions, 0);
+            let a = runtime
+                .explain_analyze(reply.execution_report().unwrap().request_id)
+                .unwrap();
+            assert_eq!(a.generation_context(), Some(GenerationContext::Reused));
+            assert_eq!(a.report.outcome, crate::planning::Outcome::Length);
+            assert_eq!(a.report.completion_tokens, Some(16));
+            a
+        };
+        let control = run(generate());
+        for width in [LookupWidth::Two, LookupWidth::Four] {
+            for us in [1, u64::MAX] {
+                let mut request = generate();
+                request.options.prompt_lookup = Some(PromptLookupRequest::Measured(Arc::new(
+                    LookupSnapshot::with_test_budget(&control, width, us),
+                )));
+                let a = run(request);
+                let work = a.decode.unwrap().draft.unwrap();
+                let state = work.lookup.unwrap();
+                assert_eq!(a.schedule.unwrap().lookup_block_budget_us, Some(us));
+                assert_eq!(a.prefill.unwrap().lookup_width, Some(width));
+                assert!(work.accepted > 0);
+                let decodes = a.native[&NativePhase::Decode];
+                assert_eq!(
+                    decodes.submitted_tokens,
+                    Some(decodes.calls + work.verified)
+                );
+                if us == 1 {
+                    assert_eq!(work.blocks, 1);
+                    assert_eq!(decodes.calls + work.accepted, 15);
+                    assert_eq!((state.overruns, state.proposal_limit), (1, 0));
+                } else {
+                    assert!(work.blocks > 1);
+                    assert_eq!(
+                        (state.overruns, state.proposal_limit),
+                        (0, width.proposals())
+                    );
+                }
+                eprintln!(
+                    "width {width:?} budget {us} µs blocks {} verified {} accepted {} decode calls {} overruns {}",
+                    work.blocks, work.verified, work.accepted, decodes.calls, state.overruns
+                );
+            }
+        }
+    }
+
     #[test]
     fn independent_prefill_trials_require_capped_greedy_text() {
         use crate::planning::{PrefillFallback::Incompatible, PrefillPolicy::*};

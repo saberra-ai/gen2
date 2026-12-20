@@ -634,6 +634,8 @@ fn copy(model: &Model, trials: &LookupCalibration, prompt: &str) -> gen2::Result
 
 The call snapshots the comparison. It starts no hidden trials and leaves the next request unchanged. A later lookup setter replaces it. Gen2 rechecks the runtime, model, residency, host state, foreground priority, output cap, prefill policy and expected cleared context at dispatch. Inspect `lookup_selection` for the group counts, chosen width or fallback. After prefill, a missing reused context or different prompt batch sizes disable lookup. Read `analysis.prefill` for that late `lookup_fallback` and `analysis.decode` for actual accepted tokens. New proposals yield to contention, a change in host state or a priority demotion.
 
+The planner also carries `limits.block` into decoding. Inspect `lookup_block_budget_us` in the schedule. If a completed block exceeds that limit, Gen2 delivers the tokens it has already verified and makes no more proposals for that request. A smaller width needs its own qualifying measurements. Check `decode.draft.lookup` after release for one overrun and a zero proposal limit. A new request starts from its own plan. This limit cannot interrupt a running block. The manual `prompt_lookup_with_block_limit` setting still narrows a slow four-proposal block to two before stopping.
+
 These limits filter measurements. They cannot interrupt a running native call or guarantee a deadline. The application still decides whether another prompt belongs to the measured task. Use fresh evidence after a workload change. A request using the calibrated choice cannot count as a new comparison arm.
 
 ### Explain a rejected lookup width

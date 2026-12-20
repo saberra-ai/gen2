@@ -441,3 +441,128 @@ class TestRetainedLookup(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     lookup.replay(rows)
                 obj[key] = old
+
+
+class TestLiveBlockBudget(unittest.TestCase):
+    def capture(self, family):
+        lines = read("qwen.jsonl", ROOT.parent / family)
+        lines[0]["live_block_budget"] = True
+
+        def guard(row, limit, width):
+            row["lookup_block_budget_us"] = limit
+            if width:
+                row["draft"]["lookup"] = dict(overruns=0, proposal_limit=width)
+
+        if family == "replies":
+            for pair in lines[-24:]:
+                for row in pair["rows"]:
+                    guard(row, 20_000 if row["selection"] else None, row["arm"] * 2)
+        elif family == "retained":
+            for record in lines[-2:]:
+                for row in record["checks"]:
+                    source = lines[1]["rows"][2 if row["case"] == "matched" else 0]
+                    row.update(draft=deepcopy(source["draft"]), decodes=source["decodes"],
+                               completion_us=source["completion_us"])
+                    guard(row, record["ms"] * 1000, source["arm"] * 2)
+        else:
+            for record in lines[-2:]:
+                for group in [record["probes"], *record["pairs"], *record.get("completions", [])]:
+                    for row in group:
+                        guard(row, record["ms"] * 1000 if row["measured"] else None, row["arm"] * 2)
+        return lines
+
+    def test_only_executed_calibrated_blocks_have_feedback(self):
+        lines = self.capture("replies")
+        control, planned = lines[-24]["rows"]
+        work = planned["draft"]
+        work.update(max_block_us=20_000, verification_us=26_000)
+        lookup.replay(lines)
+        for obj, key, value in [
+            (lines[0], "live_block_budget", False),
+            (control, "lookup_block_budget_us", 20_000),
+            (planned, "lookup_block_budget_us", None),
+            (planned, "lookup_block_budget_us", 10_000),
+            (work["lookup"], "proposal_limit", 2),
+            (work["lookup"], "overruns", False),
+            (work, "max_block_us", 20_001),
+            (work, "lookup", dict(overruns=1, proposal_limit=0)),
+        ]:
+            with self.subTest(key=key):
+                old, obj[key] = obj[key], value
+                with self.assertRaises(ValueError):
+                    lookup.replay(lines)
+                obj[key] = old
+        lines[1]["rows"][2]["draft"]["lookup"] = work.pop("lookup")
+        with self.assertRaisesRegex(ValueError, "unexpected lookup feedback"):
+            lookup.replay(lines)
+        del lines[1]["rows"][2]["draft"]["lookup"]
+        with self.assertRaisesRegex(ValueError, "lookup feedback"):
+            lookup.replay(lines)
+
+    def test_short_reply_finishes_with_ordinary_decodes_after_overrun(self):
+        lines = self.capture("replies")
+        short = lines[-23]["rows"][0]
+        short["decodes"] = 5
+        work = short["draft"]
+        work.update(blocks=2, proposed=8, verified=8, accepted=8, verification_us=26_000,
+                    max_block_us=20_001, lookup=dict(overruns=1, proposal_limit=0))
+        self.assertFalse(lookup.replay(lines)["held"]["within_delivery_limits"])
+        for obj, key, value in [
+            (short, "decodes", 4), (work, "blocks", 3), (work, "accepted", 7),
+            (work["lookup"], "proposal_limit", 2), (work["lookup"], "overruns", 2),
+            (work, "max_block_us", 20_000),
+        ]:
+            with self.subTest(key=key):
+                old, obj[key] = obj[key], value
+                with self.assertRaises(ValueError):
+                    lookup.replay(lines)
+                obj[key] = old
+        work["lookup"] = dict(overruns=0, proposal_limit=4)
+        work["max_block_us"] = 19_999
+        with self.assertRaisesRegex(ValueError, "lookup work"):
+            lookup.replay(lines)
+
+    def test_retained_fallback_has_a_budget_but_no_block(self):
+        lines = self.capture("retained")
+        matched, prepared = lines[-2]["checks"][:2]
+        matched.update(decodes=12, accepted=4)
+        matched["draft"].update(blocks=1, proposed=4, verified=4, accepted=4, proposal_us=0,
+                                verification_us=20_001, max_block_us=20_001,
+                                lookup=dict(overruns=1, proposal_limit=0))
+        lookup.replay(lines)
+        matched["accepted"] = 12
+        with self.assertRaisesRegex(ValueError, "held-out lookup work"):
+            lookup.replay(lines)
+        matched["accepted"] = 4
+        prepared["draft"]["verification_us"] = 1
+        with self.assertRaisesRegex(ValueError, "block timing"):
+            lookup.replay(lines)
+        prepared["draft"]["verification_us"] = 0
+        prepared["draft"]["lookup"] = dict(overruns=0, proposal_limit=4)
+        with self.assertRaisesRegex(ValueError, "unexpected lookup feedback"):
+            lookup.replay(lines)
+
+    def test_prepared_width_and_budget_follow_the_review(self):
+        lines = self.capture("prefixes")
+        prepared = lines[-2]["pairs"][1][0]
+        prepared["decodes"] = 14
+        prepared["draft"].update(blocks=1, proposed=2, verified=2, accepted=2, proposal_us=0,
+                                 verification_us=20_001, max_block_us=20_001,
+                                 lookup=dict(overruns=1, proposal_limit=0))
+        self.assertFalse(lookup.replay(lines)[20]["cases"]["prepared"]["within_delivery_limits"])
+        lines[-1]["pairs"][2][0]["lookup_block_budget_us"] = 20_000
+        with self.assertRaisesRegex(ValueError, "lookup block budget"):
+            lookup.replay(lines)
+
+    def test_interrupted_message_cannot_start_another_block_after_overrun(self):
+        lines = self.capture("message")
+        stopped = lines[-2]["pairs"][1][0]
+        stopped["draft"].update(proposal_us=0, verification_us=20_001, max_block_us=20_001,
+                                lookup=dict(overruns=1, proposal_limit=0))
+        with self.assertRaisesRegex(ValueError, "verification after overrun"):
+            lookup.replay(lines)
+        stopped.update(decodes=5, events=8, tokens=8, text="The old bridge crosses the river north of")
+        stopped["stop"]["committed"] = stopped["text"]
+        stopped["native"]["draft"]["calls"] = 1
+        stopped["native"]["decode"].update(calls=5, submitted_tokens=9)
+        self.assertFalse(lookup.replay(lines)[20]["cases"]["prepared"]["met_all_limits"])

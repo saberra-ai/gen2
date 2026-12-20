@@ -59,10 +59,9 @@ def compare(control, rows, width, block_us=BLOCK_US):
                               maximum_regression_percent=5, windows=windows))
 
 
-def check_row(row, expected_id, batches, case, cancelled=False):
-    arm, work, reading = row["arm"], row["draft"], row["reading"]
-    require(all(type(n) is int and n >= 0 for n in
-                (row["id"], arm, row["decodes"], reading["elapsed_us"], *work.values())),
+def check_row(row, expected_id, batches, case, cancelled=False, *, budget=None):
+    reading = row["reading"]
+    require(all(type(n) is int and n >= 0 for n in (row["id"], row["arm"], reading["elapsed_us"])),
             "invalid counter or clock")
     require(row["id"] == expected_id, "request order")
     require(row["batches"] == batches, "prefill shape")
@@ -73,7 +72,32 @@ def check_row(row, expected_id, batches, case, cancelled=False):
             row["longest_gap_us"] <= row["completion_us"] - row["first_us"], "delivery gap")
     require(positive(reading["energy_nj"]) and reading["energy_nj"] >= 500, "energy reading")
     require(0 < reading["footprint_bytes"] <= reading["lifetime_peak_bytes"], "memory reading")
-    counts = (row["decodes"], work["accepted"], work["verified"], work["blocks"])
+    check_work(row, row["arm"], case, cancelled, budget)
+
+
+def check_work(row, arm, case, cancelled, budget):
+    work = row["draft"]
+    decodes = row["decodes"]
+    accepted, verified, blocks = work["accepted"], work["verified"], work["blocks"]
+    require(positive(decodes) and all(type(n) is int and n >= 0 for k, n in work.items() if k != "lookup"),
+            "invalid counter or clock")
+    recorded = row.get("lookup_block_budget_us")
+    require(recorded == budget and (budget is None or positive(recorded)), "lookup block budget")
+    width = arm * 2
+    longest = work["max_block_us"]
+    total = work["proposal_us"] + work["verification_us"]
+    require(work["proposed"] == verified, "lookup proposals")
+    require(longest <= total <= min(row["completion_us"], blocks * longest)
+            and bool(longest) == bool(arm), "block timing")
+    overrun = budget is not None and longest > budget
+    if budget is not None and blocks:
+        feedback = work.get("lookup")
+        require(feedback == dict(overruns=int(overrun), proposal_limit=0 if overrun else width)
+                and all(type(n) is int for n in feedback.values()), "lookup feedback")
+        require(total <= longest + (blocks - 1) * min(longest, budget), "block timing")
+    else:
+        require("lookup" not in work, "unexpected lookup feedback")
+
     long_reply = [(16, 0, 0, 0), (6, 10, 10, 5), (4, 12, 12, 3)]
     expected = {
         "copy": [(15, 0, 0, 0), (6, 10, 10, 5), (4, 12, 12, 3)],
@@ -82,25 +106,22 @@ def check_row(row, expected_id, batches, case, cancelled=False):
         "short": [(13, 0, 0, 0), (5, 8, 8, 4), (4, 9, 12, 3)],
         "edit": [(15, 0, 0, 0), (8, 8, 9, 5), (6, 10, 10, 3)],
     }.get(case, [(15, 0, 0, 0), (7, 8, 12, 6), (5, 11, 11, 4)])
+    length = 13 if case == "short" else 16
+    if cancelled or overrun:
+        require(bool(blocks) == bool(arm) and blocks <= expected[arm][3], "lookup blocks")
+        require(verified == blocks * width and accepted == min(verified, expected[arm][1]), "lookup work")
     if cancelled:
-        decodes, accepted, verified, blocks = counts
-        width = arm * 2
         queued = width if blocks and decodes == blocks + 1 else 0
         advanced = decodes + accepted
-        length = 13 if case == "short" else 16
         visible = row["events"] if case == "retained" else row["text_events"]
         require(positive(visible) and row["tokens"] in (None, visible)
-                and 0 < decodes <= expected[arm][0] and 0 <= blocks <= expected[arm][3]
-                and blocks < decodes and bool(blocks) == bool(arm)
-                and verified == blocks * width and accepted == min(verified, expected[arm][1])
+                and blocks < decodes and (overrun or decodes <= expected[arm][0])
                 and visible - int(visible == 16 and case == "copy") <= advanced
                 <= min(length, visible + queued + 1), "cancelled lookup work")
+    elif overrun:
+        require(decodes + accepted == length, "lookup work after overrun")
     else:
-        require(counts == expected[arm], "lookup work")
-    require(work["proposed"] == work["verified"] and "lookup" not in work, "fixed trial")
-    total = work["proposal_us"] + work["verification_us"]
-    require(0 <= work["max_block_us"] <= total <= row["completion_us"]
-            and bool(work["max_block_us"]) == bool(arm), "block timing")
+        require((decodes, accepted, verified, blocks) == expected[arm], "lookup work")
 
 
 def choose(comparisons):
@@ -157,13 +178,13 @@ def reply_words(index):
     return REPLIES[(index // 6 + index) % 2]
 
 
-def check_delivery_row(row, request_id, batches, words, *, held=False):
+def check_delivery_row(row, request_id, batches, words, *, held=False, budget=None):
     cancelled = row.get("cancelled", False)
     if not words:
         check_row(row, request_id, batches, "copy", cancelled)
         require(cancelled or row["tokens"] == row["text_events"] == 16, "completed copy")
         return
-    check_row(row, request_id, batches, "short" if len(words) == 13 else "reply", cancelled)
+    check_row(row, request_id, batches, "short" if len(words) == 13 else "reply", cancelled, budget=budget)
     visible = row["text_events"]
     require(positive(visible) and visible <= len(words)
             and (cancelled or row["tokens"] == visible == len(words)), "reply length")
@@ -174,7 +195,7 @@ def check_delivery_row(row, request_id, batches, words, *, held=False):
             "reply text or outcome")
 
 
-def held_replies(pairs, ids, batches, choice):
+def held_replies(pairs, ids, batches, choice, live):
     arms = [[], []]
     for i, pair in enumerate(pairs):
         require(pair["held"] == i and len(pair["rows"]) == 2, "held-out pair")
@@ -182,7 +203,8 @@ def held_replies(pairs, ids, batches, choice):
             require("cancelled" not in row and row["selection"] == (choice if planned else None)
                     and row["arm"] == (WIDTHS.index(choice["width"]) if planned else 0),
                     "held-out selection")
-            check_delivery_row(row, next(ids), batches, reply_words(i), held=True)
+            check_delivery_row(row, next(ids), batches, reply_words(i), held=True,
+                               budget=BLOCK_US if live and planned else None)
             arms[planned].append(row)
     return dict(**held_out_costs(arms, BLOCK_US), pairs=len(pairs),
                 width=choice["width"], fallback=choice["fallback"],
@@ -250,7 +272,7 @@ def replay_delivery(lines):
                                         decisions=[c["decision"] for c in review["comparisons"]])
     if replies:
         choice = selection(meta, None, lines[-2]["review"])
-        result["held"] = held_replies(pairs, ids, batches, choice)
+        result["held"] = held_replies(pairs, ids, batches, choice, meta.get("live_block_budget"))
     return result
 
 
@@ -277,6 +299,8 @@ def check_message_work(row, pending, prepared):
     require(native["decode"]["calls"] == row["decodes"] and attempts >= work["blocks"] and
             (unfinished == 0 or cancelled and unfinished == 2 * row["arm"]
              and attempts > work["blocks"]), "native verification work")
+    if work.get("lookup", {}).get("overruns"):
+        require(unfinished == 0 and attempts == work["blocks"], "verification after overrun")
     if "stop" in row:
         require(row["stop"]["native_max_us"] == max(n["max_us"] for n in native.values())
                 and row["stop"]["decode_max_us"] == native["decode"]["max_us"], "stop evidence")
@@ -377,8 +401,17 @@ def replay_retained(lines):
             reuse, batches, reason = shapes[check["case"]]
             require(check["selection"] == choice and check["text"] == answer.replace("market", "castle"),
                     "held-out answer or selection")
-            require(check["fallback"] == (reason if width else None)
-                    and check["accepted"] == (0 if reason else [0, 10, 12][WIDTHS.index(width)]),
+            arm = WIDTHS.index(width) if not reason else 0
+            if lines[0].get("live_block_budget"):
+                require("draft" in check and "decodes" in check and positive(check.get("completion_us")),
+                        "missing held-out lookup evidence")
+                check_work(check, arm, "retained", False, limit)
+                accepted = check["draft"]["accepted"]
+            else:
+                require("draft" not in check and check.get("lookup_block_budget_us") is None,
+                        "unexpected lookup evidence")
+                accepted = [0, 10, 12][arm]
+            require(check["fallback"] == (reason if width else None) and check["accepted"] == accepted,
                     "held-out lookup work")
             require(check["reuse"] == reuse and check["batches"] == batches, "held-out prefill")
         result["reviews"][ms] = dict(preferred=width,
@@ -536,7 +569,8 @@ def replay_prefixes(lines):
             fallback = (reason or "NoQualifiedWidth") if measured and any(widths) and not width else None
             require(row["width"] == width and row["arm"] == WIDTHS.index(width)
                     and row["fallback"] == fallback, "matched width")
-            check_row(row, last, [total - kept] if kept != total else [], "retained", cancelled)
+            check_row(row, last, [total - kept] if kept != total else [], "retained", cancelled,
+                      budget=limit if measured and lines[0].get("live_block_budget") else None)
             if message:
                 check_message_work(row, total - kept, case in ("partial", "prepared", "withdrawn"))
             expected = answer.replace("market", "castle")
@@ -595,6 +629,7 @@ def replay(lines):
             and metal(meta["device"]) and "Apple M4 Pro" in meta["device"]
             and meta["native"] == "8642541b255bfb5dc39cd351a178be09013a55d6", "model or device")
     replies = meta.get("replies") is True
+    require(type(meta.get("live_block_budget", False)) is bool, "lookup budget setting")
     require(type(meta["offset"]) is int and 0 <= meta["offset"] < 6
             and meta["cap"] == (24 if replies else 16), "workload settings")
     if replies:

@@ -99,6 +99,30 @@ fn measure(model: &Model, meter: &Meter, word: &str, arm: usize) -> (RequestId, 
     complete(model, meter, &CopyTask::fixed(word), arm, None)
 }
 
+fn check_budget(a: &gen2::planning::ExecutionAnalysis, expected: Option<Duration>) {
+    let budget = expected.map(|d| d.as_micros().try_into().unwrap_or(u64::MAX));
+    assert_eq!(a.schedule.unwrap().lookup_block_budget_us, budget);
+    let draft = a.decode.unwrap().draft.unwrap_or_default();
+    let width = a.prefill.unwrap_or_default().lookup_width;
+    if let (Some(us), Some(width)) = (budget, width)
+        && draft.blocks > 0
+    {
+        let feedback = draft.lookup.unwrap();
+        let slow = draft.max_block_us > us;
+        assert_eq!(feedback.overruns, u8::from(slow));
+        assert_eq!(
+            feedback.proposal_limit,
+            if slow { 0 } else { width.proposals() }
+        );
+        assert!(
+            a.to_string()
+                .contains(&format!("Lookup block budget {us} µs"))
+        );
+    } else {
+        assert_eq!(draft.lookup, None);
+    }
+}
+
 fn complete(
     model: &Model,
     meter: &Meter,
@@ -129,6 +153,7 @@ fn complete(
     let id = report.request_id;
     let analysis = runtime.explain_analyze(id).unwrap();
     assert_eq!(analysis.schedule, Some(plan));
+    check_budget(&analysis, profile.map(|(_, limits)| limits.block));
     assert_eq!(
         analysis.generation_context(),
         Some(GenerationContext::Reused)
@@ -159,6 +184,7 @@ fn complete(
         reading.microjoules().unwrap(),
         json!({
             "text":reply.text(), "outcome":report.outcome, "selection":plan.lookup_selection,
+            "lookup_block_budget_us":plan.lookup_block_budget_us,
             "id": id,"arm": arm, "batches": analysis.prefill.unwrap().batch_tokens(),
             "first_us":report.first_visible_us,"completion_us":report.elapsed_us,
             "longest_gap_us":report.longest_text_gap_us, "managed_mb":stats.estimated_resident_mb,
@@ -415,7 +441,7 @@ fn delivery(replies: bool) {
         "{}",
         json!({
             "model":capture.model, "sha256":capture.sha256, "device":capture.device,
-            "native":capture.native, "offset":offset, "cap":cap, "seed":seed, "replies":replies
+            "native":capture.native, "offset":offset, "cap":cap, "seed":seed, "replies":replies, "live_block_budget":replies
         })
     )
     .unwrap();
@@ -577,6 +603,7 @@ fn check_selection(model: &Model, trials: &LookupCalibration, first: Duration, b
             .explain_analyze(reply.execution_report().unwrap().request_id)
             .unwrap();
         assert_eq!(analysis.schedule, Some(plan));
+        check_budget(&analysis, Some(budget));
         let prefill = analysis.prefill.unwrap();
         let draft = analysis.decode.unwrap().draft.unwrap_or_default();
         println!(
