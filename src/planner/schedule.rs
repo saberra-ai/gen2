@@ -56,6 +56,13 @@ pub(crate) const PREFILL_TARGET_US: u64 = 16_000;
 pub(crate) const PROBE_TOKENS: usize = 8;
 pub(crate) const FIRST_TEXT_BATCH: usize = 64;
 
+pub(super) fn warm_split(retained: usize, remaining: usize) -> Option<[usize; 2]> {
+    const TILE_ROWS: usize = 32;
+    const MAX_TAIL_ROWS: usize = 16;
+    let tail = remaining.checked_sub(TILE_ROWS)?;
+    (retained > 0 && (1..=MAX_TAIL_ROWS).contains(&tail)).then_some([TILE_ROWS, tail])
+}
+
 /// Tradeoff for cooperative text prompt processing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -269,6 +276,8 @@ pub struct SchedulePlan {
     #[serde(skip)]
     pub(crate) runtime_prefill: PrefillPolicy,
     #[serde(skip)]
+    pub(crate) first_text_batch: usize,
+    #[serde(skip)]
     pub(crate) calibration_variant: Option<super::CalibrationVariant>,
     #[serde(skip)]
     pub(crate) residency_generation: u64,
@@ -308,6 +317,7 @@ impl HostState {
             prefill_fallback: None,
             requested: PrefillPolicy::Responsive,
             runtime_prefill: PrefillPolicy::Responsive,
+            first_text_batch: FIRST_TEXT_BATCH,
             calibration_variant: None,
             residency_generation: 0,
         }
@@ -540,6 +550,12 @@ impl PrefillStats {
                     return Some(PromptShape);
                 }
             }
+            if self.steps == 0
+                && next.prefill_policy == PrefillPolicy::FirstText
+                && let Some([first, _]) = warm_split(position, remaining)
+            {
+                next.first_text_batch = first;
+            }
             None
         });
         if next.prefill_fallback.is_some() {
@@ -644,14 +660,14 @@ fn a_prefill_limit_request_is_distinct_from_measured_batches() {
 mod measured {
     use super::*;
 
-    fn eligible() -> PrefillRequest {
+    fn eligible_for(prompt_tokens: u32) -> PrefillRequest {
         let profile = PrefillReview {
             objective: crate::planning::PrefillObjective::Completion,
             recommendation: PrefillRecommendation::Candidate,
             pairs: 60,
             residency_generation: 0,
             power_saving: None,
-            prompt_tokens: 2155,
+            prompt_tokens,
             retained_tokens: 2048,
             output_cap: Some(4),
             max_step_us: 20_000,
@@ -662,7 +678,7 @@ mod measured {
     #[test]
     fn match_both_depth_and_remaining_tokens_at_every_boundary() {
         let plan = HostState::default().schedule();
-        let preview = plan.for_request(eligible(), Priority::Foreground, true, Some(4));
+        let preview = plan.for_request(eligible_for(2155), Priority::Foreground, true, Some(4));
         assert_eq!(preview.prefill_policy, PrefillPolicy::FirstText);
         let request = preview.prefill_request();
         let mut stats = PrefillStats::default();
@@ -683,10 +699,30 @@ mod measured {
     }
 
     #[test]
+    fn calibrated_warm_split_rechecks_elapsed_time_before_the_tail() {
+        let plan = HostState::default().schedule();
+        let request = eligible_for(2090);
+        let mut stats = PrefillStats::default();
+        let first = stats.at_boundary(plan, request, true, || Some((2048, 42)));
+        assert_eq!(first.first_text_batch, 32);
+        let mut slow = stats;
+        slow.observe(first, 20_001, Some(32));
+        let veto = slow.at_boundary(plan, request, true, || Some((2080, 10)));
+        assert_eq!(veto.prefill_fallback, Some(PrefillFallback::StepBudget));
+        assert_eq!(veto.prefill_policy, PrefillPolicy::Responsive);
+        stats.observe(first, 20_000, Some(32));
+        let tail = stats.at_boundary(plan, request, true, || Some((2080, 10)));
+        assert_eq!(tail.prefill_policy, PrefillPolicy::FirstText);
+        stats.observe(tail, 12_000, Some(10));
+        assert_eq!(stats.measured_tokens, 42);
+        assert_eq!(stats.batch_tokens(), [32, 10]);
+    }
+
+    #[test]
     fn live_veto_cannot_restart_measured_sizing() {
         use PrefillFallback::*;
         let normal = HostState::default().schedule();
-        let request = eligible();
+        let request = eligible_for(2155);
         let hot = HostState {
             thermal: Some(Thermal::Fair),
             ..Default::default()
@@ -739,5 +775,38 @@ mod measured {
         let denied = normal.for_request(request, Priority::Foreground, true, Some(5));
         assert_eq!(denied.prefill_fallback, Some(Incompatible));
         assert_eq!(denied.prefill_request(), PrefillRequest::default());
+    }
+
+    #[test]
+    fn measured_warm_append_checks_the_tail_and_yields_between_batches() {
+        let plan = HostState::default().schedule();
+        let request = PrefillRequest::Trial(PrefillPolicy::FirstText);
+        let mut stats = PrefillStats::default();
+        for (retained, remaining, expected) in [
+            (0, 42, 64),
+            (2048, 32, 64),
+            (2048, 33, 32),
+            (2048, 42, 32),
+            (2043, 47, 32),
+            (2048, 48, 32),
+            (2048, 49, 64),
+        ] {
+            let step = stats.at_boundary(plan, request, true, || Some((retained, remaining)));
+            assert_eq!(step.first_text_batch, expected);
+        }
+        let fixed = PrefillRequest::Fixed(PrefillPolicy::FirstText);
+        assert_eq!(
+            stats
+                .at_boundary(plan, fixed, true, || unreachable!())
+                .first_text_batch,
+            64
+        );
+        let first = stats.at_boundary(plan, request, true, || Some((2048, 42)));
+        stats.observe(first, 10_000, Some(32));
+        let tail = stats.at_boundary(plan, request, true, || Some((2080, 10)));
+        assert_eq!(tail.prefill_policy, PrefillPolicy::FirstText);
+        let busy = stats.at_boundary(plan, request, false, || unreachable!());
+        assert_eq!(busy.prefill_fallback, Some(PrefillFallback::Contention));
+        assert_eq!(busy.prefill_policy, PrefillPolicy::Responsive);
     }
 }

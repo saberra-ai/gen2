@@ -30,7 +30,7 @@ Median error can hide individual misses. For the ten Llama withdrawals, the live
 
 ## What remains after first text
 
-On the 30 fully prepared held-out messages per model, first text always arrived within 100 ms of dispatch. Qwen finished all 30 continuations in that time. Llama finished none. Even if the first text had arrived immediately, the remaining wait alone would have exceeded the budget in every Llama trial.
+The [deadline report](../../../../../../../docs/embedded-runtime.md#check-two-latency-targets-together) checks the same 30 fully prepared held-out turns per model against a 10 ms first-text target and a 100 ms completion target, both from dispatch. First text met the target on every turn. Qwen met both deadlines on all 30 turns. Llama met both on none. Even if the first text had arrived immediately, the remaining wait alone would have exceeded the budget in every Llama trial.
 
 | Model | First text p95 | After first text p50 | After first text p95 | Completion p95 | Completed under 100 ms including preparation |
 | --- | ---: | ---: | ---: | ---: | ---: |

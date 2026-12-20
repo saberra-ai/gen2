@@ -179,6 +179,20 @@ class ResponsivenessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing batch sizes"):
             responsiveness.measured_prefill(rows)
 
+    def test_short_warm_split_requires_the_recorded_version_and_exact_tail(self):
+        rows = records("llama-short-prefill-1.jsonl")
+        checks = rows[61]
+        stats = checks["warm_first_text"]["stats"]
+        stats.update(batch_tokens=[32, 7], steps=2, first_text_requests=2,
+                     adaptive_steps=2, measured_steps=2, max_adaptive_tokens=32)
+        with self.assertRaisesRegex(ValueError, "missing larger batches"):
+            responsiveness.measured_prefill(rows)
+        checks["warm_comparison_version"] = 2
+        responsiveness.measured_prefill(rows)
+        stats.update(batch_tokens=[31, 8], max_adaptive_tokens=31)
+        with self.assertRaisesRegex(ValueError, "wrong warm batches"):
+            responsiveness.measured_prefill(rows)
+
     def test_prefill_needs_two_measured_windows_and_exact_live_batch_counts(self):
         rows = records("qwen-prefill.jsonl")
         self.assertEqual(responsiveness.measured_prefill(rows)["recommendation"], "Candidate")

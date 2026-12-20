@@ -4,6 +4,8 @@ An application can use [one idle conversation](../../../../../docs/embedded-runt
 
 See the [102-trial confirmation](series/README.md) for first text, completion and a held-out check of worker lead time on the corrected continuation path.
 
+For unprepared turns, see [one Metal call versus two](tiles/README.md) and [F16 versus Q8 cache precision](cache/README.md).
+
 ## First visible text and completion
 
 Each row covers 20 requests after a warmup. All times are **milliseconds**. First text and completion start at submission, before constructing the turn. The worker column includes hint creation, eligibility preview and waiting for preparation. Serial first text adds each request's worker, withdrawal and first-text times before taking p95. Median change compares first text with the ordinary request in the same trial.

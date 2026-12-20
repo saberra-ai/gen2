@@ -926,6 +926,8 @@ def measured_prefill(rows):
             and first["debug"] is False and re.fullmatch("[0-9a-f]{40}", first["native"]),
             "expected pinned release Metal build")
     prompt = first["responsive"]["prompt"]
+    version = checks.get("warm_comparison_version", 1)
+    require(version in (1, 2), "unknown warm comparison version")
 
     def verify(s, policy, total, skipped=0, measured=True, held=False):
         if copying:
@@ -971,7 +973,12 @@ def measured_prefill(rows):
             adaptive_steps(stats, 0)
             require(s["dispatch_fallback"] is None and stats["steps"] == stats["measured_steps"]
                     and stats["measured_tokens"] == remaining, "incomplete synchronized prefill")
-            if policy == "FirstText":
+            if version == 2 and skipped and 33 <= remaining <= 48:
+                split = policy == "FirstText"
+                expected = [32, remaining - 32] if split else [remaining]
+                require(stats.get("batch_tokens") == expected
+                        and stats["first_text_requests"] == (2 if split else 0), "wrong warm batches")
+            elif policy == "FirstText":
                 require(stats["max_adaptive_tokens"] == min(remaining, 64)
                         and stats["first_text_requests"] == stats["steps"] == ceil(remaining / 64),
                         "missing larger batches")
@@ -1047,7 +1054,7 @@ def measured_prefill(rows):
     for key, policy in zip(arms, ("Responsive", "FirstText")):
         sample = checks["warm_" + key]
         verify(sample, policy, warm["prompt"], skipped)
-        if short:
+        if short and (version == 1 or not 33 <= warm["prompt"] - skipped <= 48):
             require(sample["stats"]["steps"] == 1, "expected one warm batch")
     if holdout:
         require("interactive" in checks, "missing interactive gate")

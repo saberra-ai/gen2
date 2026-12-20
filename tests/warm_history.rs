@@ -30,6 +30,9 @@ mod message;
 mod opening;
 #[path = "warm_history/stops.rs"]
 mod stops;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "warm_history/tiles.rs"]
+mod tiles;
 
 fn history(model: &Model, repeats: usize) -> (Session, usize) {
     seed_history(model, repeats, gen2::planning::PrefillPolicy::Responsive)

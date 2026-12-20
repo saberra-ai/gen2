@@ -365,7 +365,7 @@ Start with one native batch per step. Tune the batch token limit from measured d
 
 When no text is available, a host can request [the next turn's template opening](../embedded-runtime.md#prepare-the-opening-before-typing) on an idle conversation. Keep this optional. Count the tokens verified at submission and compare [worker time and foreground latency](../../benches/results/embedded/latency/resident/opening/README.md) with ordinary append before recommending it for any device.
 
-Keep `Responsive` as the default. The [paired Metal runs](../../benches/results/embedded/latency/README.md#time-to-first-text) show where the opt-in `FirstText` policy helps. Longer prompts need fewer synchronization points. A short warm append already fits in one batch. The cost of a larger batch is the time a new request or cancellation can spend waiting for it to finish.
+Keep `Responsive` as the default. The [paired Metal runs](../../benches/results/embedded/latency/README.md#time-to-first-text) show where the opt-in `FirstText` policy helps. Longer prompts need fewer synchronization points. A short warm append already fits in one batch. For 33–48 new tokens, the [warm Metal trials](../../benches/results/embedded/latency/resident/tiles/README.md) compare one call with 32 tokens followed by a short tail. Keep the split behind measured qualification and a per-call budget. The cost of a larger batch is the time a new request or cancellation can spend waiting for it to finish.
 
 When the host already has permission to process the entire message, the [complete-message path](../embedded-runtime.md#prepare-a-complete-message) can finish prompt evaluation on the idle session. Require an exact rendered match before using the scores. Keep this opt-in and account for worker time separately. The [writing trials](../../benches/results/embedded/latency/resident/message/README.md) show why first text and time to a complete reply need separate gates.
 
@@ -485,6 +485,8 @@ Inject every failure before and after first output. Verify one terminal outcome,
 ### 6.1 Learn costs locally
 
 Start with a fixed, explainable policy. Add an optional bounded table of observations keyed by device class, backend and native revision, artifact identity, quantization, context and output length buckets, cache state, and power mode. Store counts, latency distributions, throughput, peak footprint, and energy when measured. Keep failed and cancelled attempts separate. Persist only with host consent and support reset.
+
+Count [first-text and completion hits on the same turn](../embedded-runtime.md#check-two-latency-targets-together). Report how often the wait after first text alone exceeded the whole deadline.
 
 Separate verified workloads by the runtime prefill default. For per-request overrides, bind execution costs and [one-shot forecasts](../embedded-runtime.md#forecast-independent-generations) to the dispatch policy. Test that a third unmeasured policy cannot borrow either forecast.
 

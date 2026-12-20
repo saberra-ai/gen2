@@ -319,13 +319,23 @@ fn measured_metal_batches() {
         None,
     );
     if short {
-        assert!(
-            matches!(a.analysis.report.kv_reuse, Some(gen2::advanced::runtime::KvReuse::WarmAppend(n)) if n > 0)
-        );
-        assert_eq!(a.analysis.prefill.unwrap().steps, 1);
-        assert_eq!(b.analysis.prefill.unwrap().steps, 1);
-        assert!(recorded.is_err());
-        assert_eq!(append.review().pairs, 0);
+        let Some(gen2::advanced::runtime::KvReuse::WarmAppend(n)) = a.analysis.report.kv_reuse
+        else {
+            panic!("expected retained prefix")
+        };
+        assert!(n > 0);
+        let remaining = a.analysis.report.prompt_tokens.unwrap() as usize - n;
+        assert_eq!(a.analysis.prefill.unwrap().batch_tokens(), [remaining]);
+        let batches = b.analysis.prefill.unwrap();
+        if (33..=48).contains(&remaining) {
+            assert_eq!(batches.batch_tokens(), [32, remaining - 32]);
+            recorded.unwrap();
+            assert_eq!(append.review().pairs, 1);
+        } else {
+            assert_eq!(batches.batch_tokens(), [remaining]);
+            assert!(recorded.is_err());
+            assert_eq!(append.review().pairs, 0);
+        }
     } else {
         recorded.unwrap();
         assert!(append.review().retained_tokens > 0);
@@ -333,7 +343,7 @@ fn measured_metal_batches() {
     writeln!(
         output,
         "{}",
-        json!({"matched":check.summary(),"edited":changed.summary(),"zero_budget":denied.summary(),
+        json!({"warm_comparison_version":2,"matched":check.summary(),"edited":changed.summary(),"zero_budget":denied.summary(),
             "interactive":interactive.summary(),"warm_responsive":a.summary(),"warm_first_text":b.summary()})
     )
     .unwrap();

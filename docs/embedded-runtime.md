@@ -713,7 +713,9 @@ Gen2 checks two consecutive windows of 30 valid pairs. In each window the same m
 
 This choice controls [prompt batching](../benches/results/embedded/latency/README.md#choosing-prompt-batches-for-complete-replies) only. The longest measured candidate batch must fit the supplied budget. A different load, power mode or output cap can veto the recommendation. Create a new profile after a reload.
 
-At each boundary the controller checks the actual prefix depth and remaining tokens, contention and pressure. An unexpected shape or a measured overrun makes subsequent batches responsive for the rest of that turn. A running native call can still exceed the budget. Fixed and aligned batches keep their existing behavior. A fresh 33–64 token prompt can qualify if Responsive used multiple batches and FirstText used one full batch. When the default already fits the work into one batch, Gen2 rejects the comparison. This is common for a short append to an existing session. See the [short prompt measurements](../benches/results/embedded/latency/README.md#short-prompts-in-one-batch).
+At each boundary the controller checks the actual prefix depth and remaining tokens, contention and pressure. An unexpected shape or a measured overrun makes subsequent batches responsive for the rest of that turn. A running native call can still exceed the budget. Fixed and aligned batches keep their existing behavior. A fresh 33–64 token prompt can qualify if Responsive used multiple batches and FirstText used one full batch. See the [short prompt measurements](../benches/results/embedded/latency/README.md#short-prompts-in-one-batch).
+
+For a warm Metal turn with 33–48 new tokens **after** template rendering and prefix reuse, a FirstText trial tests 32 tokens followed by the remainder. The Responsive trial must process the whole append in one batch. Check `prefill.batch_tokens()` in execution analysis. Gen2 rejects a pair if either shape differs or a step lacks timing. Only a qualified profile can select this split on a subsequent turn. Fixed FirstText and ordinary turns keep their previous batch sizes. See the [paired warm measurements](../benches/results/embedded/latency/resident/tiles/README.md).
 
 Check the actual answer before accepting a trial. Even with greedy sampling, [different batch boundaries can change the reply](../benches/results/embedded/decode/README.md#replaying-prompt-batches). Equal token counts alone cannot establish equivalence. The planner keeps timing evidence only for pairs the host accepts.
 
@@ -1379,6 +1381,29 @@ fn show_timings(table: &Calibration, key: CalibrationKey) {
 Use `table.estimate(key).and_then(|e| e.expected_duration(tokens))` to extrapolate to a different length. That linear model multiplies the per-token cost by the number of intervals after first text. At one token it drops the wait for a natural stop. In the [digit experiment](../benches/results/embedded/latency/README.md#first-text-and-completion-for-one-token-replies), timing errors fell when estimates included this wait. Historical p95 is a ranking signal. In one Llama run only 14 of the next 34 correct replies finished by that time. Check task success separately. A forecast can exist for a model that fails half the examples.
 
 If the model is already loaded, use `table.turn_forecast(key)` for the wait from dispatch. Gen2 removes setup from each observation before ranking first text and completion. This preserves the association between queueing, prompt work and decoding on the same request.
+
+### Check two latency targets together
+
+Call `deadline_report` to count requests that met both deadlines. Two p95 values can hide misses on different requests. For instance, 29 of 30 replies might start on time and 29 finish on time, while only 28 do both.
+
+```rust
+use gen2::planning::{Calibration, CalibrationKey};
+use std::time::Duration;
+
+fn check(table: &Calibration, key: CalibrationKey) {
+    if let Some(r) = table.deadline_report(
+        key, Duration::from_millis(10), Duration::from_millis(100),
+    ) {
+        println!("{} of {} successful turns met both deadlines from dispatch",
+                 r.from_dispatch.both, r.successes);
+        println!("{} ran over 100 ms after first text", r.after_first_over_budget);
+    }
+}
+```
+
+Both clocks include queueing. Use `with_setup` to charge recorded setup too. Account for background preparation separately if the profile excludes it. The targets are inclusive. Counts require at least 30 successes in the latest 60 attempts for this key. Failures and cancellations are separate counts and never earn hits. The query leaves the planner's selection unchanged.
+
+In the [16-token writing replay](../benches/results/embedded/latency/resident/message/forecast/README.md#what-remains-after-first-text) both models met the first deadline on all 30 prepared turns. Qwen met both deadlines on every turn. Llama spent over 100 ms after first text on every turn. Faster prompt processing alone cannot close that gap.
 
 ### Measure replies with merged text or reasoning
 

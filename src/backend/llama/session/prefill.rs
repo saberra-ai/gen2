@@ -1,4 +1,4 @@
-use crate::planning::{FIRST_TEXT_BATCH, PROBE_TOKENS, PrefillPolicy, SchedulePlan};
+use crate::planning::{PROBE_TOKENS, PrefillPolicy, SchedulePlan};
 use std::num::NonZeroUsize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6,13 +6,13 @@ pub(super) enum Batch {
     Fixed,
     Responsive(Option<NonZeroUsize>),
     Interruptible(NonZeroUsize),
-    FirstText,
+    FirstText(usize),
 }
 
 impl Batch {
     pub(super) fn scheduled(plan: SchedulePlan) -> Self {
         match (plan.prefill_policy, plan.adaptive_prefill_limit) {
-            (PrefillPolicy::FirstText, None) => Self::FirstText,
+            (PrefillPolicy::FirstText, None) => Self::FirstText(plan.first_text_batch),
             (PrefillPolicy::Interruptible, Some(n)) => Self::Interruptible(n),
             (_, limit) => Self::Responsive(limit),
         }
@@ -21,7 +21,7 @@ impl Batch {
     pub(super) fn resolve(self, aligned: bool, metal: bool) -> Self {
         match self {
             _ if aligned => Self::Fixed,
-            Self::FirstText if !metal => Self::Responsive(None),
+            Self::FirstText(_) if !metal => Self::Responsive(None),
             _ => self,
         }
     }
@@ -29,7 +29,7 @@ impl Batch {
     pub(super) fn limit(self, capacity: usize, responsive: usize) -> usize {
         match self {
             Self::Fixed => responsive,
-            Self::FirstText => capacity.min(FIRST_TEXT_BATCH),
+            Self::FirstText(limit) => capacity.min(limit),
             Self::Interruptible(n) => responsive.min(n.get()),
             Self::Responsive(limit) => limit.map_or(responsive, |n| responsive.min(n.get())),
         }
@@ -44,7 +44,7 @@ impl Batch {
     ) -> usize {
         match self {
             Self::Fixed => capacity,
-            Self::FirstText => PROBE_TOKENS.min(capacity),
+            Self::FirstText(_) => PROBE_TOKENS.min(capacity),
             Self::Responsive(_) | Self::Interruptible(_) => {
                 let next = next_limit(count, elapsed, capacity);
                 if metal {

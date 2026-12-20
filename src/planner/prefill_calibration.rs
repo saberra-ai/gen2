@@ -248,7 +248,7 @@ impl PrefillCalibration {
             || trial
                 .decode
                 .is_none_or(|d| d.pulls == 0 || d.draft.is_some())
-            || !fully_measured(stats, policy, remaining)
+            || !fully_measured(stats, policy, remaining, r.kv_reuse)
         {
             return Err(invalid());
         }
@@ -330,23 +330,40 @@ impl PrefillCalibration {
     }
 }
 
-fn fully_measured(stats: PrefillStats, policy: PrefillPolicy, remaining: u32) -> bool {
-    stats.steps > 0
-        && stats.max_step_us > 0
-        && stats.fallback.is_none()
-        && stats.limited_requests == 0
-        && stats.adaptive_steps == stats.steps
-        && stats.measured_steps == stats.steps
-        && stats.measured_tokens == remaining as usize
-        && match policy {
-            PrefillPolicy::Responsive => stats.first_text_requests == 0 && stats.steps > 1,
-            PrefillPolicy::Interruptible => false,
-            PrefillPolicy::FirstText => {
-                stats.first_text_requests == stats.steps
-                    && stats.max_adaptive_tokens == (remaining as usize).min(FIRST_TEXT_BATCH)
+fn fully_measured(
+    stats: PrefillStats,
+    policy: PrefillPolicy,
+    remaining: u32,
+    reuse: Option<KvReuse>,
+) -> bool {
+    if stats.steps == 0
+        || stats.max_step_us == 0
+        || stats.fallback.is_some()
+        || stats.limited_requests != 0
+        || stats.adaptive_steps != stats.steps
+        || stats.measured_steps != stats.steps
+        || stats.measured_tokens != remaining as usize
+    {
+        return false;
+    }
+    let split = match reuse {
+        Some(KvReuse::WarmAppend(n)) => super::schedule::warm_split(n, remaining as usize),
+        _ => None,
+    };
+    match policy {
+        PrefillPolicy::Responsive if stats.first_text_requests == 0 => match split {
+            Some(_) => stats.steps == 1 && stats.batch_tokens() == [remaining as usize],
+            None => stats.steps > 1,
+        },
+        PrefillPolicy::FirstText if stats.first_text_requests == stats.steps => match split {
+            Some(batches) => stats.steps == 2 && stats.batch_tokens() == batches,
+            None => {
+                stats.max_adaptive_tokens == (remaining as usize).min(FIRST_TEXT_BATCH)
                     && stats.steps == u64::from(remaining.div_ceil(FIRST_TEXT_BATCH as u32))
             }
-        }
+        },
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -564,6 +581,39 @@ mod tests {
             calibration.review().recommendation,
             PrefillRecommendation::KeepControl
         );
+    }
+
+    #[test]
+    fn warm_split_requires_an_exact_control_and_both_measured_batches() {
+        let history = History::new(2).unwrap();
+        let mut profile = profile(&history);
+        let make = |policy, counts: &[usize]| {
+            let mut t = trial(&history, policy);
+            t.report.prompt_tokens = Some(2090);
+            t.report.kv_reuse = Some(KvReuse::WarmAppend(2048));
+            let mut stats = PrefillStats::default();
+            for &count in counts {
+                stats.observe(t.schedule.unwrap(), 100, Some(count));
+            }
+            t.prefill = Some(stats);
+            t
+        };
+        for (left, right) in [
+            (&[42][..], &[42][..]),
+            (&[42], &[10, 32]),
+            (&[42], &[31, 11]),
+            (&[32, 10], &[32, 10]),
+            (&[42], &[32, 9]),
+        ] {
+            let a = make(PrefillPolicy::Responsive, left);
+            let b = make(PrefillPolicy::FirstText, right);
+            assert!(profile.record_trials(&a, &b, Some([100, 100])).is_err());
+        }
+        assert_eq!(profile.review().pairs, 0);
+        let a = make(PrefillPolicy::Responsive, &[42]);
+        let b = make(PrefillPolicy::FirstText, &[32, 10]);
+        profile.record_trials(&a, &b, Some([100, 100])).unwrap();
+        assert_eq!(profile.review().pairs, 1);
     }
 
     #[test]
