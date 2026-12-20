@@ -730,7 +730,7 @@ Wall-clock latency already includes these waits. Keep contended samples separate
 
 For ordinary llama.cpp text, the current turn’s resolved output cap determines the reserve used for history truncation. The default without a cap is one quarter of the window. Gen2 bounds the reserve between 64 tokens and half the window, lowering the minimum for smaller windows. This is a best-effort fit policy. Use strict context enforcement when shedding any part of the transcript is unacceptable.
 
-A retained text turn renders the full new transcript and compares token IDs against the actual prefill and sampled IDs. A template can rewrite the end of the previous turn. `KvReuse::WarmAppend(n)` and `KvReuse::ExactRestore(n)` count only tokens retained. The backend trims an incompatible tail or rebuilds if it cannot confirm the native position. It evaluates at least the last token for logits.
+A retained text turn renders the full new transcript and compares token IDs against the actual prefill and sampled IDs. A template can rewrite the end of the previous turn. `KvReuse::WarmAppend(n)` and `KvReuse::ExactRestore(n)` count only tokens retained. The backend trims an incompatible tail or rebuilds if it cannot confirm the native position. Both paths evaluate at least the last token for logits. A [complete message](#prepare-a-complete-message) can instead use the scores already on that live context. Its report records `KvReuse::PreparedMessage(n)`.
 
 Keep a live `Session` for each conversation you want to revisit. When a new chat needs a slot, Gen2 first considers idle contexts whose owning session has been dropped. Within each group it evicts the least recently used idle context. A live handle gives a preference, never a reservation. Persist the conversation separately if you need it after a restart.
 
@@ -1307,7 +1307,7 @@ The forecast requires 30 successful observations of a matching shape. It include
 
 ### Refresh the forecast during a live turn
 
-Use `stream_with_retained_forecast` when an edit or withdrawal can invalidate the preview. With execution history enabled, the controller publishes the number of tokens it actually kept and the number left to process before it queues the first batch. The caller can look up a forecast without guessing those counts or blocking generation.
+Use `stream_with_retained_forecast` when an edit or withdrawal can invalidate the preview. With execution history enabled, the controller publishes the retained and full prompt counts before it queues the first batch or starts sampling. Equal counts indicate a verified complete message with zero prompt tokens left to process. A withdrawn hint cannot use the forecast for that full match. The caller can look up a forecast without guessing those counts or blocking generation.
 
 ```rust
 use gen2::{EventStream, Session, model::ThinkingMode, planning::{
