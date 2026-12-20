@@ -143,6 +143,9 @@ For app-specific scores, use a [workload catalog](../gen2-ffi/README.md#scope-ap
 Set `workload_id` to a stable UUID and supply matching `workloads` entries on
 verified models. Each approval has its own context scores and optional cold costs.
 The same ID appears in `requirements.task.Workload`.
+Set [cold costs per window](../gen2-ffi/README.md#time-each-approved-window)
+when estimates differ by context. A row with no estimate stays unknown if
+another row in that approval supplies one.
 
 The first preview freezes the primary selection. Open a new conversation
 to refresh it. Only an authorized retry gets a fresh observation.
@@ -171,7 +174,9 @@ with ai.open(candidate, context=2048, budget_mb=4096) as chat:
 Collect each report with `chat.load_report()` after a successful load. The
 helper accepts a single direct load per report, an exact context and optional
 GPU layer count. It keeps the verified digest, original score and floor for
-the selected workload and window. It drops other models and fallback actions.
+the selected workload and window. It preserves cold costs on that row, the expected output length and both timing
+targets when present. Warm estimates, calibration and times that would require
+rounding cannot be exported as cold catalog costs. It drops other models and fallback actions.
 Supply the same context when reopening. Opening verifies the file again.
 
 The host owns the verdicts and coverage. Keep the build, device, template,

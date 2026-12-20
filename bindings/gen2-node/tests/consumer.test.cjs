@@ -137,6 +137,20 @@ test('duration targets survive a preview without eligible models', async t => {
   assert.deepEqual(plan.completion, { target: { secs: 1, nanos: 250_000_000 }, estimates: {} })
 })
 
+test('context timings stay with the measured window', { skip: !small }, async t => {
+  const cold_costs = { first_visible_us: 12_000, per_token_us: 500 }
+  const model = { id: 'a', path: small, quality_by_context: [
+    { context: 2048, score: 94, cold_costs }, { context: 4096, score: 95 }
+  ] }
+  const catalog = { models: [model], expected_output_tokens: 5, completion_target_ms: 50 }
+  const measured = await conversation(t, catalog, { context: 2048 })
+  const other = await conversation(t, catalog, { context: 4096 })
+  assert.deepEqual((await measured.explain()).completion.estimates.a,
+    { Linear: { secs: 0, nanos: 14_000_000 } })
+  assert.equal((await other.explain()).completion.estimates.a, 'Unknown')
+  await assert.rejects(open({ models: [{ ...model, cold_costs }] }), status(-1))
+})
+
 test('a workload requires its own score and verified bytes', async t => {
   const workload_id = '45d1d352-623c-46ab-a26d-adae50e5701c'
   const approval = { workload_id, quality_by_context: [{ context: 2048, score: 95 }] }

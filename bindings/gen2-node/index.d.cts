@@ -9,7 +9,7 @@ type ColdCosts = {
   energy_microjoules?: number
 }
 
-type ContextScores = readonly { context: number, score: number }[]
+type ContextScores = readonly { context: number, score: number, cold_costs?: ColdCosts }[]
 
 type CatalogModel = {
   id: string

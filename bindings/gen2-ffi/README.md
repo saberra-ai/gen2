@@ -236,6 +236,31 @@ On workload requests the planner ignores model-level assistant scores and genera
 
 The [Python review helper](../gen2-python/README.md#review-a-selected-workload) can produce a single-model catalog for any v1 host. Open it with the tested context. The host still supplies its runtime budget and checks the deployment environment. The [consumer example](../../benches/results/embedded/hosts/classify/routing/README.md#consumer-check) tests an exported candidate against the original catalog.
 
+### Time each approved window
+
+Put `cold_costs` on individual `quality_by_context` rows for the assistant or
+for a workload. The host measures the first visible text including model load
+and the time per additional output token. This example uses illustrative values.
+
+```json
+{
+  "quality_by_context": [
+    {"context": 2048, "score": 91,
+     "cold_costs": {"first_visible_us": 50000, "per_token_us": 4000}},
+    {"context": 8192, "score": 98,
+     "cold_costs": {"first_visible_us": 150000, "per_token_us": 6000}},
+    {"context": 16384, "score": 93}
+  ]
+}
+```
+
+The third window has no estimate. It remains eligible if its score and resource
+requirements pass. A retry at 2,048 tokens uses the first row. To share one
+estimate across all rows, supply `cold_costs` alongside `quality_by_context`
+instead. Combining both forms for one approval fails at open. Assistant and
+workload estimates stay independent. Older v1 libraries reject the new row
+field, so deploy a library with this support before sending it.
+
 ### Rank models by response time
 
 Each handle starts a new runtime. Give the planner cold estimates for this

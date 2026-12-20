@@ -506,6 +506,8 @@ Inject every failure before and after first output. Verify one terminal outcome,
 
 Start with a fixed, explainable policy. Add an optional bounded table of observations keyed by device class, backend and native revision, artifact identity, quantization, context and output length buckets, cache state, and power mode. Store counts, latency distributions, throughput, peak footprint, and energy when measured. Keep failed and cancelled attempts separate. Persist only with host consent and support reset.
 
+Scope [task costs](../embedded-runtime.md#use-different-timings-for-each-window) to the approved context and residency state. Require fresh evidence for an unknown window. Check the selected estimate through preview, a smaller recovery window, the load commit and a [consumer replay](../../benches/results/embedded/hosts/windows/README.md).
+
 Count [first-text and completion hits on the same turn](../embedded-runtime.md#check-two-latency-targets-together). Report how often the wait after first text alone exceeded the whole deadline.
 
 Separate verified workloads by the runtime prefill default. For per-request overrides, bind execution costs and [one-shot forecasts](../embedded-runtime.md#forecast-independent-generations) to the dispatch policy. Test that a third unmeasured policy cannot borrow either forecast.

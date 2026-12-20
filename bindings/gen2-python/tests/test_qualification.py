@@ -75,3 +75,82 @@ class Qualification(unittest.TestCase):
         changed["commits"][0]["attempt"] = 2
         with self.assertRaises(ValueError):
             self.export((changed, PASSED))
+
+    def timed(self):
+        run = report()
+        plan = run["attempts"][0]["explanation"]
+        commit = run["commits"][0]
+        model = plan["candidates"][0]
+        model["resident"] = False
+        for item in (model, commit):
+            item["admission"]["snapshot"]["already_resident"] = False
+        model["costs"] = dict(first_visible=dict(secs=1, nanos=123_000),
+                              per_token=dict(secs=0, nanos=4_000_000), energy_microjoules=7)
+        plan["requirements"].update(expected_output_tokens=10,
+                                    first_visible_target=dict(secs=1, nanos=70_000_000))
+        commit["completion"] = dict(target=dict(secs=1, nanos=150_000_000), estimates={})
+        return run
+
+    def test_only_selected_window_retains_cold_costs(self):
+        run = self.timed()
+        plan = run["attempts"][0]["explanation"]
+        plan["candidates"].insert(0, dict(id="other", costs=None))
+        result = self.export((run, PASSED), (self.timed(), PASSED))
+        costs = dict(first_visible_us=1_000_123, per_token_us=4000, energy_microjoules=7)
+        row = dict(context=2048, score=91, cold_costs=costs)
+        approval = dict(workload_id=TASK, quality_by_context=[row])
+        self.assertEqual(result, dict(workload_id=TASK, min_quality=80, gpu_layers=0,
+                                      expected_output_tokens=10, first_visible_target_ms=1070,
+                                      completion_target_ms=1150, models=[
+            dict(id="local", path="installed.gguf", sha256="a" * 64, workloads=[approval])]))
+        plan["candidates"][1]["costs"]["energy_microjoules"] = None
+        costs.pop("energy_microjoules")
+        self.assertEqual(self.export((run, PASSED))["models"][0]["workloads"], [approval])
+
+    def test_checks_must_agree_on_each_timing_input(self):
+        for field in ("first_visible", "per_token", "energy_microjoules",
+                      "expected_output_tokens", "first_visible_target", "target"):
+            run = self.timed()
+            plan = run["attempts"][0]["explanation"]
+            for source in (plan["requirements"], plan["candidates"][0]["costs"],
+                           run["commits"][0]["completion"]):
+                if field in source:
+                    if isinstance(source[field], dict):
+                        source[field]["secs"] += 1
+                    else:
+                        source[field] += 1
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.export((self.timed(), PASSED), (run, PASSED))
+
+    def test_rejects_warm_or_calibrated_costs(self):
+        for field in ("resident", "preview", "commit", "calibration"):
+            run = self.timed()
+            plan = run["attempts"][0]["explanation"]
+            model = plan["candidates"][0]
+            if field == "resident":
+                model["resident"] = True
+            elif field == "calibration":
+                plan["calibration"] = {}
+            else:
+                item = model if field == "preview" else run["commits"][0]
+                item["admission"]["snapshot"]["already_resident"] = True
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.export((run, PASSED))
+
+    def test_timing_inputs_must_be_exact_and_in_range(self):
+        for field, value in (("expected_output_tokens", 2**32), ("expected_output_tokens", True),
+                             ("energy_microjoules", -1), ("energy_microjoules", 2**64),
+                             ("first_visible", dict(secs=0, nanos=1001)),
+                             ("first_visible", dict(secs=2**64, nanos=0)),
+                             ("per_token", dict(secs=0, nanos=10**9)),
+                             ("per_token", dict(secs=False, nanos=0)),
+                             ("first_visible_target", dict(secs=0, nanos=1000)),
+                             ("target", dict(secs=0, nanos=-1)), ("target", None)):
+            run = self.timed()
+            plan = run["attempts"][0]["explanation"]
+            for source in (plan["requirements"], plan["candidates"][0]["costs"],
+                           run["commits"][0]["completion"]):
+                if field in source:
+                    source[field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                self.export((run, PASSED))

@@ -84,6 +84,9 @@ For app-specific scores, use a [workload catalog](../gen2-ffi/README.md#scope-ap
 Set `workload_id` to a stable UUID and supply matching `workloads` entries on
 verified models. Each approval has its own context scores and optional cold costs.
 The same ID appears in `requirements.task.Workload`.
+Set [cold costs per window](../gen2-ffi/README.md#time-each-approved-window)
+when estimates differ by context. A row with no estimate stays unknown if
+another row in that approval supplies one.
 
 - The first preview or load freezes the primary plan. Reopen to refresh it.
   `loadReport()` returns the attempts, including refusals and any authorized

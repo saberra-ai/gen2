@@ -3,6 +3,48 @@ import re
 from uuid import UUID
 
 
+def _unsigned(value, bits):
+    if type(value) is not int or not 0 <= value < 2**bits:
+        raise ValueError(f"expected an unsigned {bits}-bit integer")
+    return value
+
+
+def _duration(value, nanos_per_unit):
+    if not isinstance(value, dict) or value.keys() != {"secs", "nanos"}:
+        raise ValueError("expected a duration in seconds and nanoseconds")
+    secs = _unsigned(value["secs"], 64)
+    nanos = _unsigned(value["nanos"], 32)
+    if nanos >= 10**9 or nanos % nanos_per_unit:
+        raise ValueError("duration cannot be represented exactly in the catalog")
+    return _unsigned((secs * 10**9 + nanos) // nanos_per_unit, 64)
+
+
+def _timing(plan, model, commit):
+    if plan.get("calibration") is not None:
+        raise ValueError("the catalog cannot preserve calibration")
+    req = plan["requirements"]
+    settings = {}
+    if req.get("expected_output_tokens") is not None:
+        settings["expected_output_tokens"] = _unsigned(req["expected_output_tokens"], 32)
+    if req.get("first_visible_target") is not None:
+        settings["first_visible_target_ms"] = _duration(req["first_visible_target"], 1_000_000)
+    if commit.get("completion") is not None:
+        settings["completion_target_ms"] = _duration(commit["completion"]["target"], 1_000_000)
+
+    costs = model.get("costs")
+    if costs is None:
+        return settings, None
+    if (model["resident"] is not False
+            or model["admission"]["snapshot"]["already_resident"] is not False
+            or commit["admission"]["snapshot"]["already_resident"] is not False):
+        raise ValueError("expected cold load evidence")
+    cold = dict(first_visible_us=_duration(costs["first_visible"], 1000),
+                per_token_us=_duration(costs["per_token"], 1000))
+    if costs.get("energy_microjoules") is not None:
+        cold["energy_microjoules"] = _unsigned(costs["energy_microjoules"], 64)
+    return settings, cold
+
+
 def _committed(trace, task):
     if (trace.get("failure_code") is not None or type(trace["id"]) is not int or trace["id"] <= 0
             or len(trace["attempts"]) != 1 or len(trace["commits"]) != 1):
@@ -41,9 +83,13 @@ def _committed(trace, task):
             or req.get("required_capability_bits", 0) or req.get("power", "Balanced") != "Balanced"
             or any(req.get(k) is not None for k in (
                 "reservation", "memory_budget_mb", "context_at_least", "backend", "kv_type",
-                "quantization", "speculation", "expected_output_tokens", "first_visible_target"))):
+                "quantization", "speculation"))):
         raise ValueError("the catalog cannot preserve this configuration")
-    return selected, digest, window, score, floor, layers
+    settings, cold = _timing(plan, model, commit)
+    row = dict(context=window, score=score)
+    if cold is not None:
+        row["cold_costs"] = cold
+    return selected, digest, row, floor, layers, settings
 
 
 def reviewed_catalog(workload_id, path, *, cases, checks):
@@ -77,15 +123,15 @@ def reviewed_catalog(workload_id, path, *, cases, checks):
         if selection is not None and selection != current:
             raise ValueError("checks cover different model configurations or quality policies")
         selection = current
-        selected, digest, window, score, floor, layers = current
+        selected, digest, row, floor, layers, settings = current
         correct = sum(verdicts.values())
         if 100 * correct < floor * len(names):
             raise ValueError(f"held-out quality below {floor} ({correct}/{len(names)} correct)")
     if selection is None:
         raise ValueError("expected independent checks")
-    approval = dict(workload_id=str(task), quality_by_context=[dict(context=window, score=score)])
+    approval = dict(workload_id=str(task), quality_by_context=[row])
     model = dict(id=selected, path=path, sha256=digest, workloads=[approval])
-    catalog = dict(workload_id=str(task), min_quality=floor, models=[model])
+    catalog = dict(workload_id=str(task), min_quality=floor, models=[model], **settings)
     if layers is not None:
         catalog["gpu_layers"] = layers
     return catalog

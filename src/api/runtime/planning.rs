@@ -85,6 +85,12 @@ struct Estimates {
     resident: Option<Costs>,
 }
 
+#[derive(Clone)]
+enum TaskEstimates {
+    All(Estimates),
+    ByContext(BTreeMap<u32, Estimates>),
+}
+
 /// A host-approved local variant. IDs appear in reports and must be safe to log.
 #[derive(Clone)]
 pub struct Candidate {
@@ -99,7 +105,7 @@ pub struct Candidate {
     kv_type: Option<KvType>,
     scores: BTreeMap<Task, TaskQuality>,
     estimates: Estimates,
-    by_task: BTreeMap<Task, Estimates>,
+    by_task: BTreeMap<Task, TaskEstimates>,
 }
 
 impl Candidate {
@@ -245,18 +251,52 @@ impl Candidate {
     /// Workload tasks only use their own estimates. Built-in tasks without an
     /// override use the general estimates.
     pub fn task_costs(mut self, task: Task, cold: Option<Costs>, resident: Option<Costs>) -> Self {
-        self.by_task.insert(task, Estimates { cold, resident });
+        self.by_task
+            .insert(task, TaskEstimates::All(Estimates { cold, resident }));
         self
     }
 
-    fn estimates_for(&self, task: Option<Task>) -> Estimates {
-        let default = match task {
-            Some(Task::Workload(_)) => Estimates::default(),
-            _ => self.estimates,
-        };
-        task.and_then(|t| self.by_task.get(&t))
-            .copied()
-            .unwrap_or(default)
+    /// Replace this task's estimates with 1–16 distinct positive context windows.
+    /// Each (tokens, cold, resident) row needs at least one estimate.
+    /// Missing windows and states stay unknown even when general estimates exist.
+    pub fn task_costs_by_context(
+        mut self,
+        task: Task,
+        costs: impl IntoIterator<Item = (u32, Option<Costs>, Option<Costs>)>,
+    ) -> Result<Self> {
+        let mut windows = BTreeMap::new();
+        for (context, cold, resident) in costs {
+            if windows.len() == 16 || (cold.is_none() && resident.is_none()) {
+                return Err(Error::InvalidRequest(
+                    "expected at most 16 windows with cold or resident costs".into(),
+                ));
+            }
+            let estimates = Estimates { cold, resident };
+            if context == 0 || windows.insert(context, estimates).is_some() {
+                return Err(Error::InvalidRequest(
+                    "expected distinct positive context windows for costs".into(),
+                ));
+            }
+        }
+        if windows.is_empty() {
+            return Err(Error::InvalidRequest(
+                "expected at least one context cost estimate".into(),
+            ));
+        }
+        self.by_task.insert(task, TaskEstimates::ByContext(windows));
+        Ok(self)
+    }
+
+    fn estimates_for(&self, task: Option<Task>, context: Option<u32>) -> Estimates {
+        match task.and_then(|t| self.by_task.get(&t)) {
+            Some(TaskEstimates::All(estimates)) => *estimates,
+            Some(TaskEstimates::ByContext(windows)) => context
+                .and_then(|size| windows.get(&size))
+                .copied()
+                .unwrap_or_default(),
+            None if matches!(task, Some(Task::Workload(_))) => Estimates::default(),
+            None => self.estimates,
+        }
     }
 
     /// Set the same general estimate for a new load and a resident hit.
@@ -948,7 +988,7 @@ impl Request {
                 id: candidate.id.clone(),
                 verified_sha256: candidate.digest.map(hex::encode),
                 quality: None,
-                costs: candidate.estimates_for(req.task).cold,
+                costs: candidate.estimates_for(req.task, None).cold,
                 validation: Duration::ZERO,
                 quantization: None,
                 gpu_layers: candidate.gpu_layers.or(gpu),
@@ -1252,9 +1292,12 @@ impl Request {
             .matching(&binding)
             .map_err(|_| Reason::InvalidArtifact)?
             .is_some_and(|(_, m)| m.is_resident());
-        if a.resident {
-            a.costs = c.estimates_for(req.task).resident;
-        }
+        let estimates = c.estimates_for(req.task, Some(binding.context));
+        a.costs = if a.resident {
+            estimates.resident
+        } else {
+            estimates.cold
+        };
         snapshot.already_resident = a.resident;
         snapshot.quota_mb = cap;
         a.admission = Some(snapshot.into());

@@ -59,14 +59,38 @@ fn workload(value: &str) -> Result<Task> {
     Ok(task)
 }
 
-fn with_scores(model: Candidate, task: Task, rows: Vec<ContextScore>) -> Result<Candidate> {
+fn with_scores(
+    model: Candidate,
+    task: Task,
+    rows: Vec<ContextScore>,
+    has_task_costs: bool,
+) -> Result<Candidate> {
+    let scores = rows
+        .iter()
+        .map(|ContextScore::Row { context, score, .. }| (*context, *score));
+    let model = model
+        .quality_by_context(task, scores)
+        .map_err(|_| (INVALID, "invalid quality_by_context".into()))?;
+    let mut costs = Vec::new();
+    for ContextScore::Row {
+        context,
+        cold_costs,
+        ..
+    } in rows
+    {
+        if let Some(cost) = cold_costs {
+            costs.push((context, Some(cost.into()), None));
+        }
+    }
+    if costs.is_empty() {
+        return Ok(model);
+    }
+    if has_task_costs {
+        return Err((INVALID, "conflicting cold_costs fields".into()));
+    }
     model
-        .quality_by_context(
-            task,
-            rows.into_iter()
-                .map(|ContextScore::Row { context, score }| (context, score)),
-        )
-        .map_err(|_| (INVALID, "invalid quality_by_context".into()))
+        .task_costs_by_context(task, costs)
+        .map_err(|_| (INVALID, "invalid context cold_costs".into()))
 }
 
 #[derive(Deserialize)]
@@ -108,7 +132,12 @@ where
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum ContextScore {
-    Row { context: u32, score: u8 },
+    Row {
+        context: u32,
+        score: u8,
+        #[serde(default, deserialize_with = "present")]
+        cold_costs: Option<ColdCosts>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -216,7 +245,9 @@ impl Catalog {
             };
             let model = match (entry.quality, entry.quality_by_context) {
                 (Some(_), Some(_)) => return Err((INVALID, "conflicting quality fields".into())),
-                (None, Some(rows)) => with_scores(model, Task::Assistant, rows)?,
+                (None, Some(rows)) => {
+                    with_scores(model, Task::Assistant, rows, entry.cold_costs.is_some())?
+                }
                 (Some(Some(score)), None) => model.quality(Task::Assistant, score),
                 _ => model,
             };
@@ -239,7 +270,7 @@ impl Catalog {
                     if !seen.insert(approved) {
                         return Err((INVALID, "duplicate workload UUID".into()));
                     }
-                    model = with_scores(model, approved, quality_by_context)?;
+                    model = with_scores(model, approved, quality_by_context, cold_costs.is_some())?;
                     if let Some(costs) = cold_costs {
                         model = model.task_costs(approved, Some(costs.into()), None);
                     }

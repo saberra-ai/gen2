@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from gen2 import Conversation, Gen2, Gen2Error
+from gen2.qualification import reviewed_catalog
 
 
 MODEL = os.environ.get("PIO_TEST_MODEL")
@@ -153,6 +154,60 @@ class CatalogTests(unittest.TestCase):
             self.assertIsNone(plan["selected"])
             self.assertIsNone(plan["candidates"][0]["costs"])
             self.assertEqual(plan["candidates"][0]["reasons"], ["BelowQualityFloor"])
+
+    def test_costs_in_a_window_are_strict_and_exclude_whole_task_costs(self):
+        key = "45d1d352-623c-46ab-a26d-adae50e5701c"
+        model = dict(id="a", path="/missing")
+        cost = dict(first_visible_us=12_000, per_token_us=500)
+        row = dict(context=2048, score=95, cold_costs=cost)
+        for bad in (None, [1, 2], dict(cost, per_token_us=True), dict(cost, extra=3), cost):
+            fields = dict(quality_by_context=[dict(row, cold_costs=bad)])
+            if bad == cost:
+                fields["cold_costs"] = cost
+            for entry in (dict(model, **fields), dict(model, workloads=[dict(workload_id=key, **fields)])):
+                with self.subTest(entry=entry), self.assertRaises(Gen2Error) as exc:
+                    self.ai.open(dict(models=[entry]))
+                self.assertEqual(exc.exception.code, -1)
+
+    @unittest.skipUnless(MODEL, "requires a local GGUF")
+    def test_workload_window_cost_survives_load_and_is_unknown_for_other_windows(self):
+        key = "45d1d352-623c-46ab-a26d-adae50e5701c"
+        with open(MODEL, "rb") as weights:
+            digest = hashlib.file_digest(weights, "sha256").hexdigest()
+        costs = dict(first_visible_us=12_000, per_token_us=500, energy_microjoules=53)
+        approval = dict(workload_id=key, quality_by_context=[
+            dict(context=2048, score=95, cold_costs=costs), dict(context=4096, score=96)])
+        model = dict(id="a", path=MODEL, sha256=digest, workloads=[approval],
+                     cold_costs=dict(first_visible_us=1, per_token_us=1))
+        catalog = dict(models=[model], workload_id=key, min_quality=90, gpu_layers=0,
+                       expected_output_tokens=5, first_visible_target_ms=20, completion_target_ms=50)
+        for window, estimate in ((2048, {"Linear": {"secs": 0, "nanos": 14_000_000}}),
+                                 (4096, "Unknown")):
+            with self.subTest(window=window), self.ai.open(catalog, context=window) as chat:
+                plan = chat.explain()
+                self.assertEqual(plan["completion"]["estimates"]["a"], estimate)
+                cost = plan["candidates"][0]["costs"]
+                if window == 2048:
+                    self.assertEqual(cost["energy_microjoules"], 53)
+                else:
+                    self.assertIsNone(cost)
+                chat.load()
+                chat.start("Say hello", 8, greedy=True)
+                self.assertTrue(drain(chat))
+                trace = chat.explain_analyze()["load"]
+                completion = plan.pop("completion")
+                self.assertEqual(trace["attempts"][0]["explanation"], plan)
+                self.assertEqual(trace["commits"][0]["completion"], completion)
+                frozen = reviewed_catalog(key, MODEL, cases=["stream"],
+                                          checks=[(trace, {"stream": True})])
+                approved, = frozen["models"][0]["workloads"][0]["quality_by_context"]
+                self.assertEqual(approved, next(r for r in approval["quality_by_context"]
+                                                if r["context"] == window))
+            with self.ai.open(frozen, context=window) as reopened:
+                fresh = reopened.explain()
+                self.assertEqual(fresh["requirements"], plan["requirements"])
+                self.assertEqual(fresh["completion"], completion)
+                self.assertEqual(fresh["candidates"][0]["costs"], cost)
 
     def test_invalid_duration_inputs_reject_the_catalog(self):
         model = {"id": "a", "path": "/private/a.gguf"}
@@ -323,6 +378,21 @@ class CatalogTests(unittest.TestCase):
             self.assertTrue(drain(chat))
             self.assertEqual(chat.explain_analyze()["load"]["id"], load["id"])
             self.assertNotIn(MODEL, repr(load))
+
+        small_costs = config["models"][0].pop("cold_costs")
+        scores[0]["cold_costs"] = dict(first_visible_us=500_000, per_token_us=10_000)
+        scores[1]["cold_costs"] = small_costs
+        with self.ai.open(config, budget_mb=budget, context=16384) as chat:
+            chat.load()
+            load = chat.load_report()
+            first, retry = load["attempts"]
+            self.assertEqual(retry["action"], "ReduceContext")
+            for attempt, nanos in ((first, 500_000_000), (retry, 20_000_000)):
+                choices = attempt["explanation"]["candidates"]
+                small = next(c for c in choices if c["id"] == "small")
+                self.assertEqual(small["costs"]["first_visible"], {"secs": 0, "nanos": nanos})
+            self.assertEqual(load["commits"][0]["completion"]["estimates"]["small"],
+                             {"Linear": {"secs": 0, "nanos": 65_000_000}})
 
     @unittest.skipUnless(MODEL and os.environ.get("GEN2_TEST_LOOKUP") == "1",
                          "requires a local GGUF and prompt lookup support")

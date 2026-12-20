@@ -207,7 +207,37 @@ With no fixed size, Gen2 compares the approved windows that meet the minimum. It
 
 Supply 1 to 16 distinct positive window sizes per task and scores from 0 to 100. An unlisted size yields `UnqualifiedContext` even without a floor. The table applies only when the request names that task. A quality floor also excludes candidates with no task evidence. The last setter for a task replaces the previous one. Use `quality` only when approving a single score across all sizes.
 
-Bind the scores to the verified weights and settings used to measure them. The host still controls the template, sampling, reasoning and validation policy. Candidate cost estimates cover every listed window. Use separate IDs with one approved size each when those costs differ. See the [qualification test](../tests/context_quality.rs) for two verified models.
+Bind the scores to the verified weights and settings used to measure them. The host still controls the template, sampling, reasoning and validation policy. See the [qualification test](../tests/context_quality.rs) for two verified models.
+
+### Use different timings for each window
+
+`task_costs_by_context` binds estimates to the configured window. For example,
+measure a short and a long configuration on the same file. If only the short
+configuration has a resident measurement, leave the other one unknown.
+
+```rust
+use gen2::planning::{Candidate, Costs, Task};
+
+fn price_windows(model: Candidate, task: Task, short: Costs, warm: Costs, long: Costs)
+    -> gen2::Result<Candidate>
+{
+    model.task_costs_by_context(task, [
+        (2048, Some(short), Some(warm)),
+        (8192, Some(long), None),
+    ])
+}
+```
+
+Supply 1–16 distinct positive windows with at least one estimate each.
+`task_costs` and `task_costs_by_context` replace each other for the same task.
+The latter keeps unmeasured windows and missing states unknown even if the
+candidate has general estimates. A cost row never approves an additional window.
+Use `quality_by_context` for that decision.
+
+The planner considers the matching cold or resident estimate for each approved
+window before choosing among them. A retry at a smaller window uses that
+window's estimates. The [workload tests](../tests/workload_quality.rs) cover
+fixed and open windows, an exact resident hit and a retry with a smaller budget.
 
 ### Price a load separately from a resident hit
 
