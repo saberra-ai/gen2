@@ -25,7 +25,7 @@ The [repeat](final/launches.jsonl) matched all 408 measured pairs byte for byte.
 
 Label medians fell 7.8% on Qwen and 10.3% on Llama. The saving applies to completion. The first prediction still requires prompt evaluation. On Qwen labels, median time to first text moved from 32.14 to 32.27 ms.
 
-**Qwen identifier p95 worsened in both series.** In each series, two of three process pairs saw higher p95 on this workload. In the repeat, p95 for the later pulls alone increased from 73.33 to 83.36 ms. The counters establish less work per response. They cannot explain the slower tail. One-minute load ranged from 8.6 to 26.1. Clippy overlapped the first Qwen pair. CPU checks were running during the wider experiment. An isolated run with interleaved requests would help distinguish contention from a regression. These results do not qualify a latency target for open-ended text or a warm conversation.
+**Qwen identifier p95 worsened in both series.** In each series, two of three process pairs saw higher p95 on this workload. In the repeat, p95 for the later pulls alone increased from 73.33 to 83.36 ms. The counters establish less work per response. They cannot explain the slower tail. One-minute load ranged from 8.6 to 26.1. Clippy overlapped the first Qwen pair. CPU checks were running during the wider experiment. The [one-process comparison](#alternate-requests-on-one-resident-qwen-model) below narrows the gap between paired requests. These results do not qualify a latency target for open-ended text or a warm conversation.
 
 ## Reverse the Qwen launch order
 
@@ -39,6 +39,32 @@ The [additional Qwen run](reverse/launches.jsonl) reversed the order in each pro
 | Pooled identifier | 98.53 → 95.00 | 127.26 → 149.26 | 143/204 |
 
 Reversing order changed the sign of the identifier p95 difference. The pooled identifier p95 still rose 22.0 ms. These observations leave tail performance unresolved. We kept the change because it eliminates an unnecessary inference step on every eligible answer and improves typical completion in all three series. This accepts a risk on longer identifiers. No p95 improvement is claimed for that workload.
+
+## Alternate requests on one resident Qwen model
+
+The [one-process trace](interleaved-qwen.jsonl) tests whether the higher identifier p95 persists when matching requests are adjacent. The model, executable, runtime, prompt and schema stay the same within each pair. A test-only switch selects the ordinary final advance or the shortcut before submitting each request. Each call starts a fresh session. The test waits for the controller slot to be released after stopping the caller clock. Every measured answer and both warmup pairs matched exactly, including the validation outcome and stop reason.
+
+After one warmup pair per workload, 204 pairs remain for each task. Each arm went first 102 times per task. Each of the three expected answers occurred 34 times in each order. Each shortcut saved one native sample, one decode call and one submitted token. The number of pulls stayed constant. All times are milliseconds.
+
+| Qwen workload | Median before → after | p95 before → after | Median paired saving | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Label | 42.57 → 38.27 | 53.64 → 48.47 | 4.11 | 195/204 |
+| Identifier | 98.00 → 94.00 | 139.26 → 123.46 | 3.77 | 172/204 |
+
+Identifier p95 rose from 128.58 to 135.29 ms when the control ran first and fell from 147.44 to 120.53 ms when the shortcut ran first. The median paired saving was positive in both orders. The median saving in backend pulls after the first pull was 3.47 ms. First-text p95 rose from 47.56 to 48.86 ms.
+
+Five CPU endurance processes shared the M4 Pro. The experiment reduces the time between matched observations, but shared device state can carry over to the second request. The separate-process regression and the mixed results by order leave a tail latency guarantee open.
+
+Run the ignored library test alone to keep its switch isolated. The [workload](../../../../../tests/support/grammar_decode.rs) is shared with the separate-process test. The [replay](../../../../grammar_pairs.py) checks order, build metadata, prompts by token count, output bytes, native work and timing consistency. The archive test also pins the trace and executable digests.
+
+```sh
+GEN2_FIRST_TEXT_MODEL=qwen3-0.6b PIO_TEST_MODEL="$QWEN" \
+  GEN2_GRAMMAR_OUTPUT="$(mktemp -d)/pairs.jsonl" \
+  cargo test --release --locked --offline --lib --features validation -- \
+  --ignored --exact backend::llama::puller::paired::alternating_grammar_end --test-threads=1
+python3 -B benches/grammar_pairs.py benches/results/embedded/grammar/terminal/interleaved-qwen.jsonl
+python3 -B -m unittest discover -s benches -p 'test_grammar_pairs.py'
+```
 
 ## Initial comparison
 

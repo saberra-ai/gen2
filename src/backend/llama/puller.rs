@@ -123,6 +123,8 @@ mod grammar;
 pub(super) mod greedy;
 #[cfg(feature = "llama-prompt-lookup")]
 mod lookup;
+#[cfg(all(test, feature = "validation"))]
+mod paired;
 pub(super) use grammar::grammar_candidates;
 
 pub(crate) enum Sampler {
@@ -718,6 +720,10 @@ impl TokenPuller {
         else {
             return false;
         };
+        #[cfg(all(test, feature = "validation"))]
+        if paired::CONTROL.load(Ordering::Relaxed) {
+            return false;
+        }
         if !grammar.requires_eos() {
             return false;
         }

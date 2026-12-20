@@ -1112,6 +1112,8 @@ For sparse constraints the llama.cpp backend now builds candidates in vocabulary
 
 The [strict completion comparison](../../benches/results/embedded/grammar/terminal/README.md) counts native samples and submitted tokens for each answer. When the parser accepts the complete output and rules out every extension, the strict greedy text path can end without another model pass. A valid prefix with a longer possible answer still goes through the model. [Native request tests](../../tests/request_schema.rs) exercise exact limits, interruption and non-greedy sampling.
 
+[Alternating requests on the same Qwen model](../../benches/results/embedded/grammar/terminal/README.md#alternate-requests-on-one-resident-qwen-model) reduced identifier p95 from 139.26 to 123.46 ms across 204 pairs. It rose in the subset with control first and in the earlier separate-process test. Both orderings showed positive median savings. These results support less native work per reply and leave tail latency open.
+
 ### First structured answer
 
 [`Model::prepare_grammar`](../embedded-runtime.md#prepare-the-vocabulary-before-the-first-structured-request) gives an idle worker a way to build the vocabulary before a request arrives. The [first-answer comparison](../../benches/results/embedded/grammar/README.md#first-checked-answer-after-load) covered 24 fresh processes. Across 12 paired launches on each model, median time after submission fell from 322 to 82 ms for Qwen and from 486 to 279 ms for Llama. All labels and disjoint follow-ups passed. Counting preparation removes most of the apparent saving. Concurrent foreground stalls during a factory build, process energy and peak memory remain unqualified.

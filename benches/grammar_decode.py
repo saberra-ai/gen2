@@ -62,34 +62,42 @@ def capture(folder, binaries, weights, reverse_qwen=False):
             print(json.dumps(row), file=index, flush=True)
 
 
-def read_trial(path, model, build, native, device, arm):
-    header, *rows = [json.loads(line) for line in path.read_text().splitlines()]
+def check_header(header, model, build, native, device):
     pins = json.loads((ROOT / "fixtures/embedded/models.json").read_text())
     require(header == dict(schema_decode=1, model=MODELS[model], executable=build, native=native,
                            sha256=pins[MODELS[model]]["sha256"], debug=False,
                            offload=dict(layers=29, total=29, backend="MTL", device=device)),
             "incompatible build, device or model")
+
+
+def check_row(row, model, arm, trial, long):
+    prompt, tokens = SHAPES[model][long]
+    require(row["trial"] == trial and row["long"] is long, "trial order")
+    require((row["prompt"], row["tokens"]) == (prompt, tokens), "token counts")
+    expected = (IDENTIFIERS if long else LABELS)[trial % 3]
+    require(row["correct"] is True and json.loads(row["answer"]) == expected,
+            "incorrect answer")
+    require(row["validated"] == "Accepted" and row["stop"] == "Stop", "unfinished output")
+    decode = row["decode"]
+    require(decode["pulls"] == tokens + 1 and "draft" not in decode, "decode shape")
+    if arm in END:
+        advances = tokens - int(arm == "terminal")
+        require(row.get("samples") == advances + 1 and row.get("advances") == advances
+                and row.get("submitted") == advances, "native decode counts")
+    sample = decode["first_sample"]
+    require(0 < sample["sample_us"] + sample["advance_us"] <= decode["first_us"]
+            <= decode["max_us"] < decode["total_us"] <= row["elapsed_us"]
+            and 0 < row["first_us"] < row["elapsed_us"], "decode clocks")
+
+
+def read_trial(path, model, build, native, device, arm):
+    header, *rows = [json.loads(line) for line in path.read_text().splitlines()]
+    check_header(header, model, build, native, device)
     require(len(rows) == 70, "missing warmup or trial")
     for i, row in enumerate(rows):
         trial, position = divmod(i, 2)
         long = (trial + position) % 2 == 1
-        prompt, tokens = SHAPES[model][long]
-        require(row["trial"] == trial and row["long"] is long, "trial order")
-        require((row["prompt"], row["tokens"]) == (prompt, tokens), "token counts")
-        expected = (IDENTIFIERS if long else LABELS)[trial % 3]
-        require(row["correct"] is True and json.loads(row["answer"]) == expected,
-                "incorrect answer")
-        require(row["validated"] == "Accepted" and row["stop"] == "Stop", "unfinished output")
-        decode = row["decode"]
-        require(decode["pulls"] == tokens + 1 and "draft" not in decode, "decode shape")
-        if arm in END:
-            advances = tokens - int(arm == "terminal")
-            require(row.get("samples") == advances + 1 and row.get("advances") == advances
-                    and row.get("submitted") == advances, "native decode counts")
-        sample = decode["first_sample"]
-        require(0 < sample["sample_us"] + sample["advance_us"] <= decode["first_us"]
-                <= decode["max_us"] < decode["total_us"] <= row["elapsed_us"]
-                and 0 < row["first_us"] < row["elapsed_us"], "decode clocks")
+        check_row(row, model, arm, trial, long)
     return rows
 
 
