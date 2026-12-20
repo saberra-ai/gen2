@@ -886,6 +886,12 @@ The [complete-message measurements](../../benches/results/embedded/latency/resid
 
 First-text p95 was 1.71–1.83 ms on Qwen and 1.65–3.55 ms on Llama after preparation. The worker consumed 83–304 ms at p95. Against the stable prefix, 16-token completion p95 improved on Llama and regressed on Qwen. All 60 measured cancellations after visible text released the slot in under 20 ms. The [2K warm append and stops during prefill](../../benches/results/embedded/latency/stops/README.md) remain separate release checks.
 
+### Predict a prepared reply before submission
+
+The [complete-message forecast](../../benches/results/embedded/latency/resident/message/forecast/README.md) used a live hint and the original verified workload key. With four-token batches on the worker and the foreground turn, both launches on each model matched greedy text across all 180 pairs. A polling observer received the refreshed prediction before first text on all 120 held-out turns. Median absolute completion error as a percentage of elapsed time fell from 8.03% to 6.32% on Qwen and from 6.43% to 5.52% on Llama. The forecast changed only on the ten late withdrawals per model.
+
+Two preliminary Qwen runs gave different text between ordinary and prepared execution. The separate diagnostic also observed differing ordinary replies with no preparation. The tested fixed batch limit requires explicit runtime opt-in. The evidence covers a single writing family and excludes worker time from dispatch latency.
+
 ## One-token completion
 
 The [whole-turn forecast](../embedded-runtime.md#forecast-a-complete-reply) includes work after a one-token answer. For a qualified pair in balanced mode, the planner ranks one-token completion by measured p95 after first-visible lateness and quality. A [verified catalog test](../../tests/verified_calibration.rs) checks the selected plan, the first-text override, power saving and EXPLAIN using synthetic measurements.

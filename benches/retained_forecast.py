@@ -28,11 +28,13 @@ def frozen(rows):
     return [median_low(column) for column in zip(*map(times, rows))]
 
 
-def verify(rows, name):
+def verify(rows, name, *, complete=False):
     require(len(rows) == 2 * (TRAIN + HOLDOUT), "missing trial")
     profile = rows[0]["profile"]
     check_device(profile, MODELS[name])
     base, _, end, prompt = BOUNDARIES[name]
+    if complete:
+        end = prompt
     keys = {}
     last = 0
     for i, row in enumerate(rows):
@@ -45,10 +47,12 @@ def verify(rows, name):
         require(row["profile"] == profile and row["pair"] == pair and row["prepared"] is prepared
                 and row["revoked"] is revoked and row["request_id"] > last, "wrong trial or rotation")
         last = row["request_id"]
+        hit = complete and prepared
         require(row["input"] == dict(prompt_tokens=prompt, retained_tokens=retained, max_tokens=16,
-                                     prefill_policy="Responsive")
-                and row["submitted"] == prompt - retained
-                and row["reused"] == {"WarmAppend": retained}, "wrong native boundary")
+                                     prefill_policy="Interruptible" if complete else "Responsive")
+                and row["submitted"] == (None if hit else prompt - retained)
+                and row["reused"] == {"PreparedMessage" if hit else "WarmAppend": retained},
+                "wrong native boundary")
         key = row["workload"]
         require(re.fullmatch("[0-9a-f]{64}", key) and keys.setdefault(prepared, key) == key
                 and keys.get(not prepared) != key, "mixed calibration profiles")

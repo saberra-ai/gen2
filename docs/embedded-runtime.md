@@ -812,7 +812,7 @@ pub fn reply(model: &Model, chat: &mut Session, draft: &str,
 Use the same reasoning mode on the previous turn, hint and submission. `explain_user_prefix` checks eligibility. The controller checks the live owner, available slot and rendered input. A fork, evicted session, dropped history, media, tools or draft model can make the hint ineligible. Send the real request normally in every case.
 
 - Keep both handles until the turn starts, or collect the result earlier with `work.try_finish()` and keep the hint. An uncollected handle keeps the model pinned. Collect it promptly or drop it to withdraw the work. Call `hint.revoke()` if the prediction changes. Start a fresh hint after withdrawal. For a longer draft, keep the last completed hint alive and call [`extend()`](#prepare-text-while-the-input-grows).
-- A foreground request can interrupt preparation between batches of up to eight tokens. The worker can return `Busy`. A native call already in progress may delay takeover. Use [`ready_by`](#decide-whether-a-hint-has-time-to-finish) to set a publication cutoff and let the planner skip a likely late update before it changes the live context.
+- A foreground request can interrupt resident preparation between batches. Adaptive workers normally process up to eight tokens at a time. Setting `Runtime::builder().prefill_policy(PrefillPolicy::Interruptible)` lowers this limit to four on the worker and on ordinary adaptive turns. Changing just the submitted turn leaves any earlier worker unchanged. The planner keeps separate deadline measurements for the two worker limits. The worker can return `Busy`. A native call already in progress may delay takeover. Use [`ready_by`](#decide-whether-a-hint-has-time-to-finish) to set a publication cutoff and let the planner skip a likely late update before it changes the live context.
 - `Prepared` means Gen2 evaluated a candidate prefix without sampling a reply. Its byte count is zero because Gen2 copied no snapshot. The context still occupies memory. A staged context cannot be saved as a KV snapshot until a real turn reconciles it. The saved conversation contains only committed messages.
 - The next append compares actual token IDs and reuses only the matching prefix. Check `KvReuse::WarmAppend(n)` on the turn. The first hint's `restored_tokens()` gives the committed boundary. Each successful extension reports the previous hint's prepared boundary. An edit can preserve part of the gain. A withdrawal, cache clear or host veto prevents use of the draft. Continuing without any new user message restores the previous input and sampled tokens.
 
@@ -828,6 +828,8 @@ When a local app already knows the full text and has permission to process it, c
 - Check the execution report for `KvReuse::PreparedMessage(n)`. The live owner, rendered tokens and native position must match. On an edit Gen2 can keep a shorter matching prefix. Withdrawal, cache clearing or host pressure can invalidate the prepared work. A preparation receipt alone cannot predict which path ran.
 
 In [paired writing trials](../benches/results/embedded/latency/resident/message/README.md) the exact path displayed text within 3.6 ms at p95 in each launch. Preparation itself took 83–304 ms at p95. A full reply still takes multiple decode steps. Use a prefix while input is changing and measure both first text and completion on the destination device.
+
+Use [the completed hint](#forecast-from-a-complete-message) to preview latency. Different prompt batch sizes can produce different text even with greedy decoding. Applications that depend on exact output should validate it and qualify the batching policy on their own workloads.
 
 ### Prepare text while the input grows
 
@@ -1304,6 +1306,34 @@ fn submit(
 Call `trial.record` as above. After release, obtain the observed input from `runtime.explain_analyze(id).and_then(|a| a.retained_input())`. Keep the profile for the actual result even when it differs from the prediction. A late edit or withdrawal can change the number of tokens reused. If the host withdraws its hint before dispatch, call `retained_forecast` again with the input from an ordinary append of the same shape. If the expected shape is unknown, leave the estimate absent. Failed and cancelled requests without an identifiable boundary have a separate key. `trial.recorded_key()` gives the exact key written to the table.
 
 The forecast requires 30 successful observations of a matching shape. It includes the queue, input processing and generation from dispatch. The host already paid for the load and any draft preparation. No work is reserved and the preview does not tokenize the new text. See the [held-out writing comparison](../benches/results/embedded/latency/resident/forecast/README.md) for the cost of a stale prediction.
+
+### Forecast from a complete message
+
+For a completed resident message, pass the live hint to `Turn::prepared_message_forecast`. Gen2 gets the rendered length from the worker. The app can discard earlier token counts. Supply the original calibration key for this verified model and workload. Keep the hint alive through submission.
+
+```rust
+use gen2::{Model, Session, model::ThinkingMode, planning::{
+    Calibration, CalibrationKey, PromptHint, ReplyForecast,
+}};
+
+pub fn submit_prepared(
+    model: &Model,
+    chat: &mut Session,
+    text: &str,
+    hint: &PromptHint,
+    table: &Calibration,
+    base: CalibrationKey,
+) -> gen2::Result<(Option<ReplyForecast>, gen2::Response)> {
+    let turn = model.turn(chat).user(text).greedy()
+        .reasoning(ThinkingMode::Off).max_tokens(16);
+    let preview = turn.prepared_message_forecast(table, base, hint);
+    Ok((preview, turn.run()?))
+}
+```
+
+The preview compares the model variant, session owner, conversation fingerprint and a digest of the single user message. It checks the output reserve and the existing calibration table. The digest stays on the hint and is used only for prediction. The backend still checks rendered tokens and the native context for reuse. The host supplies device, sampling and task labels and decides when to invalidate its stored measurements.
+
+An unfinished task, revoked or consumed hint, edit, extra message, incompatible model or insufficient evidence returns `None`. Submit promptly even if no estimate is available. If the hint changes after a preview, [refresh the forecast on the stream](#refresh-the-forecast-during-a-live-turn). The [held-out comparison](../benches/results/embedded/latency/resident/message/forecast/README.md) scores both estimates on the same requests.
 
 ### Refresh the forecast during a live turn
 

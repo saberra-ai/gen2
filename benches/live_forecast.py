@@ -11,8 +11,8 @@ from retained_forecast import SAVED, TRAIN, frozen, times, verify
 LIVE = SAVED / "live"
 
 
-def checked(rows, name):
-    held = verify(rows, name)
+def checked(rows, name, *, complete=False):
+    held = verify(rows, name, complete=complete)
     train = rows[:2 * TRAIN]
     profiles = {p: frozen([r for r in train if r["prepared"] == p]) for p in (False, True)}
     for row in rows:
