@@ -1,6 +1,6 @@
 # Cancelling a prompt copy during generation
 
-On an Apple M4 Pro, prompt lookup cut median completion time on six new passages by about half. Every complete copy matched the source exactly. Lookup also increased the time to release a cancelled request. Both models stayed below 20 ms at p95 in these trials. One Llama lookup cancellation took 21.854 ms. This is a reason to keep lookup optional for applications with tight scheduling requirements.
+On an Apple M4 Pro, prompt lookup cut median completion time on six new passages by about half. Every complete copy matched the source exactly. Lookup also increased the time to release a cancelled request. Both models stayed below 20 ms at p95 across the initial three launches. A [separate recheck](#recheck-after-the-scheduling-change) missed that target on Llama. This is a reason to keep lookup optional for applications with tight scheduling requirements.
 
 ## What the caller saw
 
@@ -51,6 +51,17 @@ GEN2_FIRST_TEXT_MODEL=qwen3-0.6b GEN2_LOOKUP_SEED=7830 GEN2_LOOKUP_OUTPUT=qwen-1
   cargo test --offline --locked --release --features llama-prompt-lookup \
   --test prompt_lookup interrupt::paired_stops -- --ignored --exact --test-threads=1
 ```
+
+## Recheck after the scheduling change
+
+We repeated the same test with the one-shot scheduling changes at `464ec947` and seed 7833. The release executable had SHA-256 `c9eafa34068f7fadd55c22b4058d28e38b5853528ec86650ced6cb086d51aa72`. This run used the default foreground priority. The replay reports these results separately. Changes in build, random offsets and host load prevent attribution to any one cause.
+
+| Model in launch order | Median completion, ordinary → lookup | Release p95, ordinary → lookup | Lookup cancellations at or above 20 ms |
+| --- | ---: | ---: | ---: |
+| [Llama](llama-4.json) | 559.70 → 274.94 ms | 11.82 → 21.18 ms | 2 of 24 |
+| [Qwen](qwen-4.json) | 155.89 → 65.20 ms | 5.05 → 7.03 ms | 0 of 23 |
+
+All twelve full pairs reproduced the passages and one Qwen lookup finished normally during the cancellation test. Llama lookup reached a maximum of 23.04 ms from signal to release. The initial aggregate alone would miss the risk of exceeding the cancellation target. Keep ordinary decoding for latency-sensitive requests until the target profile can demonstrate repeated gains within its scheduling budget.
 
 ## Two independent requests
 

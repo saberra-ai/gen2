@@ -277,45 +277,49 @@ fn replay_paired_stops() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("benches/results/embedded/lookup/stops");
     for (name, model) in [("qwen", "qwen3-0.6b"), ("llama", "llama-3.2-3b-instruct")] {
-        let launches = (1..=3)
-            .map(|i| {
-                let path = root.join(format!("{name}-{i}.json"));
-                let batch: Batch = serde_json::from_reader(File::open(path).unwrap()).unwrap();
-                let capture = &batch.copies;
-                assert_eq!(capture.model, model);
-                assert_eq!(pins[model]["sha256"], capture.sha256);
-                assert_eq!(capture.native, "8642541b255bfb5dc39cd351a178be09013a55d6");
-                assert!(capture.device.contains("MTL") && capture.device.contains("Apple M4 Pro"));
-                assert_eq!(batch.seed, 7829 + i);
-                batch.validate();
-                batch
-            })
-            .collect::<Vec<_>>();
-        for lookup in [false, true] {
-            let stops = launches
-                .iter()
-                .flat_map(|batch| &batch.trials[1..])
-                .flat_map(|trial| &trial.stops)
-                .filter(|s| s.lookup == lookup && s.cancelled)
+        for (series, runs) in [("initial", 1..=3), ("recheck", 4..=4)] {
+            let launches = runs
+                .map(|i| {
+                    let path = root.join(format!("{name}-{i}.json"));
+                    let batch: Batch = serde_json::from_reader(File::open(path).unwrap()).unwrap();
+                    let capture = &batch.copies;
+                    assert_eq!(capture.model, model);
+                    assert_eq!(pins[model]["sha256"], capture.sha256);
+                    assert_eq!(capture.native, "8642541b255bfb5dc39cd351a178be09013a55d6");
+                    assert!(
+                        capture.device.contains("MTL") && capture.device.contains("Apple M4 Pro")
+                    );
+                    assert_eq!(batch.seed, 7829 + i);
+                    batch.validate();
+                    batch
+                })
                 .collect::<Vec<_>>();
-            let cancelled = stops.len();
-            let mut releases = stops
-                .iter()
-                .map(|s| s.release_us.unwrap())
-                .collect::<Vec<_>>();
-            let mut terminals = stops.iter().map(|s| s.terminal_us).collect::<Vec<_>>();
-            let p95 = |samples: &mut [u64]| {
-                samples.sort_unstable();
-                samples[(samples.len() * 95).div_ceil(100) - 1]
-            };
-            println!(
-                "{name} lookup={lookup} cancelled={cancelled} completed={} release_p95_us={} terminal_p95_us={} release_max_us={} at_or_above_20ms={}",
-                launches.len() * PAIR_COUNT - cancelled,
-                p95(&mut releases),
-                p95(&mut terminals),
-                releases.last().unwrap(),
-                releases.iter().filter(|&&us| us >= 20_000).count()
-            );
+            for lookup in [false, true] {
+                let stops = launches
+                    .iter()
+                    .flat_map(|batch| &batch.trials[1..])
+                    .flat_map(|trial| &trial.stops)
+                    .filter(|s| s.lookup == lookup && s.cancelled)
+                    .collect::<Vec<_>>();
+                let cancelled = stops.len();
+                let mut releases = stops
+                    .iter()
+                    .map(|s| s.release_us.unwrap())
+                    .collect::<Vec<_>>();
+                let mut terminals = stops.iter().map(|s| s.terminal_us).collect::<Vec<_>>();
+                let p95 = |samples: &mut [u64]| {
+                    samples.sort_unstable();
+                    samples[(samples.len() * 95).div_ceil(100) - 1]
+                };
+                println!(
+                    "{name} {series} lookup={lookup} cancelled={cancelled} completed={} release_p95_us={} terminal_p95_us={} release_max_us={} at_or_above_20ms={}",
+                    launches.len() * PAIR_COUNT - cancelled,
+                    p95(&mut releases),
+                    p95(&mut terminals),
+                    releases.last().unwrap(),
+                    releases.iter().filter(|&&us| us >= 20_000).count()
+                );
+            }
         }
     }
 }
