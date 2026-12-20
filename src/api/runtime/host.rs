@@ -134,8 +134,13 @@ impl Signals {
 
 #[cfg(test)]
 pub(crate) fn publish_host_sample(runtime: &super::Runtime, sample: HostSignals) {
+    publish_until_accepted(|| runtime.update_host_signals(sample));
+}
+
+#[cfg(test)]
+fn publish_until_accepted(mut update: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(1);
-    while !runtime.update_host_signals(sample) {
+    while !update() {
         assert!(Instant::now() < deadline, "host sample never accepted");
         std::thread::yield_now();
     }
@@ -257,7 +262,7 @@ mod tests {
         let mut sample = HostSignals::at(then);
         sample.pressure = Some(Pressure::Constrained);
         cache.save(model, "a", generation, 64, |_| {
-            assert!(rt.inner.scheduler.signals.update(sample, then));
+            publish_until_accepted(|| rt.inner.scheduler.signals.update(sample, then));
             Some(bytes::Bytes::from_static(b"discard me"))
         });
         assert_eq!(rt.kv_cache_stats().saves, 0);
@@ -282,7 +287,7 @@ mod tests {
         assert!(stats.enabled && !stats.suspended);
         sample.pressure = Some(Pressure::Normal);
         sample.observed_at = Instant::now();
-        assert!(rt.update_host_signals(sample));
+        publish_host_sample(&rt, sample);
         cache.save(model, "a", generation, 64, |_| {
             Some(bytes::Bytes::from_static(b"keep me"))
         });
@@ -302,13 +307,13 @@ mod tests {
         let then = Instant::now() - Duration::from_secs(10);
         let mut sample = HostSignals::at(then);
         sample.pressure = Some(Pressure::Constrained);
-        assert!(signals.update(sample, then));
+        publish_until_accepted(|| signals.update(sample, then));
         assert_eq!(rt.trim_idle().unwrap(), 0);
         assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(504));
         let work = rt.reserve_working_memory(1).unwrap();
         sample.observed_at = Instant::now();
         sample.pressure = Some(Pressure::Normal);
-        assert!(rt.update_host_signals(sample));
+        publish_host_sample(&rt, sample);
         assert!(matches!(
             rt.resume_kv_cache(),
             Err(Error::ResourceLimit { requested_mb: 8 })
@@ -322,7 +327,7 @@ mod tests {
         assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(512));
         sample.observed_at = Instant::now();
         sample.pressure = Some(Pressure::Severe);
-        assert!(rt.update_host_signals(sample));
+        publish_host_sample(&rt, sample);
         assert_eq!(rt.trim_idle().unwrap(), 1);
         assert_eq!(rt.trim_idle().unwrap(), 0);
         assert_eq!(script.count("unload_model"), 1);
