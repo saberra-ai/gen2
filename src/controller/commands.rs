@@ -2121,6 +2121,16 @@ pub(super) fn tick_active_chats(
             {
                 let step = catch_unwind(AssertUnwindSafe(|| {
                     let plan = chat.slot.as_ref().map_or(plan, |slot| {
+                        let mut plan = plan;
+                        if quiet
+                            && !matches!(
+                                slot.prefill_policy(),
+                                crate::planning::PrefillRequest::Fixed(_)
+                            )
+                        {
+                            plan.cpu_prefill =
+                                state.engine.gpu_offload().is_some_and(|o| !o.on_gpu());
+                        }
                         slot.prefill_schedule(plan, quiet, || {
                             chat.session.0.measured_prefill_window()
                         })

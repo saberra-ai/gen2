@@ -63,7 +63,7 @@ fn randomized_cancel() {
     if cpu {
         assert_eq!(offload.as_ref().unwrap().layers, 0);
     }
-    if policy == PrefillPolicy::FirstText {
+    if !cpu && policy == PrefillPolicy::FirstText {
         let device = offload.as_ref().expect("FirstText requires Metal");
         assert!(device.layers > 0 && device.backend.as_deref() == Some("MTL"));
     }
@@ -89,6 +89,11 @@ fn randomized_cancel() {
                 .reasoning(ThinkingMode::Off)
                 .max_tokens(256)
                 .greedy();
+            let turn = if cpu && policy == PrefillPolicy::FirstText {
+                turn.prefill_trial(policy)
+            } else {
+                turn
+            };
             let stop = turn.canceller();
             let mut stream = turn.stream().unwrap();
             let wait = Instant::now();
@@ -133,6 +138,10 @@ fn randomized_cancel() {
             let prefill = runtime.prefill_stats(report.request_id).unwrap();
             if policy == PrefillPolicy::FirstText {
                 assert_eq!(prefill.first_text_requests, prefill.steps);
+                if cpu {
+                    assert!(prefill.measured_on_cpu);
+                    assert_eq!(prefill.measured_steps, prefill.adaptive_steps);
+                }
                 assert!(prefill.adaptive_steps > 0);
                 assert!((1..=64).contains(&prefill.max_adaptive_tokens));
                 if phase == "prefill" {

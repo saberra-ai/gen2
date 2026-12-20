@@ -33,7 +33,7 @@ pub enum PrefillRecommendation {
     Candidate,
 }
 
-/// Two rolling windows of matched, synchronized Metal prompt trials.
+/// Two rolling windows of matched, synchronized CPU or Metal prompt trials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct PrefillReview {
@@ -41,6 +41,9 @@ pub struct PrefillReview {
     pub(crate) residency_generation: u64,
     pub objective: PrefillObjective,
     pub pairs: usize,
+    /// The accepted pairs used CPU-only contexts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub measured_on_cpu: bool,
     pub recommendation: PrefillRecommendation,
     pub power_saving: Option<bool>,
     /// Full context at the start of decode, including retained tokens.
@@ -53,6 +56,7 @@ pub struct PrefillReview {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Workload {
+    cpu: bool,
     prompt: u32,
     retained: u32,
     cap: u32,
@@ -73,7 +77,7 @@ pub struct PrefillCalibration {
 }
 
 fn invalid() -> Error {
-    Error::InvalidRequest("expected fresh, matched adaptive Metal prefill trials".into())
+    Error::InvalidRequest("expected fresh, matched adaptive CPU or Metal prefill trials".into())
 }
 
 impl PrefillCalibration {
@@ -173,6 +177,7 @@ impl PrefillCalibration {
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(invalid)?;
         let workload = Workload {
+            cpu: a.prefill.ok_or_else(invalid)?.measured_on_cpu,
             prompt,
             retained,
             cap,
@@ -183,6 +188,7 @@ impl PrefillCalibration {
             || self.workload.is_some_and(|w| w != workload)
             || b.report.prompt_tokens != Some(prompt)
             || b.report.kv_reuse != a.report.kv_reuse
+            || workload.cpu != b.prefill.ok_or_else(invalid)?.measured_on_cpu
             || b.report.plan.max_tokens != Some(cap as usize)
             || a.report.completion_tokens.is_none_or(|n| n > cap)
             || a.schedule.map(|s| s.host) != b.schedule.map(|s| s.host)
@@ -295,6 +301,7 @@ impl PrefillCalibration {
             residency_generation: self.residency_generation,
             objective: self.objective,
             pairs: self.maxima.len(),
+            measured_on_cpu: self.workload.is_some_and(|w| w.cpu),
             recommendation: match recommendation {
                 Recommendation::Incompatible => PrefillRecommendation::Incompatible,
                 Recommendation::InsufficientEvidence => PrefillRecommendation::InsufficientEvidence,
@@ -347,7 +354,9 @@ fn fully_measured(
         return false;
     }
     let split = match reuse {
-        Some(KvReuse::WarmAppend(n)) => super::schedule::warm_split(n, remaining as usize),
+        Some(KvReuse::WarmAppend(n)) if !stats.measured_on_cpu => {
+            super::schedule::warm_split(n, remaining as usize)
+        }
         _ => None,
     };
     match policy {
@@ -614,6 +623,33 @@ mod tests {
         let b = make(PrefillPolicy::FirstText, &[32, 10]);
         profile.record_trials(&a, &b, Some([100, 100])).unwrap();
         assert_eq!(profile.review().pairs, 1);
+    }
+
+    #[test]
+    fn cpu_profile_rejects_mixed_pairs_and_later_metal_evidence() {
+        let history = History::new(2).unwrap();
+        let mut profile = profile(&history);
+        let arm = |policy, cpu| {
+            let mut t = trial(&history, policy);
+            t.prefill.as_mut().unwrap().measured_on_cpu = cpu;
+            t
+        };
+        for (left, right, accepted) in [
+            (true, false, false),
+            (true, true, true),
+            (false, false, false),
+        ] {
+            let a = arm(PrefillPolicy::Responsive, left);
+            let b = arm(PrefillPolicy::FirstText, right);
+            assert_eq!(
+                profile.record_trials(&a, &b, Some([100, 105])).is_ok(),
+                accepted
+            );
+        }
+        assert_eq!(profile.review().pairs, 1);
+        assert!(profile.review().measured_on_cpu);
+        profile.reset();
+        assert!(!profile.review().measured_on_cpu);
     }
 
     #[test]

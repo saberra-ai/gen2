@@ -193,11 +193,18 @@ fn measured_metal_batches() {
     let meter = Meter::open();
     let short = short_prompt();
     let words = if short { 16 } else { 128 };
+    let cpu = env::var("GEN2_PREFILL_CPU").as_deref() == Ok("1");
     let mut builder = Runtime::builder();
+    if cpu {
+        let mut settings = gen2::advanced::generation::Settings::default();
+        settings.system.threads = Some(4);
+        settings.system.threads_batch = Some(4);
+        builder = builder.settings(settings);
+    }
     if short {
         builder = builder.include_meta(false);
     }
-    let model = builder
+    let request = builder
         .execution_history(8)
         .resident_memory_budget_mb(4096)
         .catalog([candidate])
@@ -205,11 +212,16 @@ fn measured_metal_batches() {
         .unwrap()
         .auto()
         .task(Task::Assistant)
-        .context(4096)
+        .context(4096);
+    let model = if cpu { request.gpu_layers(0) } else { request }
         .load()
         .unwrap();
     let device = model.info().offload.unwrap();
-    assert!(device.layers > 0 && device.backend.as_deref() == Some("MTL"));
+    if cpu {
+        assert_eq!(device.layers, 0);
+    } else {
+        assert!(device.layers > 0 && device.backend.as_deref() == Some("MTL"));
+    }
     let mut profile = PrefillCalibration::new(&model).unwrap();
     let mut shadow = PrefillCalibration::new(&model).unwrap();
     if copy_sequence() {
@@ -325,16 +337,23 @@ fn measured_metal_batches() {
         };
         assert!(n > 0);
         let remaining = a.analysis.report.prompt_tokens.unwrap() as usize - n;
-        assert_eq!(a.analysis.prefill.unwrap().batch_tokens(), [remaining]);
-        let batches = b.analysis.prefill.unwrap();
-        if (33..=48).contains(&remaining) {
-            assert_eq!(batches.batch_tokens(), [32, remaining - 32]);
+        if cpu && remaining > 32 {
+            assert!(a.analysis.prefill.unwrap().steps > 1);
+            assert_eq!(b.analysis.prefill.unwrap().batch_tokens(), [remaining]);
             recorded.unwrap();
             assert_eq!(append.review().pairs, 1);
         } else {
-            assert_eq!(batches.batch_tokens(), [remaining]);
-            assert!(recorded.is_err());
-            assert_eq!(append.review().pairs, 0);
+            assert_eq!(a.analysis.prefill.unwrap().batch_tokens(), [remaining]);
+            let batches = b.analysis.prefill.unwrap();
+            if (33..=48).contains(&remaining) {
+                assert_eq!(batches.batch_tokens(), [32, remaining - 32]);
+                recorded.unwrap();
+                assert_eq!(append.review().pairs, 1);
+            } else {
+                assert_eq!(batches.batch_tokens(), [remaining]);
+                assert!(recorded.is_err());
+                assert_eq!(append.review().pairs, 0);
+            }
         }
     } else {
         recorded.unwrap();
@@ -363,7 +382,9 @@ fn held_out(
 ) {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     let review = profile.review();
-    let budget = if copy_sequence() && env::var_os("GEN2_PREFILL_RELAXED").is_some() {
+    let budget = if env::var("GEN2_PREFILL_CPU").as_deref() == Ok("1") && short_prompt() {
+        Duration::from_millis(250)
+    } else if copy_sequence() && env::var_os("GEN2_PREFILL_RELAXED").is_some() {
         Duration::from_millis(100)
     } else {
         STEP_BUDGET

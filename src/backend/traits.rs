@@ -248,7 +248,7 @@ pub trait BackendSession: std::fmt::Debug {
     }
 
     /// Current position and remaining input for a synchronized adaptive
-    /// Metal batch. Other paths cannot contribute evidence to that profile.
+    /// CPU or Metal batch. Other paths cannot contribute evidence to that profile.
     fn measured_prefill_window(&self) -> Option<(usize, usize)> {
         None
     }

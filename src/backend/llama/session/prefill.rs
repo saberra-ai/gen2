@@ -18,10 +18,10 @@ impl Batch {
         }
     }
 
-    pub(super) fn resolve(self, aligned: bool, metal: bool) -> Self {
+    pub(super) fn resolve(self, aligned: bool, supports_first_text: bool) -> Self {
         match self {
             _ if aligned => Self::Fixed,
-            Self::FirstText(_) if !metal => Self::Responsive(None),
+            Self::FirstText(_) if !supports_first_text => Self::Responsive(None),
             _ => self,
         }
     }

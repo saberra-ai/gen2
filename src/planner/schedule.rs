@@ -72,6 +72,7 @@ pub enum PrefillPolicy {
     Responsive,
     /// Favor earlier text on an uncontended foreground turn. Adaptive Metal
     /// batches can use up to 64 tokens even when that exceeds the step target.
+    /// CPU-only inference requires a trial or calibrated profile for this sizing.
     FirstText,
     /// Ask adaptive text backends to yield after at most four prompt tokens,
     /// even on short warm turns. This can delay the first token. Native calls
@@ -278,6 +279,8 @@ pub struct SchedulePlan {
     #[serde(skip)]
     pub(crate) first_text_batch: usize,
     #[serde(skip)]
+    pub(crate) cpu_prefill: bool,
+    #[serde(skip)]
     pub(crate) calibration_variant: Option<super::CalibrationVariant>,
     #[serde(skip)]
     pub(crate) residency_generation: u64,
@@ -318,6 +321,7 @@ impl HostState {
             requested: PrefillPolicy::Responsive,
             runtime_prefill: PrefillPolicy::Responsive,
             first_text_batch: FIRST_TEXT_BATCH,
+            cpu_prefill: false,
             calibration_variant: None,
             residency_generation: 0,
         }
@@ -487,7 +491,10 @@ pub struct PrefillStats {
     /// Adaptive batches with token counts while a limit was requested.
     pub limited_steps: u64,
     pub max_limited_tokens: usize,
-    /// Adaptive Metal steps with synchronization through the final batch.
+    /// At least one synchronized batch ran on a CPU-only placement.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub measured_on_cpu: bool,
+    /// Adaptive steps with synchronization through the final batch.
     pub measured_steps: u64,
     pub measured_tokens: usize,
     /// First live veto. Subsequent batches stay responsive.
@@ -542,7 +549,13 @@ impl PrefillStats {
             let Some((position, remaining)) = window() else {
                 return Some(Unsupported);
             };
+            if self.measured_steps > 0 && self.measured_on_cpu != plan.cpu_prefill {
+                return Some(Incompatible);
+            }
             if let PrefillRequest::Calibrated(r, budget) = request {
+                if r.measured_on_cpu != plan.cpu_prefill {
+                    return Some(Incompatible);
+                }
                 if Duration::from_micros(self.max_step_us) > budget {
                     return Some(StepBudget);
                 }
@@ -552,6 +565,7 @@ impl PrefillStats {
             }
             if self.steps == 0
                 && next.prefill_policy == PrefillPolicy::FirstText
+                && !next.cpu_prefill
                 && let Some([first, _]) = warm_split(position, remaining)
             {
                 next.first_text_batch = first;
@@ -570,6 +584,7 @@ impl PrefillStats {
         if let Some(count) = tokens
             && plan.measuring()
         {
+            self.measured_on_cpu |= plan.cpu_prefill;
             self.measured_steps += 1;
             self.measured_tokens = self.measured_tokens.saturating_add(count);
         }
@@ -665,6 +680,7 @@ mod measured {
             objective: crate::planning::PrefillObjective::Completion,
             recommendation: PrefillRecommendation::Candidate,
             pairs: 60,
+            measured_on_cpu: false,
             residency_generation: 0,
             power_saving: None,
             prompt_tokens,
@@ -716,6 +732,48 @@ mod measured {
         stats.observe(tail, 12_000, Some(10));
         assert_eq!(stats.measured_tokens, 42);
         assert_eq!(stats.batch_tokens(), [32, 10]);
+    }
+
+    #[test]
+    fn cpu_evidence_tracks_placement_and_does_not_use_the_metal_split() {
+        let metal = HostState::default().schedule();
+        let mut cpu = metal;
+        cpu.cpu_prefill = true;
+        let mut request = eligible_for(2090);
+        let PrefillRequest::Calibrated(ref mut review, _) = request else {
+            unreachable!()
+        };
+        review.measured_on_cpu = true;
+        let mut stats = PrefillStats::default();
+        let next = |plan, quiet| stats.at_boundary(plan, request, quiet, || Some((2048, 42)));
+        assert_eq!(
+            next(metal, true).prefill_fallback,
+            Some(PrefillFallback::Incompatible)
+        );
+        assert_eq!(
+            next(cpu, false).prefill_fallback,
+            Some(PrefillFallback::Contention)
+        );
+        let accepted = next(cpu, true);
+        assert_eq!(accepted.prefill_policy, PrefillPolicy::FirstText);
+        assert_eq!(accepted.first_text_batch, FIRST_TEXT_BATCH);
+        stats.observe(accepted, 18_000, Some(42));
+        assert!(stats.measured_on_cpu);
+        assert_eq!(stats.batch_tokens(), [42]);
+    }
+
+    #[test]
+    fn cpu_trial_reverts_to_responsive_on_a_placement_change() {
+        let metal = HostState::default().schedule();
+        let mut cpu = metal;
+        cpu.cpu_prefill = true;
+        let trial = PrefillRequest::Trial(PrefillPolicy::FirstText);
+        let mut stats = PrefillStats::default();
+        let first = stats.at_boundary(cpu, trial, true, || Some((0, 96)));
+        stats.observe(first, 18_000, Some(64));
+        let second = stats.at_boundary(metal, trial, true, || Some((64, 32)));
+        assert_eq!(second.prefill_fallback, Some(PrefillFallback::Incompatible));
+        assert_eq!(second.prefill_policy, PrefillPolicy::Responsive);
     }
 
     #[test]

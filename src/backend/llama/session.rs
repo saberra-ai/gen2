@@ -799,7 +799,12 @@ impl Session {
         let metal = (prompt.capture.is_some()
             || (batch != Batch::Fixed && !prompt.aligned_batches))
             && state.ctx_cell.borrow_owner().offload.backend.as_deref() == Some("MTL");
-        let batch = batch.resolve(prompt.aligned_batches, metal);
+        let cpu_trial = measure
+            && matches!(
+                state.ctx_cell.borrow_dependent(),
+                DepCtx::Plain { cpu: true, .. }
+            );
+        let batch = batch.resolve(prompt.aligned_batches, metal || cpu_trial);
         let measure = measure || state.staged.is_some();
         let count = match prompt.step(
             &mut state.ctx_cell,
@@ -2575,7 +2580,9 @@ impl BackendSession for Session {
         if p.aligned_batches
             || p.capture.is_some()
             || p.capacity < p.tokens.len().min(crate::planning::FIRST_TEXT_BATCH)
-            || state.ctx_cell.borrow_owner().offload.backend.as_deref() != Some("MTL")
+            || !matches!(state.ctx_cell.borrow_dependent(), DepCtx::Plain { .. })
+            || (state.ctx_cell.borrow_owner().offload.on_gpu()
+                && state.ctx_cell.borrow_owner().offload.backend.as_deref() != Some("MTL"))
             || retained.checked_add(p.cursor)? != position
         {
             return None;
