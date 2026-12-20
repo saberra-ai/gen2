@@ -27,9 +27,13 @@ def entry(name):
     return dict(id=name, path=paths()[name], sha256=MODELS[name]["sha256"])
 
 
+def extraction_prompt(code):
+    return ("Extract the active code. Reply with only the four space-separated letters.\n"
+            f"Expired: R E D A\nActive: {code}")
+
+
 async def run(ai, catalog, context, code, budget=8192):
-    prompt = ("Extract the active code. Reply with only the four space-separated letters.\n"
-              f"Expired: R E D A\nActive: {code}")
+    prompt = extraction_prompt(code)
     start = now()
     with ai.open(catalog, budget_mb=budget, context=context) as chat:
         opened = now()
@@ -141,44 +145,69 @@ def replay(training, routed, require_floor=False):
         raise ValueError("missing or overlapping cases")
     binary = training[0]["binary"]
     models = profiles(training, binary)
-    groups = {}
-    for row, (window, limit, budget, code) in zip(routed, trials(), strict=True):
-        trace = row["trace"]
-        attempt, = trace["attempts"]
-        commit, = trace["commits"]
-        plan = attempt["explanation"]
-        req = plan["requirements"]
-        check(row, plan["selected"], window, code, budget, binary)
-        if (row["limit_ms"] != limit or trace.get("failure_code") is not None
-                or attempt["attempt"] != 1 or attempt["status"] != "Loaded" or commit["attempt"] != 1
-                or req["task"] != {"Workload": TASK} or req["min_quality"] != FLOOR
-                or req["context"] != window or req["expected_output_tokens"] != 4
-                or req["gpu_layers"] != 0 or commit["admission"]["decision"] != "Eligible"
-                or commit["admission"]["snapshot"]["memory"]["context_tokens"] != window
-                or sorted(c["id"] for c in plan["candidates"]) != sorted(models)):
-            raise ValueError("invalid load or request")
-        estimates = {}
-        for choice in plan["candidates"]:
-            name = choice["id"]
-            original, = [r for r in models[name] if r["context"] == window]
+    return assess(models, binary, routed, trials(), require_floor)
+
+
+def check_plan(plan, models, window, limit, budget):
+    req = plan["requirements"]
+    if (req["task"] != {"Workload": TASK} or req["min_quality"] != FLOOR
+            or req["context"] != window or req["expected_output_tokens"] != 4
+            or req["gpu_layers"] != 0 or sorted(c["id"] for c in plan["candidates"]) != sorted(models)):
+        raise ValueError("invalid load or request")
+    estimates = {}
+    for choice in plan["candidates"]:
+        name = choice["id"]
+        original = next((r for r in models[name] if r["context"] == window), None)
+        admission = choice["admission"]
+        memory = admission["snapshot"]["memory"]
+        reasons = ["MemoryLimit"] if memory["total_mb"] > budget else []
+        decision = {"Refused": {"reasons": reasons.copy()}} if reasons else "Eligible"
+        score = expected = None
+        if original is None:
+            reasons.append("UnqualifiedContext")
+        else:
+            score = original["score"]
             costs = original["cold_costs"]
             first, step = costs["first_visible_us"], costs["per_token_us"]
-            memory = choice["admission"]["snapshot"]["memory"]
-            reasons = ["MemoryLimit"] if memory["total_mb"] > budget else []
-            if original["score"] < FLOOR:
+            expected = dict(first_visible=duration(first), per_token=duration(step), energy_microjoules=None)
+            if score < FLOOR:
                 reasons.append("BelowQualityFloor")
-            if (choice["verified_sha256"] != MODELS[name]["sha256"]
-                    or choice["costs"] != dict(first_visible=duration(first), per_token=duration(step),
-                                               energy_microjoules=None)
-                    or choice["quality"] != original["score"] or choice["resident"]
-                    or choice["gpu_layers"] != 0 or choice["reasons"] != reasons
-                    or memory["context_tokens"] != window or memory["admission_budget_mb"] != budget):
-                raise ValueError("changed model, timing, approval or admission")
             if not reasons:
                 estimates[name] = dict(Linear=duration(first + 3 * step))
-        if (commit["completion"] != dict(target=duration(limit * 1000), estimates=estimates)
-                or row["model"] not in estimates):
-            raise ValueError("changed completion comparison")
+        if (choice["verified_sha256"] != MODELS[name]["sha256"] or choice["costs"] != expected
+                or choice["quality"] != score or choice["resident"] is not False
+                or choice["gpu_layers"] != 0 or choice["reasons"] != reasons
+                or admission["decision"] != decision or memory["context_tokens"] != window
+                or memory["admission_budget_mb"] != budget):
+            raise ValueError("changed model, timing, approval or admission")
+    if (estimates and plan["selected"] not in estimates) or (not estimates and plan["selected"] is not None):
+        raise ValueError("ineligible selection")
+    return dict(target=duration(limit * 1000), estimates=estimates)
+
+
+def check_load(trace, models, window, limit, budget):
+    attempt, = trace["attempts"]
+    commit, = trace["commits"]
+    plan = attempt["explanation"]
+    admission = commit["admission"]
+    memory = admission["snapshot"]["memory"]
+    if (trace.get("failure_code") is not None or plan["selected"] is None
+            or attempt["attempt"] != 1 or attempt["status"] != "Loaded" or commit["attempt"] != 1
+            or admission["decision"] != "Eligible" or memory["context_tokens"] != window
+            or memory["admission_budget_mb"] != budget):
+        raise ValueError("invalid load or request")
+    if commit["completion"] != check_plan(plan, models, window, limit, budget):
+        raise ValueError("changed completion comparison")
+    return plan["selected"]
+
+
+def assess(models, binary, routed, schedule, require_floor=False):
+    groups = {}
+    for row, (window, limit, budget, code) in zip(routed, schedule, strict=True):
+        check(row, row["model"], window, code, budget, binary)
+        selected = check_load(row["trace"], models, window, limit, budget)
+        if row["model"] != selected or row["limit_ms"] != limit:
+            raise ValueError("changed selection or deadline")
         groups.setdefault((window, limit, budget), []).append(row)
     results = []
     for (window, limit, budget), rows in groups.items():

@@ -89,7 +89,42 @@ def _committed(trace, task):
     row = dict(context=window, score=score)
     if cold is not None:
         row["cold_costs"] = cold
-    return selected, digest, row, floor, layers, settings
+    settings.update(workload_id=task, min_quality=floor)
+    if layers is not None:
+        settings["gpu_layers"] = layers
+    return selected, digest, row, settings
+
+
+def _evidence(trace, task):
+    try:
+        return _committed(trace, task)
+    except (KeyError, TypeError, AttributeError, IndexError) as error:
+        raise ValueError("incomplete load evidence") from error
+
+
+def _path(path):
+    path = os.fspath(path)
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise ValueError("expected a model path")
+    return path
+
+
+def _review(workload_id, cases):
+    task = UUID(workload_id)
+    if not task.int:
+        raise ValueError("expected a non-nil task UUID")
+    if isinstance(cases, str):
+        raise ValueError("expected a collection of case IDs")
+    names = tuple(cases)
+    if (not names or not all(isinstance(n, str) and n.strip() for n in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("expected distinct held-out case IDs")
+    return str(task), set(names)
+
+
+def _model(task, name, path, digest, rows):
+    approval = dict(workload_id=task, quality_by_context=rows)
+    return dict(id=name, path=path, sha256=digest, workloads=[approval])
 
 
 def reviewed_catalog(workload_id, path, *, cases, checks):
@@ -100,38 +135,78 @@ def reviewed_catalog(workload_id, path, *, cases, checks):
     errors and wrong answers as False. The host owns the checks and model path.
     The native client verifies the file on open.
     """
-    task = UUID(workload_id)
-    path = os.fspath(path)
-    if not task.int or not isinstance(path, str) or not path or "\0" in path:
-        raise ValueError("expected a non-nil task UUID and a model path")
-    if isinstance(cases, str):
-        raise ValueError("expected a collection of case IDs")
-    names = tuple(cases)
-    if (not names or not all(isinstance(n, str) and n.strip() for n in names)
-            or len(set(names)) != len(names)):
-        raise ValueError("expected distinct held-out case IDs")
-    expected = set(names)
+    task, expected = _review(workload_id, cases)
+    path = _path(path)
     selection = None
     for trace, verdicts in checks:
         if (not isinstance(verdicts, dict) or verdicts.keys() != expected
                 or any(type(value) is not bool for value in verdicts.values())):
             raise ValueError("expected one boolean verdict per held-out case")
-        try:
-            current = _committed(trace, str(task))
-        except (KeyError, TypeError, AttributeError, IndexError) as error:
-            raise ValueError("incomplete load evidence") from error
+        current = _evidence(trace, task)
         if selection is not None and selection != current:
             raise ValueError("checks cover different model configurations or quality policies")
         selection = current
-        selected, digest, row, floor, layers, settings = current
+        selected, digest, row, settings = current
+        floor = settings["min_quality"]
         correct = sum(verdicts.values())
-        if 100 * correct < floor * len(names):
-            raise ValueError(f"held-out quality below {floor} ({correct}/{len(names)} correct)")
+        if 100 * correct < floor * len(expected):
+            raise ValueError(f"held-out quality below {floor} ({correct}/{len(expected)} correct)")
     if selection is None:
         raise ValueError("expected independent checks")
-    approval = dict(workload_id=str(task), quality_by_context=[row])
-    model = dict(id=selected, path=path, sha256=digest, workloads=[approval])
-    catalog = dict(workload_id=str(task), min_quality=floor, models=[model], **settings)
-    if layers is not None:
-        catalog["gpu_layers"] = layers
-    return catalog
+    return dict(settings, models=[_model(task, selected, path, digest, [row])])
+
+
+def reviewed_candidates(workload_id, paths, *, cases, rounds):
+    """Return (catalog or None, failed rounds) for independently tested models.
+
+    Each round supplies (case ID, successful load trace, boolean verdict) for
+    every case at each tested model and context. Maintain the same coverage
+    across rounds. A missing load trace aborts the review.
+    """
+    task, expected = _review(workload_id, cases)
+    if not isinstance(paths, dict) or not 1 <= len(paths) <= 256:
+        raise ValueError("expected paths for 1 to 256 models")
+    files = {name: _path(path) for name, path in paths.items()}
+    settings, digests, rows = None, {}, {}
+    failures = []
+    for number, samples in enumerate(rounds, 1):
+        verdicts = {}
+        for case, trace, passed in samples:
+            if not isinstance(case, str) or case not in expected or type(passed) is not bool:
+                raise ValueError("expected a named case and boolean verdict")
+            name, digest, row, policy = _evidence(trace, task)
+            if settings is not None and settings != policy:
+                raise ValueError("checks have different workload policies")
+            settings = policy
+            if name not in files or digests.setdefault(name, digest) != digest:
+                raise ValueError("unrecognized or changed model")
+            key = name, row["context"]
+            if number == 1:
+                rows.setdefault(key, row)
+            if rows.get(key) != row:
+                raise ValueError("changed window, score or costs")
+            group = verdicts.setdefault(key, {})
+            if case in group:
+                raise ValueError("duplicate case for this model and window")
+            group[case] = passed
+        if verdicts.keys() != rows.keys() or digests.keys() != files.keys():
+            raise ValueError("incomplete model and window coverage")
+        for (name, context), group in verdicts.items():
+            if group.keys() != expected:
+                raise ValueError("incomplete case coverage")
+            correct = sum(group.values())
+            if 100 * correct < settings["min_quality"] * len(expected):
+                failures.append(dict(model=name, context=context, round=number,
+                                     correct=correct, total=len(expected)))
+    if not rows or len(set(digests.values())) != len(files):
+        raise ValueError("expected checks for distinct verified artifacts")
+    rejected = {(f["model"], f["context"]) for f in failures}
+    models = []
+    for name, path in files.items():
+        windows = [key for key in rows if key[0] == name]
+        if len(windows) > 16:
+            raise ValueError("expected at most 16 windows per model")
+        approved = [rows[key] for key in sorted(windows) if key not in rejected]
+        if approved:
+            models.append(_model(task, name, path, digests[name], approved))
+    return (dict(settings, models=models) if models else None), failures

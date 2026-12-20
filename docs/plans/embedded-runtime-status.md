@@ -23,6 +23,8 @@ The [checked streaming tests](#checked-streaming-and-task-calibration) separate 
 
 The [Metal startup check](../../benches/results/embedded/hosts/windows/startup/README.md) verified that an explicit CPU load skips the embedded kernel library and a later GPU load initializes it once. Median first text from catalog open stayed near 870 ms in both sets of four fresh CPU processes with a responsive driver cache. A separate repeat of the two-model probe returned eight correct answers out of 12. Every condition missed the quality floor.
 
+A [review of both models at both windows](../../benches/results/embedded/hosts/windows/startup/review/README.md) excluded Qwen and retained Llama. The installed Python client got 12 of 12 new cold extractions right and zero within 1,500 ms. At 4,096 MiB and 8,192 tokens the planner refused the load. Across two warm runs all 48 prepared replies finished within 100 ms of submission. None met that deadline including preparation. Each run reused the same six new codes.
+
 ## Workload approvals and unseen tickets
 
 The [workload tests](../../tests/workload_quality.rs) check independent task scores, static costs, calibration keys, resident reuse and recovery. The [shared catalog](../../bindings/gen2-ffi/README.md#scope-approvals-to-an-application-workload) uses the same planner. A verified Llama model scored 91 for each of two synthetic ticket workloads. The [independent check](../../benches/results/embedded/hosts/classify/routing/README.md) measured four correct letters and six correct category names out of six unseen tickets each. The letter workload failed its floor of 80. No approval was promoted.

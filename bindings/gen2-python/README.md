@@ -185,6 +185,49 @@ when they change. Test the output in the consuming app before distributing it.
 The [ticket example](../../benches/results/embedded/hosts/classify/routing/README.md#consumer-check)
 shows a candidate that passed its first review and failed on new requests.
 
+## Keep other approved models available
+
+Use `reviewed_candidates` when the planner can choose among several artifacts
+or context sizes. First test each model and window independently on cases
+outside the ranking set. Each round contains one tuple per case, model and
+window. Use a fresh load report for each case and supply a boolean verdict
+from your application's checks.
+
+```python
+from gen2.qualification import reviewed_candidates
+
+catalog, failures = reviewed_candidates(
+    workload_id,
+    {"small": small_path, "large": large_path},
+    cases=["login", "payment", "delivery"],
+    rounds=[ordinary_samples, prepared_samples],
+)
+if catalog is not None:
+    with ai.open(catalog, context=2048, budget_mb=8192) as chat:
+        print(chat.explain())
+```
+
+Each sample looks like `("payment", chat.load_report(), correct)`. Count
+wrong replies, refusals and errors after a successful load as `False`.
+A failed load cannot supply the required evidence. Stop the review and
+investigate that configuration.
+
+Use the same workload, floor, placement and timing targets throughout.
+Each model ID maps to one distinct digest. Test the same model and window
+combinations in every round. Missing or duplicate cases and inconsistent
+traces raise `ValueError`. The caller supplies the case IDs and decides which
+conditions to cover.
+
+A window survives only if it meets the floor in every round. The helper
+preserves each passing window's ranking score and cold costs. It omits
+models with no passing window and returns `None` for an empty catalog.
+Each entry in `failures` records the model ID, context size, round number
+starting at one, correct count and total. No fallback is enabled. A request
+can still exceed its memory budget or lack an approved window.
+
+See the [extraction results](../../benches/results/embedded/hosts/windows/startup/review/README.md)
+for a review that excluded the faster model at both windows.
+
 ## Set timing targets for a cold load
 
 Add estimates to each model and set targets on the catalog. This example

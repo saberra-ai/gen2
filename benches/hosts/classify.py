@@ -32,6 +32,10 @@ async def classify(chat, index, prepared, words, cases=CASES):
     if words:
         prompt = ("Classify this support ticket. Reply with only one word. "
                   "Choose from access, billing, shipping.\nTicket: " + text)
+    return await timed_turn(chat, prompt, index, prepared, 8)
+
+
+async def timed_turn(chat, prompt, index, prepared, limit):
     start = now()
     receipt = None
     if prepared:
@@ -40,7 +44,7 @@ async def classify(chat, index, prepared, words, cases=CASES):
             await asyncio.sleep(0.001)
     submitted = now()
     first, reply = None, ""
-    async for piece in chat.stream(prompt, 8, greedy=True):
+    async for piece in chat.stream(prompt, limit, greedy=True):
         if first is None and piece.strip():
             first = now() - submitted
         reply += piece
