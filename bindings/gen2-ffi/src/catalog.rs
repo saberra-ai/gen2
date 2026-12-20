@@ -7,6 +7,8 @@ use std::time::Duration;
 #[serde(deny_unknown_fields)]
 pub(super) struct Catalog {
     models: Vec<Entry>,
+    #[serde(default, deserialize_with = "present")]
+    workload_id: Option<String>,
     min_quality: Option<u8>,
     gpu_layers: Option<u32>,
     #[serde(default)]
@@ -26,11 +28,45 @@ struct Entry {
     path: String,
     #[serde(default, deserialize_with = "present")]
     quality: Option<Option<u8>>,
+    #[serde(default, deserialize_with = "present")]
+    workloads: Option<Vec<Workload>>,
     sha256: Option<String>,
     #[serde(default, deserialize_with = "present")]
     quality_by_context: Option<Vec<ContextScore>>,
     #[serde(default, deserialize_with = "present")]
     cold_costs: Option<ColdCosts>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Workload {
+    Approval {
+        workload_id: String,
+        quality_by_context: Vec<ContextScore>,
+        #[serde(default, deserialize_with = "present")]
+        cold_costs: Option<ColdCosts>,
+    },
+}
+
+fn workload(value: &str) -> Result<Task> {
+    let id = value
+        .parse()
+        .map_err(|_| (INVALID, "invalid workload UUID".into()))?;
+    let task = Task::Workload(id);
+    if id.is_nil() {
+        return Err((INVALID, "nil workload UUID".into()));
+    }
+    Ok(task)
+}
+
+fn with_scores(model: Candidate, task: Task, rows: Vec<ContextScore>) -> Result<Candidate> {
+    model
+        .quality_by_context(
+            task,
+            rows.into_iter()
+                .map(|ContextScore::Row { context, score }| (context, score)),
+        )
+        .map_err(|_| (INVALID, "invalid quality_by_context".into()))
 }
 
 #[derive(Deserialize)]
@@ -42,6 +78,21 @@ enum ColdCosts {
         #[serde(default, deserialize_with = "present")]
         energy_microjoules: Option<u64>,
     },
+}
+
+impl From<ColdCosts> for Costs {
+    fn from(value: ColdCosts) -> Self {
+        let ColdCosts::Estimate {
+            first_visible_us,
+            per_token_us,
+            energy_microjoules,
+        } = value;
+        Self {
+            first_visible: Duration::from_micros(first_visible_us),
+            per_token: Duration::from_micros(per_token_us),
+            energy_microjoules,
+        }
+    }
 }
 
 // Legacy catalogs can set quality to null. It still counts as a supplied field.
@@ -85,6 +136,7 @@ impl Catalog {
                 id: "installed".into(),
                 path,
                 quality: None,
+                workloads: None,
                 quality_by_context: None,
                 cold_costs: None,
                 sha256: None,
@@ -116,6 +168,12 @@ impl Catalog {
         if !(1..=256).contains(&self.models.len()) {
             return Err((INVALID, "expected 1 to 256 local models".into()));
         }
+        let task = self
+            .workload_id
+            .as_deref()
+            .map(workload)
+            .transpose()?
+            .unwrap_or(Task::Assistant);
         let mut window = None;
         let mut actions = Vec::new();
         for action in self.fallback {
@@ -158,28 +216,35 @@ impl Catalog {
             };
             let model = match (entry.quality, entry.quality_by_context) {
                 (Some(_), Some(_)) => return Err((INVALID, "conflicting quality fields".into())),
-                (None, Some(rows)) => model
-                    .quality_by_context(
-                        Task::Assistant,
-                        rows.into_iter()
-                            .map(|ContextScore::Row { context, score }| (context, score)),
-                    )
-                    .map_err(|_| (INVALID, "invalid quality_by_context".into()))?,
+                (None, Some(rows)) => with_scores(model, Task::Assistant, rows)?,
                 (Some(Some(score)), None) => model.quality(Task::Assistant, score),
                 _ => model,
             };
-            let model = match entry.cold_costs {
-                Some(ColdCosts::Estimate {
-                    first_visible_us,
-                    per_token_us,
-                    energy_microjoules,
-                }) => model.cold_costs(Costs {
-                    first_visible: Duration::from_micros(first_visible_us),
-                    per_token: Duration::from_micros(per_token_us),
-                    energy_microjoules,
-                }),
+            let mut model = match entry.cold_costs {
+                Some(costs) => model.cold_costs(costs.into()),
                 None => model,
             };
+            if let Some(approvals) = entry.workloads {
+                if !(1..=32).contains(&approvals.len()) {
+                    return Err((INVALID, "expected 1 to 32 workload approvals".into()));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for Workload::Approval {
+                    workload_id,
+                    quality_by_context,
+                    cold_costs,
+                } in approvals
+                {
+                    let approved = workload(&workload_id)?;
+                    if !seen.insert(approved) {
+                        return Err((INVALID, "duplicate workload UUID".into()));
+                    }
+                    model = with_scores(model, approved, quality_by_context)?;
+                    if let Some(costs) = cold_costs {
+                        model = model.task_costs(approved, Some(costs.into()), None);
+                    }
+                }
+            }
             models.push(model);
         }
         let runtime = Runtime::builder()
@@ -188,11 +253,7 @@ impl Catalog {
             .resident_memory_budget_mb(budget_mb)
             .build()
             .map_err(failure)?;
-        let mut request = runtime
-            .auto()
-            .task(Task::Assistant)
-            .offline()
-            .context(context);
+        let mut request = runtime.auto().task(task).offline().context(context);
         if let Some(floor) = self.min_quality {
             request = request.min_quality(floor);
         }

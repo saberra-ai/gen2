@@ -3,22 +3,32 @@ export class Gen2Error extends Error {
   readonly code: number
 }
 
+type ColdCosts = {
+  first_visible_us: number
+  per_token_us: number
+  energy_microjoules?: number
+}
+
+type ContextScores = readonly { context: number, score: number }[]
+
 type CatalogModel = {
   id: string
   path: string
   sha256?: string
-  cold_costs?: {
-    first_visible_us: number
-    per_token_us: number
-    energy_microjoules?: number
-  }
+  cold_costs?: ColdCosts
+  workloads?: readonly {
+    workload_id: string
+    quality_by_context: ContextScores
+    cold_costs?: ColdCosts
+  }[]
 } & (
   | { quality?: number, quality_by_context?: never }
-  | { quality?: never, quality_by_context: readonly { context: number, score: number }[] }
+  | { quality?: never, quality_by_context: ContextScores }
 )
 
 export interface Catalog {
   models: readonly CatalogModel[]
+  workload_id?: string
   min_quality?: number
   expected_output_tokens?: number
   first_visible_target_ms?: number
@@ -40,6 +50,7 @@ export interface Plan {
   version: number
   selected: string | null
   requirements: {
+    task?: "Assistant" | { Workload: string }
     context: number | null
     expected_output_tokens: number | null
     first_visible_target: Duration | null

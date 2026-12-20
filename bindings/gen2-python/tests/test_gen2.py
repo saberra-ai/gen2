@@ -104,6 +104,56 @@ class CatalogTests(unittest.TestCase):
                 self.ai.open({"models": [dict(model, quality=score, quality_by_context=[row])]})
             self.assertEqual(exc.exception.code, -1)
 
+    def test_workloads_reject_ambiguous_or_malformed_approvals(self):
+        key = "45d1d352-623c-46ab-a26d-adae50e5701c"
+        model = dict(id="a", path="/private/a.gguf", quality=100)
+        row = dict(workload_id=key, quality_by_context=[dict(context=2048, score=92)])
+
+        def reject(**changes):
+            with self.assertRaises(Gen2Error) as exc:
+                self.ai.open(dict({"models": [model]}, **changes))
+            self.assertEqual(exc.exception.code, -1)
+
+        for bad in (None, 42, "", "0" * 32, key + " "):
+            reject(workload_id=bad)
+            reject(models=[dict(model, workloads=[dict(row, workload_id=bad)])])
+        for bad in (None, [], [row, dict(row, workload_id=key.upper())], [dict(row, extra=True)],
+                    [dict(row, quality_by_context=[])], [dict(row, cold_costs=None)],
+                    [list(row.values())], [dict(row, workload_id=f"{i:032x}") for i in range(1, 34)]):
+            reject(models=[dict(model, workloads=bad)])
+
+    @unittest.skipUnless(MODEL, "requires a local model")
+    def test_workload_is_preserved_through_execution(self):
+        key = "45d1d352-623c-46ab-a26d-adae50e5701c"
+        other = "87bf35dc-3988-44d6-ae90-e6bf4668fe4c"
+        with open(MODEL, "rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        entry = dict(id="local", path=MODEL, sha256=digest, quality=100,
+                     cold_costs=dict(first_visible_us=1, per_token_us=1),
+                     workloads=[
+                         dict(workload_id=key, quality_by_context=[dict(context=2048, score=92)],
+                              cold_costs=dict(first_visible_us=12000, per_token_us=2000)),
+                         dict(workload_id=other, quality_by_context=[dict(context=2048, score=40)])])
+        catalog = dict(workload_id=key, models=[entry], completion_target_ms=100,
+                       expected_output_tokens=2, min_quality=80, gpu_layers=0)
+        with self.ai.open(catalog) as chat:
+            plan = chat.explain()
+            self.assertEqual(plan["selected"], "local")
+            self.assertEqual(plan["requirements"]["task"], {"Workload": key})
+            self.assertEqual(plan["candidates"][0]["quality"], 92)
+            self.assertEqual(plan["completion"]["estimates"]["local"]["Linear"]["nanos"], 14_000_000)
+            chat.load()
+            chat.start("Say hello.", 16, greedy=True)
+            self.assertTrue(drain(chat))
+            trace = chat.explain_analyze()["load"]
+            self.assertEqual(trace["attempts"], chat.load_report()["attempts"])
+            self.assertEqual(trace["attempts"][0]["explanation"]["requirements"]["task"], {"Workload": key})
+        with self.ai.open(dict(catalog, workload_id=other)) as chat:
+            plan = chat.explain()
+            self.assertIsNone(plan["selected"])
+            self.assertIsNone(plan["candidates"][0]["costs"])
+            self.assertEqual(plan["candidates"][0]["reasons"], ["BelowQualityFloor"])
+
     def test_invalid_duration_inputs_reject_the_catalog(self):
         model = {"id": "a", "path": "/private/a.gguf"}
         costs = {"first_visible_us": 20_000, "per_token_us": 5_000}

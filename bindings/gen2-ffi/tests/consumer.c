@@ -106,6 +106,14 @@ static void catalog_contract(void) {
     assert(strstr(preview, "\"completion\":{\"target\":{\"secs\":0,\"nanos\":100000000}"));
     assert(strstr(preview, "\"estimates\":{}"));
     assert(gen2_v1_close(handle.value).code == GEN2_OK);
+    const char *workload = "{\"workload_id\":\"45d1d352-623c-46ab-a26d-adae50e5701c\","
+        "\"models\":[{\"id\":\"a\",\"path\":\"private.gguf\",\"quality\":100}]}";
+    gen2_result scoped = gen2_v1_open_catalog(workload, 2048, 2048);
+    assert(scoped.code == GEN2_OK);
+    assert(gen2_v1_explain(scoped.value, preview, sizeof preview).code == GEN2_OK);
+    assert(strstr(preview, "\"Workload\":\"45d1d352-623c-46ab-a26d-adae50e5701c\""));
+    assert(strstr(preview, "\"selected\":null") && strstr(preview, "MissingEvidence"));
+    assert(gen2_v1_close(scoped.value).code == GEN2_OK);
     const char *json = "{\"models\":[{\"id\":\"small\",\"path\":\"/missing/first.gguf\",\"quality\":70},"
         "{\"id\":\"large\",\"path\":\"/missing/second.gguf\",\"quality\":95}],"
         "\"min_quality\":80,\"fallback\":[\"smaller_model\",\"cpu\"]}";

@@ -79,6 +79,12 @@ struct DraftArtifact {
     digest: Option<[u8; 32]>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Estimates {
+    cold: Option<Costs>,
+    resident: Option<Costs>,
+}
+
 /// A host-approved local variant. IDs appear in reports and must be safe to log.
 #[derive(Clone)]
 pub struct Candidate {
@@ -92,8 +98,8 @@ pub struct Candidate {
     gpu_layers: Option<u32>,
     kv_type: Option<KvType>,
     scores: BTreeMap<Task, TaskQuality>,
-    cold_costs: Option<Costs>,
-    resident_costs: Option<Costs>,
+    estimates: Estimates,
+    by_task: BTreeMap<Task, Estimates>,
 }
 
 impl Candidate {
@@ -109,8 +115,8 @@ impl Candidate {
             gpu_layers: None,
             kv_type: None,
             scores: BTreeMap::new(),
-            cold_costs: None,
-            resident_costs: None,
+            estimates: Estimates::default(),
+            by_task: BTreeMap::new(),
         }
     }
 
@@ -235,7 +241,25 @@ impl Candidate {
         Ok(self)
     }
 
-    /// Set the same static estimate for a new load and a resident hit.
+    /// Replace both static estimates for one task. None leaves that state unknown.
+    /// Workload tasks only use their own estimates. Built-in tasks without an
+    /// override use the general estimates.
+    pub fn task_costs(mut self, task: Task, cold: Option<Costs>, resident: Option<Costs>) -> Self {
+        self.by_task.insert(task, Estimates { cold, resident });
+        self
+    }
+
+    fn estimates_for(&self, task: Option<Task>) -> Estimates {
+        let default = match task {
+            Some(Task::Workload(_)) => Estimates::default(),
+            _ => self.estimates,
+        };
+        task.and_then(|t| self.by_task.get(&t))
+            .copied()
+            .unwrap_or(default)
+    }
+
+    /// Set the same general estimate for a new load and a resident hit.
     /// A later state-specific setter replaces only that state's estimate.
     pub fn costs(self, costs: Costs) -> Self {
         self.cold_costs(costs).resident_costs(costs)
@@ -244,13 +268,13 @@ impl Candidate {
     /// Apply this estimate only when loading the weights is necessary.
     /// Include the load in first-visible time and any energy estimate.
     pub fn cold_costs(mut self, costs: Costs) -> Self {
-        self.cold_costs = Some(costs);
+        self.estimates.cold = Some(costs);
         self
     }
 
     /// Apply this estimate only to a matching resident handle.
     pub fn resident_costs(mut self, costs: Costs) -> Self {
-        self.resident_costs = Some(costs);
+        self.estimates.resident = Some(costs);
         self
     }
 }
@@ -887,6 +911,11 @@ impl Request {
             ));
         }
         let req = &self.requirements;
+        if matches!(req.task, Some(Task::Workload(id)) if id.is_nil()) {
+            return Err(Error::InvalidRequest(
+                "expected a non-nil workload UUID".into(),
+            ));
+        }
         if req
             .min_quality
             .is_some_and(|n| n > 100 || req.task.is_none())
@@ -919,7 +948,7 @@ impl Request {
                 id: candidate.id.clone(),
                 verified_sha256: candidate.digest.map(hex::encode),
                 quality: None,
-                costs: candidate.cold_costs,
+                costs: candidate.estimates_for(req.task).cold,
                 validation: Duration::ZERO,
                 quantization: None,
                 gpu_layers: candidate.gpu_layers.or(gpu),
@@ -934,6 +963,22 @@ impl Request {
                 idle_releases: Vec::new(),
                 snapshot_release: None,
             };
+            if matches!(req.task, Some(Task::Workload(_))) {
+                if evidence.is_none() {
+                    a.reasons.push(Reason::MissingEvidence);
+                } else if candidate.digest.is_none()
+                    || candidate
+                        .draft
+                        .as_ref()
+                        .is_some_and(|draft| draft.digest.is_none())
+                {
+                    a.reasons.push(Reason::UnverifiedWorkload);
+                }
+                if !a.reasons.is_empty() {
+                    candidates.push(a);
+                    continue;
+                }
+            }
             if (gpu.is_some() && a.gpu_layers != gpu)
                 || (a.gpu_layers.is_some_and(|layers| layers > 0)
                     && *backend == crate::hardware::GpuBackend::Cpu)
@@ -1208,7 +1253,7 @@ impl Request {
             .map_err(|_| Reason::InvalidArtifact)?
             .is_some_and(|(_, m)| m.is_resident());
         if a.resident {
-            a.costs = c.resident_costs;
+            a.costs = c.estimates_for(req.task).resident;
         }
         snapshot.already_resident = a.resident;
         snapshot.quota_mb = cap;

@@ -125,6 +125,8 @@ pub enum Reason {
     KvType,
     UnsupportedBackend,
     MissingEvidence,
+    /// A workload score requires verified target and, when used, draft weights.
+    UnverifiedWorkload,
     BelowQualityFloor,
     /// The host supplied a window-specific scorecard without this context.
     UnqualifiedContext,

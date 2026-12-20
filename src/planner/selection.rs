@@ -8,6 +8,9 @@ pub enum Task {
     Assistant,
     Extraction,
     Tools,
+    /// Host-defined, versioned task contract. Use a stable non-nil UUID per prompt,
+    /// sampling policy and evaluator. Requires a verified model and an explicit score.
+    Workload(uuid::Uuid),
 }
 
 #[derive(Clone)]
@@ -473,6 +476,9 @@ impl Explanation {
         completion: Option<&CompletionRanking>,
     ) -> fmt::Result {
         writeln!(f, "Selected  {}", self.selected().unwrap_or("none"))?;
+        if let Some(Task::Workload(id)) = self.requirements.task {
+            writeln!(f, "Workload  {id}")?;
+        }
         if let Some(tokens) = self.requirements.expected_output_tokens {
             writeln!(f, "Expected output  {tokens} tokens")?;
         }

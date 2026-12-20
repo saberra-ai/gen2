@@ -137,6 +137,21 @@ test('duration targets survive a preview without eligible models', async t => {
   assert.deepEqual(plan.completion, { target: { secs: 1, nanos: 250_000_000 }, estimates: {} })
 })
 
+test('a workload requires its own score and verified bytes', async t => {
+  const workload_id = '45d1d352-623c-46ab-a26d-adae50e5701c'
+  const approval = { workload_id, quality_by_context: [{ context: 2048, score: 95 }] }
+  const model = { id: 'a', path: '/missing', quality: 100 }
+  const chat = await conversation(t, {
+    workload_id, models: [model, { ...model, id: 'b', workloads: [approval] }]
+  })
+  const plan = await chat.explain()
+  assert.deepEqual(plan.requirements.task, { Workload: workload_id })
+  assert.equal(plan.selected, null)
+  assert.deepEqual(plan.candidates.map(c => c.reasons), [['MissingEvidence'], ['UnverifiedWorkload']])
+  await assert.rejects(open({ workload_id: null, models: [model] }), status(-1))
+  await assert.rejects(open({ models: [{ ...model, workloads: [approval, approval] }] }), status(-1))
+})
+
 test('context approval requires an exact match even without a quality floor', async t => {
   const model = { id: 'a', path: '/private/a.gguf', quality_by_context: [{ context: 2048, score: 90 }] }
   const chat = await conversation(t, { models: [model] }, { context: 1024 })
