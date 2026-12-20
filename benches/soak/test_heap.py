@@ -48,6 +48,21 @@ class HeapEvidence(unittest.TestCase):
                 else:
                     self.assertEqual(cur["blocks"], prev["blocks"])
 
+    def test_growth_between_cooldown_windows(self):
+        earlier = json.loads((HEAP / "cooldown.json").read_text())
+        later = json.loads((HEAP / "cooldown-later.json").read_text())
+        self.assertEqual(later.keys(), earlier.keys())
+        for revision, expected in (
+            ("f879cec0", (1153, -9744, 8082, 140240, 8073)),
+            ("16dd3e75", (1153, 64, 15, 12192, 2)),
+            ("9b1dba66", (1150, 64, 18, 91760, 1)),
+        ):
+            rows = later[revision]
+            self.assertEqual([r["cycle"] for r in rows], list(range(rows[0]["cycle"], rows[0]["cycle"] + 6)))
+            start, end = earlier[revision][-1], rows[-1]
+            keys = ("cycle", "idle_kib", "blocks", "size", "blocks_16")
+            self.assertEqual(tuple(end[k] - start[k] for k in keys), expected)
+
     def test_explicit_placement_and_heap_after_pressure(self):
         for name, layers, rss_kib, live_bytes in (
             ("cpu", 0, 19280, 10176),

@@ -143,6 +143,43 @@ The probe hashes the file before the first operation. It samples heap and alloca
 
 Compare the last cycle and teardown separately with cycle zero. The [recordings](../results/embedded/soak/reloads/README.md) include reversed launch order. No inference occurs. These logs cannot qualify a duration or substitute for the pressure workload.
 
+## Record a pinned process
+
+[qualify.py](qualify.py) runs one audited executable in a fresh directory.
+Set `PIO_TEST_MODEL` to a [pinned local file](../fixtures/embedded/models.json).
+Keep the executable and model unchanged until replay. Build once and use a
+dedicated copy if other builds will replace it.
+
+```sh
+cargo build --release --locked --features resource-audit --example embedded_soak
+dir=$(mktemp -d)
+cp target/release/examples/embedded_soak "$dir/"
+set -- "$dir/embedded_soak" "$dir/run" --duration smoke --model qwen3-0.6b --gpu-layers 0
+python3 -B benches/soak/qualify.py "$@" &&
+  python3 -B benches/soak/qualify.py "$@" --verify > "$dir/replay.json" &&
+  cmp "$dir/run/summary.json" "$dir/replay.json"
+```
+
+For longer runs use a fresh directory with `--duration 24h` or `--duration 72h`.
+From a second shell repeat the same arguments with `--progress` to check
+complete records while the child runs. A partial final line can appear during
+a write. The reader flags it and checks again on the next invocation. A
+progress report always says `incomplete`. Check the PID in `process.json`
+separately for liveness. An interrupted run cannot resume or qualify.
+
+The runner enables turn analysis, pressure, context reuse and explicit GPU
+placement. On macOS it also requires heap and region samples. The raw checker
+accepts `--require-analysis` and `--require-pressure` to enforce three analyses
+and one trim per timed cycle. Use `--require-context-reuse` and
+`--require-gpu-layers 0` with these flags for the CPU profile.
+
+The [smoke archive](../results/embedded/soak/heap/qualified-smoke/summary.json) shows the
+record format. Replay checks the OS family, architecture, model and binary
+hashes against the profile, a successful process exit, the log digest, elapsed
+time on both clocks and all teardown checks. Keep stderr, hardware details,
+source revision and build settings alongside the run. These local records
+detect accidental changes. They do not authenticate a third-party machine.
+
 ## Duration and release checks
 
 The argument is the minimum active time in seconds. Zero runs two cycles.

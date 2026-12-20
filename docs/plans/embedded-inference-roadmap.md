@@ -469,6 +469,8 @@ For [continuation snapshots](../embedded-runtime.md#budget-for-saving-a-conversa
 
 When idle RSS rises, [isolate inspection, native vocabulary and model loading, and managed eviction](../../benches/soak/README.md#isolate-memory-after-repeated-model-loads) in separate processes. Compare live bytes and resident empty allocator pages after each release. Keep the original continuous-run checks in force even if a short probe reproduces part of the change.
 
+For the mixed pilot and release runs, [record one pinned process](../../benches/soak/README.md#record-a-pinned-process). Require the intended model, executable and placement, pressure and analysis on every cycle, uninterrupted duration on both clocks, successful exit and checked teardown. Keep progress reports separate from completed evidence.
+
 ### 5.3 Plan graceful degradation before execution
 
 Define an ordered `DegradationPolicy` with allowed actions, floors, attempt limit, and deadline. The default keeps explicit choices fixed. A host can permit trimming idle caches, skipping prewarm, disabling speculation, using a smaller context within a declared range, reducing offload, or choosing a smaller approved model. Compare the cost of changing residency with staying on the current configuration. Use [separate estimates for resident hits and loads](../embedded-runtime.md#price-a-load-separately-from-a-resident-hit) and include setup in each cold observation. Repeat the [mixed-residency checks](../../benches/results/embedded/energy/mixed/README.md) when changing how idle weights are managed.

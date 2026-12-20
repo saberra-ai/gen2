@@ -276,6 +276,29 @@ class Qualification(unittest.TestCase):
                 with self.subTest(name=name, boundary=boundary), self.assertRaises(ValueError):
                     run(rows)
 
+    def test_release_can_require_pressure_and_analysis_independently(self):
+        cycles = RELEASE_MS // MAX_GAP_MS
+        rows = [checkpoint(i) for i in range(cycles + 1)]
+        rows.append(checkpoint(cycles, final=True))
+        for pressure, analysis in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(pressure=pressure, analysis=analysis):
+                for row in rows[1:-1]:
+                    cycle = row["cycle"]
+                    row.update(pressure_trims=cycle if pressure else 0,
+                               cache_resumes=cycle - 1 if pressure else 0,
+                               kv_before_trim=4096 if pressure else 0,
+                               analyzed=3 * cycle if analysis else 0)
+                result = run(rows, True, require_pressure=pressure, require_analysis=analysis)
+                self.assertEqual(result["status"], "72h_observed")
+                if not (pressure and analysis):
+                    with self.assertRaises(ValueError):
+                        run(rows, True, require_pressure=True, require_analysis=True)
+
+    def test_required_counters_cannot_be_absent(self):
+        for option in ("require_pressure", "require_analysis"):
+            with self.subTest(option=option), self.assertRaises(ValueError):
+                run(self.fixture(), **{option: True})
+
     def test_analysis_checks_cannot_stop_or_switch_mid_run(self):
         rows = self.fixture()
         rows[1]["analyzed"] = 3

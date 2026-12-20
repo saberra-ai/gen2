@@ -274,15 +274,12 @@ class RegionSamples:
         self.count += 1
 
 
-def check(lines, require_72h, *, require_24h=False, require_one_shot=False,
-          require_context_reuse=False, require_regions=False, require_heap=False,
-          require_gpu_layers=None):
+def read_checkpoints(lines, *, require_one_shot=False, require_context_reuse=False,
+                     require_regions=False, require_heap=False, require_gpu_layers=None,
+                     require_pressure=False, require_analysis=False):
     if require_gpu_layers is not None and (type(require_gpu_layers) is not int or require_gpu_layers < 0):
         raise ValueError("required GPU layers must be a nonnegative integer")
     heap_min = heap_max = None
-    if require_72h and require_24h:
-        raise ValueError("choose a single qualification duration")
-    required_hours = 72 if require_72h else 24 if require_24h else 0
     audit = Audit()
     regions = RegionSamples() if require_regions else None
     end = None
@@ -320,6 +317,10 @@ def check(lines, require_72h, *, require_24h=False, require_one_shot=False,
             if require_one_shot and row.get("one_shot") is None:
                 raise ValueError("missing required one-shot checks")
             audit.accept(row)
+            if require_pressure and not row.get("pressure_trims"):
+                raise ValueError(f"missing required pressure trim at cycle {row['cycle']}")
+            if require_analysis and not row.get("analyzed"):
+                raise ValueError(f"missing required turn analysis at cycle {row['cycle']}")
             if require_gpu_layers is not None:
                 if row.get("offload") is None or row["offload"]["layers"] != require_gpu_layers:
                     raise ValueError(f"expected {require_gpu_layers} GPU layers at cycle {row['cycle']}")
@@ -327,6 +328,14 @@ def check(lines, require_72h, *, require_24h=False, require_one_shot=False,
                 raise ValueError("missing required context reuse checks")
         if regions is not None:
             regions.observe(row, baseline or teardown)
+    return audit, end, regions, heap_min, heap_max
+
+
+def check(lines, require_72h, *, require_24h=False, **requirements):
+    if require_72h and require_24h:
+        raise ValueError("choose a single qualification duration")
+    required_hours = 72 if require_72h else 24 if require_24h else 0
+    audit, end, regions, heap_min, heap_max = read_checkpoints(lines, **requirements)
     result = audit.finish(end, required_hours)
     if heap_min is not None:
         before, after = audit.baseline["heap"], end["heap"]
@@ -350,6 +359,8 @@ if __name__ == "__main__":
     duration = parser.add_mutually_exclusive_group()
     duration.add_argument("--require-24h", action="store_true")
     duration.add_argument("--require-72h", action="store_true")
+    parser.add_argument("--require-pressure", action="store_true")
+    parser.add_argument("--require-analysis", action="store_true")
     parser.add_argument("--require-one-shot", action="store_true")
     parser.add_argument("--require-context-reuse", action="store_true")
     parser.add_argument("--require-regions", action="store_true")
@@ -358,6 +369,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         print(json.dumps(check(args.log, args.require_72h, require_24h=args.require_24h,
+                               require_pressure=args.require_pressure,
+                               require_analysis=args.require_analysis,
                                require_one_shot=args.require_one_shot,
                                require_context_reuse=args.require_context_reuse,
                                require_regions=args.require_regions, require_heap=args.require_heap,

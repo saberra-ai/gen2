@@ -1,0 +1,134 @@
+{
+  "9b1dba66": [
+    {
+      "cycle": 3381,
+      "idle_kib": 205136,
+      "blocks": 31179,
+      "size": 36906544,
+      "blocks_16": 634
+    },
+    {
+      "cycle": 3382,
+      "idle_kib": 205136,
+      "blocks": 31179,
+      "size": 36906544,
+      "blocks_16": 634
+    },
+    {
+      "cycle": 3383,
+      "idle_kib": 205136,
+      "blocks": 31179,
+      "size": 36906560,
+      "blocks_16": 633
+    },
+    {
+      "cycle": 3384,
+      "idle_kib": 205136,
+      "blocks": 31179,
+      "size": 36906560,
+      "blocks_16": 633
+    },
+    {
+      "cycle": 3385,
+      "idle_kib": 205136,
+      "blocks": 31179,
+      "size": 36906560,
+      "blocks_16": 633
+    },
+    {
+      "cycle": 3386,
+      "idle_kib": 205136,
+      "blocks": 31179,
+      "size": 36906560,
+      "blocks_16": 633
+    }
+  ],
+  "16dd3e75": [
+    {
+      "cycle": 5803,
+      "idle_kib": 231312,
+      "blocks": 29576,
+      "size": 35071056,
+      "blocks_16": 636
+    },
+    {
+      "cycle": 5804,
+      "idle_kib": 231312,
+      "blocks": 29576,
+      "size": 35071040,
+      "blocks_16": 637
+    },
+    {
+      "cycle": 5805,
+      "idle_kib": 231312,
+      "blocks": 29576,
+      "size": 35071040,
+      "blocks_16": 637
+    },
+    {
+      "cycle": 5806,
+      "idle_kib": 231312,
+      "blocks": 29576,
+      "size": 35071040,
+      "blocks_16": 637
+    },
+    {
+      "cycle": 5807,
+      "idle_kib": 231312,
+      "blocks": 29576,
+      "size": 35071040,
+      "blocks_16": 637
+    },
+    {
+      "cycle": 5808,
+      "idle_kib": 231312,
+      "blocks": 29576,
+      "size": 35071040,
+      "blocks_16": 637
+    }
+  ],
+  "f879cec0": [
+    {
+      "cycle": 8658,
+      "idle_kib": 203840,
+      "blocks": 92633,
+      "size": 36198336,
+      "blocks_16": 61254
+    },
+    {
+      "cycle": 8659,
+      "idle_kib": 203824,
+      "blocks": 92640,
+      "size": 36198432,
+      "blocks_16": 61262
+    },
+    {
+      "cycle": 8660,
+      "idle_kib": 203824,
+      "blocks": 92647,
+      "size": 36198544,
+      "blocks_16": 61269
+    },
+    {
+      "cycle": 8661,
+      "idle_kib": 203824,
+      "blocks": 92654,
+      "size": 36198656,
+      "blocks_16": 61276
+    },
+    {
+      "cycle": 8662,
+      "idle_kib": 203824,
+      "blocks": 92661,
+      "size": 36198768,
+      "blocks_16": 61283
+    },
+    {
+      "cycle": 8663,
+      "idle_kib": 203824,
+      "blocks": 92668,
+      "size": 36198880,
+      "blocks_16": 61290
+    }
+  ]
+}
