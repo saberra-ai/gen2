@@ -79,7 +79,7 @@ def export(out, dest, metadata):
     precompile = "ON" if metadata["precompiled_metal"] else "OFF"
     short_prefill = "ON" if metadata["short_prefill"] else "OFF"
     for flag in [f"GEN2_PRECOMPILE_METAL={precompile}", f"GEN2_METAL_SHORT_PREFILL={short_prefill}",
-                 "GEN2_MAPPED_VOCAB=ON", "GEN2_LAZY_METAL=ON",
+                 "GEN2_MAPPED_VOCAB=ON", "GEN2_LAZY_METAL=ON", "GEN2_FIXED_REPACK=ON",
                  "GEN2_METAL_CHECKPOINTS=ON", "GGML_METAL_EMBED_LIBRARY=ON", "GGML_METAL=ON",
                  "GGML_NATIVE=OFF", "GGML_OPENMP_ENABLED=OFF",
                  "CMAKE_OSX_DEPLOYMENT_TARGET=" + metadata["deployment"],

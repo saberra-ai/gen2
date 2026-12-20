@@ -110,6 +110,7 @@ test -n "$device"
 out=$(dirname "$(dirname "$device")")
 sh tools/package/test_metal.sh "$out"
 sh tools/package/test_vocab.sh "$out"
+sh tools/package/test_repack.sh "$out"
 cargo test --release --offline --locked --test metal_startup -- --ignored
 ```
 
@@ -123,6 +124,12 @@ serialization and decoding. Two expected errors
 come from truncated inputs. The package identity covers the CMake hook
 and allocator header. Regenerate older native packages after updating the
 wrappers.
+
+The [CPU packing test](macos-repack.cpp) uses the generated source's
+compile flags from `build/compile_commands.json`. It compiles the pinned
+upstream and generated sources separately, compares packed output for
+Q4_K, Q5_K and Q6_K tensors, and checks the original input and the bytes
+surrounding the destination. See the [reload measurements](../../benches/results/embedded/soak/reloads/repack/README.md).
 
 To compare vocabularies across macOS builds, run the same command with
 each source build's output directory and the same local model paths.

@@ -157,6 +157,12 @@ zero. The two builds both map the large vectors. A low delta can hide
 substantial idle RSS already present at cycle zero. Replay the mixed
 pressure logs separately.
 
+For [CPU repacking](../results/embedded/soak/reloads/repack/README.md),
+record the full managed loop and the separate [reply probe](cpu_reply.rs).
+The initial managed sample begins with a loaded model. Compare cycles
+one through eight. Verify that a faster reload also helps a caller waiting
+for a complete answer. Keep the preload and generation intervals separate.
+
 ## Record a pinned process
 
 [qualify.py](qualify.py) runs one audited executable in a fresh directory.

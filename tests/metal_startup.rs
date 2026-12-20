@@ -36,6 +36,7 @@ impl<S: Subscriber> Layer<S> for Libraries {
 fn only_the_first_metal_turn_initializes_the_library() {
     assert_eq!(option_env!("GEN2_LAZY_METAL"), Some("1"));
     assert_eq!(option_env!("GEN2_MAPPED_VOCAB"), Some("1"));
+    assert_eq!(option_env!("GEN2_FIXED_REPACK"), Some("1"));
     let hits = Libraries::default();
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(hits.clone()))
         .unwrap();

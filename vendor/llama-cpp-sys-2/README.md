@@ -38,5 +38,12 @@ Individual string payloads and the host allocator are unchanged. GGUF
 transfers the string array from the reader into the metadata record. The
 underlying model file keeps its existing mapping policy.
 
-Local macOS exports require both deferred embedded Metal and the mapped
-vocabulary build. Regenerate packages after updating either build input.
+When Clang builds the macOS CPU backend with repacking enabled, the
+CMake hook also generates `gen2-repack.cpp`. It inlines the Q4_K and Q6_K
+eight-row packing helpers at their fixed four- and eight-byte call sites.
+The upstream packing algorithm, dispatch and tensor layouts stay unchanged.
+This affects CPU weights at load time. It does not change the decode kernels.
+
+Local macOS exports require deferred embedded Metal, mapped vocabulary
+storage and fixed-width CPU repacking. Regenerate packages when these
+build inputs change.

@@ -1,0 +1,13 @@
+    +           !   :               989 llama_model_load_from_file
+    +           !   :                 822 llama_model_load_from_file_impl(gguf_context*, void (*)(ggml_tensor*, void*), void*, std::basic_string<char> const&, std::vector<std::basic_string<char>>&, __sFILE*, llama_model_params)
+    +           !   :                 | 798 llama_model_base::load_tensors(llama_model_loader&)
+    +           !   :                 | + 721 llama_model_loader::load_all_data(ggml_context*, std::vector<ggml_backend_buffer*>&, std::vector<std::unique_ptr<llama_mlock>>*, bool (*)(float, void*), void*)
+    +           !   :                 | + ! 721 ggml_backend_cpu_repack_buffer_set_tensor(ggml_backend_buffer*, ggml_tensor*, void const*, unsigned long, unsigned long)
+    +           !   :                 | + !   295 ggml::cpu::repack::repack<block_q4_K, 4ll, 8ll>(ggml_tensor*, void const*, unsigned long)
+    +           !   :                 | + !   184 ggml::cpu::repack::repack<block_q4_K, 4ll, 8ll>(ggml_tensor*, void const*, unsigned long)
+    +           !   :                 | + !   : 183 _platform_memmove
+    +           !   :                 | + !   : 1 DYLD-STUB$$memcpy
+    +           !   :                 | + !   147 ggml::cpu::repack::repack<block_q6_K, 4ll, 8ll>(ggml_tensor*, void const*, unsigned long)
+    +           !   :                 | + !   95 ggml::cpu::repack::repack<block_q6_K, 4ll, 8ll>(ggml_tensor*, void const*, unsigned long)
+    +           !   :                 | + !     95 _platform_memmove
+    +           !   :                 | + 75 llama_model_loader::load_all_data(ggml_context*, std::vector<ggml_backend_buffer*>&, std::vector<std::unique_ptr<llama_mlock>>*, bool (*)(float, void*), void*)

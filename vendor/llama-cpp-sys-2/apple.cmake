@@ -1,6 +1,7 @@
 unset(GEN2_METAL_CHECKPOINTS CACHE)
 unset(GEN2_LAZY_METAL CACHE)
 unset(GEN2_MAPPED_VOCAB CACHE)
+unset(GEN2_FIXED_REPACK CACHE)
 if(CMAKE_VERSION VERSION_LESS 3.19)
     if(GEN2_METAL_SHORT_PREFILL)
         message(FATAL_ERROR "Metal short prefill requires CMake 3.19 or newer")
@@ -27,7 +28,7 @@ function(gen2_derive target filename output edit)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${original}")
     file(READ "${original}" content)
     cmake_language(CALL ${edit})
-    if(NOT target STREQUAL "ggml-metal")
+    if(target STREQUAL "ggml-base" OR target STREQUAL "llama")
         set(content "#include \"macos-vocab.h\"\n${content}")
     else()
         target_include_directories(${target} PRIVATE "${dir}")
@@ -224,6 +225,16 @@ macro(gen2_edit_vocab)
                  "gen2_vocab::index<std::pair<std::string, std::string>, int, pair_hash> bpe_ranks{indexes};")
 endmacro()
 
+# Each caller specifies 4 or 8 bytes. Inline both calls so Clang can
+# lower the tiny copies to loads and stores throughout the tensor loop.
+macro(gen2_edit_repack)
+    foreach(k IN ITEMS 4 6)
+        foreach(signature IN ITEMS "int repack_q${k}_K_to_q${k}_K_8_bl" "block_q${k}_Kx8 make_block_q${k}_Kx8")
+            gen2_replace("static ${signature}(" "static inline __attribute__((always_inline)) ${signature}(")
+        endforeach()
+    endforeach()
+endmacro()
+
 macro(gen2_edit_metal_registry)
     gen2_replace([=[    if (strcmp(name, "ggml_backend_get_features") == 0) {]=]
                  [=[    if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
@@ -266,6 +277,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 endmacro()
 
 function(gen2_apple)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang"
+       AND TARGET ggml-cpu AND GGML_CPU_REPACK)
+        gen2_derive(ggml-cpu ggml-cpu/repack.cpp gen2-repack.cpp gen2_edit_repack)
+        set(GEN2_FIXED_REPACK ON CACHE INTERNAL "Specialize Q4_K and Q6_K interleave widths")
+    endif()
     if(GEN2_MACOS_VOCAB)
         configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/macos-vocab.h" macos-vocab.h COPYONLY)
         gen2_derive(ggml-base gguf.cpp gen2-gguf.cpp gen2_edit_gguf)
