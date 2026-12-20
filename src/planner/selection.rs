@@ -1,6 +1,6 @@
 use super::{
     Calibration, CalibrationEvidence, CalibrationKey, CalibrationReview, Decision, LoadPreview,
-    Pair, PairMode, Reason, Recommendation,
+    Pair, PairMode, Reason, Recommendation, ReplyDeadlineWindow,
 };
 use serde::Serialize;
 use std::{cmp::Reverse, collections::BTreeMap, fmt, time::Duration};
@@ -428,23 +428,7 @@ impl fmt::Display for DetailedExplanation {
             write!(f, "{evidence}")?;
         }
         if let Some(gate) = &self.reply_qualification {
-            writeln!(
-                f,
-                "Reply qualification  {:?}, cap {} tokens, control {}, suggestion {}",
-                gate.outcome,
-                gate.max_tokens,
-                gate.control_id,
-                gate.suggested_challenger.as_deref().unwrap_or("none")
-            )?;
-            if let Some(row) = &gate.holdout {
-                let selected = row.selected.as_deref().unwrap_or("none");
-                match row.review.recommendation {
-                    super::Recommendation::RankByReply { .. } => {
-                        writeln!(f, "Holdout  RankByReply, selected {selected}")?
-                    }
-                    reason => writeln!(f, "Holdout  {reason:?}, selected {selected}")?,
-                }
-            }
+            write!(f, "{gate}")?;
         }
         Ok(())
     }
@@ -472,8 +456,13 @@ pub struct ReplyComparison {
     pub review: CalibrationReview,
     pub evidence: Option<CalibrationEvidence>,
     /// Projected pair winner after memory checks. None if neither fits or the
-    /// challenger lacks a usable key for this limit.
+    /// challenger lacks a usable key for this limit. A deadline regression
+    /// can still veto switching to the projected winner.
     pub selected: Option<String>,
+    /// Same windows as the cost evidence, oldest first. Present when the
+    /// comparison has evidence and the request sets both deadlines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline_windows: Option<[ReplyDeadlineWindow; 2]>,
 }
 
 /// The training review and the independent check of its single suggestion.
@@ -486,6 +475,36 @@ pub struct ReplyQualification {
     pub comparisons: Vec<ReplyComparison>,
     pub holdout: Option<ReplyComparison>,
     pub outcome: ReplyQualificationOutcome,
+}
+
+impl fmt::Display for ReplyQualification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "Reply qualification  {:?}, cap {} tokens, control {}, suggestion {}",
+            self.outcome,
+            self.max_tokens,
+            self.control_id,
+            self.suggested_challenger.as_deref().unwrap_or("none")
+        )?;
+        for row in &self.comparisons {
+            row.format_deadlines(f, "Training")?;
+        }
+        if let Some(row) = &self.holdout {
+            let selected = row.selected.as_deref().unwrap_or("none");
+            match row.review.recommendation {
+                Recommendation::RankByReply { .. } if row.deadline_regressed() => {
+                    writeln!(f, "Holdout  RankByReply, projected {selected}")?
+                }
+                Recommendation::RankByReply { .. } => {
+                    writeln!(f, "Holdout  RankByReply, selected {selected}")?
+                }
+                reason => writeln!(f, "Holdout  {reason:?}, selected {selected}")?,
+            }
+            row.format_deadlines(f, "Holdout")?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -531,7 +550,7 @@ impl ReplyReview {
                 max_tokens,
                 target,
             );
-            if comparison.challenger_won() {
+            if let Some(projected) = projected {
                 let rank = challenger.rank(&plan.requirements, Some(&comparison.review), target);
                 if best.as_ref().is_none_or(|prior| rank < *prior) {
                     best = Some(rank);
@@ -594,7 +613,7 @@ impl ReplyReview {
                 .eligible()
                 .find(|a| a.id == id)
                 .expect("eligible suggestion");
-            let (row, _) = ReplyComparison::project(
+            let (row, projected) = ReplyComparison::project(
                 table,
                 &baseline.plan,
                 (control, holdout_key),
@@ -602,7 +621,7 @@ impl ReplyReview {
                 max_tokens,
                 target,
             );
-            if row.challenger_won() {
+            if projected.is_some() {
                 (training, Some(row), Qualified)
             } else {
                 (baseline, Some(row), HoldoutRejected)
@@ -623,6 +642,42 @@ impl ReplyReview {
 }
 
 impl ReplyComparison {
+    /// Whether the challenger met both deadlines on fewer replies in either
+    /// window. Returns false when there is no paired deadline evidence.
+    pub fn deadline_regressed(&self) -> bool {
+        self.deadline_windows
+            .as_ref()
+            .is_some_and(|windows| windows.iter().any(|w| w.challenger.both < w.control.both))
+    }
+
+    fn format_deadlines(&self, f: &mut fmt::Formatter<'_>, stage: &str) -> fmt::Result {
+        let Some(windows) = &self.deadline_windows else {
+            return Ok(());
+        };
+        writeln!(
+            f,
+            "{stage} deadline hits with setup ({} -> {})",
+            self.review.control_id, self.review.challenger_id
+        )?;
+        for (i, w) in windows.iter().enumerate() {
+            writeln!(
+                f,
+                "Window {}   first visible {} -> {}   completion {} -> {}   both {} -> {}",
+                i + 1,
+                w.control.first_visible,
+                w.challenger.first_visible,
+                w.control.completion,
+                w.challenger.completion,
+                w.control.both,
+                w.challenger.both
+            )?;
+        }
+        if self.challenger_won() && self.deadline_regressed() {
+            writeln!(f, "{stage} veto   fewer replies met both deadlines")?;
+        }
+        Ok(())
+    }
+
     fn challenger_won(&self) -> bool {
         self.review.applied && self.selected.as_ref() == Some(&self.review.challenger_id)
     }
@@ -634,7 +689,7 @@ impl ReplyComparison {
         (challenger, challenger_key): (&Alternative, CalibrationKey),
         max_tokens: usize,
         target: Option<Duration>,
-    ) -> (Self, Explanation) {
+    ) -> (Self, Option<Explanation>) {
         let pair = Pair::new(
             table,
             (&control.id, control_key),
@@ -655,15 +710,27 @@ impl ReplyComparison {
         }
         pair.evaluate(&mut plan, target);
         plan.explain_ranking(target);
+        let evidence = pair.evidence_for(&plan).map(|e| *e);
+        let deadlines = baseline.requirements.first_visible_target.zip(target);
+        let deadline_windows = match deadlines {
+            Some((first, completion)) if evidence.is_some() => {
+                table.reply_deadline_windows(control_key, challenger_key, first, completion)
+            }
+            _ => None,
+        };
         let comparison = Self {
             selected: plan.selected().map(str::to_owned),
-            evidence: pair.evidence_for(&plan).map(|e| *e),
+            evidence,
+            deadline_windows,
             review: plan
                 .calibration
                 .clone()
                 .expect("pair evaluation records a review"),
         };
-        (comparison, plan)
+        let qualified = comparison.challenger_won()
+            && (deadlines.is_none() || comparison.deadline_windows.is_some())
+            && !comparison.deadline_regressed();
+        (comparison, qualified.then_some(plan))
     }
 
     fn incompatible(control: &Alternative, challenger: &Alternative) -> Self {
@@ -678,6 +745,7 @@ impl ReplyComparison {
             },
             evidence: None,
             selected: None,
+            deadline_windows: None,
         }
     }
 }
@@ -791,6 +859,9 @@ impl Explanation {
             writeln!(f, "Expected output  {tokens} tokens")?;
         }
         if let Some(goal) = completion {
+            if let Some(target) = self.requirements.first_visible_target {
+                writeln!(f, "First visible target  {target:?}")?;
+            }
             writeln!(f, "Completion target  {:?}", goal.target)?;
         }
         if let Some(review) = &self.calibration {

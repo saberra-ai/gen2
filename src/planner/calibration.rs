@@ -552,11 +552,27 @@ pub struct DeadlineHits {
 }
 
 impl DeadlineHits {
-    fn count(&mut self, first: bool, complete: bool) {
+    fn count(
+        &mut self,
+        cost: &CostSample,
+        first_visible_target: Duration,
+        completion_target: Duration,
+    ) -> Option<()> {
+        let first = Duration::from_micros(cost.visible()?) <= first_visible_target;
+        let complete = Duration::from_micros(cost.duration()?) <= completion_target;
         self.first_visible += usize::from(first);
         self.completion += usize::from(complete);
         self.both += usize::from(first && complete);
+        Some(())
     }
+}
+
+/// Same-turn deadline hits including setup for 30 successful replies per side.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReplyDeadlineWindow {
+    pub control: DeadlineHits,
+    pub challenger: DeadlineHits,
 }
 
 /// Observed deadline counts on one profile. Both clocks include queueing.
@@ -912,23 +928,18 @@ impl Calibration {
         first_visible_target: Duration,
         completion_target: Duration,
     ) -> Option<DeadlineReport> {
-        let samples = self.samples(key)?;
+        let mut samples = self.samples(key)?;
         if samples.rows.len() < WINDOW {
             return None;
         }
         let mut with_setup = DeadlineHits::default();
         let mut from_dispatch = DeadlineHits::default();
         let mut after_first_over_budget = 0;
-        for cost in &samples.rows {
-            let first = Duration::from_micros(cost.visible()?);
+        for cost in &mut samples.rows {
+            with_setup.count(cost, first_visible_target, completion_target)?;
+            cost.setup_us = 0;
+            from_dispatch.count(cost, first_visible_target, completion_target)?;
             let after = Duration::from_micros(cost.after_first()?);
-            let done = first + after;
-            let setup = Duration::from_micros(cost.setup_us);
-            with_setup.count(first <= first_visible_target, done <= completion_target);
-            from_dispatch.count(
-                first - setup <= first_visible_target,
-                done - setup <= completion_target,
-            );
             after_first_over_budget += usize::from(after > completion_target);
         }
         Some(DeadlineReport {
@@ -941,6 +952,35 @@ impl Calibration {
             failures: samples.failures,
             cancellations: samples.cancellations,
         })
+    }
+
+    pub(super) fn reply_deadline_windows(
+        &self,
+        control: CalibrationKey,
+        challenger: CalibrationKey,
+        first_visible_target: Duration,
+        completion_target: Duration,
+    ) -> Option<[ReplyDeadlineWindow; 2]> {
+        let count = |key| {
+            let rows = self.observations(key)?;
+            if rows.len() != HISTORY {
+                return None;
+            }
+            let mut hits = [DeadlineHits::default(); 2];
+            for (i, row) in rows.iter().enumerate() {
+                let Record::Reply { reply, .. } = row else {
+                    return None;
+                };
+                hits[i / WINDOW].count(reply, first_visible_target, completion_target)?;
+            }
+            Some(hits)
+        };
+        let control = count(control)?;
+        let challenger = count(challenger)?;
+        Some([0, 1].map(|i| ReplyDeadlineWindow {
+            control: control[i],
+            challenger: challenger[i],
+        }))
     }
 
     pub(super) fn first_visible_p95(&self, key: CalibrationKey) -> Option<Duration> {

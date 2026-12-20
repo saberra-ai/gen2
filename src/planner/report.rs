@@ -203,6 +203,9 @@ fn format_load(
             if let Some(evidence) = &commit.calibration_evidence {
                 write!(f, "{evidence}")?;
             }
+            if let Some(gate) = &commit.reply_qualification {
+                write!(f, "{gate}")?;
+            }
             let snapshot = &commit.admission.snapshot;
             writeln!(
                 f,

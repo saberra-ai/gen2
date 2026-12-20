@@ -30,7 +30,8 @@ pub use calibration::{
     Calibration, CalibrationEvidence, CalibrationKey, CalibrationReview, CalibrationWindow,
     CostChange, CostSample, DeadlineHits, DeadlineReport, Estimate, ForecastMiss,
     GenerationContext, GenerationForecast, InputSizeEstimate, Measurement, MemoryPeaks,
-    Recommendation, ReplyForecast, RetainedBoundary, RetainedInput, WindowCosts,
+    Recommendation, ReplyDeadlineWindow, ReplyForecast, RetainedBoundary, RetainedInput,
+    WindowCosts,
 };
 pub(crate) use calibration::{CalibrationVariant, Pair, PairMode};
 mod decode;

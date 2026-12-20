@@ -245,6 +245,8 @@ impl Request {
     /// Compare each eligible challenger to the static winner of this frozen request.
     /// Uses fresh-session reply measurements for the given limit and scope. Requires
     /// a quality floor and a verified winner. The review never changes the load plan.
+    /// With both deadlines set, a suggestion must match or beat the control's
+    /// count of replies meeting both targets, including setup, in each window.
     pub fn review_verified_replies(
         &self,
         table: &Calibration,
@@ -257,6 +259,9 @@ impl Request {
     /// Plan one fresh-session, cold-KV reply with the given turn limit.
     /// Only the training suggestion may replace the static winner. The host
     /// supplies an independent holdout workload on the same device.
+    /// With both deadlines set, the same per-window rule as
+    /// [Self::review_verified_replies] applies independently to the holdout.
+    /// A veto keeps the static winner without trying another challenger.
     pub fn plan_qualified_replies(
         &self,
         table: &Calibration,

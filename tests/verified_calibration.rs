@@ -2310,6 +2310,288 @@ fn independent_reply_windows_can_veto_but_never_reselect() {
     assert_eq!(rt.residency().resident_mb(), 0);
 }
 
+const HOLDOUT: CalibrationScope<'static> = CalibrationScope {
+    workload: "independent deadline trials",
+    ..SCOPE
+};
+
+fn reply_request(rt: &Runtime) -> gen2::planning::Request {
+    rt.auto()
+        .task(Task::Assistant)
+        .context(2048)
+        .min_quality(85)
+        .expected_output_tokens(8)
+}
+
+fn joint_request(rt: &Runtime) -> gen2::planning::Request {
+    use std::time::Duration;
+    reply_request(rt)
+        .first_visible_target(Duration::from_micros(5))
+        .completion_target(Duration::from_micros(10))
+}
+
+fn deadline_table(
+    r: &gen2::planning::Request,
+    training_misses: [usize; 2],
+    holdout_misses: [usize; 2],
+) -> Calibration {
+    use gen2::planning::MemoryPeaks;
+    use serde_json::json;
+    let mut entries = Vec::new();
+    for (scope, misses) in [(SCOPE, training_misses), (HOLDOUT, holdout_misses)] {
+        for id in ["control", "fast", "early"] {
+            let key = r.calibration_key(scope, id).unwrap().for_reply(32);
+            let mut observations = Vec::new();
+            for n in misses {
+                for i in 0..30 {
+                    let (first, total) = match id {
+                        "control" if i < 6 => (10, 30),
+                        "early" if i < 6 => (7, 15),
+                        "fast" if i < n => (6, 10),
+                        "fast" if i < 2 * n => (5, 11),
+                        _ => (5, 10),
+                    };
+                    let reply = CostSample {
+                        setup_us: 1,
+                        queue_us: 1,
+                        first_visible_us: first - 2,
+                        remaining_decode_us: total - first - 1,
+                        decode_intervals: 0,
+                        validation_us: 1,
+                        peak_bytes: 0,
+                        energy_microjoules: Some(100),
+                    };
+                    observations.push(json!({"reply":reply, "peaks":MemoryPeaks::default()}));
+                }
+            }
+            entries.push(json!({"key":key,"observations":observations}));
+        }
+    }
+    let archive = json!({"version":3,"entries":entries});
+    Calibration::import(&serde_json::to_vec(&archive).unwrap(), 6).unwrap()
+}
+
+#[test]
+fn joint_deadlines_protect_the_static_winner() {
+    use gen2::planning::ReplyQualificationOutcome::NoSuggestion;
+    let folder = tempfile::tempdir().unwrap();
+    let catalog = reply_catalog(&folder);
+    let rt = Runtime::builder().catalog(catalog.clone()).build().unwrap();
+    let table = deadline_table(&joint_request(&rt), [6, 0], [0, 0]);
+    let pair = || joint_request(&rt).candidates([catalog[0].clone(), catalog[2].clone()]);
+    let request = pair();
+    let baseline = request.explain_detailed().unwrap();
+    assert_eq!(baseline.plan.selected(), Some("control"));
+    let explicit = pair()
+        .calibrate_verified_replies(&table, SCOPE, "control", "fast", 32)
+        .unwrap()
+        .explain_detailed()
+        .unwrap();
+    assert_eq!(explicit.plan.selected(), Some("fast"));
+
+    let review = request.review_verified_replies(&table, SCOPE, 32).unwrap();
+    assert_eq!(review.suggested_challenger, None);
+    let decision = request
+        .plan_qualified_replies(&table, SCOPE, HOLDOUT.workload, 32)
+        .unwrap()
+        .explain_detailed();
+    assert_eq!(decision.plan, baseline.plan);
+    let gate = decision.reply_qualification.unwrap();
+    assert_eq!(gate.outcome, NoSuggestion);
+    assert!(gate.holdout.is_none());
+}
+
+#[test]
+fn joint_deadlines_compare_same_turns_before_choosing_a_challenger() {
+    use gen2::planning::{DeadlineHits, ReplyDeadlineWindow};
+    use std::time::Duration;
+    let folder = tempfile::tempdir().unwrap();
+    let rt = Runtime::builder()
+        .catalog(reply_catalog(&folder))
+        .build()
+        .unwrap();
+    let r = joint_request(&rt);
+    let table = deadline_table(&r, [6, 0], [0, 0]);
+    let review = r.review_verified_replies(&table, SCOPE, 32).unwrap();
+    assert_eq!(review.suggested_challenger.as_deref(), Some("early"));
+    let fast = &review.comparisons[1];
+    assert!(fast.review.applied);
+    assert_eq!(fast.selected.as_deref(), Some("fast"));
+    assert!(fast.deadline_regressed());
+    let [older, newer]: [ReplyDeadlineWindow; 2] = fast.deadline_windows.unwrap();
+    let hits = |h: DeadlineHits| (h.first_visible, h.completion, h.both);
+    assert_eq!(hits(older.control), (24, 24, 24));
+    assert_eq!(hits(older.challenger), (24, 24, 18));
+    assert_eq!(newer.control, older.control);
+    assert_eq!(hits(newer.challenger), (30, 30, 30));
+    for missing in &review.comparisons[2..] {
+        assert_eq!(missing.deadline_windows, None);
+        assert!(!missing.deadline_regressed());
+    }
+
+    for (request, expected) in [
+        (
+            joint_request(&rt).first_visible_target(Duration::from_nanos(4999)),
+            (0, 24, 0),
+        ),
+        (
+            joint_request(&rt).completion_target(Duration::from_nanos(9999)),
+            (24, 0, 0),
+        ),
+    ] {
+        let rows = request
+            .review_verified_replies(&table, SCOPE, 32)
+            .unwrap()
+            .comparisons;
+        assert_eq!(
+            hits(rows[1].deadline_windows.unwrap()[0].challenger),
+            expected
+        );
+    }
+}
+
+#[test]
+fn joint_deadlines_check_only_the_training_winner_on_holdout() {
+    use gen2::planning::ReplyQualificationOutcome::{HoldoutRejected, Qualified};
+    let folder = tempfile::tempdir().unwrap();
+    let rt = Runtime::builder()
+        .catalog(reply_catalog(&folder))
+        .build()
+        .unwrap();
+    let r = joint_request(&rt);
+    let plan = |misses| {
+        let table = deadline_table(&r, [3, 3], misses);
+        r.plan_qualified_replies(&table, SCOPE, HOLDOUT.workload, 32)
+            .unwrap()
+            .explain_detailed()
+    };
+    let equal = plan([3, 3]);
+    assert_eq!(equal.plan.selected(), Some("fast"));
+    assert_eq!(equal.reply_qualification.unwrap().outcome, Qualified);
+    let rejected = plan([0, 6]);
+    assert_eq!(rejected.plan, r.explain().unwrap());
+    assert!(rejected.calibration_evidence.is_none());
+    let gate = rejected.reply_qualification.as_ref().unwrap();
+    assert_eq!(gate.outcome, HoldoutRejected);
+    assert_eq!(gate.suggested_challenger.as_deref(), Some("fast"));
+    let holdout = gate.holdout.as_ref().unwrap();
+    assert!(holdout.review.applied);
+    assert_eq!(holdout.selected.as_deref(), Some("fast"));
+    assert!(holdout.deadline_regressed());
+    let text = rejected.to_string();
+    assert!(text.contains("First visible target  5µs"));
+    assert!(text.contains("Completion target  10µs"));
+    assert!(text.contains("Holdout  RankByReply, projected fast"));
+    assert!(text.contains("fewer replies met both deadlines"));
+    let json = serde_json::to_value(&rejected).unwrap();
+    let windows = &json["reply_qualification"]["holdout"]["deadline_windows"];
+    assert_eq!(windows[0]["challenger"]["both"], 30);
+    assert_eq!(windows[1]["challenger"]["both"], 18);
+    let serialized = json.to_string();
+    for private in [
+        SCOPE.device,
+        SCOPE.workload,
+        HOLDOUT.workload,
+        folder.path().to_str().unwrap(),
+        "\"environment\"",
+        "\"variant\"",
+        "\"workload\"",
+    ] {
+        assert!(!serialized.contains(private) && !text.contains(private));
+    }
+}
+
+#[test]
+#[ignore = "synthetic deadlines with a real Qwen3-0.6B-Q4_K_M control in PIO_TEST_MODEL"]
+fn joint_deadlines_preserve_the_holdout_veto_in_the_native_load_trace() {
+    use gen2::planning::ReplyQualificationOutcome::HoldoutRejected;
+
+    let folder = tempfile::tempdir().unwrap();
+    let mut catalog = reply_catalog(&folder);
+    let digest = hex::decode("ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    catalog[2] = Candidate::verified_local(
+        "control",
+        std::env::var_os("PIO_TEST_MODEL").unwrap(),
+        digest,
+    )
+    .unwrap()
+    .quality(Task::Assistant, 95);
+    let rt = Runtime::builder()
+        .catalog(catalog)
+        .execution_history(2)
+        .build()
+        .unwrap();
+    let request = joint_request(&rt).gpu_layers(0);
+    let table = deadline_table(&request, [3, 3], [0, 6]);
+    let plan = request
+        .plan_qualified_replies(&table, SCOPE, HOLDOUT.workload, 32)
+        .unwrap();
+    let preview = plan.explain_detailed();
+    let gate = preview.reply_qualification.as_ref().unwrap();
+    assert_eq!(gate.outcome, HoldoutRejected);
+    assert!(gate.holdout.as_ref().unwrap().deadline_regressed());
+    assert_eq!(preview.plan.selected(), Some("control"));
+    let load = rt.load_plan_report(&plan);
+    assert!(
+        load.to_string()
+            .contains("fewer replies met both deadlines")
+    );
+    let model = load.result.unwrap();
+    let answer = model
+        .turn(&mut gen2::Session::new())
+        .user("Write one word.")
+        .reasoning(gen2::model::ThinkingMode::Off)
+        .max_tokens(32)
+        .greedy()
+        .run()
+        .unwrap();
+    assert!(!answer.text().is_empty());
+    let id = answer.execution_report().unwrap().request_id;
+    let analysis = rt.explain_analyze(id).unwrap();
+    let trace = analysis.load.as_ref().unwrap();
+    assert_eq!(trace.attempts[0].explanation, preview.plan);
+    assert_eq!(trace.commits[0].reply_qualification.as_ref(), Some(gate));
+    assert!(
+        analysis
+            .to_string()
+            .contains("fewer replies met both deadlines")
+    );
+}
+
+#[test]
+fn single_target_reply_qualification_keeps_the_p95_winner() {
+    use std::time::Duration;
+    let folder = tempfile::tempdir().unwrap();
+    let rt = Runtime::builder()
+        .catalog(reply_catalog(&folder))
+        .build()
+        .unwrap();
+    let table = deadline_table(&joint_request(&rt), [6, 0], [0, 6]);
+    for request in [
+        reply_request(&rt).first_visible_target(Duration::from_micros(5)),
+        reply_request(&rt).completion_target(Duration::from_micros(10)),
+    ] {
+        let decision = request
+            .plan_qualified_replies(&table, SCOPE, HOLDOUT.workload, 32)
+            .unwrap()
+            .explain_detailed();
+        assert_eq!(decision.plan.selected(), Some("fast"));
+        assert!(
+            !serde_json::to_string(&decision)
+                .unwrap()
+                .contains("deadline_windows")
+        );
+        assert!(
+            !decision
+                .to_string()
+                .contains("fewer replies met both deadlines")
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires the pinned Qwen3-0.6B-Q4_K_M in PIO_TEST_MODEL"]
 fn withdrawn_context_records_the_actual_whole_reply_allocation() {
