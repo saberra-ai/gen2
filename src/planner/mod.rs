@@ -98,11 +98,11 @@ pub use report::{
     LoadTrace, Outcome, RequestId, TurnPlan,
 };
 pub(crate) use report::{History, Recording};
-pub(crate) use selection::TaskQuality;
 pub use selection::{
     Alternative, Backend, CompletionEstimate, CompletionRanking, ContextReservation, Costs,
     DetailedExplanation, Explanation, KvType, Power, Preference, Requirements, Speculation, Task,
 };
+pub(crate) use selection::{ContextScore, TaskQuality};
 
 /// Independent reasons a candidate cannot be admitted in the observed state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -128,6 +128,10 @@ pub enum Reason {
     /// A workload score requires verified target and, when used, draft weights.
     UnverifiedWorkload,
     BelowQualityFloor,
+    /// The independent holdout score fell below the requested minimum.
+    HoldoutBelowQualityFloor,
+    /// The reviewed workload used a different model configuration.
+    UnqualifiedVariant,
     /// The host supplied a window-specific scorecard without this context.
     UnqualifiedContext,
     Quantization,

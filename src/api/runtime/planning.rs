@@ -1,5 +1,7 @@
 mod calibration;
 mod eviction;
+#[cfg(feature = "backend-llamacpp")]
+mod quality;
 mod recovery;
 use super::{
     Engine, Error, Loaded, Model, ModelId, ModelSourceKind, Result, Runtime, RuntimeBuilder,
@@ -7,8 +9,8 @@ use super::{
 };
 use crate::model::RequestCapabilities as Caps;
 use crate::planning::{
-    Alternative, Backend, CalibrationEvidence, Costs, Decision, DetailedExplanation, Explanation,
-    KvType, LoadSnapshot, Power, Reason, Requirements, Speculation, Task, TaskQuality,
+    Alternative, Backend, CalibrationEvidence, ContextScore, Costs, Decision, DetailedExplanation,
+    Explanation, KvType, LoadSnapshot, Power, Reason, Requirements, Speculation, Task, TaskQuality,
 };
 use crate::residency_policy::ModelMemoryPlan;
 pub use calibration::{CalibrationScope, CalibrationTrial, TrialOutcome, TrialSkip};
@@ -196,7 +198,10 @@ impl Candidate {
                     "expected at most 16 context scores per task".into(),
                 ));
             }
-            if context == 0 || score > 100 || windows.insert(context, score).is_some() {
+            if context == 0
+                || score > 100
+                || windows.insert(context, ContextScore::Host(score)).is_some()
+            {
                 return Err(Error::InvalidRequest(
                     "expected distinct positive context windows and scores from 0 to 100".into(),
                 ));
@@ -1004,6 +1009,10 @@ impl Request {
                 snapshot_release: None,
             };
             if matches!(req.task, Some(Task::Workload(_))) {
+                #[cfg(feature = "backend-llamacpp")]
+                if candidate.draft.is_some() && evidence.is_some_and(TaskQuality::is_reviewed) {
+                    a.reasons.push(Reason::UnqualifiedVariant);
+                }
                 if evidence.is_none() {
                     a.reasons.push(Reason::MissingEvidence);
                 } else if candidate.digest.is_none()
@@ -1048,7 +1057,17 @@ impl Request {
                             None
                         }
                     };
-                alt.evaluate(req, evidence);
+                alt.evaluate(
+                    req,
+                    evidence,
+                    #[cfg(feature = "backend-llamacpp")]
+                    || {
+                        let variant = selection
+                            .as_ref()?
+                            .calibration_variant(inner.config.max_active_chats)?;
+                        quality::profile(&self.runtime, variant).ok()
+                    },
+                );
                 (alt, selection)
             };
             let mut best = None;

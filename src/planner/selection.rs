@@ -16,7 +16,18 @@ pub enum Task {
 #[derive(Clone)]
 pub(crate) enum TaskQuality {
     All(u8),
-    ByContext(BTreeMap<u32, u8>),
+    ByContext(BTreeMap<u32, ContextScore>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ContextScore {
+    Host(u8),
+    #[cfg(feature = "backend-llamacpp")]
+    Reviewed {
+        ranking: u8,
+        holdout: u8,
+        fingerprint: [u8; 32],
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -190,15 +201,40 @@ impl Alternative {
         self.costs?.completion(tokens, self.validation)
     }
 
-    fn qualify(&mut self, req: &Requirements, evidence: Option<&TaskQuality>) {
+    fn qualify(
+        &mut self,
+        req: &Requirements,
+        evidence: Option<&TaskQuality>,
+        #[cfg(feature = "backend-llamacpp")] profile: impl FnOnce() -> Option<[u8; 32]>,
+    ) {
         let context = self
             .admission
             .as_ref()
             .map(|p| p.snapshot.memory.context_tokens)
             .or(req.context);
-        self.quality = match evidence {
-            Some(TaskQuality::All(score)) => Some(*score),
+        let score = match evidence {
+            Some(TaskQuality::All(score)) => Some(ContextScore::Host(*score)),
             Some(TaskQuality::ByContext(scores)) => context.and_then(|n| scores.get(&n).copied()),
+            None => None,
+        };
+        self.quality = match score {
+            Some(ContextScore::Host(score)) => Some(score),
+            #[cfg(feature = "backend-llamacpp")]
+            Some(ContextScore::Reviewed {
+                ranking,
+                holdout,
+                fingerprint,
+            }) => {
+                if profile() != Some(fingerprint) {
+                    self.quality = None;
+                    self.reasons.push(Reason::UnqualifiedVariant);
+                    return;
+                }
+                if req.min_quality.is_some_and(|floor| holdout < floor) {
+                    self.reasons.push(Reason::HoldoutBelowQualityFloor);
+                }
+                Some(ranking)
+            }
             None => None,
         };
         match (self.quality, req.min_quality) {
@@ -215,8 +251,18 @@ impl Alternative {
         }
     }
 
-    pub(crate) fn evaluate(&mut self, req: &Requirements, evidence: Option<&TaskQuality>) {
-        self.qualify(req, evidence);
+    pub(crate) fn evaluate(
+        &mut self,
+        req: &Requirements,
+        evidence: Option<&TaskQuality>,
+        #[cfg(feature = "backend-llamacpp")] profile: impl FnOnce() -> Option<[u8; 32]>,
+    ) {
+        self.qualify(
+            req,
+            evidence,
+            #[cfg(feature = "backend-llamacpp")]
+            profile,
+        );
         if req.backend.is_some_and(|b| b != Backend::LlamaCpp) {
             self.reasons.push(Reason::UnsupportedBackend);
         }

@@ -87,29 +87,18 @@ impl Settings {
                 n
             )));
         }
-        if let Some(r) = self.sampling.penalty_repeat
-            && r < 0.0
-        {
-            return Err(ExecError::SettingsError(format!(
-                "penalty_repeat must be non-negative: {}",
-                r
-            )));
-        }
-        if let Some(f) = self.sampling.penalty_freq
-            && f < 0.0
-        {
-            return Err(ExecError::SettingsError(format!(
-                "penalty_freq must be non-negative: {}",
-                f
-            )));
-        }
-        if let Some(p) = self.sampling.penalty_present
-            && p < 0.0
-        {
-            return Err(ExecError::SettingsError(format!(
-                "penalty_present must be non-negative: {}",
-                p
-            )));
+        for (name, value) in [
+            ("penalty_repeat", self.sampling.penalty_repeat),
+            ("penalty_freq", self.sampling.penalty_freq),
+            ("penalty_present", self.sampling.penalty_present),
+        ] {
+            if let Some(value) = value
+                && (!value.is_finite() || value < 0.0)
+            {
+                return Err(ExecError::SettingsError(format!(
+                    "{name} must be finite and non-negative: {value}"
+                )));
+            }
         }
         if let Some(n) = self.stopping.max_tokens
             && n == 0
@@ -1062,63 +1051,33 @@ mod tests {
     }
 
     #[test]
-    fn validate_penalty_repeat_nonneg() {
-        let ok = Settings {
-            sampling: SamplingSettings {
-                penalty_repeat: Some(0.0),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(ok.validate().is_ok());
-        let bad = Settings {
-            sampling: SamplingSettings {
-                penalty_repeat: Some(-0.1),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(bad.validate().is_err());
-    }
-
-    #[test]
-    fn validate_penalty_freq_nonneg() {
-        let ok = Settings {
-            sampling: SamplingSettings {
-                penalty_freq: Some(0.0),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(ok.validate().is_ok());
-        let bad = Settings {
-            sampling: SamplingSettings {
-                penalty_freq: Some(-0.01),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(bad.validate().is_err());
-    }
-
-    #[test]
-    fn validate_penalty_present_nonneg() {
-        let ok = Settings {
-            sampling: SamplingSettings {
-                penalty_present: Some(0.0),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(ok.validate().is_ok());
-        let bad = Settings {
-            sampling: SamplingSettings {
-                penalty_present: Some(-1.0),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(bad.validate().is_err());
+    fn penalties_must_be_finite_and_nonnegative() {
+        for penalty in [0.0, 0.1, -0.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let value = Some(penalty);
+            for sampling in [
+                SamplingSettings {
+                    penalty_repeat: value,
+                    ..Default::default()
+                },
+                SamplingSettings {
+                    penalty_freq: value,
+                    ..Default::default()
+                },
+                SamplingSettings {
+                    penalty_present: value,
+                    ..Default::default()
+                },
+            ] {
+                let settings = Settings {
+                    sampling,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    settings.validate().is_ok(),
+                    penalty.is_finite() && penalty >= 0.0
+                );
+            }
+        }
     }
 
     #[test]

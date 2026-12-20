@@ -341,6 +341,8 @@ When a host supplies a [versioned workload](../embedded-runtime.md#approve-a-spe
 
 Export a [reviewed candidate](../../bindings/gen2-python/README.md#review-a-selected-workload) with its original score, exact window and verified digest. Reopen it through the consuming client and compare decisions, replies, stop reasons and timings against the original catalog. Require the same quality floor on [independent consumer requests](../../benches/results/embedded/hosts/classify/routing/README.md#consumer-check) before distribution. Record verification time separately from load, preparation, first text and completion.
 
+For an opt-in [review of a loaded configuration](../embedded-runtime.md#check-a-workload-against-held-out-cases), preserve the qualification score for ranking. Check held-out accuracy independently against the host floor. Reject a changed configuration until reviewed again. Compare [live planner decisions](../../benches/results/embedded/README.md#reviewed-workload-selection) with independently scored responses.
+
 ### 2.4 Commit the selected configuration safely
 
 Have `Runtime::load_plan` verify the runtime identity, artifact version, and live budget under the existing admission protocol. Reject a stale selection with a fresh report before evicting anything when possible. Recheck after any authorized eviction. Store the effective settings on the loaded target for restoration. Confirm actual backend, offload, and context against the plan. Surface any deviation.

@@ -259,6 +259,31 @@ cargo test --locked --features validation --lib local_quality_fixture -- --ignor
 python3 -B benches/quality.py "$GEN2_QUALITY_RUN"
 ```
 
+### Reviewed workload selection
+
+A separate [live run](quality/reviewed.json) on an Apple M4 Pro loaded both verified files with 29 layers on Metal, one active session and a 2,048-token window. All 18 response digests matched the scorecards above. The Rust test gave each task its own workload UUID. At a floor of 80, EXPLAIN produced the following choices.
+
+| Task | Choice | Why |
+| --- | --- | --- |
+| Assistant | Refused | Qwen scored 50 on qualification. Llama scored 100 but missed the held-out case. |
+| Extraction | Llama | Both scored 100 on qualification. Only Llama passed the holdout. |
+| Tools | Qwen | Both passed the holdout. Llama scored 50 on qualification. |
+
+The [test](../../../src/planner/quality/reviewed.rs) checked that applying the floor left ranking scores unchanged, loaded both winners from fresh plans and rejected changed settings. The [independent replay](../../test_quality.py) recomputes percentages from exact expected-answer digests and checks every reason and selection. One holdout per task suffices to exercise a veto. Production qualification needs a representative sample and another independent check after choosing the model.
+
+Set `PIO_TEST_MODEL` to the pinned Qwen and `PIO_TEST_SECOND_MODEL` to the pinned Llama. Compare both new results with their saved baselines. The scorer exits with status 2 on a changed answer.
+
+```sh
+export GEN2_REVIEW_DIR="$(mktemp -d)"
+cargo test --release --locked --lib --features resource-audit,validation,llama-prompt-lookup \
+  reviewed_quality_selection -- --ignored --nocapture --test-threads=1
+for model in qwen llama; do
+  python3 -B benches/quality.py "$GEN2_REVIEW_DIR/$model.json" \
+    --baseline "benches/results/embedded/quality/$model.json"
+done
+python3 -B -m unittest discover -s benches -p 'test_quality.py'
+```
+
 ## Compare two warm policies on unseen instructions
 
 Run the [paired trial](../../../tests/calibration_matrix.rs) with the pinned Qwen3 0.6B and Llama 3.2 3B Q4_K_M files. Supply a new output path for each run.

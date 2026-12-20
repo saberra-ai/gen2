@@ -11,6 +11,8 @@ use std::{fs::File, io::Write, path::PathBuf};
 struct Input {
     id: String,
     task: String,
+    split: String,
+    expected: Value,
     system: Option<String>,
     #[serde(default)]
     history: Vec<(String, String)>,
@@ -88,11 +90,23 @@ fn answer(model: &Model, case: Input) -> Value {
 fn local_quality_fixture() {
     let path = PathBuf::from(std::env::var_os("PIO_TEST_MODEL").unwrap());
     let output = PathBuf::from(std::env::var_os("GEN2_QUALITY_RUN").unwrap());
-    let meta = crate::bundle::gguf::parse_gguf_metadata(&path).unwrap();
-    let template = meta.chat_template.expect("expected embedded template");
     let digest = super::artifact_digest(&path).unwrap();
     let runtime = Runtime::builder().max_active_sessions(1).build().unwrap();
     let request = runtime.load_with(&path).context(2048);
+    let (run, _) = measure(&path, digest, &request);
+    let mut file = File::create_new(output).unwrap();
+    file.write_all(&serde_json::to_vec(&run).unwrap()).unwrap();
+}
+
+const CASES: &str = include_str!("../../benches/fixtures/quality/v1.jsonl");
+
+fn measure(
+    path: &std::path::Path,
+    digest: [u8; 32],
+    request: &super::Request,
+) -> (Value, crate::Result<Model>) {
+    let meta = crate::bundle::gguf::parse_gguf_metadata(path).unwrap();
+    let template = meta.chat_template.expect("expected embedded template");
     let preview = request.explain().unwrap();
     let mut run = json!({"variant":{
         "sha256":hex::encode(digest),
@@ -102,14 +116,19 @@ fn local_quality_fixture() {
         "native_revision":option_env!("GEN2_LLAMA_REVISION"),
     }, "answers":{}});
     let model = request.load();
-    for line in include_str!("../../benches/fixtures/quality/v1.jsonl").lines() {
+    for line in CASES.lines() {
         let case: Input = serde_json::from_str(line).unwrap();
         let key = case.id.clone();
+        assert!(
+            run["answers"].get(&key).is_none(),
+            "duplicate fixture ID {key}"
+        );
         run["answers"][key] = match &model {
             Ok(model) => answer(model, case),
             Err(_) => json!({"status":"refused"}),
         };
     }
-    let mut file = File::create_new(output).unwrap();
-    file.write_all(&serde_json::to_vec(&run).unwrap()).unwrap();
+    (run, model)
 }
+
+mod reviewed;

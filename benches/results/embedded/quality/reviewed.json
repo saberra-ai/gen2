@@ -1,0 +1,102 @@
+{
+  "executable_sha256": "a8fe8c471c401ac8bd37c3cdade63c97dc7ea2faf0296f2cbb3e5562ecbb956d",
+  "min_quality": 80,
+  "models": {
+    "qwen": {
+      "offload": {
+        "layers": 29,
+        "total": 29,
+        "backend": "MTL",
+        "device": "Apple M4 Pro"
+      },
+      "receipts": {
+        "edit": "93fd64f2b638ba6d68f31841b134bc1eab4843486b01b02d0f3865d55b0c53b7",
+        "instruction": "600c5475753624252f64e59087444135046d99c5c93498bb8824273c35a1b015",
+        "lookup": "5b4700054a195307a2938b081ebd8ab7eb3794281a5ae4ae3dcf7246c4da76a3",
+        "abstain": "71b32f83ef0847f6ecba5841c75e1cd22ba52a8709d2965a4349cb04303c0c7d",
+        "evidence": "cb15d13a8586b85b266203b8f2177ab4d48e48caa35fad84219445e3e8b09693",
+        "absent": "47ab366a91d0b709d3e4c90d36558205f1cb937481d7f26aa178760d0addd752",
+        "recipient": "54cec7f450d80432fa1d0de8853085b370b3f0f796aa412ef6f986926075dadc",
+        "missing_id": "71b32f83ef0847f6ecba5841c75e1cd22ba52a8709d2965a4349cb04303c0c7d",
+        "corrected_negative": "6c814f79427b12355d766c887cf65368187c1824789b7fee33f03b1948dc15c3"
+      }
+    },
+    "llama": {
+      "offload": {
+        "layers": 29,
+        "total": 29,
+        "backend": "MTL",
+        "device": "Apple M4 Pro"
+      },
+      "receipts": {
+        "edit": "93fd64f2b638ba6d68f31841b134bc1eab4843486b01b02d0f3865d55b0c53b7",
+        "instruction": "a7182b0d88cb9a0e95146b5f30e1031c4752c172b1b5a7eaf7abb0c6bbd8f9fc",
+        "lookup": "71b32f83ef0847f6ecba5841c75e1cd22ba52a8709d2965a4349cb04303c0c7d",
+        "abstain": "71b32f83ef0847f6ecba5841c75e1cd22ba52a8709d2965a4349cb04303c0c7d",
+        "evidence": "cb15d13a8586b85b266203b8f2177ab4d48e48caa35fad84219445e3e8b09693",
+        "absent": "47ab366a91d0b709d3e4c90d36558205f1cb937481d7f26aa178760d0addd752",
+        "recipient": "120ee6c12b69858a5777916340b4904dbbb2405514b58d13195b4c7a2059b7fb",
+        "missing_id": "71b32f83ef0847f6ecba5841c75e1cd22ba52a8709d2965a4349cb04303c0c7d",
+        "corrected_negative": "47ab366a91d0b709d3e4c90d36558205f1cb937481d7f26aa178760d0addd752"
+      }
+    }
+  },
+  "plans": [
+    {
+      "task": "Assistant",
+      "selected": null,
+      "alternatives": [
+        {
+          "id": "llama",
+          "score": 100,
+          "reasons": [
+            "HoldoutBelowQualityFloor"
+          ]
+        },
+        {
+          "id": "qwen",
+          "score": 50,
+          "reasons": [
+            "BelowQualityFloor"
+          ]
+        }
+      ]
+    },
+    {
+      "task": "Extraction",
+      "selected": "llama",
+      "alternatives": [
+        {
+          "id": "llama",
+          "score": 100,
+          "reasons": []
+        },
+        {
+          "id": "qwen",
+          "score": 100,
+          "reasons": [
+            "HoldoutBelowQualityFloor"
+          ]
+        }
+      ]
+    },
+    {
+      "task": "Tools",
+      "selected": "qwen",
+      "alternatives": [
+        {
+          "id": "llama",
+          "score": 50,
+          "reasons": [
+            "BelowQualityFloor"
+          ]
+        },
+        {
+          "id": "qwen",
+          "score": 100,
+          "reasons": []
+        }
+      ]
+    }
+  ]
+}

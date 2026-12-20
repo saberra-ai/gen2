@@ -15,7 +15,7 @@ pub struct CalibrationScope<'a> {
     pub workload: &'a str,
 }
 
-fn fingerprint(data: impl serde::Serialize) -> Result<[u8; 32]> {
+pub(super) fn fingerprint(data: impl serde::Serialize) -> Result<[u8; 32]> {
     let bytes = serde_json::to_vec(&data)
         .map_err(|_| Error::InvalidRequest("cannot encode calibration profile".into()))?;
     Ok(Sha256::digest(bytes).into())
@@ -50,22 +50,25 @@ impl super::LoadPlan {
         concurrent: usize,
     ) {
         if loaded.calibration_variant.get().is_none()
-            && let Some(variant) = self.calibration_variant(concurrent)
+            && let Some(variant) = self.selected.calibration_variant(concurrent)
         {
             loaded.calibration_variant.get_or_init(|| variant);
         }
     }
+}
 
-    fn calibration_variant(
+#[cfg(feature = "backend-llamacpp")]
+impl super::Selection {
+    pub(super) fn calibration_variant(
         &self,
         concurrent: usize,
     ) -> Option<crate::planning::CalibrationVariant> {
-        let system = &self.selected.settings.system;
+        let system = &self.settings.system;
         if system.dflash2.is_some() {
             return None;
         }
         Some(crate::planning::CalibrationVariant {
-            digest: variant(system, self.selected.verified_target?, None, concurrent).ok()?,
+            digest: variant(system, self.verified_target?, None, concurrent).ok()?,
             context_tokens: system.ctx_size?,
         })
     }

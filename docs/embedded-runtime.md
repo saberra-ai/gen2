@@ -182,6 +182,35 @@ Use `quality_by_context` again with another workload on the same candidate to ap
 
 `task_costs` replaces both estimates for that task. Pass `None` for an unknown state. Workload IDs never inherit general costs. Built-in tasks keep the general estimates unless the host supplies a task override. Verified calibration keys also include the task, even with the same calibration scope. Host code remains responsible for running the approved prompt and checking the answer. The [held-out ticket experiment](../benches/results/embedded/hosts/classify/routing/README.md) illustrates why the selection score alone cannot certify task accuracy.
 
+### Check a workload against held-out cases
+
+For local llama.cpp models, `reviewed_workload` ties a score to the configuration that ran the cases. Run two disjoint sets on the same verified model. Give each case a unique integer ID and report whether the answer passed the application check. Count a failed, interrupted or invalid response as false. The [live example](../src/planner/quality/reviewed.rs) compares the output with an expected value.
+
+```rust
+use gen2::{Runtime, planning::{Candidate, Task}};
+
+fn review(runtime: &Runtime, candidate: Candidate,
+          evaluate: impl FnOnce(&gen2::Model) -> (Vec<(u64, bool)>, Vec<(u64, bool)>))
+    -> gen2::Result<Candidate>
+{
+    let id = "87bf35dc-3988-44d6-ae90-e6bf4668fe4c".parse().unwrap();
+    let candidate = candidate.gpu_layers(0);
+    let model = runtime.auto().candidates([candidate.clone()]).context(2048).load()?;
+    let (qualification, holdout) = evaluate(&model);
+    let reviewed = candidate.reviewed_workload(id, &model, &qualification, &holdout)?;
+    let plan = runtime.auto().candidates([reviewed.clone()])
+        .task(Task::Workload(id)).min_quality(80).explain()?;
+    println!("{plan}");
+    Ok(reviewed)
+}
+```
+
+Only the qualification percentage ranks candidates. Set `min_quality` to require both percentages to pass. For example, a model scoring 90 on qualification and 70 on holdout still shows 90 in EXPLAIN, with `HoldoutBelowQualityFloor` at a floor of 80. Omitting the floor removes that veto. Both sets must be nonempty, with at most 65,536 cases combined. Gen2 retains whole percentages rounded down and a configuration fingerprint. The host keeps the cases and reviews changed answers before promotion.
+
+Start with `verified_local` and pin GPU layers explicitly (zero selects CPU). Use the same KV setting at registration and load. Drafts are unsupported for this check. A different window needs its own review. A changed placement, KV type, session limit, prefill policy or runtime prompt, sampling or stopping defaults can produce `UnqualifiedVariant`. Gen2 cannot check the host's verdicts or predict per-turn overrides. Use a new workload UUID when the device, prompt contract, reasoning overrides, validation or scoring changes.
+
+The first review replaces any ordinary scores for that UUID. Subsequent reviews add or replace individual windows, up to 16. Calling `quality` or `quality_by_context` replaces the review with a host assertion for that task. Use the reviewed candidate in the runtime catalog or pass it to each selection and keep the floor on production requests.
+
 ### Limit task scores to tested context windows
 
 Use `quality_by_context` when results depend on the configured context size. A short answer in a 2,048-token window provides no evidence for a 32,768-token window. The key is the configured token capacity, including room for output. It does not describe the current prompt length or the padded allocation.
