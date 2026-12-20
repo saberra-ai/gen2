@@ -112,3 +112,59 @@ The test distinguishes explicit cancellation, receiver drop, permission
 revocation and stopping the origin's transport with its receiver still
 alive. Each requires a cancelled native completion without tool calls.
 A successful run ends with `paired_shutdown=ok`.
+
+## Interrupt paired inference by terminating one process
+
+On macOS, set `PIO_MODEL` and its independently approved `PIO_MODEL_SHA256`.
+Use the offline build environment above. This check needs only the text model.
+
+```sh
+nice -n 14 python3 -B tools/hosts/verify.py /path/to/pio --process-loss
+```
+
+The [supervisor](process_loss.py) starts two disposable copies of the
+[patched host](process_loss.rs), each under the loopback policy above
+with its own temporary directory. It relays the invitation and compares
+the pairing words over private pipes. Neither endpoint reuses a real
+profile. Each direction starts with a fresh pair, a denied lookup before
+permission, and a completed control reply that includes a random identifier.
+
+For a second, longer request the supervisor requires both progress at the
+compute worker and a pending job at the origin. It then sends `SIGKILL`
+to **one of its own children** and verifies the exit signal. Losing the
+compute process must give the origin `Interrupted`. Losing the origin
+must advance the compute worker's native cancellation counter. The
+survivor must close normally. Cleanup stops remaining test children
+even on failure. Only the successful path emits an outcome receipt.
+
+`observation_us` spans the supervisor's kill request, process exit and
+receipt from the survivor. It includes transport detection and pipe
+delays. Use the native cancellation benchmark for slot release latency.
+
+The unchanged service can take longer to detect a dead peer than the
+model takes to finish. The command above is a negative control on the
+[measured host](qualification.md). To test the experimental service in
+the same isolated build, use the following command.
+
+```sh
+nice -n 14 python3 -B tools/hosts/verify.py /path/to/pio --process-loss --peer-lease
+```
+
+The [optional patch](peer_lease.patch) registers a separate service
+`pio.inference.lease.v1` in both test endpoints. During generation each
+side sends a one-byte heartbeat every 250 ms while waiting. A frame that
+fails to arrive within one second, a failed send or a send stalled for
+one second ends the exchange. The [lease implementation](peer_lease.rs)
+keeps each heartbeat on the authorized request's own stream. The existing
+host still controls cancellation, permission revocation and slot release.
+Model lookup and dictation exchange no heartbeats. Use `--paired --peer-lease`
+with the approved speech inputs to exercise those paths too.
+
+Both process-loss runs begin with a healthy control using a separate pair.
+After the first partial output, the second request must remain in progress
+for longer than one lease period and deliver a nonempty reply with matching
+attempt and step IDs and no tool calls. Both hosts must close cleanly.
+The two loss scenarios then run independently. A normal finish while the
+origin is gone fails the cancellation check. These timings are observations
+on one Mac. A stalled device or link could interrupt valid work under this
+policy. It requires compatible peers and stays confined to the test build.

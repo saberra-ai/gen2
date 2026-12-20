@@ -49,13 +49,17 @@ def check_receipts(log, engine, flock):
     return expected
 
 
-def replay(native, engine, flock):
-    pcm = native.parent.parent / "fixture.pcm"
-    prepare_audio(os.environ["PIO_WAV"], pcm)
+def build(native):
     build = ["cargo", "build", "--locked", "--offline", "-p", "pio-flock",
              "--features", "dictation", "--example", "paired_compute"]
     subprocess.run(build, cwd=native, check=True)
-    binary = Path(os.environ["CARGO_TARGET_DIR"]) / "debug/examples/paired_compute"
+    return Path(os.environ["CARGO_TARGET_DIR"]) / "debug/examples/paired_compute"
+
+
+def replay(native, engine, flock):
+    pcm = native.parent.parent / "fixture.pcm"
+    prepare_audio(os.environ["PIO_WAV"], pcm)
+    binary = build(native)
     command = ["/usr/bin/sandbox-exec", "-f", SANDBOX, binary, os.environ["PIO_MODEL"],
                os.environ["PIO_BARK"], os.environ["PIO_ORT"], pcm]
     result = subprocess.run(command, cwd=native, timeout=420, text=True,

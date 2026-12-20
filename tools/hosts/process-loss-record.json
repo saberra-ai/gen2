@@ -1,0 +1,153 @@
+{
+  "paired_fixture": {
+    "paired.patch": "da2c9a41acd0fe7046207323cbe0adf2ba9fdf041eb475c20dca64e3e3714b77",
+    "loopback.sb": "ce7d9926903acfb42e03cfaf587c79201ff8acb4f61c8396f1a0fe8d43159182",
+    "paired.py": "de9af873430f7a6ce7bf1dfa9ca98fe4686f1be12fd2300f1718093ed5b4d921"
+  },
+  "loss_fixture": {
+    "process_loss.patch": "84a7d24c40b2863f71e131f45b3651d0591fd27590ca521493c362ab916e697a",
+    "process_loss.rs": "c2d39d555b5247b49552f266b1a80d14094bd48865973ca245d1a9553aa7d1ec",
+    "process_loss.py": "5115c6941a68a63a035a8fa6e89a8db386b9f74bd234632ee0dc632ff5df5897"
+  },
+  "pio": "adfabed13c6106df5240f2e90e729bac8c173308",
+  "flock": "4c086272fe40ff6de7afc34cbbe3c8ebbd1d4946",
+  "gen2_head": "31c4a0aa631d577e81248b6779f1c49db96894a9",
+  "gen2_dirty": false,
+  "gen2_inventory": "ff153e273f637a804e80d0d2057c7466b25ce5f244babce8959ad631ba4a66f9",
+  "gen2_features": [
+    "asr-dynamic",
+    "backend-asr-onnx",
+    "backend-llamacpp",
+    "onnx-dynamic"
+  ],
+  "host_lock": "b343f64aa74f8ef7db51546affb7bdd85bb6ade726fd5e5e8a9fba61d753693d",
+  "target": "aarch64-apple-darwin",
+  "host_patch": "a51a5c72d965b3c1f610dfd0ebdb3f1f234d5cd0dd038566e7f80e17dceabaeb",
+  "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
+  "wrapper_sha256": "e50530a59699d4923acbf038d8245166b3380df9dbf178fbe68e813707a52152",
+  "native_manifest_sha256": "432dae74990fe4aa7dda4d8e2f8196b54ddd724a1394508df9e756aa28c6377f",
+  "host": "Apple M4 Pro 64 GB, macOS 26.3 arm64",
+  "rustc": "1.95.0",
+  "model": "LFM2.5-1.2B-Instruct Q4_K_M",
+  "model_sha256": "856aeee6d85ac684b1db8dee48795b44fc06731ecda03aee36ece682413a9b9a",
+  "speech_manifest_sha256": "8cd94f24f677b74f9e92306039491f23e3e22863205e59a5bdda322026f98f8c",
+  "onnx_runtime_sha256": "f958c8c8f50a787f64cd13aa5f07710b97075d9869c6983dc0001d2452100eaa",
+  "wav_sha256": "796da0040d50887b05a7a5217b5b29cc0876d2e817a53e19e8bdeb5bcae71c41",
+  "control": {
+    "binary_sha256": "1ab38a087f43d24a52da354b0d8872b8d862c91810680801864ec89713a329bd",
+    "attempts": [
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "neither",
+        "observation_us": 6525468,
+        "outcome": "delivered",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "compute",
+        "observation_us": 30035722,
+        "outcome": "interrupted",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok"
+      }
+    ],
+    "failure": {
+      "lost": "origin",
+      "outcome": "settled_without_cancellation",
+      "observation_us": 7013344
+    }
+  },
+  "lease": {
+    "binary_sha256": "ab41cfb7b49a0606fc2d804f35742c0f307c4b5b46ca5bd6659de845fe9f8e31",
+    "attempts": [
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "neither",
+        "observation_us": 6408323,
+        "outcome": "delivered",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "compute",
+        "observation_us": 942699,
+        "outcome": "interrupted",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "origin",
+        "observation_us": 990570,
+        "outcome": "native_cancelled",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok"
+      }
+    ],
+    "fixture": {
+      "peer_lease.patch": "3f9fb4938a94bdc9040da510e9f6f92790f984e0686f35e15afd81a2c0edc7e1",
+      "peer_lease.rs": "4ccd4ada989de689687d7e3ea43611591cd02e23afc5e7802a93a816341d91f5"
+    },
+    "repeat": [
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "origin",
+        "observation_us": 953879,
+        "outcome": "native_cancelled",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "compute",
+        "observation_us": 948543,
+        "outcome": "interrupted",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok"
+      },
+      {
+        "before_grant": "denied",
+        "control": "bound",
+        "lost": "neither",
+        "observation_us": 6612952,
+        "outcome": "delivered",
+        "partial": true,
+        "pending": true,
+        "shutdown": "ok"
+      }
+    ],
+    "paired": [
+      "paired=true flock=4c086272fe40ff6de7afc34cbbe3c8ebbd1d4946",
+      "before_grant=denied",
+      "grants=chat_and_dictation",
+      "engine=local.ff153e273f637a804e80d0d2057c7466b25ce5f244babce8959ad631ba4a66f9 model=approved",
+      "chat=bound nonce=matched",
+      "overflow=context_limit",
+      "competing_chat=busy",
+      "foreground=ok dictation=ok peer=pending",
+      "cancel=native_cancelled_after_partial",
+      "receiver_drop=native_cancelled_after_partial",
+      "revoke=native_cancelled_after_partial",
+      "after_revoke=denied",
+      "origin_stop=native_cancelled_after_partial",
+      "paired_shutdown=ok"
+    ]
+  }
+}

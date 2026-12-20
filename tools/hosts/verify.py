@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 import paired
+import process_loss
 
 HERE = Path(__file__).resolve().parent
 PIO = "adfabed13c6106df5240f2e90e729bac8c173308"
@@ -83,7 +84,7 @@ def prepare(work, source, engine):
     return pio
 
 
-def verify(pio, engine, smoke, sockets=False):
+def verify(pio, engine, smoke, sockets=False, loss=False, lease=False):
     native = pio / "native"
     target = next(line.split()[1] for line in run(native, "rustc", "-vV", capture=True).splitlines()
                   if line.startswith("host:"))
@@ -98,7 +99,10 @@ def verify(pio, engine, smoke, sockets=False):
     if not manifest.exists() or manifest.read_bytes() != pin:
         manifest.write_bytes(pin)
     print(json.dumps({
-        "paired_fixture": paired.identity() if sockets else None,
+        "paired_fixture": paired.identity() if sockets or loss else None,
+        "loss_fixture": process_loss.identity() if loss else None,
+        "peer_lease": {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest()
+                       for name in ("peer_lease.patch", "peer_lease.rs")} if lease else None,
         "pio": PIO, "flock": FLOCK, "gen2_path": str(engine),
         "gen2_head": run(engine, "git", "rev-parse", "HEAD", capture=True).strip(),
         "gen2_dirty": bool(run(engine, "git", "status", "--porcelain", capture=True)),
@@ -117,7 +121,9 @@ def verify(pio, engine, smoke, sockets=False):
             raise RuntimeError("smoke did not run with the pinned host and engine")
     if sockets:
         paired.replay(native, hashlib.sha256(pin).hexdigest(), FLOCK)
-    if (smoke or sockets) and inventory(engine) != pin:
+    if loss:
+        process_loss.replay(native, hashlib.sha256(pin).hexdigest(), FLOCK)
+    if (smoke or sockets or loss) and inventory(engine) != pin:
         raise RuntimeError("candidate changed during verification")
 
 
@@ -128,24 +134,43 @@ def main():
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--paired", action="store_true",
                         help="run two disposable macOS Pio profiles over local Flock sockets")
+    parser.add_argument("--process-loss", action="store_true",
+                        help="test abrupt origin and compute process loss on macOS loopback")
+    parser.add_argument("--peer-lease", action="store_true",
+                        help="use a separate heartbeat service in the disposable paired hosts")
     args = parser.parse_args()
+    if args.peer_lease and not (args.process_loss or args.paired):
+        parser.error("--peer-lease requires --process-loss or --paired")
     engine = args.engine.resolve(strict=True)
     os.environ.update(CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS="1", CMAKE_BUILD_PARALLEL_LEVEL="1",
                       CARGO_PROFILE_TEST_DEBUG="0")
-    if args.smoke or args.paired:
-        for name in ("PIO_MODEL", "PIO_BARK", "PIO_ORT", "PIO_WAV"):
+    if args.smoke or args.paired or args.process_loss:
+        inputs = ["PIO_MODEL"]
+        if args.smoke or args.paired:
+            inputs.extend(["PIO_BARK", "PIO_ORT", "PIO_WAV"])
+        for name in inputs:
             os.environ[name] = str(Path(os.environ[name]).resolve(strict=True))
         if not os.environ.get("PIO_MODEL_SHA256"):
             parser.error("supply an independently approved PIO_MODEL_SHA256")
         os.environ.setdefault("CARGO_TARGET_DIR", str(engine / "target/hosts"))
-    if args.paired:
+    if args.paired or args.process_loss:
         paired.require_platform()
         os.environ["CARGO_PROFILE_DEV_DEBUG"] = "0"
     with tempfile.TemporaryDirectory(prefix="gen2-hosts-") as name:
         pio = prepare(Path(name).resolve(), args.pio.resolve(strict=True), engine)
-        if args.paired:
+        if args.paired or args.process_loss:
             run(pio, "git", "apply", paired.PATCH)
-        verify(pio, engine, args.smoke, args.paired)
+        if args.process_loss:
+            run(pio, "git", "apply", process_loss.PATCH)
+            dest = pio / "native/pio-flock/examples/paired_compute"
+            dest.mkdir()
+            shutil.copyfile(process_loss.FIXTURE, dest / "process_loss.rs")
+        if args.peer_lease:
+            run(pio, "git", "apply", HERE / "peer_lease.patch")
+            dest = pio / "native/pio-flock/src/inference"
+            dest.mkdir(exist_ok=True)
+            shutil.copyfile(HERE / "peer_lease.rs", dest / "peer_lease.rs")
+        verify(pio, engine, args.smoke, args.paired, args.process_loss, args.peer_lease)
 
 
 if __name__ == "__main__":

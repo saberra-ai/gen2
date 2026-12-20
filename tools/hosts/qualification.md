@@ -100,3 +100,41 @@ was observed inside the computing worker. The originating peer receives a
 terminal result. This exercise leaves physical peers, cross-process failure,
 OS key custody, public relays, speech accuracy and shared-scheduler latency
 unqualified.
+
+## Abrupt process loss on loopback
+
+The [two-process test](README.md#interrupt-paired-inference-by-terminating-one-process)
+exposed a missed cancellation with the standard Pio service. After the
+origin died, the compute worker settled without a confirmed native
+cancellation. The [experimental heartbeat](peer_lease.rs) passed both
+directions twice. Keep this isolated to the test build. The standard
+service still has the failure.
+
+The [record](process-loss-record.json) pins the two debug executables,
+fixtures and approved inputs. Both used Gen2 `31c4a0aa`, Pio `adfabed1`,
+Flock `4c086272` and LFM2.5 1.2B Q4_K_M on an M4 Pro, macOS 26.3.
+This engine predates the resident timing forecast at `6c20bb21`.
+
+| Observation in seconds | Standard | Heartbeat | Heartbeat repeat |
+| --- | ---: | ---: | ---: |
+| Connected pair, pending to delivered | 6.525 | 6.408 | 6.613 |
+| Lost compute, kill request to interrupted origin | 30.036 | 0.943 | 0.949 |
+| Lost origin, kill request to compute result | 7.013, failed | 0.991, cancelled | 0.954, cancelled |
+
+Each cell used a fresh pair. The repeat ran the rows in reverse order.
+Before signalling a child the supervisor observed a service-side text
+delta, an unsettled compute job and a pending origin request. These
+observations occur at different instants. The supervisor times include
+transport detection and reporting. They cannot establish the exact
+instant or cause of a terminal event. The 7.013 s failure time ends at
+a settlement receipt without proof of cancellation. It gives no evidence
+of delivery to the lost origin. All surviving endpoints closed normally.
+
+One additional run of the heartbeat executable passed the 14 paired
+receipts, including chat and dictation alongside a pending peer,
+explicit cancellation, receiver drop, permission revocation and stopping
+the transport. This last run used two profiles in one process. The
+two-process runs used text only. These checks leave real devices, packet
+loss, suspended apps, false interruptions, energy costs and a compatible
+protocol rollout open. Neither the 250 ms pulse interval nor the one-second
+timeout is a release setting.

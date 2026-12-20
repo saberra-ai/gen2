@@ -1,0 +1,52 @@
+--- a/native/pio-flock/src/inference.rs
++++ b/native/pio-flock/src/inference.rs
+@@ -14,7 +14,8 @@
+     time::Duration,
+ };
+ use tokio::sync::{Semaphore, watch};
+-const SERVICE: &str = "pio.inference.v1";
++mod peer_lease;
++const SERVICE: &str = "pio.inference.lease.v1";
+ const REQUEST_LIMIT: u32 = 8 * 1024 * 1024;
+ const RESPONSE_LIMIT: u32 = 512 * 1024;
+ #[derive(Serialize, Deserialize)]
+@@ -111,6 +112,7 @@
+     };
+     let query: Query = serde_json::from_slice(&bytes)
+         .map_err(|_| flock::Error::Codec("Invalid bounded compute request".into()))?;
++    let leased = matches!(query, Query::Generate { .. });
+     let task = if matches!(query, Query::Transcribe { .. }) {
+         PeerService::DictationInference
+     } else {
+@@ -173,7 +175,21 @@
+             }
+         }
+     });
+-    let response: Result<Response> = tokio::select! {biased;_=permit.revoked()=>return Ok(()),_=rx.recv_bytes_limited(1)=>return Ok(()),result=job=>result.map_err(|_|error(ErrorCode::Interrupted,"Inference worker interrupted")).and_then(|v|v)};
++    let result = tokio::select! {
++        biased;
++        _ = permit.revoked() => return Ok(()),
++        _ = peer_lease::disconnected(&mut rx, leased) => return Ok(()),
++        result = async {
++            if leased {
++                peer_lease::sending(&mut tx, async { Ok(job.await) }).await
++            } else {
++                Ok(job.await)
++            }
++        } => result?,
++    };
++    let response: Result<Response> = result
++        .map_err(|_| error(ErrorCode::Interrupted, "Inference worker interrupted"))
++        .and_then(|v| v);
+     let bytes = serde_json::to_vec(&response)
+         .map_err(|_| flock::Error::Codec("Inference response invalid".into()))?;
+     if bytes.len() > RESPONSE_LIMIT as usize {
+@@ -296,7 +312,7 @@
+             tokio::select!{biased;_=stopped.changed()=>Err(error(ErrorCode::Interrupted,"Instance connections stopped")),_=async{loop{if cancel.load(Ordering::Acquire)||!service.node.peers().iter().any(|p|p.id().to_hex()==peer){break;}tokio::time::sleep(Duration::from_millis(50)).await;}}=>Err(error(ErrorCode::Interrupted,"Inference cancelled or selected Pio removed")),result=tokio::time::timeout(deadline,async{
+                 let mut session=remote.connect().await.map_err(|_|error(ErrorCode::Interrupted,"Cannot connect to selected inference Pio"))?;
+                 session.send_bytes(&request).await.map_err(|_|error(ErrorCode::Interrupted,"Inference send was not confirmed; it was not retried"))?;
+-                let response=session.recv_bytes_limited(RESPONSE_LIMIT).await.map_err(|_|error(ErrorCode::Interrupted,"Inference response was not confirmed; it was not retried"))?.ok_or_else(||error(ErrorCode::Interrupted,"Inference host closed the request"))?;
++                let response=peer_lease::response(session,matches!(query, Query::Generate { .. })).await.map_err(|_|error(ErrorCode::Interrupted,"Inference response was not confirmed; it was not retried"))?.ok_or_else(||error(ErrorCode::Interrupted,"Inference host closed the request"))?;
+                 serde_json::from_slice::<Result<Response>>(&response).map_err(|_|error(ErrorCode::Invalid,"Invalid inference response"))?
+             })=>result.map_err(|_|error(ErrorCode::Interrupted,"Inference timed out; no local fallback was used"))?}
+         }).and_then(|response|{
