@@ -42,6 +42,7 @@ Measure from submission to the first visible text and to the finished reply. A p
 | The app can predict a read-only request | If policy permits, [start a background turn](#change-the-priority-of-one-turn) on spare capacity. Recheck the exact request and source revision before showing any output. Discard a mismatch. |
 | The runtime reports visible text before the app displays it | [Compare client and runtime timestamps](../benches/results/embedded/hosts/wait/README.md). Python uses native readiness when available. C clients can call `gen2_v1_wait` on a worker after an empty poll. |
 | Longer inputs usually take longer to answer | [Check the prediction against recent replies](#predict-completion-from-input-size). Compare the expected finish time with the deadline before starting work. |
+| First text arrives quickly but the answer misses its deadline | Compare [time remaining after first text](../benches/results/embedded/energy/replies/independent/titles/partitions/README.md#would-faster-decoding-be-enough) with the remaining budget on each turn. [Compare approved models](#choose-a-model-from-complete-replies) using whole replies and the task quality floor. |
 | Most output repeats the input | [Measure prompt lookup](#compare-prompt-lookup-widths) and check cancellation through slot release. |
 | Embeddings and reranking compete with generation | [Compare GPU scheduling scopes](#inspect-shared-gpu-scheduling) and measure all three callers. |
 | The app needs a longer original answer | [Compare ordinary and draft decoding](#choose-whether-to-draft-on-a-loaded-pair) on the device at the expected length. Include load time, memory and the first-text target in the decision. |
@@ -1020,6 +1021,14 @@ For a warm Metal turn with 33–48 new tokens **after** template rendering and p
 Check the actual answer before accepting a trial. Even with greedy sampling, [different batch boundaries can change the reply](../benches/results/embedded/decode/README.md#replaying-prompt-batches). Equal token counts alone cannot establish equivalence. The planner keeps timing evidence only for pairs the host accepts.
 
 Inspect the dispatch decision in `runtime.schedule_plan(id)`. After slot release, `runtime.prefill_stats(id)` reports synchronized steps, measured tokens and the first live fallback. Call `stats.batch_tokens()` on those statistics to inspect up to eight adaptive batch sizes in execution order. If `stats.adaptive_steps` exceeds the slice length, the recorded sequence is incomplete. Fixed batches and failed calls may have no size. The [Metal probe](../tests/prefill_calibration.rs) shows both arms, warm appends and missing energy. See the [measurements](../benches/results/embedded/latency/README.md#measured-prefill) for hardware and limits.
+
+### Inspect the last prompt batch
+
+After slot release, call `last_batch_tokens()` on the statistics from `runtime.prefill_stats(id)`. The method returns the most recent adaptive batch size the backend reported, or `None` if it reported no sizes. A later call that fails or omits its count leaves that value unchanged.
+
+For example, an interruptible 59-token prompt took fourteen batches of four and a final batch of three. The first eight entries of `batch_tokens()` were all four. The last reported size was three. When the history overflows, EXPLAIN ANALYZE shows this last size and JSON includes `last_batch_tokens`.
+
+Check batch sizes when two greedy replies differ. In a [controlled Metal comparison](../benches/results/embedded/energy/replies/independent/titles/partitions/README.md), changing the prompt split changed the winning second token. The opt-in `FirstText` policy can reduce time to first text by allowing larger batches. Pressure or contention can still change the split.
 
 ### Change the priority of one turn
 

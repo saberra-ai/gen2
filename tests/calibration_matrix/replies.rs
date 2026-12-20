@@ -907,6 +907,31 @@ fn run_forecast(workload: ForecastWorkload) {
     }
 }
 
+fn title_model() -> (Runtime, gen2::Model) {
+    let (rt, [llama, _]) = super::runtime_for_matrix(IDS, super::FILES, true);
+    let model = catalog_request(&rt)
+        .gpu_layers(29)
+        .candidates([llama.quality(Task::Assistant, 90).kv_type(KvType::F16)])
+        .load()
+        .unwrap();
+    let offload = model.info().offload.unwrap();
+    assert_eq!(offload.backend.as_deref(), Some("MTL"));
+    assert_eq!((offload.layers, offload.total), (29, 29));
+    (rt, model)
+}
+
+fn after_release(rt: &Runtime, id: gen2::planning::RequestId) -> gen2::planning::ExecutionAnalysis {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let analysis = rt.explain_analyze(id).unwrap();
+        if analysis.controller.slot_released_us.is_some() {
+            return analysis;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 #[ignore = "needs both pinned GGUFs, Metal and a new GEN2_ALLOCATION_FILE"]
 fn title_reuse_control() {
@@ -919,15 +944,8 @@ fn title_reuse_control() {
     };
 
     let mut file = File::create_new(env::var_os("GEN2_ALLOCATION_FILE").unwrap()).unwrap();
-    let (rt, [llama, _]) = super::runtime_for_matrix(IDS, super::FILES, true);
-    let model = catalog_request(&rt)
-        .gpu_layers(29)
-        .candidates([llama.quality(Task::Assistant, 90).kv_type(KvType::F16)])
-        .load()
-        .unwrap();
+    let (rt, model) = title_model();
     let offload = model.info().offload.unwrap();
-    assert_eq!(offload.backend.as_deref(), Some("MTL"));
-    assert_eq!((offload.layers, offload.total), (29, 29));
 
     let observe = |round, expected| {
         let prompt = title_prompt(round);
@@ -939,7 +957,7 @@ fn title_reuse_control() {
             .run()
             .unwrap();
         let report = reply.execution_report().unwrap();
-        let analysis = rt.explain_analyze(report.request_id).unwrap();
+        let analysis = after_release(&rt, report.request_id);
         let context = analysis.generation_context().unwrap();
         let native = &analysis.native;
         let prefill = &native[&NativePhase::Prefill];
@@ -976,4 +994,107 @@ fn title_reuse_control() {
             writeln!(file, "{row}").unwrap();
         }
     }
+}
+
+#[test]
+#[ignore = "needs both pinned GGUFs, Metal and a new GEN2_ALLOCATION_FILE"]
+fn title_prefill_control() {
+    use gen2::{
+        advanced::runtime::KvReuse,
+        planning::{
+            GenerationContext::{Created, Reused},
+            NativePhase,
+            PrefillPolicy::{FirstText, Responsive},
+        },
+    };
+
+    let mut file = File::create_new(env::var_os("GEN2_ALLOCATION_FILE").unwrap()).unwrap();
+    let (rt, model) = title_model();
+    let offload = model.info().offload.unwrap();
+
+    let round = 80;
+    let prompt = title_prompt(round);
+    for group in 0..30 {
+        let mut order = [
+            (Responsive, Created),
+            (Responsive, Reused),
+            (FirstText, Created),
+            (FirstText, Reused),
+        ];
+        order.rotate_left(group % 4);
+        for (policy, context) in order {
+            let turn = model
+                .generate(prompt.clone())
+                .max_tokens(CAP)
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .prefill_policy(policy);
+            if context == Created {
+                withdraw_context(&rt);
+            } else {
+                turn.prepare_context().unwrap();
+            }
+            let reply = turn.run().unwrap();
+            let report = reply.execution_report().unwrap();
+            let analysis = after_release(&rt, report.request_id);
+            assert_eq!(analysis.generation_context(), Some(context));
+            assert_eq!(analysis.schedule.unwrap().prefill_policy, policy);
+            assert_eq!(report.kv_reuse, Some(KvReuse::Cold));
+            assert_eq!(report.outcome, Outcome::Stop);
+            assert_eq!(report.prompt_tokens, Some(59));
+
+            let native = &analysis.native;
+            let prefill = &native[&NativePhase::Prefill];
+            let stats = analysis
+                .prefill
+                .unwrap_or_else(|| panic!("missing batch record {analysis}"));
+            let batches = stats.batch_tokens();
+            assert_eq!(stats.last_batch_tokens(), batches.last().copied());
+            assert_eq!(prefill.submitted_tokens, Some(59));
+            assert_eq!(batches.iter().sum::<usize>(), 59);
+            assert_eq!(batches.len() as u64, prefill.calls);
+
+            let row = json!({
+                "group": group, "policy": policy, "context": context, "round": round,
+                "prompt": prompt, "text": reply.text(), "tokens": report.completion_tokens.unwrap(),
+                "outcome": report.outcome, "kv": report.kv_reuse,
+                "create": native.get(&NativePhase::ContextCreate),
+                "reuse": native.get(&NativePhase::ContextReuse), "prefill": prefill,
+                "batches": batches, "first_us": report.first_visible_us.unwrap(),
+                "completion_us": report.elapsed_us, "model": IDS[0], "file": super::FILES[0].1,
+                "native": env!("GEN2_LLAMA_REVISION"), "offload": offload,
+            });
+            writeln!(file, "{row}").unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs both pinned GGUFs and Metal"]
+fn title_explains_a_truncated_prompt_trace() {
+    use gen2::planning::{NativePhase, PrefillPolicy};
+    let (rt, model) = title_model();
+    let reply = model
+        .generate(title_prompt(80))
+        .max_tokens(CAP)
+        .greedy()
+        .reasoning(ThinkingMode::Off)
+        .prefill_policy(PrefillPolicy::Interruptible)
+        .run()
+        .unwrap();
+    let report = reply.execution_report().unwrap();
+    let analysis = after_release(&rt, report.request_id);
+    assert_eq!(report.prompt_tokens, Some(59));
+    let native = &analysis.native[&NativePhase::Prefill];
+    assert_eq!((native.calls, native.submitted_tokens), (15, Some(59)));
+    let stats = analysis.prefill.unwrap();
+    assert_eq!(stats.adaptive_steps, 15);
+    assert_eq!(stats.batch_tokens(), &[4; 8]);
+    assert_eq!(stats.last_batch_tokens(), Some(3));
+    assert_eq!(json!(analysis)["prefill"]["last_batch_tokens"], 3);
+    assert!(
+        analysis
+            .to_string()
+            .contains("Last reported adaptive batch 3 tokens")
+    );
 }

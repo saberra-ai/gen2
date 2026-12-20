@@ -29,7 +29,9 @@ Qwen on Metal with a cleared context finished 24 of 30 calls in under 100 ms. Ll
 
 On [open-ended title writing](../../benches/results/embedded/energy/replies/independent/titles/README.md), the ordinary and adjusted forecasts both met the error target on four of eight profiles. The adjustment improved three profiles, worsened two and left three unchanged. Qwen on Metal with a cleared context returned 27 of 30 single-line answers within 100 ms. Llama returned none within that time. All 240 held-out calls passed the format check. This does not measure relevance or originality.
 
-One greedy Llama Metal title changed across allocation paths. In three follow-up launches, fresh allocations produced both answers in each launch. Cleared allocations produced both in two launches. All 144 requests submitted the full 59-token prompt. The [control](../../benches/results/embedded/energy/replies/independent/titles/README.md#can-the-same-prompt-give-different-answers) confirms variation between fresh allocations after the same prompt. Its cause remains open.
+One greedy Llama Metal title changed across allocation paths. In three follow-up launches, fresh allocations produced both answers in each launch. Cleared allocations produced both in two launches. All 144 requests submitted the full 59-token prompt. The [control](../../benches/results/embedded/energy/replies/independent/titles/README.md#can-the-same-prompt-give-different-answers) confirms variation between fresh allocations after the same prompt. The original pair lacks a record of the exact batch sizes.
+
+In [360 native trials](../../benches/results/embedded/energy/replies/independent/titles/partitions/README.md), changing the split of the same 59 token IDs reversed the two leading scores at the second output token. Across 600 public calls, 43 returned the longer title. All 43 ended prefill with one or two tokens. With a cleared allocation and FirstText, 147 of 150 calls reached first text under 100 ms. No complete title finished under 100 ms in any arm. This single short prompt leaves the warm-session release target open.
 
 ## Checked one-shot inference
 

@@ -659,3 +659,154 @@ fn paired_backend_greedy() {
         );
     }
 }
+
+#[test]
+#[ignore = "native title logits, requires PIO_TEST_SECOND_MODEL (Llama 3.2 3B Q4_K_M) on Metal"]
+fn title_native_logits() {
+    use super::{LlamaSampler, LlamaToken, context_params};
+    use crate::backend::llama::engine::get_backend;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::{fs::File, io::Write};
+
+    const PARTITIONS: [&[usize]; 10] = [
+        &[8, 8, 8, 8, 8, 8, 8, 3],
+        &[8, 8, 8, 8, 8, 8, 9, 2],
+        &[8, 8, 8, 8, 8, 8, 10, 1],
+        &[8, 8, 8, 8, 8, 8, 11],
+        &[8, 8, 8, 9, 8, 9, 8, 1],
+        &[8, 8, 9, 8, 8, 8, 8, 2],
+        &[8, 9, 8, 9, 8, 9, 8],
+        &[16, 16, 16, 11],
+        &[32, 27],
+        &[59],
+    ];
+    let path = std::env::var_os("PIO_TEST_SECOND_MODEL").unwrap();
+    let file = hex::encode(crate::planning::artifact_digest(path.as_ref()).unwrap());
+    assert_eq!(
+        file,
+        "6c99cc00ae910f6a532a80022cb4bc1939094527a089c29294b841c0bd87f74d"
+    );
+    let backend = get_backend().unwrap();
+    let mut settings = control_settings();
+    settings.system.batch_size = Some(128);
+    settings.system.kv_cache_type = Some("f16".into());
+    let bundle = crate::backend::llama::loader::build_bundle(
+        &backend,
+        &LoadRequest {
+            model_path: path.into(),
+            ..Default::default()
+        },
+        &settings,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(bundle.offload.backend.as_deref(), Some("MTL"));
+    assert_eq!((bundle.offload.layers, bundle.offload.total), (29, 29));
+    let prompt_ids: Vec<i32> = serde_json::from_str(include_str!(
+        "../../../../benches/fixtures/embedded/llama-title-tokens.json"
+    ))
+    .unwrap();
+    assert_eq!(prompt_ids.len(), 59);
+    let vocab = 0..bundle.model.n_vocab();
+    assert!(prompt_ids.iter().all(|id| vocab.contains(id)));
+    let prompt = prompt_ids
+        .iter()
+        .copied()
+        .map(LlamaToken)
+        .collect::<Vec<_>>();
+    let params = context_params(&settings, 2048, 128).with_output_limits(1, 1);
+    let mut ctx = bundle.model.new_context(&backend, params).unwrap();
+    let mut batch = LlamaBatch::new(128, 1);
+    let mut output = File::create_new(std::env::var_os("GEN2_LOGITS_OUTPUT").unwrap()).unwrap();
+    for group in 0..12 {
+        let mut order = PARTITIONS;
+        order.rotate_left(group % PARTITIONS.len());
+        for partition in order {
+            ctx.clear_kv_cache();
+            ctx.synchronize();
+            let mut sampler = LlamaSampler::chain_simple([LlamaSampler::greedy()]);
+            let mut batches = Vec::new();
+            let mut start = 0;
+            for &width in partition {
+                batch.clear();
+                let chunk = &prompt[start..start + width];
+                for (offset, &token) in chunk.iter().enumerate() {
+                    let pos = start + offset;
+                    batch
+                        .add(token, pos as i32, &[0], pos + 1 == prompt.len())
+                        .unwrap();
+                }
+                ctx.decode(&mut batch).unwrap();
+                batches.push(batch.n_tokens());
+                start += width;
+                if start < prompt.len() {
+                    ctx.synchronize();
+                }
+            }
+
+            assert_eq!(start, prompt.len());
+            let mut steps = Vec::new();
+            let mut token_ids = Vec::new();
+            let mut text = String::new();
+            let mut decoder = encoding_rs::UTF_8.new_decoder();
+            for step in 0..3 {
+                let logits = ctx.get_logits_ith(batch.n_tokens() - 1);
+                let mut digest = Sha256::new();
+                let mut top = [(0, f32::NEG_INFINITY); 2];
+                for (id, &value) in logits.iter().enumerate() {
+                    digest.update(value.to_le_bytes());
+                    if value > top[1].1 {
+                        top[1] = (id as i32, value);
+                        if value > top[0].1 {
+                            top.swap(0, 1);
+                        }
+                    }
+                }
+                let sha256 = hex::encode(digest.finalize());
+                let candidates = top.map(|(id, logit)| {
+                    assert!(logit.is_finite());
+                    let piece = bundle
+                        .model
+                        .token_to_piece(
+                            LlamaToken(id),
+                            &mut encoding_rs::UTF_8.new_decoder(),
+                            true,
+                            None,
+                        )
+                        .unwrap();
+                    json!({"id":id, "piece":piece, "logit":logit})
+                });
+                let token = sampler.sample(&ctx, -1);
+                assert_eq!(token.0, top[0].0);
+                token_ids.push(token.0);
+                text.push_str(
+                    &bundle
+                        .model
+                        .token_to_piece(token, &mut decoder, false, None)
+                        .unwrap(),
+                );
+                steps.push(
+                    json!({"step":step, "top":candidates, "sha256":sha256, "token_id":token.0}),
+                );
+                if step < 2 {
+                    batch.clear();
+                    batch
+                        .add(token, (prompt.len() + step) as i32, &[0], true)
+                        .unwrap();
+                    ctx.decode(&mut batch).unwrap();
+                }
+            }
+            writeln!(
+                output,
+                "{}",
+                json!({
+                    "group":group, "file":file, "batches":batches, "offload":bundle.offload,
+                    "native_revision":env!("GEN2_LLAMA_REVISION"), "prompt_ids":prompt_ids,
+                    "steps":steps, "token_ids":token_ids, "text":text,
+                })
+            )
+            .unwrap();
+        }
+    }
+}

@@ -50,6 +50,8 @@ In a separate diagnostic each trial started with a fresh allocation and one of t
 
 In the first launch, two fresh allocations after the same shorter prompt gave different greedy answers. Cleared allocations also produced both answers. This rules out context reuse as a necessary condition for the variation. It does not establish a cause or prove that clearing is always correct. The separate control binary had SHA-256 `4ea6d31d2da133f987b796e53cbac6ebb6d46560c1060c4a6ff842d16b0dd853`. The first two control processes overlapped briefly with each other and the CPU benchmark. Compare their outputs only.
 
+A [follow-up with fixed prompt tokens](partitions/README.md) reproduced the change in the second output token by varying prompt batch sizes. The earlier captures lack the batch sizes needed to identify what happened on the original pair.
+
 ## Method
 
 The [native test](../../../../../../../tests/calibration_matrix/replies.rs) ran one release process per placement and model. Each process loaded resident Q4_K_M weights with a 2,048-token context, F16 KV, four CPU threads and an 8,192 MiB managed budget. CPU offloaded zero layers. Metal offloaded all 29. Sampling was greedy with reasoning off, an expected output of 12 tokens and a cap of 32. The same host ran other jobs including endurance tests. The Llama CPU holdout overlapped with builds and the Metal control, and caller p95 exceeded six seconds with a cleared context. These are contended timings. One launch per configuration cannot establish a speed advantage or a release guarantee.
