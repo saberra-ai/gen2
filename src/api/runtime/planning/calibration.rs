@@ -1,7 +1,7 @@
 use super::{Error, Model, Power, Request, Result};
 use crate::planning::{
     Calibration, CalibrationKey, ExecutionAnalysis, GenerationContext, Measurement, MemoryPeaks,
-    ReplyCatalogReview, RequestId,
+    ReplyCatalogReview, ReplyReview, RequestId,
 };
 use sha2::{Digest, Sha256};
 
@@ -251,21 +251,66 @@ impl Request {
         scope: CalibrationScope<'_>,
         max_tokens: usize,
     ) -> Result<ReplyCatalogReview> {
+        Ok(self.reply_review(table, scope, max_tokens)?.review)
+    }
+
+    /// Plan one fresh-session, cold-KV reply with the given turn limit.
+    /// Only the training suggestion may replace the static winner. The host
+    /// supplies an independent holdout workload on the same device.
+    pub fn plan_qualified_replies(
+        &self,
+        table: &Calibration,
+        scope: CalibrationScope<'_>,
+        holdout_workload: &str,
+        max_tokens: usize,
+    ) -> Result<super::LoadPlan> {
+        if holdout_workload.trim().is_empty() || holdout_workload.trim() == scope.workload.trim() {
+            return Err(Error::InvalidRequest(
+                "reply qualification needs a distinct holdout workload".into(),
+            ));
+        }
+        let holdout = CalibrationScope {
+            workload: holdout_workload,
+            ..scope
+        };
+        let decision = self
+            .reply_review(table, scope, max_tokens)?
+            .qualify(table, |id| self.reply_key(holdout, id, max_tokens))?;
+        self.bind_plan(
+            decision.plan,
+            decision.calibration_evidence,
+            decision.reply_qualification,
+        )
+    }
+
+    fn reply_key(
+        &self,
+        scope: CalibrationScope<'_>,
+        id: &str,
+        max_tokens: usize,
+    ) -> Result<CalibrationKey> {
+        let key = self.calibration_key(scope, id)?;
+        self.check_reply_limit(max_tokens, key.context_tokens)?;
+        Ok(key.for_reply(max_tokens))
+    }
+
+    fn reply_review(
+        &self,
+        table: &Calibration,
+        scope: CalibrationScope<'_>,
+        max_tokens: usize,
+    ) -> Result<ReplyReview> {
         if self.calibration.is_some() || self.requirements.min_quality.is_none() {
             return Err(Error::InvalidRequest(
                 "reply review needs an uncalibrated request with a quality floor".into(),
             ));
         }
-        ReplyCatalogReview::new(
+        ReplyReview::new(
             self.explain_detailed()?,
             table,
             max_tokens,
             self.completion_target,
-            |id| {
-                let key = self.calibration_key(scope, id)?;
-                self.check_reply_limit(max_tokens, key.context_tokens)?;
-                Ok(key.for_reply(max_tokens))
-            },
+            |id| self.reply_key(scope, id, max_tokens),
         )
     }
 }
@@ -840,6 +885,7 @@ mod tests {
             commits: vec![LoadCommit {
                 native: Default::default(),
                 calibration_evidence: None,
+                reply_qualification: None,
                 completion: None,
                 attempt: 1,
                 elapsed_us: 77,

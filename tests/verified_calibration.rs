@@ -1966,12 +1966,7 @@ fn checked_identifier_profile() {
     }
 }
 
-#[test]
-fn catalog_reply_advice_compares_each_eligible_variant_on_the_frozen_baseline() {
-    use gen2::planning::Request;
-    use serde_json::json;
-    use std::time::Duration;
-    let folder = tempfile::tempdir().unwrap();
+fn reply_catalog(folder: &tempfile::TempDir) -> [Candidate; 6] {
     let candidate = |id: &str, score, bytes| {
         let dir = folder.path().join(id);
         std::fs::create_dir(&dir).unwrap();
@@ -1983,14 +1978,23 @@ fn catalog_reply_advice_compares_each_eligible_variant_on_the_frozen_baseline() 
         };
         entry.quality(Task::Assistant, score)
     };
-    let catalog = [
+    [
         candidate("fast", 90, 4100),
         candidate("unseen", 90, 4200),
         candidate("control", 95, 4300),
         candidate("early", 90, 4400),
         candidate("excluded", 75, 4500),
         candidate("unchecked", 90, 4600),
-    ];
+    ]
+}
+
+#[test]
+fn catalog_reply_advice_compares_each_eligible_variant_on_the_frozen_baseline() {
+    use gen2::planning::Request;
+    use serde_json::json;
+    use std::time::Duration;
+    let folder = tempfile::tempdir().unwrap();
+    let catalog = reply_catalog(&folder);
     let rt = Runtime::builder().catalog(catalog.clone()).build().unwrap();
     let us = Duration::from_micros;
     let base = || {
@@ -2130,5 +2134,178 @@ fn catalog_reply_advice_compares_each_eligible_variant_on_the_frozen_baseline() 
             .review_verified_replies(&table, SCOPE, 32)
             .is_err()
     );
+    assert_eq!(rt.residency().resident_mb(), 0);
+}
+
+#[test]
+fn independent_reply_windows_can_veto_but_never_reselect() {
+    use gen2::planning::ReplyQualificationOutcome::{HoldoutRejected, NoSuggestion, Qualified};
+    use serde_json::json;
+    let folder = tempfile::tempdir().unwrap();
+    let catalog = reply_catalog(&folder);
+    let rt = Runtime::builder().catalog(catalog.clone()).build().unwrap();
+    let request = |rt: &Runtime| {
+        rt.auto()
+            .task(Task::Assistant)
+            .context(2048)
+            .min_quality(85)
+            .expected_output_tokens(8)
+            .completion_target(std::time::Duration::from_micros(10))
+    };
+    let r = request(&rt);
+    let baseline = r.explain_detailed().unwrap();
+    let holdout = CalibrationScope {
+        workload: "independent test family",
+        ..SCOPE
+    };
+    let profile = |scope, id, total| {
+        let key = r.calibration_key(scope, id).unwrap().for_reply(32);
+        let cost = CostSample {
+            setup_us: 1,
+            queue_us: 1,
+            first_visible_us: 3,
+            remaining_decode_us: total,
+            decode_intervals: 0,
+            validation_us: 0,
+            peak_bytes: 0,
+            energy_microjoules: Some(100),
+        };
+        let sample = json!({"reply":cost,"peaks":{"managed_bytes":null,"process_bytes":null}});
+        json!({"key":key,"observations":vec![sample;60]})
+    };
+    let entries = json!([
+        profile(SCOPE, "control", 100),
+        profile(SCOPE, "fast", 10),
+        profile(SCOPE, "early", 40),
+        profile(holdout, "control", 100),
+        profile(holdout, "fast", 20),
+        profile(holdout, "early", 8),
+    ]);
+    let import = |rows: &serde_json::Value| {
+        let data = json!({"version":3,"entries":rows});
+        Calibration::import(&serde_json::to_vec(&data).unwrap(), 6).unwrap()
+    };
+    let plan = |rows: &serde_json::Value| {
+        r.plan_qualified_replies(&import(rows), SCOPE, holdout.workload, 32)
+    };
+    let preview = plan(&entries).unwrap().explain_detailed();
+    let qualification = preview.reply_qualification.as_ref().unwrap();
+    assert_eq!(qualification.outcome, Qualified);
+    assert!(
+        preview
+            .to_string()
+            .contains("Holdout  RankByReply, selected fast")
+    );
+    assert_eq!(qualification.max_tokens, 32);
+    assert_eq!(qualification.control_id, "control");
+    assert_eq!(qualification.suggested_challenger.as_deref(), Some("fast"));
+    assert_eq!(qualification.comparisons.len(), 4);
+    assert_eq!(
+        qualification.holdout.as_ref().unwrap().review.challenger_id,
+        "fast"
+    );
+    assert_eq!(preview.plan.selected(), Some("fast"));
+    let pair = request(&rt)
+        .candidates([catalog[0].clone(), catalog[2].clone()])
+        .calibrate_verified_replies(&import(&entries), SCOPE, "control", "fast", 32)
+        .unwrap()
+        .explain_detailed()
+        .unwrap();
+    assert_eq!(preview.plan.selected(), pair.plan.selected());
+    assert_eq!(preview.plan.calibration, pair.plan.calibration);
+    for (actual, expected) in preview.plan.candidates.iter().zip(&pair.plan.candidates) {
+        assert_eq!(actual.id, expected.id);
+        assert_eq!(actual.costs, expected.costs);
+        assert_eq!(actual.outranked_by, expected.outranked_by);
+    }
+    assert_eq!(preview.completion, pair.completion);
+    assert_eq!(preview.calibration_evidence, pair.calibration_evidence);
+    assert_eq!(r.explain_detailed().unwrap(), baseline);
+    let display = serde_json::to_string(&preview).unwrap();
+    for hidden in [
+        SCOPE.device,
+        SCOPE.workload,
+        holdout.workload,
+        folder.path().to_str().unwrap(),
+    ] {
+        assert!(!display.contains(hidden));
+    }
+    let fallback = |data: &serde_json::Value, expected| {
+        let view = plan(data).unwrap().explain_detailed();
+        assert_eq!(view.plan, baseline.plan);
+        assert_eq!(view.completion, baseline.completion);
+        assert!(view.calibration_evidence.is_none());
+        let gate = view.reply_qualification.unwrap();
+        assert_eq!(gate.outcome, expected);
+        gate.holdout
+    };
+    let mut sparse = entries.clone();
+    sparse[4]["observations"].as_array_mut().unwrap().pop();
+    let rejected = fallback(&sparse, HoldoutRejected).unwrap();
+    assert!(
+        plan(&sparse)
+            .unwrap()
+            .explain_detailed()
+            .to_string()
+            .contains("Holdout  InsufficientEvidence")
+    );
+    assert_eq!(
+        rejected.review.recommendation,
+        Recommendation::InsufficientEvidence
+    );
+    for error in ["Failed", "Cancelled"] {
+        let mut failed = entries.clone();
+        failed[4]["observations"][59] = json!(error);
+        let rejected = fallback(&failed, HoldoutRejected).unwrap();
+        assert_eq!(rejected.review.recommendation, Recommendation::Unreliable);
+    }
+    let mut energy = entries.clone();
+    energy[4]["observations"][30]["reply"]["energy_microjoules"] = json!(251);
+    assert_eq!(
+        fallback(&energy, HoldoutRejected)
+            .unwrap()
+            .review
+            .recommendation,
+        Recommendation::KeepControl
+    );
+    let mut unsafe_choice = entries.clone();
+    unsafe_choice[4]["observations"][17]["peaks"]["managed_bytes"] = json!(u64::MAX);
+    assert!(matches!(
+        fallback(&unsafe_choice, HoldoutRejected)
+            .unwrap()
+            .review
+            .recommendation,
+        Recommendation::MemoryLimit { .. }
+    ));
+    for control in [0, 3] {
+        let mut unsafe_control = entries.clone();
+        unsafe_control[control]["observations"][0]["peaks"]["process_bytes"] = json!(u64::MAX);
+        let data = import(&unsafe_control);
+        assert!(plan(&unsafe_control).is_err());
+        assert!(
+            request(&rt)
+                .candidates([catalog[2].clone()])
+                .plan_qualified_replies(&data, SCOPE, holdout.workload, 32)
+                .is_err()
+        );
+    }
+    let empty = r
+        .plan_qualified_replies(&Calibration::new(6), SCOPE, holdout.workload, 32)
+        .unwrap()
+        .explain_detailed();
+    assert_eq!(empty.plan, baseline.plan);
+    let gate = empty.reply_qualification.unwrap();
+    assert_eq!(gate.outcome, NoSuggestion);
+    assert!(gate.holdout.is_none());
+    for bad in ["", "  ", SCOPE.workload, &format!(" {} ", SCOPE.workload)] {
+        assert!(
+            r.plan_qualified_replies(&import(&entries), SCOPE, bad, 32)
+                .is_err()
+        );
+    }
+    let changed = r
+        .plan_qualified_replies(&import(&entries), SCOPE, holdout.workload, 31)
+        .unwrap();
+    assert_eq!(changed.explanation(), &baseline.plan);
     assert_eq!(rt.residency().resident_mb(), 0);
 }

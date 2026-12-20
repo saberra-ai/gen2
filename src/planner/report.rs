@@ -119,6 +119,9 @@ pub struct LoadCommit {
     pub calibration_evidence: Option<Box<super::CalibrationEvidence>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion: Option<super::CompletionRanking>,
+    /// Training and holdout decisions for an opt-in fresh-session reply plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_qualification: Option<Box<super::ReplyQualification>>,
 }
 
 /// Action taken on a local turn because of host emergency memory pressure.

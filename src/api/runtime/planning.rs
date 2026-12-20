@@ -10,8 +10,8 @@ use super::{
 use crate::model::RequestCapabilities as Caps;
 use crate::planning::{
     Alternative, Backend, CalibrationEvidence, ContextScore, Costs, Decision, DetailedExplanation,
-    Explanation, KvType, LoadSnapshot, PairMode, Power, Reason, Requirements, Speculation, Task,
-    TaskQuality,
+    Explanation, KvType, LoadSnapshot, PairMode, Power, Reason, ReplyQualification, Requirements,
+    Speculation, Task, TaskQuality,
 };
 use crate::residency_policy::ModelMemoryPlan;
 pub use calibration::{CalibrationScope, CalibrationTrial, TrialOutcome, TrialSkip};
@@ -437,6 +437,7 @@ impl<'a> ObservedFiles<'a> {
 struct Observation {
     explanation: Explanation,
     selected: Option<Selection>,
+    challengers: BTreeMap<String, Selection>,
 }
 
 /// A runtime-bound, non-reserving plan. Only the explanation is serializable.
@@ -445,6 +446,7 @@ pub struct LoadPlan {
     explanation: Explanation,
     completion_target: Option<Duration>,
     calibration_evidence: Option<Box<CalibrationEvidence>>,
+    reply_qualification: Option<Box<ReplyQualification>>,
     selected: Selection,
     action: Option<Degradation>,
     policy: DegradationPolicy,
@@ -464,11 +466,13 @@ impl LoadPlan {
     }
     /// Inspect the same targets and cost estimates frozen by the request.
     pub fn explain_detailed(&self) -> DetailedExplanation {
-        DetailedExplanation::new(
+        let mut detail = DetailedExplanation::new(
             self.explanation.clone(),
             self.calibration_evidence.clone(),
             self.completion_target,
-        )
+        );
+        detail.reply_qualification = self.reply_qualification.clone();
+        detail
     }
 
     pub fn calibration_evidence(&self) -> Option<&CalibrationEvidence> {
@@ -627,6 +631,7 @@ impl Runtime {
                     .map(crate::planning::NativeRecorder::snapshot)
                     .unwrap_or_default(),
                 calibration_evidence: plan.calibration_evidence.clone(),
+                reply_qualification: plan.reply_qualification.clone(),
                 completion: plan.explanation.completion_ranking(plan.completion_target),
                 admission,
             });
@@ -879,20 +884,38 @@ impl Request {
     }
 
     pub fn plan(&self) -> Result<LoadPlan> {
+        let explanation = &self.observe()?.explanation;
+        self.bind_plan(explanation.clone(), self.evidence_for(explanation), None)
+    }
+
+    fn bind_plan(
+        &self,
+        explanation: Explanation,
+        calibration_evidence: Option<Box<CalibrationEvidence>>,
+        reply_qualification: Option<Box<ReplyQualification>>,
+    ) -> Result<LoadPlan> {
         let observation = self.observe()?;
-        let selected = observation.selected.clone().ok_or_else(|| {
-            Error::InvalidRequest(if observation.explanation.candidates.is_empty() {
+        let selected = if explanation.selected() == observation.explanation.selected() {
+            observation.selected.as_ref()
+        } else {
+            explanation
+                .selected()
+                .and_then(|id| observation.challengers.get(id))
+        }
+        .ok_or_else(|| {
+            Error::InvalidRequest(if explanation.candidates.is_empty() {
                 "install an approved local GGUF with Runtime::builder().catalog(...)".into()
             } else {
                 "no eligible local model, inspect request.explain() for reasons".into()
             })
         })?;
         Ok(LoadPlan {
-            calibration_evidence: self.evidence_for(&observation.explanation),
+            calibration_evidence,
+            reply_qualification,
             completion_target: self.completion_target,
             origin: Arc::downgrade(&self.runtime.inner),
-            explanation: observation.explanation.clone(),
-            selected,
+            explanation,
+            selected: selected.clone(),
             action: None,
             policy: DegradationPolicy::default(),
         })
@@ -1107,9 +1130,24 @@ impl Request {
         }
         explanation.explain_ranking(self.completion_target);
         let selected = explanation.selected().and_then(|id| selections.remove(id));
+        if reclaim.is_some()
+            || self.calibration.is_some()
+            || req.min_quality.is_none()
+            || req.expected_output_tokens.unwrap_or_default() == 0
+            || selected.is_none()
+        {
+            selections.clear();
+        } else {
+            for candidate in &explanation.candidates {
+                if !candidate.reasons.is_empty() || candidate.verified_sha256.is_none() {
+                    selections.remove(&candidate.id);
+                }
+            }
+        }
         Ok(Observation {
             explanation,
             selected,
+            challengers: selections,
         })
     }
 

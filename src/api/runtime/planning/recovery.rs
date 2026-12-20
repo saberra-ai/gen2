@@ -277,6 +277,7 @@ impl Request {
         let observation = next.evaluate_catalog(Some((action, primary)))?;
         Ok(observation.selected.map(|selected| LoadPlan {
             calibration_evidence: None,
+            reply_qualification: None,
             completion_target: self.completion_target,
             selected,
             origin: Arc::downgrade(&self.runtime.inner),

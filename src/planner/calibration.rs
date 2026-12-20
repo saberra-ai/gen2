@@ -611,7 +611,7 @@ impl MemoryPeaks {
         self.process_bytes = self.process_bytes.max(other.process_bytes);
     }
 
-    fn exceeds(self, limits: &super::LoadSnapshot) -> bool {
+    pub(super) fn exceeds(self, limits: &super::LoadSnapshot) -> bool {
         const MIB: u64 = 1024 * 1024;
         self.managed_bytes
             .is_some_and(|n| n.div_ceil(MIB) > limits.quota_mb)

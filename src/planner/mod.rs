@@ -101,9 +101,10 @@ pub(crate) use report::{History, Recording};
 pub use selection::{
     Alternative, Backend, CompletionEstimate, CompletionRanking, ContextReservation, Costs,
     DetailedExplanation, Explanation, KvType, Power, Preference, ReplyCatalogReview,
-    ReplyComparison, Requirements, Speculation, Task,
+    ReplyComparison, ReplyQualification, ReplyQualificationOutcome, Requirements, Speculation,
+    Task,
 };
-pub(crate) use selection::{ContextScore, TaskQuality};
+pub(crate) use selection::{ContextScore, ReplyReview, TaskQuality};
 
 /// Independent reasons a candidate cannot be admitted in the observed state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

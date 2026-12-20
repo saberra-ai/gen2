@@ -400,6 +400,9 @@ pub struct DetailedExplanation {
     pub calibration_evidence: Option<Box<super::CalibrationEvidence>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion: Option<CompletionRanking>,
+    /// Training and holdout decisions for an opt-in fresh-session reply plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_qualification: Option<Box<ReplyQualification>>,
 }
 
 impl DetailedExplanation {
@@ -413,6 +416,7 @@ impl DetailedExplanation {
             plan,
             calibration_evidence,
             completion,
+            reply_qualification: None,
         }
     }
 }
@@ -422,6 +426,25 @@ impl fmt::Display for DetailedExplanation {
         self.plan.format_preview(f, self.completion.as_ref())?;
         if let Some(evidence) = &self.calibration_evidence {
             write!(f, "{evidence}")?;
+        }
+        if let Some(gate) = &self.reply_qualification {
+            writeln!(
+                f,
+                "Reply qualification  {:?}, cap {} tokens, control {}, suggestion {}",
+                gate.outcome,
+                gate.max_tokens,
+                gate.control_id,
+                gate.suggested_challenger.as_deref().unwrap_or("none")
+            )?;
+            if let Some(row) = &gate.holdout {
+                let selected = row.selected.as_deref().unwrap_or("none");
+                match row.review.recommendation {
+                    super::Recommendation::RankByReply { .. } => {
+                        writeln!(f, "Holdout  RankByReply, selected {selected}")?
+                    }
+                    reason => writeln!(f, "Holdout  {reason:?}, selected {selected}")?,
+                }
+            }
         }
         Ok(())
     }
@@ -453,7 +476,33 @@ pub struct ReplyComparison {
     pub selected: Option<String>,
 }
 
-impl ReplyCatalogReview {
+/// The training review and the independent check of its single suggestion.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct ReplyQualification {
+    pub max_tokens: usize,
+    pub control_id: String,
+    pub suggested_challenger: Option<String>,
+    pub comparisons: Vec<ReplyComparison>,
+    pub holdout: Option<ReplyComparison>,
+    pub outcome: ReplyQualificationOutcome,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum ReplyQualificationOutcome {
+    NoSuggestion,
+    HoldoutRejected,
+    Qualified,
+}
+
+pub(crate) struct ReplyReview {
+    pub(crate) review: ReplyCatalogReview,
+    control_key: CalibrationKey,
+    suggestion: Option<DetailedExplanation>,
+}
+
+impl ReplyReview {
     pub(crate) fn new(
         baseline: DetailedExplanation,
         table: &Calibration,
@@ -468,48 +517,131 @@ impl ReplyCatalogReview {
         let control_key = key(&control.id)?;
         let mut comparisons = Vec::new();
         let mut best = None;
+        let mut suggestion = None;
         for challenger in plan.eligible().filter(|a| a.id != control.id) {
-            let comparison = match key(&challenger.id) {
-                Ok(challenger_key) => {
-                    let pair = Pair::new(
-                        table,
-                        (&control.id, control_key),
-                        (&challenger.id, challenger_key),
-                        plan.requirements.first_visible_target,
-                        PairMode::Replies { max_tokens },
-                    );
-                    ReplyComparison::project(pair, plan, control, challenger, target)
-                }
-                Err(_) => ReplyComparison::incompatible(control, challenger),
+            let Ok(challenger_key) = key(&challenger.id) else {
+                comparisons.push(ReplyComparison::incompatible(control, challenger));
+                continue;
             };
-            if comparison.review.applied
-                && comparison.selected.as_deref() == Some(challenger.id.as_str())
-            {
+            let (comparison, projected) = ReplyComparison::project(
+                table,
+                plan,
+                (control, control_key),
+                (challenger, challenger_key),
+                max_tokens,
+                target,
+            );
+            if comparison.challenger_won() {
                 let rank = challenger.rank(&plan.requirements, Some(&comparison.review), target);
                 if best.as_ref().is_none_or(|prior| rank < *prior) {
                     best = Some(rank);
+                    suggestion = Some(DetailedExplanation::new(
+                        projected,
+                        comparison.evidence.map(Box::new),
+                        target,
+                    ));
                 }
             }
             comparisons.push(comparison);
         }
         let suggested_challenger = best.map(|rank| rank.id.to_owned());
         Ok(Self {
+            review: ReplyCatalogReview {
+                baseline,
+                max_tokens,
+                comparisons,
+                suggested_challenger,
+            },
+            control_key,
+            suggestion,
+        })
+    }
+
+    pub(crate) fn qualify(
+        self,
+        table: &Calibration,
+        key: impl Fn(&str) -> crate::Result<CalibrationKey>,
+    ) -> crate::Result<DetailedExplanation> {
+        use ReplyQualificationOutcome::*;
+        let ReplyCatalogReview {
             baseline,
             max_tokens,
             comparisons,
             suggested_challenger,
-        })
+        } = self.review;
+        let target = baseline.completion.as_ref().map(|ranking| ranking.target);
+        let control = baseline.plan.winner(target).expect("review has a control");
+        let control_id = control.id.clone();
+        let holdout_key = key(&control_id)?;
+        let snapshot = &control
+            .admission
+            .as_ref()
+            .expect("eligible control")
+            .snapshot;
+        if [self.control_key, holdout_key].into_iter().any(|k| {
+            table
+                .memory_peaks(k)
+                .is_some_and(|peaks| peaks.exceeds(snapshot))
+        }) {
+            return Err(crate::Error::InvalidRequest(
+                "reply control exceeds a measured memory limit".into(),
+            ));
+        }
+        let (mut decision, holdout, outcome) = if let Some(training) = self.suggestion {
+            let id = training.plan.selected().expect("suggestion has a winner");
+            let challenger = baseline
+                .plan
+                .eligible()
+                .find(|a| a.id == id)
+                .expect("eligible suggestion");
+            let (row, _) = ReplyComparison::project(
+                table,
+                &baseline.plan,
+                (control, holdout_key),
+                (challenger, key(id)?),
+                max_tokens,
+                target,
+            );
+            if row.challenger_won() {
+                (training, Some(row), Qualified)
+            } else {
+                (baseline, Some(row), HoldoutRejected)
+            }
+        } else {
+            (baseline, None, NoSuggestion)
+        };
+        decision.reply_qualification = Some(Box::new(ReplyQualification {
+            max_tokens,
+            control_id,
+            suggested_challenger,
+            comparisons,
+            holdout,
+            outcome,
+        }));
+        Ok(decision)
     }
 }
 
 impl ReplyComparison {
+    fn challenger_won(&self) -> bool {
+        self.review.applied && self.selected.as_ref() == Some(&self.review.challenger_id)
+    }
+
     fn project(
-        pair: Pair,
+        table: &Calibration,
         baseline: &Explanation,
-        control: &Alternative,
-        challenger: &Alternative,
+        (control, control_key): (&Alternative, CalibrationKey),
+        (challenger, challenger_key): (&Alternative, CalibrationKey),
+        max_tokens: usize,
         target: Option<Duration>,
-    ) -> Self {
+    ) -> (Self, Explanation) {
+        let pair = Pair::new(
+            table,
+            (&control.id, control_key),
+            (&challenger.id, challenger_key),
+            baseline.requirements.first_visible_target,
+            PairMode::Replies { max_tokens },
+        );
         let mut plan = Explanation {
             version: baseline.version,
             pinned: baseline.pinned,
@@ -518,12 +650,20 @@ impl ReplyComparison {
             candidates: vec![control.clone(), challenger.clone()],
             calibration: None,
         };
-        pair.evaluate(&mut plan, target);
-        Self {
-            selected: plan.winner(target).map(|winner| winner.id.clone()),
-            evidence: pair.evidence_for(&plan).map(|e| *e),
-            review: plan.calibration.expect("pair evaluation records a review"),
+        for candidate in &mut plan.candidates {
+            candidate.outranked_by = None;
         }
+        pair.evaluate(&mut plan, target);
+        plan.explain_ranking(target);
+        let comparison = Self {
+            selected: plan.selected().map(str::to_owned),
+            evidence: pair.evidence_for(&plan).map(|e| *e),
+            review: plan
+                .calibration
+                .clone()
+                .expect("pair evaluation records a review"),
+        };
+        (comparison, plan)
     }
 
     fn incompatible(control: &Alternative, challenger: &Alternative) -> Self {
