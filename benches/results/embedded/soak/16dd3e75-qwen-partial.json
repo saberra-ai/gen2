@@ -1,0 +1,147 @@
+{
+  "status": "partial_growth_detected",
+  "teardown_observed": false,
+  "revision": "16dd3e7536a4e7a98907762d05afec6938ce53a3",
+  "prefix_sha256": "5ea99efafae7e7aff6a3c820e9a4d41da0cae5c7c56bef36519d7f4d4f6503f9",
+  "warm_rss_kib": 174624,
+  "hourly": [
+    {
+      "hour": 0,
+      "cycles": 566,
+      "min_rss_kib": 203984,
+      "median_rss_kib": 222912.0,
+      "max_rss_kib": 232896,
+      "minimum_cycle": 1,
+      "threads": [
+        6,
+        7
+      ]
+    },
+    {
+      "hour": 1,
+      "cycles": 542,
+      "min_rss_kib": 222832,
+      "median_rss_kib": 224720.0,
+      "max_rss_kib": 225152,
+      "minimum_cycle": 567,
+      "threads": [
+        6,
+        7
+      ]
+    },
+    {
+      "hour": 2,
+      "cycles": 524,
+      "min_rss_kib": 225120,
+      "median_rss_kib": 225136.0,
+      "max_rss_kib": 241824,
+      "minimum_cycle": 1113,
+      "threads": [
+        6,
+        7
+      ]
+    },
+    {
+      "hour": 3,
+      "cycles": 561,
+      "min_rss_kib": 231808,
+      "median_rss_kib": 231824,
+      "max_rss_kib": 231840,
+      "minimum_cycle": 1714,
+      "threads": [
+        6,
+        7
+      ]
+    }
+  ],
+  "first_failure": {
+    "cycle": 2194,
+    "elapsed_ms": 14403514,
+    "pressure_trims": 2194,
+    "cache_resumes": 2193,
+    "analyzed": 6582,
+    "owners": {
+      "controllers": {
+        "created": 2,
+        "released": 1
+      },
+      "llama_contexts": {
+        "created": 10975,
+        "released": 10975
+      },
+      "llama_models": {
+        "created": 4390,
+        "released": 4390
+      },
+      "llama_pullers": {
+        "created": 17560,
+        "released": 17560
+      },
+      "llama_sessions": {
+        "created": 15365,
+        "released": 15365
+      },
+      "model_handles": {
+        "created": 2,
+        "released": 1
+      },
+      "reservations": {
+        "created": 4390,
+        "released": 4390
+      },
+      "runtimes": {
+        "created": 2,
+        "released": 1
+      },
+      "streams": {
+        "created": 17560,
+        "released": 17560
+      },
+      "utility_workers": {
+        "created": 2,
+        "released": 1
+      }
+    }
+  },
+  "idle_descriptors": 8,
+  "idle_mb": 0,
+  "idle_kv_bytes": 0,
+  "leaks_after_cycle_2230": [
+    "Process 29225: 29561 nodes malloced for 34238 KB",
+    "Process 29225: 0 leaks for 0 total leaked bytes."
+  ],
+  "vmmap_summary": [
+    {
+      "after_cycle": 2230,
+      "ps_rss_kib": 231824,
+      "empty_region_resident": {
+        "MALLOC_LARGE": "57.7M",
+        "MALLOC_SMALL": "56.9M"
+      }
+    },
+    {
+      "after_cycle": 2231,
+      "ps_rss_kib": 231824,
+      "empty_region_resident": {
+        "MALLOC_LARGE": "57.7M",
+        "MALLOC_SMALL": "52.9M"
+      }
+    },
+    {
+      "after_cycle": 2232,
+      "ps_rss_kib": 231824,
+      "empty_region_resident": {
+        "MALLOC_LARGE": "57.7M",
+        "MALLOC_SMALL": "52.9M"
+      }
+    },
+    {
+      "after_cycle": 2233,
+      "ps_rss_kib": 231824,
+      "empty_region_resident": {
+        "MALLOC_LARGE": "57.7M",
+        "MALLOC_SMALL": "52.9M"
+      }
+    }
+  ]
+}

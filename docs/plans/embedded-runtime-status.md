@@ -467,6 +467,21 @@ The [Rust wrapper](../../vendor/llama-cpp-2/src/model.rs) transferred a C string
 
 The [repaired smoke run](../../benches/results/embedded/soak/token-buffer-fixed.jsonl) reported zero leaks at exit. Its release executable had SHA-256 `8da6c1a3e4195b3cd2ed0d807f20eaa42c1abe515db33f638d8e4e4786880d01`. RSS after teardown remained 48,400 KiB above the warmed baseline. Allocation tracking changes the measured sizes. The original pilot cannot qualify this repair. The 24-hour and 72-hour gates remain open.
 
+### The repaired Qwen pilot also failed the memory check
+
+The [partial observation at 16dd3e75](../../benches/results/embedded/soak/16dd3e75-qwen-partial.json) used the same repaired executable with pressure, analysis and context reuse enabled. Cycle 2,194 closed the fourth hour and triggered the existing RSS rule. The retained failure prevents a passing result even if memory later falls. Teardown is still pending.
+
+| Elapsed hours | Timed cycles | Minimum RSS KiB | Median RSS KiB | Maximum RSS KiB |
+| --- | ---: | ---: | ---: | ---: |
+| 0–1 | 566 | 203,984 | 222,912 | 232,896 |
+| 1–2 | 542 | 222,832 | 224,720 | 225,152 |
+| 2–3 | 524 | 225,120 | 225,136 | 241,824 |
+| 3–4 | 561 | 231,808 | 231,824 | 231,840 |
+
+All 10,975 tracked contexts, 15,365 native sessions and 4,390 native models had matching releases at the failure checkpoint. Idle managed charges and KV bytes were zero. Descriptors stayed at eight and threads varied between six and seven.
+
+During cooldown after cycle 2,230, macOS `leaks --noContent` reported zero leaked bytes. Four successive `vmmap -summary` readings showed 57.7 MiB resident in `MALLOC_LARGE (empty)` and 52.9–56.9 MiB in `MALLOC_SMALL (empty)`. These samples show which regions were resident after the increase. They cannot establish what grew over the preceding four hours. Capture comparable region samples from warmup through teardown on the next diagnostic run.
+
 ## Temporary requests before eviction
 
 The [mixed soak](../../benches/soak/README.md#check-temporary-requests-before-eviction) held one conversation open with two available session slots in total. Before evicting anything, it checked three temporary calls. One hit a one-token limit, one was cancelled after visible text and one lost its reader after visible text. At each checkpoint only the conversation's session and context remained. The continuation reused 73 tokens on Qwen and 90 on Llama. The probe allows five seconds for asynchronous cleanup. These counts cannot establish how quickly cancellation released compute.
