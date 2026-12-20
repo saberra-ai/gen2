@@ -239,6 +239,20 @@ window before choosing among them. A retry at a smaller window uses that
 window's estimates. The [workload tests](../tests/workload_quality.rs) cover
 fixed and open windows, an exact resident hit and a retry with a smaller budget.
 
+### Account for Metal startup
+
+On Apple platforms with the embedded Metal build and CMake 3.19 or newer,
+an explicit `gpu_layers(0)` keeps auxiliary operations on the CPU. Device
+discovery still runs. The first Metal context compiles the shared kernel
+library. A later GPU request can use the same process. Leave placement
+automatic or request GPU layers when you want Metal.
+
+Include first-use compilation in cold measurements and distinguish it from
+later launches with a populated driver cache. A CPU warmup leaves that cost
+for the first GPU request. The [startup experiment](../benches/results/embedded/hosts/windows/startup/README.md)
+separates verification, model load and generation. The planner uses separate
+calibration identities for eager and deferred Metal builds.
+
 ### Price a load separately from a resident hit
 
 When only the warm measurement is known, attach it with `Candidate::resident_costs`. A fresh request will leave that configuration's estimate unknown after eviction. Use `cold_costs` when the model needs loading. Include the load in the cold first-visible time and energy. Both estimates should cover the same task, device and configuration.

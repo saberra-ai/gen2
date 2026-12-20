@@ -20,6 +20,18 @@ class WindowCosts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "quality floor"):
             replay(self.fit, self.routed, require_floor=True)
 
+    def test_deferred_metal_repeat_has_an_independent_scorecard(self):
+        folder = Path(__file__).parent / "results/embedded/hosts/windows/startup"
+        fit = read(folder / "fit.jsonl")
+        routed = read(folder / "route.jsonl")
+        self.assertNotEqual(fit[0]["binary"], self.fit[0]["binary"])
+        with self.assertRaisesRegex(ValueError, "binary"):
+            replay(self.fit, routed)
+        data = replay(fit, routed)
+        self.assertEqual([g["correct"] for g in data["groups"]], [2] * 4)
+        with self.assertRaisesRegex(ValueError, "quality floor"):
+            replay(fit, routed, require_floor=True)
+
     def test_cannot_borrow_timing_from_another_window(self):
         def choices(row):
             return row["trace"]["attempts"][0]["explanation"]["candidates"]

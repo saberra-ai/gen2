@@ -129,7 +129,10 @@ impl Request {
         settings.system.dflash2 = None;
         Ok(CalibrationKey {
             environment: fingerprint((
-                "gen2.llama.environment.v1",
+                match option_env!("GEN2_LAZY_METAL") {
+                    Some(_) => "gen2.llama.environment.v2.lazy-metal",
+                    None => "gen2.llama.environment.v1",
+                },
                 scope.device,
                 std::env::consts::OS,
                 std::env::consts::ARCH,

@@ -473,6 +473,7 @@ fn main() {
             "GEN2_LLAMA_PREBUILT conflicts with GEN2_LLAMA_EXPORT"
         );
         native_package("consume", &directory);
+        println!("cargo:gen2_lazy_metal=1");
         link_apple(&AppleVariant::MacOS);
         return;
     }
@@ -875,6 +876,11 @@ fn main() {
 
     if matches!(target_os, TargetOs::Apple(_)) {
         config.define("GGML_BLAS", "OFF");
+        println!("cargo:rerun-if-changed=lazy-metal.cmake");
+        config.define(
+            "CMAKE_PROJECT_llama.cpp_INCLUDE",
+            Path::new(&manifest_dir).join("lazy-metal.cmake"),
+        );
     }
 
     // watchOS has no Metal framework, so disable the Metal backend there.
@@ -1175,6 +1181,16 @@ fn main() {
         .very_verbose(std::env::var("CMAKE_VERBOSE").is_ok());
 
     let build_dir = config.build();
+    if matches!(target_os, TargetOs::Apple(_)) {
+        let cache = std::fs::read_to_string(out_dir.join("build/CMakeCache.txt"))
+            .expect("cannot read the configured native build");
+        if cache
+            .lines()
+            .any(|line| line == "GEN2_LAZY_METAL:INTERNAL=ON")
+        {
+            println!("cargo:gen2_lazy_metal=1");
+        }
+    }
 
     if cfg!(feature = "dynamic-backends") {
         println!("cargo:backends_dir={}", out_dir.join("backends").display());

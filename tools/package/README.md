@@ -49,7 +49,7 @@ with the one Rust received from the build script.
 ## Build and reuse a local native package
 
 These commands require an Apple silicon Mac, Python 3, Xcode command line
-tools, and an initialized source checkout. Install CMake for the source
+tools, an initialized source checkout and CMake 3.19 or newer for the source
 build. Populate Cargo's cache first. Use the same deployment target and
 toolchain for both builds. Choose a fresh directory for each export.
 
@@ -75,6 +75,26 @@ assert source["reply"] == prebuilt["reply"] == unseeded["reply"]
 print(source["reply"])
 PY
 ```
+
+Check the generated Metal source on a Mac with a real Metal device. From
+the repository root, after the source build above, run the following with
+the same deployment target. The test creates and frees an unused device,
+simulates a compiler failure, then races 16 callers through the initial
+load and the retry path. They must share one library.
+
+```sh
+set -eu
+device=$(find "$work/source/target/debug/build" -name gen2-metal-device.m -print -quit)
+test -n "$device"
+sh tools/package/test_metal.sh "$(dirname "$(dirname "$device")")"
+cargo test --release --offline --locked --test metal_startup -- --ignored
+```
+
+The [runtime test](../../tests/metal_startup.rs) needs a fresh process and
+the pinned Qwen file. It runs CPU and Metal twice in order and checks the
+actual offload and kernel library initialization count. The package identity
+covers the CMake hook. Regenerate older native packages after updating the
+wrappers.
 
 Set `GEN2_LLAMA_PREBUILT` to that absolute directory in the host's Cargo
 environment. Unset it to compile from source. A mismatch stops the build.

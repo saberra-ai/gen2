@@ -67,6 +67,13 @@ pub(crate) fn build_bundle(
     };
     if let Some(gpu_layers) = gpu_layers {
         model_params = model_params.with_n_gpu_layers(gpu_layers);
+        // Zero layer offload alone still creates a Metal context for auxiliary operations.
+        if gpu_layers == 0 && cfg!(target_vendor = "apple") {
+            model_params = model_params
+                .with_devices(&[])
+                .context("restricting the model to CPU devices")
+                .map_err(ExecError::Other)?;
+        }
     }
 
     let model = LlamaModel::load_from_file(backend, &req.model_path, &model_params)
