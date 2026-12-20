@@ -547,3 +547,115 @@ fn retained_lookup_discards_undelivered_verified_tokens() {
         engine.end_session(session.id).unwrap();
     }
 }
+
+#[test]
+#[ignore = "paired native backend greedy sampling, requires PIO_TEST_MODEL and an idle reference device"]
+fn paired_backend_greedy() {
+    use super::{LlamaContext, LlamaSampler, context_params};
+    use crate::backend::llama::engine::get_backend;
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::AtomicBool;
+
+    const WARMUPS: usize = 2;
+    const CHECKPOINTS: [usize; 3] = [1, 16, 64];
+    let reps: usize = std::env::var("GEN2_CONTROL_PAIRS").map_or(10, |s| s.parse().unwrap());
+    assert!((1..=1000).contains(&reps));
+    let engine = Engine::new();
+    let settings = control_settings();
+    engine.upload_settings(settings.clone()).unwrap();
+    engine
+        .load_model(LoadRequest {
+            model_path: std::env::var_os("PIO_TEST_MODEL").unwrap().into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let session = engine
+        .start_with_cancel(
+            SessionSpec {
+                messages: vec![Message::user(PROMPT)],
+                thinking: ThinkingMode::Off,
+                ..Default::default()
+            },
+            &AtomicBool::new(false),
+            true,
+            None,
+        )
+        .unwrap();
+    let bundle = session.bundle.clone();
+    let prefill = session.state.lock().take().unwrap().prefill.unwrap();
+    assert_eq!(prefill.cursor, 0);
+    let prompt = prefill.tokens;
+    assert!((1..=128).contains(&prompt.len()));
+    engine.end_session(session.id).unwrap();
+    drop(session);
+
+    let backend = get_backend().unwrap();
+    let params = || context_params(&settings, 2048, 128).with_output_limits(1, 1);
+    let greedy = || LlamaSampler::chain_simple([LlamaSampler::greedy()]);
+    let mut sampler = greedy();
+    let mut control = bundle.model.new_context(&backend, params()).unwrap();
+    let mut trial = bundle
+        .model
+        .new_context_with_samplers(&backend, params(), [(0, greedy())])
+        .unwrap();
+    let digest = |ids: &[i32]| hex::encode(Sha256::digest(serde_json::to_vec(ids).unwrap()));
+    let prompt_sha256 = digest(&prompt.iter().map(|t| t.0).collect::<Vec<_>>());
+
+    let measure = |ctx: &mut LlamaContext<'_>, mut host: Option<&mut LlamaSampler>| {
+        ctx.clear_kv_cache();
+        ctx.synchronize();
+        let mut batch = LlamaBatch::new(prompt.len(), 1);
+        batch.add_sequence(&prompt, 0, false).unwrap();
+        let mut ids = Vec::with_capacity(64);
+        let mut us = [0; CHECKPOINTS.len()];
+        let start = Instant::now();
+        for (elapsed, target) in us.iter_mut().zip(CHECKPOINTS) {
+            while ids.len() < target {
+                ctx.decode(&mut batch).unwrap();
+                let token = match &mut host {
+                    Some(sampler) => sampler.sample(ctx, -1),
+                    None => ctx.sampled_token_ith(-1).expect("missing backend sample"),
+                };
+                assert!(
+                    !bundle.model.is_eog_token(token),
+                    "EOG at token {}",
+                    ids.len() + 1
+                );
+                ids.push(token.0);
+                if ids.len() == target {
+                    *elapsed = start.elapsed().as_micros();
+                }
+                batch.clear();
+                batch
+                    .add(token, (prompt.len() + ids.len() - 1) as i32, &[0], true)
+                    .unwrap();
+            }
+        }
+        (ids, us)
+    };
+
+    for index in 0..WARMUPS + reps {
+        let (first, (expected, control_us), (actual, trial_us)) = if index % 2 == 0 {
+            (
+                "control",
+                measure(&mut control, Some(&mut sampler)),
+                measure(&mut trial, None),
+            )
+        } else {
+            let result = measure(&mut trial, None);
+            ("trial", measure(&mut control, Some(&mut sampler)), result)
+        };
+        assert_eq!(expected, actual, "greedy tokens differ in pair {index}");
+        println!(
+            "BACKEND {}",
+            serde_json::json!({
+                "index":index, "warmup":index < WARMUPS, "first":first,
+                "backend":bundle.offload.backend.as_deref().unwrap_or("CPU"),
+                "offload":bundle.offload, "native_revision":option_env!("GEN2_LLAMA_REVISION"),
+                "optimized":!cfg!(debug_assertions), "prompt_tokens":prompt.len(),
+                "prompt_sha256":prompt_sha256, "reply_sha256":digest(&actual),
+                "control_us":control_us, "trial_us":trial_us,
+            })
+        );
+    }
+}

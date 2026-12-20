@@ -255,3 +255,37 @@ cargo test --release --locked --offline --features resource-audit --test context
 The [runner](../../../context_reuse.py) alternates which arm starts each process pair. The [workload](../../../../tests/context_reuse.rs) uses a 4,096-token context, a 4,096 MiB budget, two session slots and `PrefillPolicy::FirstText`. It changes the word between requests and reverses cap order on alternate trials. Each process runs two warmups and five scored trials per cap. All 504 temporary calls including warmups returned the exact expected sequence with a cold KV status, one full prompt batch and the expected native call counts. A retained conversation resumed with a warm prefix in all 24 processes. The [ownership test](../../../../tests/context_ownership.rs) passed on both models with default placement and with GPU layers set to zero. With history disabled and a single slot, it checked changing natural prompts, strict and sampled requests, cancellation, disconnect, eviction, sustained and transient thermal vetoes, and teardown. A constrained host memory signal freed the spare, kept the model resident and prevented the next reply from leaving a spare. With a severe signal, an explicit idle trim freed the model. These tests inject signals through the host API. They do not force OS-level memory exhaustion.
 
 Both arms used release executable SHA-256 `65f1317154f3ce2b29cc48433c43a9c36238bcc9f8d9ab09364c2529b0bd429c` and native revision `8642541b255bfb5dc39cd351a178be09013a55d6` on the same shared M4 Pro on AC power with Metal offload. Each archive records model and binary digests. The data establish a local result for these workloads. They do not establish a process memory ceiling or a general latency guarantee.
+
+## Greedy selection inside the inference graph
+
+**The speed difference was inconclusive.** Moving greedy selection into the backend left the first-token medians slightly higher on both models. Only Qwen reached token 16 in under 100 ms. Neither model reached token 64 in that time. Host sampling remains the default.
+
+Times run from prompt decode to the indicated token. Each column lists host sampling on the left and backend sampling on the right. All 60 measured pairs matched on every one of 64 generated token IDs.
+
+| Model | Sampled token | Median ms | p95 ms | Range ms, host / backend | Backend faster | Under 100 ms, host / backend |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Qwen3 0.6B](qwen-backend.jsonl) | first | 17.15 → 17.52 | 23.6 → 23.1 | 16.1–25.9 / 16.1–37.5 | 16/30 | 30 / 30 |
+| [Qwen3 0.6B](qwen-backend.jsonl) | 16 | 83.4 → 85.9 | 143.8 → 129.3 | 66.7–162.6 / 68.1–166.7 | 14/30 | 21 / 26 |
+| [Qwen3 0.6B](qwen-backend.jsonl) | 64 | 302.7 → 295.9 | 488.7 → 429.3 | 233.4–492.8 / 235.5–466.1 | 18/30 | 0 / 0 |
+| [Llama 3.2 3B](llama-backend.jsonl) | first | 113.10 → 116.63 | 134.6 → 129.3 | 106.0–137.6 / 104.3–137.3 | 17/30 | 0 / 0 |
+| [Llama 3.2 3B](llama-backend.jsonl) | 16 | 358.1 → 340.3 | 404.5 → 432.1 | 286.1–441.5 / 279.5–468.2 | 16/30 | 0 / 0 |
+| [Llama 3.2 3B](llama-backend.jsonl) | 64 | 1113.9 → 1088.0 | 1376.7 → 1298.3 | 910.8–1383.6 / 837.5–1308.8 | 19/30 | 0 / 0 |
+
+For token 64, Qwen saved a median 5.39 ms per pair. That fell to 0.11 ms when the control ran first. Llama saved a median 55.47 ms per pair, with launch medians of 131.44, 56.06 and −10.18 ms. This statistic subtracts times within each pair before taking the median. The table summarizes each arm separately.
+
+Most of the wait came after the first token. With ordinary sampling, tokens 2 through 64 took a median 286 ms on Qwen and 999 ms on Llama. Both arms ran one prompt pass and 63 single-token passes. A change to selection alone leaves those evaluations in place. These measurements do not isolate GPU time.
+
+The [native test](../../../../src/backend/llama/session/control.rs) rendered one story prompt with reasoning off. The prompt had 52 tokens on Qwen and 73 on Llama. The test used two resident contexts over the same model with 2,048 positions, four CPU threads, a single prompt batch of at most 128 tokens and one output row. The control used a host greedy chain. The trial attached a greedy chain to sequence zero at context creation and required a backend sample on every step. Missing samples, early end tokens or a single different ID failed the pair. The hashes cover compact JSON arrays of token IDs.
+
+Each arm cleared KV and synchronized before timing. The cumulative clock started at prompt decode, after filling the batch. It stopped at each sampled ID, with no further forward pass after token 64. The interval after the first token covers 63 additional samples. This excludes model loading, rendering, tokenization, Gen2 scheduling, conversion to text and delivery. The [warm first-text requirement](../../../../docs/plans/embedded-inference-roadmap.md#gen2-10-targets) uses a different clock and a retained history.
+
+The [runner](../../../backend_greedy.py) launched three processes per pinned model on a shared 64 GB M4 Pro with macOS 26.3. All 29 layers ran on Metal. Each launch alternated which arm went first, discarded two warmup pairs and measured ten pairs. p95 is the 29th sorted observation out of 30. Other builds and endurance runs were active. The results cover one prompt on this host. The Metal reduction can resolve tied scores differently from the host's first maximum. Matching this prompt does not establish general equivalence.
+
+To replay, run the last two commands alone. To collect fresh measurements, set `BINARY` to the printed unit test executable and `PIO_TEST_MODEL` to a [pinned model](../../../fixtures/embedded/models.json). Use a new output path for each model.
+
+```sh
+cargo test --release --offline --locked --features resource-audit,validation,llama-prompt-lookup --lib --no-run
+python3 -B benches/backend_greedy.py run.jsonl --binary "$BINARY" --model "$PIO_TEST_MODEL"
+python3 -B benches/backend_greedy.py benches/results/embedded/decode/qwen-backend.jsonl
+python3 -B benches/backend_greedy.py benches/results/embedded/decode/llama-backend.jsonl
+```
