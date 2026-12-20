@@ -1,6 +1,14 @@
 use super::*;
 use PromptStatus::*;
 
+pub(super) fn story() -> (&'static str, String) {
+    let early = "A research ship has been drifting in dense fog for three days. The crew are mapping an underwater mountain. At sunset they discover an abandoned lighthouse on a tiny island that does not appear on any of their charts. There is no wind, the radio is silent, and the sea is perfectly still.";
+    let later = format!(
+        "{early} Suddenly a blue light flashes twice from the tower. Write the next two sentences of this story from the perspective of"
+    );
+    (early, later)
+}
+
 #[test]
 #[ignore = "requires a pinned local Metal GGUF"]
 fn takeover() {
@@ -113,10 +121,7 @@ fn writing() {
     meta.remove("history");
     meta.remove("addition");
     let mut output = File::create_new(env::var_os("GEN2_LATENCY_OUTPUT").unwrap()).unwrap();
-    let early = "A research ship has been drifting in dense fog for three days. The crew are mapping an underwater mountain. At sunset they discover an abandoned lighthouse on a tiny island that does not appear on any of their charts. There is no wind, the radio is silent, and the sea is perfectly still.";
-    let later = format!(
-        "{early} Suddenly a blue light flashes twice from the tower. Write the next two sentences of this story from the perspective of"
-    );
+    let (early, later) = story();
     let roles = [
         "the captain",
         "a diver",

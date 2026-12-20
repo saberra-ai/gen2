@@ -667,6 +667,37 @@ impl<'a> Turn<'a> {
         )
     }
 
+    /// Estimate the wait from dispatch for a repeat of an observed live append. Supply the
+    /// original verified workload key and the expected input from a comparable
+    /// turn. An edit, eviction or revoked hint can change actual reuse.
+    #[cfg(feature = "backend-llamacpp")]
+    pub fn retained_forecast(
+        &self,
+        table: &crate::planning::Calibration,
+        base: crate::planning::CalibrationKey,
+        input: crate::planning::RetainedInput,
+    ) -> Option<crate::planning::ReplyForecast> {
+        let schedule = self.explain_schedule();
+        if !base.warm
+            || input.prompt_tokens > base.context_tokens
+            || !input.matches(&self.explain(), &schedule)
+            || schedule
+                .host
+                .power_saving
+                .is_some_and(|saving| saving != base.power_saving)
+            || self.draft_policy.is_some()
+            || self.model.loaded().draft_configured
+            || self.system_override.is_some()
+            || !self.ordinary_text(&self.generation_spec())
+            || !self
+                .session
+                .can_prepare_on(self.model.engine(), self.options.reasoning)
+        {
+            return None;
+        }
+        table.turn_forecast(base.retained_key(Some(input)))
+    }
+
     /// Preview the request without restoring weights, staging input, or invoking the controller.
     pub fn explain(&self) -> crate::planning::TurnPlan {
         self.explain_at(

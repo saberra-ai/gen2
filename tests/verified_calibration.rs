@@ -486,6 +486,70 @@ fn native_generation_preview_consumes_the_trial_without_dispatch() {
 
 #[test]
 #[ignore = "requires a local PIO_TEST_MODEL GGUF"]
+fn native_retained_trial_distinguishes_live_kv_from_loaded_weights() {
+    use gen2::{
+        Session,
+        model::ThinkingMode,
+        planning::{TrialOutcome, TrialSkip},
+    };
+    let rt = native_trial_runtime();
+    let _resident = trial_request(&rt).load().unwrap();
+    let mut table = Calibration::new(3);
+    let scope = CalibrationScope {
+        workload: "fruit, greedy, thinking off, cap 1",
+        ..SCOPE
+    };
+    let trial = || {
+        trial_request(&rt)
+            .expected_output_tokens(1)
+            .calibration_trial(scope)
+            .unwrap()
+    };
+    let mut key = None;
+    for accepted in [true, false] {
+        let mut session = Session::new();
+        for live in [false, true] {
+            let mut turn = trial();
+            assert!(turn.key().warm);
+            let reply = turn
+                .retained_turn(&mut session)
+                .unwrap()
+                .user("Name a fruit in one word.")
+                .greedy()
+                .reasoning(ThinkingMode::Off)
+                .max_tokens(1)
+                .run()
+                .unwrap();
+            assert!(!reply.text().trim().is_empty());
+            let id = reply.execution_report().unwrap().request_id;
+            assert!(turn.generate("duplicate").is_err());
+            let outcome =
+                finish_trial(&mut turn, &mut table, !live || accepted, Default::default());
+            let observed = rt.explain_analyze(id).unwrap().retained_input();
+            if live {
+                assert!(observed.is_some());
+                if accepted {
+                    assert!(matches!(
+                        outcome,
+                        TrialOutcome::Recorded(Measurement::Success(_))
+                    ));
+                } else {
+                    assert_eq!(outcome, TrialOutcome::Recorded(Measurement::Failed));
+                }
+                let recorded = turn.recorded_key().unwrap();
+                assert_ne!(turn.key(), recorded);
+                assert_eq!(*key.get_or_insert(recorded), recorded);
+            } else {
+                assert_eq!(observed, None);
+                assert_eq!(outcome, TrialOutcome::Skipped(TrialSkip::Residency));
+                assert_eq!(turn.recorded_key(), None);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a local PIO_TEST_MODEL GGUF"]
 fn native_generation_records_its_own_report_after_a_later_retained_turn() {
     use gen2::{
         model::ThinkingMode,

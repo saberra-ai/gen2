@@ -1171,6 +1171,8 @@ fn show_timings(table: &Calibration, key: CalibrationKey) {
 
 Use `table.estimate(key).and_then(|e| e.expected_duration(tokens))` to extrapolate to a different length. That linear model multiplies the per-token cost by the number of intervals after first text. At one token it drops the wait for a natural stop. In the [digit experiment](../benches/results/embedded/latency/README.md#first-text-and-completion-for-one-token-replies), timing errors fell when estimates included this wait. Historical p95 is a ranking signal. In one Llama run only 14 of the next 34 correct replies finished by that time. Check task success separately. A forecast can exist for a model that fails half the examples.
 
+If the model is already loaded, use `table.turn_forecast(key)` for the wait from dispatch. Gen2 removes setup from each observation before ranking first text and completion. This preserves the association between queueing, prompt work and decoding on the same request.
+
 ## Evaluate the policy
 
 [The embedded benchmark](../benches/results/embedded/README.md) records paired attempts. [The synthetic scorecard](../benches/fixtures/quality/v1.jsonl) separates qualification from held-out tasks. Run `python3 benches/quality.py run.json --baseline previous-score.json` to require review of changed answers. Each run supplies a `variant` with `sha256`, `template_sha256`, `quantization`, `backend`, `reasoning`, and `native_revision`. Supply one `answers` entry per case ID with a status and the completed value. Valid statuses are `completed`, `refused`, `invalid`, `cancelled` and `failed`. A completed null tool proposal means the model correctly abstained when no action was warranted.
@@ -1206,6 +1208,36 @@ Use a new request for each trial. After consuming the response, call `trial.reco
 Recording or skipping closes the trial. A pre-dispatch cancellation, missing history or disabled table cannot add an observation. A successful turn with a changed host observation, different residency, a restore or a measured scheduling wait cannot train this profile. For example, `TrialSkip::Consumer` identifies a full output queue. Subtracting such a wait from total time would still leave the first-token and decode split uncertain.
 
 Use the conversation path for ordinary visible text and checked JSON with one token per delivery. Raw grammars, speculative pairs and tool proposals require other measurements. Label overrides, cache use and workload in the scope. A slow reader can still affect wall time without filling the queue. Host comparisons at planning, dispatch and recording cannot detect every transient change. For intentionally contended workloads, keep a separate profile and use the explicit measurement helpers above.
+
+### Forecast a live conversation
+
+Choose `trial.retained_turn` for a foreground text append to an existing conversation. Gen2 separates ordinary and prepared turns by the input the model actually processed. It checks the full rendered prompt length, retained prefix, native input count, output cap and prefill policy. A new context, restored snapshot or mismatched token count cannot train a successful live append.
+
+Keep the previous `RetainedInput` for a comparable request. For example, an editor can keep one observation for immediate submissions and one for drafts whose preparation finished. These observations contain counts and a policy. They carry no text and confer no right to reuse state. The application still supplies a verified workload key for the model, task, sampling settings and operating conditions.
+
+```rust
+use gen2::{Session, model::ThinkingMode, planning::{
+    Calibration, CalibrationTrial, RetainedInput, ReplyForecast,
+}};
+
+fn submit(
+    trial: &mut CalibrationTrial,
+    chat: &mut Session,
+    text: &str,
+    previous: Option<RetainedInput>,
+    table: &Calibration,
+) -> gen2::Result<(Option<ReplyForecast>, gen2::Response)> {
+    let base = trial.key();
+    let turn = trial.retained_turn(chat)?.user(text)
+        .greedy().reasoning(ThinkingMode::Off).max_tokens(16);
+    let forecast = previous.and_then(|input| turn.retained_forecast(table, base, input));
+    Ok((forecast, turn.run()?))
+}
+```
+
+Call `trial.record` as above. After release, obtain the observed input from `runtime.explain_analyze(id).and_then(|a| a.retained_input())`. Keep the profile for the actual result even when it differs from the prediction. A late edit or withdrawal can change the number of tokens reused. If the host withdraws its hint before dispatch, call `retained_forecast` again with the input from an ordinary append of the same shape. If the expected shape is unknown, leave the estimate absent. Failed and cancelled requests without an identifiable boundary have a separate key. `trial.recorded_key()` gives the exact key written to the table.
+
+The forecast requires 30 successful observations of a matching shape. It includes the queue, input processing and generation from dispatch. The host already paid for the load and any draft preparation. No work is reserved and the preview does not tokenize the new text. See the [held-out writing comparison](../benches/results/embedded/latency/resident/forecast/README.md) for the cost of a stale prediction.
 
 ### Forecast independent generations
 

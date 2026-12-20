@@ -3,6 +3,7 @@ use super::{
     HostState, LookupWidth, Measurement, Outcome, PrefillPolicy, PromptLookupPolicy,
     Recommendation, RequestId,
     calibration::{HISTORY, WINDOW},
+    native::retained_context,
 };
 use crate::{Error, Model, Priority, Result, kv::KvReuse};
 use serde::Serialize;
@@ -394,13 +395,6 @@ impl LookupCalibration {
         result.check_delivery(&self.groups, gap_limit, cancellation_limit);
         result
     }
-}
-
-fn retained_context(native: &super::NativeTimings) -> bool {
-    use super::NativePhase::*;
-    [ContextCreate, ContextReuse, ContextReset, Restore]
-        .iter()
-        .all(|phase| !native.contains_key(phase))
 }
 
 fn review(

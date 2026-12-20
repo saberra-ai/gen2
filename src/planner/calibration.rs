@@ -1,8 +1,10 @@
 //! Local shadow comparisons. The host supplies qualified outcomes and owns persistence.
 mod evidence;
+mod retained;
 use super::{Costs, ExecutionReport, Outcome};
 use crate::{Error, Result};
 pub use evidence::{CalibrationEvidence, CalibrationWindow, CostChange, WindowCosts};
+pub use retained::RetainedInput;
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, time::Duration};
 
@@ -265,8 +267,8 @@ impl Estimate {
 }
 
 /// Observed wall times for the same workload and output bucket. Each
-/// percentile is computed on complete observations, including setup and
-/// queueing. Completion also includes terminal delivery and validation.
+/// percentile includes queueing. [Calibration::reply_forecast] also includes
+/// setup. Completion includes terminal delivery and validation.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReplyForecast {
@@ -287,6 +289,18 @@ struct Samples {
 }
 
 impl Samples {
+    fn forecast(&self) -> Option<ReplyForecast> {
+        (self.rows.len() >= WINDOW).then(|| ReplyForecast {
+            first_visible_p50: self.visible(50),
+            first_visible_p95: self.visible(95),
+            completion_p50: Duration::from_micros(self.completion_us(50)),
+            completion_p95: Duration::from_micros(self.completion_us(95)),
+            successes: self.rows.len(),
+            failures: self.failures,
+            cancellations: self.cancellations,
+        })
+    }
+
     fn visible(&self, p: usize) -> Duration {
         Duration::from_micros(percentile(&self.rows, |s| s.visible().unwrap(), p))
     }
@@ -524,16 +538,17 @@ impl Calibration {
     /// and cancellations are counted separately and never lower the timings.
     /// This observation alone does not qualify either side of a comparison.
     pub fn reply_forecast(&self, key: CalibrationKey) -> Option<ReplyForecast> {
-        let samples = self.samples(key)?;
-        (samples.rows.len() >= WINDOW).then(|| ReplyForecast {
-            first_visible_p50: samples.visible(50),
-            first_visible_p95: samples.visible(95),
-            completion_p50: Duration::from_micros(samples.completion_us(50)),
-            completion_p95: Duration::from_micros(samples.completion_us(95)),
-            successes: samples.rows.len(),
-            failures: samples.failures,
-            cancellations: samples.cancellations,
-        })
+        self.samples(key)?.forecast()
+    }
+
+    /// Predict the interval from dispatch on an already loaded model.
+    /// Exclude each observation's setup time before computing percentiles.
+    pub fn turn_forecast(&self, key: CalibrationKey) -> Option<ReplyForecast> {
+        let mut samples = self.samples(key)?;
+        for cost in &mut samples.rows {
+            cost.setup_us = 0;
+        }
+        samples.forecast()
     }
 
     pub(super) fn first_visible_p95(&self, key: CalibrationKey) -> Option<Duration> {
@@ -930,6 +945,61 @@ impl Pair {
             review.applied = true;
         }
         plan.calibration = Some(review);
+    }
+}
+
+#[test]
+fn turn_percentiles_remove_setup_before_ranking_each_observation() {
+    let base = CalibrationKey {
+        environment: [1; 32],
+        workload: [2; 32],
+        variant: [3; 32],
+        context_tokens: 100,
+        output_tokens: 2,
+        warm: true,
+        power_saving: false,
+    };
+    let mut table = Calibration::new(1);
+    for i in 0..WINDOW {
+        assert_eq!(table.turn_forecast(base), None);
+        let (setup_us, first_visible_us, remaining_decode_us) = match i % 3 {
+            0 => (1000, 10, 20),
+            1 => (5, 200, 50),
+            _ => (100, 40, 300),
+        };
+        table
+            .record(
+                base,
+                Measurement::Success(CostSample {
+                    setup_us,
+                    first_visible_us,
+                    remaining_decode_us,
+                    queue_us: 3,
+                    decode_intervals: 1,
+                    validation_us: 7,
+                    peak_bytes: 0,
+                    energy_microjoules: None,
+                }),
+            )
+            .unwrap();
+    }
+    table.record(base, Measurement::Cancelled).unwrap();
+    table.record(base, Measurement::Failed).unwrap();
+    for (forecast, expected) in [
+        (table.turn_forecast(base), [43, 203, 260, 350]),
+        (table.reply_forecast(base), [208, 1013, 450, 1040]),
+    ] {
+        let f = forecast.unwrap();
+        assert_eq!((f.successes, f.failures, f.cancellations), (WINDOW, 1, 1));
+        assert_eq!(
+            [
+                f.first_visible_p50,
+                f.first_visible_p95,
+                f.completion_p50,
+                f.completion_p95
+            ],
+            expected.map(Duration::from_micros)
+        );
     }
 }
 

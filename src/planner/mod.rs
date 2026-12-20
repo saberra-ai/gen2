@@ -24,7 +24,7 @@ pub(crate) use calibration::Pair;
 pub use calibration::{
     Calibration, CalibrationEvidence, CalibrationKey, CalibrationReview, CalibrationWindow,
     CostChange, CostSample, Estimate, GenerationContext, Measurement, MemoryPeaks, Recommendation,
-    ReplyForecast, WindowCosts,
+    ReplyForecast, RetainedInput, WindowCosts,
 };
 mod decode;
 #[cfg(feature = "llama-prompt-lookup")]

@@ -78,6 +78,13 @@ pub struct NativeTiming {
 /// intervals such as load, prefill and decode.
 pub type NativeTimings = BTreeMap<NativePhase, NativeTiming>;
 
+pub(super) fn retained_context(native: &NativeTimings) -> bool {
+    use NativePhase::*;
+    [ContextCreate, ContextReuse, ContextReset, Restore]
+        .iter()
+        .all(|phase| !native.contains_key(phase))
+}
+
 pub(super) fn display(f: &mut fmt::Formatter<'_>, timings: &NativeTimings) -> fmt::Result {
     for (phase, entry) in timings {
         write!(

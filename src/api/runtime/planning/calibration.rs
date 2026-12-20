@@ -152,8 +152,15 @@ pub struct CalibrationTrial {
 
 enum TrialState {
     Ready,
-    Issued { id: RequestId, one_shot: bool },
+    Issued { id: RequestId, kind: TrialKind },
     Finished(Option<CalibrationKey>),
+}
+
+#[derive(Clone, Copy)]
+enum TrialKind {
+    Turn,
+    Retained,
+    Generation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,7 +230,7 @@ impl CalibrationTrial {
         }
     }
 
-    fn issue(&mut self, one_shot: bool) -> Result<RequestId> {
+    fn issue(&mut self, kind: TrialKind) -> Result<RequestId> {
         if !matches!(self.state, TrialState::Ready) {
             return Err(Error::InvalidRequest("trial turn already issued".into()));
         }
@@ -232,13 +239,24 @@ impl CalibrationTrial {
             .history()
             .ok_or_else(|| Error::InvalidRequest("missing trial request ID".into()))?
             .next();
-        self.state = TrialState::Issued { id, one_shot };
+        self.state = TrialState::Issued { id, kind };
         Ok(id)
     }
 
     /// Issue the only turn for this trial. Dropping it consumes the opportunity.
     pub fn turn<'a>(&'a mut self, session: &'a mut crate::Session) -> Result<crate::Turn<'a>> {
-        let id = self.issue(false)?;
+        let id = self.issue(TrialKind::Turn)?;
+        Ok(crate::Turn::new(&self.model, session, Some(id)))
+    }
+
+    /// Record an ordinary foreground text append under its observed retained
+    /// prefix, full prompt length, prefill policy and output limit. A success
+    /// without matching live-context evidence is skipped.
+    pub fn retained_turn<'a>(
+        &'a mut self,
+        session: &'a mut crate::Session,
+    ) -> Result<crate::Turn<'a>> {
+        let id = self.issue(TrialKind::Retained)?;
         Ok(crate::Turn::new(&self.model, session, Some(id)))
     }
 
@@ -247,7 +265,7 @@ impl CalibrationTrial {
         &mut self,
         input: impl Into<crate::Input>,
     ) -> Result<crate::model::Generation<'_>> {
-        let id = self.issue(true)?;
+        let id = self.issue(TrialKind::Generation)?;
         Ok(self.model.generate(input).with_request_id(id))
     }
 
@@ -263,25 +281,17 @@ impl CalibrationTrial {
         peaks: MemoryPeaks,
     ) -> Result<TrialOutcome> {
         use TrialOutcome::*;
-        let TrialState::Issued { id, one_shot } = self.state else {
+        let TrialState::Issued { id, kind } = self.state else {
             return Err(Error::InvalidRequest(
                 "trial has no outstanding turn".into(),
             ));
         };
-        let mut key = self.key;
-        let outcome = if !table.enabled() {
-            Skipped(TrialSkip::Disabled)
+        let (key, outcome) = if !table.enabled() {
+            (self.key, Skipped(TrialSkip::Disabled))
         } else if let Some(a) = self.model.runtime().explain_analyze(id) {
-            let context = one_shot.then(|| {
-                a.generation_context()
-                    .unwrap_or(GenerationContext::Unobserved)
-            });
-            if let Some(context) = context {
-                key = key.for_generation(context);
-            }
-            self.assess(&a, accepted, energy_microjoules, context)
+            self.profile(kind, &a, accepted, energy_microjoules)
         } else {
-            Skipped(TrialSkip::MissingHistory)
+            (self.key, Skipped(TrialSkip::MissingHistory))
         };
         match outcome {
             Pending => return Ok(Pending),
@@ -293,6 +303,34 @@ impl CalibrationTrial {
         }
         self.state = TrialState::Finished(matches!(outcome, Recorded(_)).then_some(key));
         Ok(outcome)
+    }
+
+    fn profile(
+        &self,
+        kind: TrialKind,
+        a: &ExecutionAnalysis,
+        accepted: bool,
+        energy: Option<u64>,
+    ) -> (CalibrationKey, TrialOutcome) {
+        let context = matches!(kind, TrialKind::Generation).then(|| {
+            a.generation_context()
+                .unwrap_or(GenerationContext::Unobserved)
+        });
+        let outcome = self.assess(a, accepted, energy, context);
+        if let Some(context) = context {
+            return (self.key.for_generation(context), outcome);
+        }
+        if matches!(kind, TrialKind::Turn) {
+            return (self.key, outcome);
+        }
+        let input = a.retained_input();
+        let key = self.key.retained_key(input);
+        if matches!(outcome, TrialOutcome::Recorded(Measurement::Success(_)))
+            && (!key.warm || input.is_none_or(|i| i.prompt_tokens > key.context_tokens))
+        {
+            return (key, TrialOutcome::Skipped(TrialSkip::Residency));
+        }
+        (key, outcome)
     }
 
     fn assess(
@@ -645,6 +683,114 @@ mod tests {
         let mut trial = ready();
         drop(trial.turn(&mut Session::new()).unwrap());
         assert!(trial.generate("go").is_err());
+    }
+
+    #[test]
+    fn retained_profile_follows_actual_work_and_rejects_ambiguous_appends() {
+        use crate::{
+            kv::KvReuse,
+            planning::{NativePhase::*, NativeTiming, PrefillPolicy},
+        };
+        let (trial, mut a) = fixture();
+        a.report.plan.max_tokens = Some(16);
+        a.report.prompt_tokens = Some(140);
+        a.report.kv_reuse = Some(KvReuse::WarmAppend(100));
+        let prefill = NativeTiming {
+            calls: 2,
+            submitted_tokens: Some(40),
+            ..Default::default()
+        };
+        a.native.insert(Prefill, prefill);
+        let ordinary = a.retained_input().unwrap();
+        let base = trial.key();
+        let key = base.retained_key(Some(ordinary));
+        assert_ne!(key, base);
+        assert_ne!(key, base.retained_key(None));
+        assert_ne!(key, base.for_generation(GenerationContext::Reused));
+        a.report.kv_reuse = Some(KvReuse::WarmAppend(130));
+        assert_eq!(a.retained_input(), None);
+        a.native.get_mut(&Prefill).unwrap().submitted_tokens = Some(10);
+        let prepared = a.retained_input().unwrap();
+        assert_ne!(key, base.retained_key(Some(prepared)));
+        for change in [
+            |a: &mut ExecutionAnalysis| a.report.plan.max_tokens = Some(17),
+            |a: &mut ExecutionAnalysis| {
+                a.schedule.as_mut().unwrap().prefill_policy = PrefillPolicy::FirstText
+            },
+            |a: &mut ExecutionAnalysis| {
+                a.report.prompt_tokens = Some(141);
+                a.native.get_mut(&Prefill).unwrap().submitted_tokens = Some(11);
+            },
+        ] {
+            let mut changed = a.clone();
+            change(&mut changed);
+            assert_ne!(
+                base.retained_key(Some(prepared)),
+                base.retained_key(Some(changed.retained_input().unwrap()))
+            );
+        }
+        for phase in [
+            ContextCreate,
+            ContextReuse,
+            ContextReset,
+            Restore,
+            GrammarSetup,
+            Draft,
+        ] {
+            a.native.insert(phase, prefill);
+            assert_eq!(a.retained_input(), None);
+            a.native.remove(&phase);
+        }
+        for change in [
+            |a: &mut ExecutionAnalysis| a.report.kv_reuse = Some(KvReuse::Cold),
+            |a: &mut ExecutionAnalysis| a.report.kv_reuse = Some(KvReuse::SharedPrompt(130)),
+            |a: &mut ExecutionAnalysis| a.report.kv_reuse = Some(KvReuse::WarmAppend(140)),
+            |a: &mut ExecutionAnalysis| a.report.kv_reuse = None,
+            |a: &mut ExecutionAnalysis| a.report.plan.grammar = true,
+            |a: &mut ExecutionAnalysis| a.report.plan.full_context = true,
+            |a: &mut ExecutionAnalysis| a.report.plan.requires_restore = true,
+            |a: &mut ExecutionAnalysis| a.report.plan.priority = crate::Priority::Background,
+            |a: &mut ExecutionAnalysis| a.report.plan.max_tokens = None,
+            |a: &mut ExecutionAnalysis| a.schedule.as_mut().unwrap().one_shot = true,
+            |a: &mut ExecutionAnalysis| a.schedule.as_mut().unwrap().prefill_trial = true,
+            |a: &mut ExecutionAnalysis| a.schedule = None,
+            |a: &mut ExecutionAnalysis| a.native.get_mut(&Prefill).unwrap().submitted_tokens = None,
+            |a: &mut ExecutionAnalysis| a.native.get_mut(&Prefill).unwrap().calls = 0,
+            |a: &mut ExecutionAnalysis| a.native.clear(),
+        ] {
+            let mut changed = a.clone();
+            change(&mut changed);
+            assert_eq!(changed.retained_input(), None);
+        }
+    }
+
+    #[test]
+    fn retained_trial_skips_cold_success_and_separates_unknown_failures() {
+        let (trial, mut a) = fixture();
+        a.report.kv_reuse = Some(crate::kv::KvReuse::Cold);
+        assert!(matches!(
+            trial.profile(TrialKind::Turn, &a, true, None).1,
+            TrialOutcome::Recorded(Measurement::Success(_))
+        ));
+        assert_eq!(
+            trial.profile(TrialKind::Retained, &a, true, None).1,
+            TrialOutcome::Skipped(TrialSkip::Residency)
+        );
+        assert_eq!(
+            trial.profile(TrialKind::Retained, &a, false, None),
+            (
+                trial.key().retained_key(None),
+                TrialOutcome::Recorded(Measurement::Failed)
+            )
+        );
+        a.report.outcome = crate::planning::Outcome::Cancelled;
+        assert_eq!(
+            trial.profile(TrialKind::Retained, &a, false, None),
+            (
+                trial.key().retained_key(None),
+                TrialOutcome::Recorded(Measurement::Cancelled)
+            )
+        );
     }
 
     #[test]
