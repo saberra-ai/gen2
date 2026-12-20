@@ -236,7 +236,7 @@ impl GenerationOptions {
                     None | Some(crate::backend::common::speculative::SpeculativeMode::Off)
                 )
         });
-        let mut plan = runtime.host_state().schedule();
+        let mut plan = runtime.host_schedule();
         plan.runtime_prefill = runtime.prefill_policy();
         plan.residency_generation = residency_generation;
         #[cfg(feature = "backend-llamacpp")]
@@ -2276,6 +2276,112 @@ mod tests {
         let waits = runtime.yield_stats(id).unwrap();
         assert!(waits.other_turn_us > 0);
         assert_eq!(waits.host_us + waits.gpu_permit_us, 0);
+    }
+
+    #[test]
+    fn timed_deferral_resumes_an_active_peer_and_preserves_the_frozen_schedule() {
+        use crate::{Priority, planning::HostSignals};
+        use std::time::{Duration, Instant};
+        let first = Gate::new();
+        let next = Gate::new();
+        let script = Script::new().turns([
+            vec![
+                Step::Hold(first.clone()),
+                Step::token("one"),
+                Step::Hold(next.clone()),
+                Step::token("two"),
+                Step::eos(),
+            ],
+            vec![Step::token("foreground"), Step::eos()],
+        ]);
+        let rt = Runtime::builder().execution_history(8).build().unwrap();
+        let model = rt.scripted_in(script, 1);
+        let mut peer = Session::new();
+        let turn = model
+            .turn(&mut peer)
+            .priority(Priority::Background)
+            .user("peer");
+        let id = turn.request_id().unwrap();
+        let stream = turn.stream().unwrap();
+        assert!(first.wait_until_reached());
+        let until = Instant::now() + Duration::from_secs(1);
+        assert!(rt.defer_background_until(until));
+        publish_host_sample(&rt, HostSignals::at(Instant::now()));
+        first.open();
+        let foreground = model.generate("urgent");
+        let plan = foreground.explain_schedule();
+        assert!(plan.host.paused && plan.background_deferred);
+        assert!(!plan.background_allowed && !plan.prewarm_allowed);
+        assert!(plan.adaptive_prefill_limit.is_some());
+        let reply = foreground.run().unwrap();
+        assert_eq!(reply.text(), "foreground");
+        assert!(!next.is_reached());
+        let fg = reply.execution_report().unwrap().request_id;
+        assert!(next.wait_until_reached());
+        next.open();
+        assert!(Instant::now() >= until);
+        assert_eq!(stream.finish().unwrap().text(), "onetwo");
+        model.info();
+        assert!(rt.yield_stats(id).unwrap().host_us > 0);
+        let prior = rt.explain_analyze(id).unwrap();
+        assert!(!prior.schedule.unwrap().background_deferred);
+        assert!(prior.decode.unwrap().deferral_overlap_us > 0);
+        assert!(
+            prior
+                .to_string()
+                .contains("Background decode during host deferral")
+        );
+        let analysis = rt.explain_analyze(fg).unwrap();
+        assert_eq!(analysis.decode.unwrap().deferral_overlap_us, 0);
+        assert_eq!(analysis.schedule, Some(plan));
+        assert!(analysis.to_string().contains("Timed host deferral"));
+        let current = model.generate("again").explain_schedule();
+        assert!(current.background_allowed && !current.background_deferred);
+        assert!(
+            !serde_json::to_value(current)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("background_deferred")
+        );
+    }
+
+    #[test]
+    fn timed_deferral_does_not_extend_a_queued_start_deadline() {
+        use crate::{Error, Priority};
+        use std::time::{Duration, Instant};
+        let gate = Gate::new();
+        let script = Script::new().say(["first"]);
+        script.block_next_prefill(gate.clone());
+        let rt = Runtime::builder().execution_history(4).build().unwrap();
+        let model = rt.scripted_in(script.clone(), 1);
+        let owner = model.generate("occupy").stream().unwrap();
+        assert!(gate.wait_until_reached());
+        let mut waiting = Session::new();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let queued = model
+            .turn(&mut waiting)
+            .user("peer")
+            .priority(Priority::Background)
+            .start_before(deadline);
+        let id = queued.request_id().unwrap();
+        let stream = queued.stream().unwrap();
+        assert!(rt.defer_background_until(deadline + Duration::from_secs(2)));
+        gate.open();
+        assert_eq!(owner.finish().unwrap().text(), "first");
+        assert!(matches!(stream.finish(), Err(Error::DeadlineExceeded)));
+        assert!(Instant::now() >= deadline && rt.host_state().paused);
+        assert!(waiting.is_empty());
+        assert_eq!(rt.controller_timing(id).unwrap().started_us, None);
+        assert_eq!(
+            rt.explain_analyze(id).unwrap().failure_code,
+            Some("deadline_exceeded")
+        );
+        assert!(matches!(
+            model.generate("later").priority(Priority::Background).run(),
+            Err(Error::Busy)
+        ));
+        assert_eq!(script.specs_seen().len(), 1);
     }
 
     #[test]

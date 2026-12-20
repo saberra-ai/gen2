@@ -1,0 +1,119 @@
+{
+  "qwen": {
+    "offload": {
+      "layers": 29,
+      "total": 29,
+      "backend": "MTL",
+      "device": "Apple M4 Pro"
+    },
+    "barrier_us": 7838,
+    "paused_at_step": 2,
+    "host_us": 992711,
+    "step_after_expiry_us": 24219,
+    "foreground": {
+      "steps": 7,
+      "max_step_us": 5161,
+      "over_target_steps": 0,
+      "limited_requests": 7,
+      "first_text_requests": 0,
+      "adaptive_steps": 7,
+      "batch_tokens": [
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8
+      ],
+      "max_adaptive_tokens": 8,
+      "limited_steps": 7,
+      "max_limited_tokens": 8,
+      "measured_steps": 0,
+      "measured_tokens": 0
+    },
+    "background": {
+      "deferral_overlap_us": 7820,
+      "steps": 50,
+      "max_step_us": 25278,
+      "over_target_steps": 21,
+      "limited_requests": 0,
+      "first_text_requests": 0,
+      "adaptive_steps": 50,
+      "batch_tokens": [
+        8,
+        16,
+        32,
+        21,
+        24,
+        28,
+        32,
+        36
+      ],
+      "max_adaptive_tokens": 46,
+      "limited_steps": 0,
+      "max_limited_tokens": 0,
+      "measured_steps": 0,
+      "measured_tokens": 0
+    }
+  },
+  "llama": {
+    "offload": {
+      "layers": 29,
+      "total": 29,
+      "backend": "MTL",
+      "device": "Apple M4 Pro"
+    },
+    "barrier_us": 14531,
+    "paused_at_step": 2,
+    "host_us": 986269,
+    "step_after_expiry_us": 26719,
+    "foreground": {
+      "steps": 9,
+      "max_step_us": 15724,
+      "over_target_steps": 0,
+      "limited_requests": 9,
+      "first_text_requests": 0,
+      "adaptive_steps": 9,
+      "batch_tokens": [
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8
+      ],
+      "max_adaptive_tokens": 8,
+      "limited_steps": 9,
+      "max_limited_tokens": 8,
+      "measured_steps": 0,
+      "measured_tokens": 0
+    },
+    "background": {
+      "deferral_overlap_us": 14514,
+      "steps": 125,
+      "max_step_us": 34251,
+      "over_target_steps": 86,
+      "limited_requests": 0,
+      "first_text_requests": 0,
+      "adaptive_steps": 125,
+      "batch_tokens": [
+        8,
+        8,
+        9,
+        8,
+        8,
+        8,
+        8,
+        8
+      ],
+      "max_adaptive_tokens": 9,
+      "limited_steps": 0,
+      "max_limited_tokens": 0,
+      "measured_steps": 0,
+      "measured_tokens": 0
+    }
+  }
+}

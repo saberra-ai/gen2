@@ -257,6 +257,9 @@ pub struct SchedulePlan {
     pub expected_context: Option<super::GenerationContext>,
     pub prewarm_allowed: bool,
     pub background_allowed: bool,
+    /// A timed request from the host defers background work in this snapshot.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub background_deferred: bool,
     /// Advisory for adaptive prompt batches. Fixed and aligned batches keep
     /// their existing shape. None leaves batch sizing to the backend.
     pub adaptive_prefill_limit: Option<NonZeroUsize>,
@@ -307,6 +310,7 @@ impl HostState {
             expected_context: None,
             prewarm_allowed,
             background_allowed,
+            background_deferred: false,
             adaptive_prefill_limit: if prewarm_allowed {
                 None
             } else {
@@ -477,6 +481,9 @@ impl Serialize for BatchSizes {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct PrefillStats {
+    /// Background call time inside timed host deferrals, excluding time yielded.
+    #[serde(skip_serializing_if = "super::timing::zero")]
+    pub deferral_overlap_us: u64,
     pub steps: u64,
     pub max_step_us: u64,
     pub over_target_steps: u64,

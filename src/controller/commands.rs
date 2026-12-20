@@ -2109,7 +2109,8 @@ pub(super) fn tick_active_chats(
                 to_remove.push(id);
                 continue;
             }
-            if !matches!(chat.workload, WorkloadKind::PrimaryChat) {
+            let background = !matches!(chat.workload, WorkloadKind::PrimaryChat);
+            if background {
                 state.last_background_start = primary_ready.then_some(chat.last_used);
             }
             if let ChatRunState::Preparing {
@@ -2142,9 +2143,21 @@ pub(super) fn tick_active_chats(
                             slot.observed() || plan.prefill_trial || plan.prefill_review.is_some()
                         })
                         .map(|_| Instant::now());
-                    let progress = chat.session.prefill_scheduled(&chat.cancel, plan);
+                    let (progress, overlap) = queue.policy.signals.measure_overlap(
+                        background
+                            && chat
+                                .slot
+                                .as_ref()
+                                .is_some_and(crate::planning::Slot::observed),
+                        || chat.session.prefill_scheduled(&chat.cancel, plan),
+                    );
                     if let (Some(slot), Some(start)) = (&mut chat.slot, start) {
-                        slot.step(start, plan, progress.as_ref().ok().and_then(|(_, n)| *n));
+                        slot.step(
+                            start,
+                            plan,
+                            progress.as_ref().ok().and_then(|(_, n)| *n),
+                            overlap,
+                        );
                     }
                     let pending = progress?.0.is_pending();
                     #[cfg(feature = "backend-llamacpp")]
@@ -2241,10 +2254,17 @@ pub(super) fn tick_active_chats(
                 if let Some(allowed) = lookup_allowed {
                     puller.0.set_prompt_lookup_allowed(allowed);
                 }
-                pull_event(
-                    puller,
-                    chat.slot.as_mut().and_then(crate::planning::Slot::decode),
-                )
+                let mut stats = chat.slot.as_mut().and_then(crate::planning::Slot::decode);
+                let (event, overlap) = queue
+                    .policy
+                    .signals
+                    .measure_overlap(background && stats.is_some(), || {
+                        pull_event(puller, stats.as_deref_mut())
+                    });
+                if let Some(stats) = stats {
+                    stats.deferral_overlap_us = stats.deferral_overlap_us.saturating_add(overlap);
+                }
+                event
             };
             if chat.cancel.load(Ordering::Acquire) {
                 to_remove.push(id);

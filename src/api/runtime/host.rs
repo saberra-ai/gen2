@@ -74,7 +74,26 @@ impl HostState {
 }
 
 #[derive(Default, Debug)]
-pub(crate) struct Signals(Mutex<Option<Observation>>);
+pub(crate) struct Signals(Mutex<Inputs>);
+
+#[derive(Default, Debug)]
+struct Inputs {
+    latest: Option<Observation>,
+    deferral: Option<Deferral>,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct Deferral {
+    since: Instant,
+    until: Instant,
+    previous: Duration,
+}
+
+impl Deferral {
+    fn elapsed(self, now: Instant) -> Duration {
+        self.previous + now.min(self.until).saturating_duration_since(self.since)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Observation {
@@ -109,13 +128,63 @@ impl Signals {
     }
 
     pub(crate) fn schedule(&self) -> crate::planning::SchedulePlan {
-        self.state(Instant::now()).schedule()
+        self.schedule_at(Instant::now()).0
+    }
+
+    pub(crate) fn schedule_at(
+        &self,
+        now: Instant,
+    ) -> (crate::planning::SchedulePlan, Option<Instant>) {
+        let (state, until) = self.snapshot(now);
+        let mut plan = state.schedule();
+        plan.background_deferred = until.is_some();
+        (plan, until)
+    }
+
+    fn defer(&self, until: Instant, clock: impl FnOnce() -> Instant) -> bool {
+        let Ok(mut inputs) = self.0.try_lock() else {
+            return false;
+        };
+        let now = clock();
+        if until <= now || until.duration_since(now) > MAX_SAMPLE_AGE {
+            return false;
+        }
+        if let Some(active) = &mut inputs.deferral
+            && now <= active.until
+        {
+            active.until = active.until.max(until);
+        } else {
+            inputs.deferral = Some(Deferral {
+                since: now,
+                until,
+                previous: inputs.deferral.map_or(Duration::ZERO, |d| d.elapsed(now)),
+            });
+        }
+        true
+    }
+
+    fn deferred_time(&self) -> Duration {
+        let inputs = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        inputs
+            .deferral
+            .map_or(Duration::ZERO, |d| d.elapsed(Instant::now()))
+    }
+
+    pub(crate) fn measure_overlap<T>(&self, track: bool, work: impl FnOnce() -> T) -> (T, u64) {
+        if !track {
+            return (work(), 0);
+        }
+        let before = self.deferred_time();
+        let result = work();
+        let overlap = self.deferred_time().saturating_sub(before);
+        (result, overlap.as_micros().try_into().unwrap_or(u64::MAX))
     }
 
     fn update(&self, sample: HostSignals, now: Instant) -> bool {
-        let Ok(mut latest) = self.0.try_lock() else {
+        let Ok(mut inputs) = self.0.try_lock() else {
             return false;
         };
+        let latest = &mut inputs.latest;
         if !sample.recent(now)
             || latest.is_some_and(|prev| prev.sample.observed_at >= sample.observed_at)
         {
@@ -134,11 +203,18 @@ impl Signals {
     }
 
     fn state(&self, now: Instant) -> HostState {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .map(|o| o.state(now))
-            .unwrap_or_default()
+        self.snapshot(now).0
+    }
+
+    fn snapshot(&self, now: Instant) -> (HostState, Option<Instant>) {
+        let inputs = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = inputs.latest.map(|o| o.state(now)).unwrap_or_default();
+        let until = inputs
+            .deferral
+            .map(|d| d.until)
+            .filter(|&deadline| deadline > now);
+        state.paused |= until.is_some();
+        (state, until)
     }
 }
 
@@ -180,6 +256,23 @@ impl Runtime {
         accepted
     }
 
+    /// Defer background work and optional preparation at cooperative boundaries.
+    /// The latest deadline wins. This never clears an explicit host pause.
+    /// Returns false on contention or for deadlines outside the next 30 seconds.
+    /// Foreground work and in-flight native calls may still run.
+    pub fn defer_background_until(&self, deadline: Instant) -> bool {
+        if !self.inner.scheduler.signals.defer(deadline, Instant::now) {
+            return false;
+        }
+        self.inner.kv_cache.interrupt_prewarm();
+        true
+    }
+
+    pub(crate) fn host_schedule(&self) -> crate::planning::SchedulePlan {
+        self.inner.scheduler.signals.schedule()
+    }
+
+    /// Effective host state. A timed background deferral also sets `paused`.
     pub fn host_state(&self) -> HostState {
         self.inner.scheduler.signals.state(Instant::now())
     }
@@ -237,6 +330,72 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timed_deferral_counts_the_union_even_between_samples() {
+        let signals = Signals::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(signals.defer(at(8), || start));
+        assert!(signals.defer(at(10), || at(5)));
+        assert!(signals.defer(at(7), || at(6)));
+        assert!(signals.defer(at(28), || at(20)));
+        let latest = signals.0.lock().unwrap().deferral.unwrap();
+        assert_eq!(latest.elapsed(at(20)), Duration::from_millis(10));
+        assert_eq!(latest.elapsed(at(22)), Duration::from_millis(12));
+        assert_eq!(latest.elapsed(at(30)), Duration::from_millis(18));
+    }
+
+    #[test]
+    fn timed_deferral_extends_without_replacing_observations() {
+        let signals = Signals::default();
+        let now = Instant::now();
+        let first = now + Duration::from_millis(8);
+        let last = now + Duration::from_millis(16);
+        assert!(!signals.defer(now, || now));
+        assert!(!signals.defer(now + MAX_SAMPLE_AGE + Duration::from_nanos(1), || now));
+        assert!(signals.defer(first, || now));
+        assert!(signals.defer(last, || now));
+        assert!(signals.defer(first, || now));
+
+        let mut sample = HostSignals::at(first);
+        sample.pressure = Some(Pressure::Severe);
+        assert!(signals.update(sample, first));
+        let (plan, wake) = signals.schedule_at(first);
+        assert_eq!(wake, Some(last));
+        assert!(plan.host.paused && plan.background_deferred);
+        assert!(!plan.background_allowed && !plan.prewarm_allowed);
+        assert_eq!(plan.host.pressure, sample.pressure);
+        assert_eq!(signals.state(first), plan.host);
+
+        let mut recovered = HostSignals::at(last);
+        recovered.pressure = Some(Pressure::Normal);
+        assert!(signals.update(recovered, last));
+        let (plan, wake) = signals.schedule_at(last);
+        assert_eq!(wake, None);
+        assert!(!plan.host.paused && !plan.background_deferred);
+        assert!(plan.host.cooling_down);
+        assert!(!plan.background_allowed);
+        assert!(signals.state(first + RECOVERY_DELAY).allows_background());
+    }
+
+    #[test]
+    fn timed_deferral_is_independent_of_pause_and_sample_expiry() {
+        let signals = Signals::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let mut sample = HostSignals::at(now);
+        sample.paused = true;
+        assert!(signals.update(sample, now));
+        assert!(signals.defer(later, || now));
+        assert!(signals.state(later).paused);
+        let until = later + MAX_SAMPLE_AGE;
+        assert!(signals.defer(until, || later));
+        assert!(signals.state(until - Duration::from_nanos(1)).paused);
+        assert_eq!(signals.state(until), HostState::default());
+        let _held = signals.0.lock().unwrap();
+        assert!(!signals.defer(later, || now));
+    }
+
     #[test]
     fn pressure_blocks_preload_after_controller_idle_unload() {
         let rt = Runtime::new().unwrap();

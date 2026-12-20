@@ -583,3 +583,105 @@ fn native_emergency_releases_background_prefill_and_decode() -> gen2::Result<()>
     }
     Ok(())
 }
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires a local PIO_TEST_MODEL GGUF with adaptive prefill"]
+fn native_timed_deferral_yields_and_resumes_without_a_host_update() -> gen2::Result<()> {
+    use gen2::{
+        Priority, Session,
+        model::{RequestCapabilities as Caps, ThinkingMode},
+    };
+    let rt = Runtime::builder()
+        .execution_history(8)
+        .max_active_sessions(2)
+        .build()?;
+    let model = rt
+        .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
+        .context(2048)
+        .require(Caps::ADAPTIVE_PREFILL)
+        .load()?;
+    let mut peer = Session::new();
+    let prompt = format!(
+        "{}\nWhat is the code word? One word only.",
+        "The code word is river. ".repeat(160)
+    );
+    let request = model
+        .turn(&mut peer)
+        .priority(Priority::Background)
+        .user(&prompt)
+        .reasoning(ThinkingMode::Off)
+        .greedy()
+        .max_tokens(8);
+    let id = request.request_id().unwrap();
+    let watch = request.canceller();
+    let stream = request.stream()?;
+    let steps = || watch.controller_timing().unwrap().cooperative_steps;
+    let timeout = Instant::now() + Duration::from_secs(30);
+    while steps() == 0 {
+        assert!(Instant::now() < timeout);
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let start = Instant::now();
+    let until = start + Duration::from_secs(1);
+    while !rt.defer_background_until(until) {
+        assert!(Instant::now() < until);
+    }
+    let info = model.info();
+    let observed_us = start.elapsed().as_micros();
+    let at_barrier = steps();
+    let urgent = model
+        .generate("Say hello.")
+        .greedy()
+        .max_tokens(4)
+        .reasoning(ThinkingMode::Off)
+        .run()?;
+    assert!(!urgent.text().trim().is_empty());
+    let fg = urgent.execution_report().unwrap().request_id;
+    let frozen = rt.schedule_plan(fg).unwrap();
+    assert!(frozen.background_deferred && !frozen.prewarm_allowed);
+    assert_eq!(frozen.adaptive_prefill_limit.unwrap().get(), 8);
+    assert!(
+        Instant::now() < until,
+        "foreground overran the host interval"
+    );
+    assert_eq!(steps(), at_barrier);
+    while steps() == at_barrier {
+        assert!(Instant::now() < timeout);
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let resumed = Instant::now();
+    assert!(resumed >= until);
+    let answer = stream.finish()?;
+    assert!(!answer.text().trim().is_empty());
+    model.info();
+    let waits = rt.yield_stats(id).unwrap();
+    assert!(waits.host_us > 0);
+    assert_eq!(waits.gpu_permit_us, 0);
+    assert!(rt.prefill_stats(id).unwrap().steps > at_barrier);
+    assert!(rt.prefill_stats(fg).unwrap().limited_steps > 0);
+    assert_eq!(rt.schedule_plan(fg), Some(frozen));
+    assert!(!rt.schedule_plan(id).unwrap().background_deferred);
+    assert!(rt.host_state().allows_background());
+    let control = model
+        .generate(prompt)
+        .reasoning(ThinkingMode::Off)
+        .greedy()
+        .max_tokens(8)
+        .run()?;
+    assert_eq!(answer.text(), control.text());
+    assert_eq!(answer.finish_reason(), control.finish_reason());
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "offload":info.offload,"barrier_us":observed_us,"paused_at_step":at_barrier,
+            "host_us":waits.host_us,"step_after_expiry_us":resumed.duration_since(until).as_micros(),
+            "foreground":rt.prefill_stats(fg),"background":rt.prefill_stats(id),
+        })
+    );
+    Ok(())
+}
+
+#[cfg(feature = "backend-llamacpp")]
+#[path = "host_pressure/periodic.rs"]
+mod periodic;

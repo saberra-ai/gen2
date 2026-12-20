@@ -585,6 +585,32 @@ To inspect a cancellation, read `analysis.unfinished_lookup_proposals()` after s
 - Keep the logical history in `SessionStore`. The session limit on the runtime bounds active contexts per model. Namespace the history and KV cache separately for each user. The KV memory limit is a standing reservation in bytes rounded up to MiB. Disk caching requires an explicit private directory. `KvCachePolicy::disabled()` overrides legacy environment-based persistence.
 - `execution_history(n)` retains at most n content-free execution reports. Use `Turn::request_id` before dispatch to look up a failed or dropped turn. Reading a report never starts inference. Reported charges are estimates. Monitor actual process and device memory separately.
 
+### Defer background work until a deadline
+
+When the host needs time for interactive work, give Gen2 a monotonic deadline. Make this call before the busy interval when possible. The update uses a nonblocking lock and keeps just one deadline for the runtime.
+
+```rust
+use std::time::{Duration, Instant};
+
+fn request_time(runtime: &gen2::Runtime) -> bool {
+    runtime.defer_background_until(Instant::now() + Duration::from_millis(8))
+}
+```
+
+A successful call extends any shorter deferral. It never shortens a longer one. A past deadline, one more than 30 seconds away, or contention on the signal lock returns `false` without changing the schedule. A fresh host sample leaves the deadline intact. Expiry needs no callback or resume command. A separate pause, battery setting or memory restriction can keep work deferred.
+
+During this interval `runtime.host_state().paused` is true. A new background text request returns `Error::Busy`. Already queued work keeps its start deadline. Running background turns yield at the next cooperative boundary and keep their slots. Foreground text can still run with smaller adaptive batches. The same policy inhibits optional preparation. Cancellation and priority changes remain available.
+
+Use `turn.explain_schedule()` for the current decision. With execution history enabled, inspect the following fields of `runtime.explain_analyze(id)` after slot release.
+
+| Field | Interpretation |
+| --- | --- |
+| `schedule.background_deferred` | A timed deferral was active at dispatch. The JSON omits this flag when false. A later update leaves this snapshot unchanged. |
+| `yields.host_us` | Wall time waiting because of host policy, including other host restrictions. |
+| `prefill.deferral_overlap_us` and `decode.deferral_overlap_us` | Time in background prompt calls or decoder pulls inside the union of timed intervals. Each call contributes whole microseconds. Zero is omitted. |
+
+An in-flight call can span the entire interval. The overlap counters include controller-side call overhead and any time that thread spent descheduled. They exclude foreground work, queued requests and backend setup outside those calls. They cannot establish GPU occupancy or guarantee a frame deadline. See the [periodic host measurements](../benches/results/embedded/latency/periodic/README.md).
+
 ### Release snapshot memory under pressure
 
 `update_host_signals` publishes a reading without waiting for native cleanup. While the host schedule defers background work, Gen2 skips optional scoped snapshot saves and shared prompt captures. Check `runtime.kv_cache_stats().skipped_saves` to see how often this happened. An in-progress capture can finish copying. Gen2 rechecks the schedule before retaining the result. A disk write already underway can finish. Existing entries remain available until trim.

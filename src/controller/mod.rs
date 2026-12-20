@@ -1383,15 +1383,21 @@ fn run_loop_with_engine(
         } else {
             false
         };
-        let background = policy.signals.schedule().background_allowed;
+        let (schedule, resume_at) = policy.signals.schedule_at(Instant::now());
+        let background = schedule.background_allowed;
         let runnable = state.chats.values().any(|chat| chat.can_tick(background));
         let idle = if !runnable && state.chats.values().any(ChatRuntime::waiting_for_consumer) {
             CONSUMER_POLL_INTERVAL
         } else {
             state.tick_idle()
         };
+        let wake_at = next
+            .map(|(deadline, _)| deadline)
+            .into_iter()
+            .chain(resume_at)
+            .min();
         let idle_wait = || {
-            next.map_or(idle, |(deadline, _)| {
+            wake_at.map_or(idle, |deadline| {
                 idle.min(deadline.saturating_duration_since(Instant::now()))
             })
         };

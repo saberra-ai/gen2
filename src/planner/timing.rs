@@ -73,6 +73,10 @@ pub struct ControllerClock {
     released: OnceLock<Instant>,
 }
 
+pub(super) fn zero(value: &u64) -> bool {
+    *value == 0
+}
+
 fn micros(start: Instant, end: Instant) -> Option<u64> {
     end.checked_duration_since(start)?
         .as_micros()
@@ -330,7 +334,10 @@ impl Slot {
         start: Instant,
         plan: super::SchedulePlan,
         tokens: Option<usize>,
+        overlap_us: u64,
     ) {
+        self.prefill.deferral_overlap_us =
+            self.prefill.deferral_overlap_us.saturating_add(overlap_us);
         let elapsed = micros(start, Instant::now()).unwrap_or(0);
         self.prefill.observe(plan, elapsed, tokens);
         self.clock.prefill_us.fetch_add(elapsed, Ordering::Relaxed);

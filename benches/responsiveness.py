@@ -1244,9 +1244,67 @@ def digit_completion(rows):
     return metrics
 
 
+def periodic_deferrals(rows):
+    require(len(rows) == 4, "expected four matched pairs")
+    model, placement = rows[0]["model"], rows[0]["offload"]
+    shape = None
+    interruptible = rows[0]["runs"][0]["prefill"]["limited_steps"] > 0
+    arms = {False: [], True: []}
+    for index, row in enumerate(rows):
+        require(row["model"] == model and row["offload"] == placement, "mixed placement or model")
+        require(row["period_ns"] == 16_666_667 and row["hold_us"] == 8000, "mixed cadence")
+        require(row["pair"] == index and row["matched"] is True and len(row["runs"]) == 2,
+                "unmatched pair")
+        for position, run in enumerate(row["runs"]):
+            defer = (index + position) % 2 == 1
+            require(run["defer"] is defer, "wrong order")
+            shape = shape or (run["prompt"], run["tokens"])
+            require((run["prompt"], run["tokens"]) == shape and run["outcome"] == "Stop"
+                    and all(map(positive, shape)), "changed workload")
+            stats = run["prefill"]
+            steps = stats["steps"]
+            require(stats["adaptive_steps"] == steps and
+                    stats["limited_steps"] == (steps if interruptible else 0) and
+                    (not interruptible or 0 < stats["max_limited_tokens"] <= 4), "mixed prefill")
+            require(positive(steps) and run["windows"] and positive(run["release_us"]), "missing work")
+            previous, accepted, available, valid, progressed = 0, 0, 0, 0, 0
+            for begin, sent, end, ok, before, after in run["windows"]:
+                require(0 <= begin <= sent <= end and previous <= before <= after <= steps,
+                        "inconsistent window")
+                require(type(ok) is bool and (not ok or (defer and begin < 8000)), "invalid acceptance")
+                previous = after
+                accepted += ok
+                if ok:
+                    available += 8000 - begin
+                if end < 8000 and ok == defer:
+                    valid += 1
+                    progressed += after > before
+            prefill = run["prefill"].get("deferral_overlap_us", 0)
+            decode = run["decode"].get("deferral_overlap_us", 0)
+            wait = run["waits"]["host_us"]
+            require(min(prefill, decode, wait) >= 0 and prefill + decode <= available
+                    and prefill + decode + wait <= run["release_us"], "impossible overlap or wait")
+            require((accepted > 0) == defer and (prefill + decode + wait > 0) == defer,
+                    "missing or unexpected deferral")
+            arms[defer].append(dict(release_us=run["release_us"], wait_us=wait, prefill_us=prefill,
+                                    decode_us=decode, scheduled=len(run["windows"]), accepted=accepted,
+                                    sampled=valid, progressed=progressed))
+    def summary(arm):
+        return {key: (median if key.endswith("_us") else sum)(r[key] for r in arm)
+                for key in arm[0]}
+
+    overlap = sum(r["prefill_us"] + r["decode_us"] for r in arms[True])
+    requested = sum(r["accepted"] for r in arms[True]) * 8000
+    return dict(policy="interruptible" if interruptible else "responsive",
+                ordinary=summary(arms[False]), deferred=summary(arms[True]),
+                overlap_us=overlap, requested_us=requested, overlap_pct=100 * overlap / requested)
+
+
 def summarize(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     require(rows, "empty file")
+    if "period_ns" in rows[0]:
+        return dict(file=path.name, pairs=4, metrics=periodic_deferrals(rows))
     if "poll" in rows[0]:
         return dict(file=path.name, trials=30, metrics=cpu_polling(rows))
     if "boundary" in rows[0] and "stop" in rows[0]:

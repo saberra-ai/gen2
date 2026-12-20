@@ -274,6 +274,9 @@ impl fmt::Display for ExecutionAnalysis {
                 plan.target_step_us,
                 plan.background_allowed
             )?;
+            if plan.background_deferred {
+                writeln!(f, "Timed host deferral active at dispatch")?;
+            }
             if let Some(limit) = plan.adaptive_prefill_limit {
                 writeln!(f, "Adaptive prompt batch limit {limit} tokens at dispatch")?;
             }
@@ -399,6 +402,13 @@ impl fmt::Display for ExecutionAnalysis {
                 "Prefill {} steps   FirstText requests {}   Longest {} µs   Over target {}",
                 stats.steps, stats.first_text_requests, stats.max_step_us, stats.over_target_steps
             )?;
+            if stats.deferral_overlap_us > 0 {
+                writeln!(
+                    f,
+                    "Background prefill during host deferral {} µs",
+                    stats.deferral_overlap_us
+                )?;
+            }
             if !stats.batch_tokens().is_empty() {
                 writeln!(
                     f,
@@ -425,6 +435,13 @@ impl fmt::Display for ExecutionAnalysis {
                 "Decode {} pulls   Total {} µs   First {} µs   Longest {} µs",
                 stats.pulls, stats.total_us, stats.first_us, stats.max_us
             )?;
+            if stats.deferral_overlap_us > 0 {
+                writeln!(
+                    f,
+                    "Background decode during host deferral {} µs",
+                    stats.deferral_overlap_us
+                )?;
+            }
             if let Some(sample) = stats.first_sample {
                 write!(
                     f,

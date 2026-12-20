@@ -395,6 +395,8 @@ Accept optional deadlines, device pressure, pause, and priority updates through 
 
 Test with a fake clock, competing jobs, and a host that supplies no signals. Host adapters translate their own measurements into these inputs. Report which limits the backend can enforce. Reject unsupported hard caps.
 
+Exercise [short host deferrals](../embedded-runtime.md#defer-background-work-until-a-deadline) during background prefill and decode. Keep the latest deadline across overlapping updates. Verify automatic eligibility at expiry, independent pressure recovery, foreground progress and start deadline refusal. Measure time inside an uninterruptible step separately from time yielded. Use [periodic synthetic requests](../../benches/results/embedded/latency/periodic/README.md) before testing a real host loop.
+
 ## M4. Reuse session state
 
 ### 4.1 Measure and expose the existing fast paths

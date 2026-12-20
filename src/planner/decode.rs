@@ -6,6 +6,9 @@ use serde::Serialize;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct DecodeStats {
+    /// Background call time inside timed host deferrals, excluding time yielded.
+    #[serde(skip_serializing_if = "super::timing::zero")]
+    pub deferral_overlap_us: u64,
     pub pulls: u64,
     pub total_us: u64,
     /// Duration of the first pull, measured from entry into that call.

@@ -11,6 +11,35 @@ def records(name):
 
 
 class ResponsivenessTests(unittest.TestCase):
+    def test_periodic_holds_count_elapsed_calls_separately_from_waits(self):
+        for name in ("qwen", "llama"):
+            for policy in ("responsive", "interruptible"):
+                rows = records(f"periodic/{name}-{policy}.jsonl")
+                data = responsiveness.periodic_deferrals(rows)
+                self.assertEqual(data["policy"], policy)
+                self.assertEqual(data["requested_us"], 8000 * data["deferred"]["accepted"])
+                self.assertEqual(data["ordinary"]["wait_us"], 0)
+                self.assertGreater(data["deferred"]["wait_us"], 0)
+                self.assertGreater(data["overlap_us"], 0)
+                self.assertLess(data["overlap_pct"], 100)
+                missed = data["deferred"]["scheduled"] - data["deferred"]["accepted"]
+                self.assertEqual(missed, int((name, policy) == ("llama", "interruptible")))
+
+    def test_periodic_replay_rejects_mixed_or_impossible_measurements(self):
+        for mutate in (
+            lambda a: a.pop(),
+            lambda a: a[1].update(matched=False),
+            lambda a: a[2]["runs"].reverse(),
+            lambda a: a[0]["runs"][0]["prefill"].update(deferral_overlap_us=1),
+            lambda a: a[0]["runs"][1]["decode"].update(deferral_overlap_us=10**9),
+            lambda a: a[0]["runs"][1]["windows"].reverse(),
+            lambda a: a[1]["runs"][0]["prefill"].update(limited_steps=1),
+        ):
+            rows = records("periodic/qwen-responsive.jsonl")
+            mutate(rows)
+            with self.assertRaises(ValueError):
+                responsiveness.periodic_deferrals(rows)
+
     def test_deadlines_use_the_same_turn_and_a_strict_limit(self):
         result = responsiveness.reply_deadlines([(100_000, 100_001), (1, 100_001), (3, 99_999)])
         self.assertEqual(result["first_under_100_ms"], 2)
