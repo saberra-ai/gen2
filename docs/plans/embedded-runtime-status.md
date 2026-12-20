@@ -289,6 +289,8 @@ In [eight mixed launches](../../benches/results/embedded/speech/README.md) speec
 
 [Whisper and local generation](../../benches/results/embedded/speech/README.md#whisper-and-local-generation) ran together in four fresh processes with both load orders. Tiny and Base refused new inference through emergency pressure and recovery, then reproduced their transcripts. Both held 384 MiB after native close through finalization. The older base-only shim refused Tiny and released its reservation. These CPU speech tests used one English clip on macOS.
 
+[Eight additional mixed runs](../../benches/results/embedded/speech/README.md#decision-and-diarization-workers) verified Laya and NeMo refusal on loaded handles and their recovery. A stream that started before emergency pressure finished with the expected duration, frame count and turns. Laya now drains queued inputs before releasing its reservation. Activation tests also changed pressure after queuing but before native execution.
+
 ## Foreground generation during retrieval
 
 The default still permits independent execution. [Shared GPU scheduling](../embedded-runtime.md#inspect-shared-gpu-scheduling) can now include each managed GPU embedding batch and reranking document. The [native probe](../../tests/utility_scheduling.rs) checked three batches, three documents, invalid input and subsequent recovery.

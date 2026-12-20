@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::runtime::host::Signals;
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
@@ -141,12 +142,25 @@ pub enum DecisionStatus {
     Unloaded,
 }
 struct State {
+    signals: Arc<Signals>,
     status: Mutex<DecisionStatus>,
     done: Condvar,
     stop: AtomicBool,
     active: Mutex<Option<Cancellation>>,
 }
 impl State {
+    fn check_start(&self) -> Result<()> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(DecisionError::Unloaded);
+        }
+        if !self.signals.allows_local_start() {
+            return Err(DecisionError::ResourceLimit(
+                "emergency memory pressure prevents starting decision inference".into(),
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(any(feature = "backend-laya-onnx", test))]
     fn set(&self, v: DecisionStatus) {
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -394,6 +408,7 @@ impl DecisionModel {
         scan: Option<LongStateOptions>,
         options: DecisionOptions,
     ) -> Result<WorkerResult> {
+        self.inner.state.check_start()?;
         let (tx, rx) = mpsc::channel();
         match self.inner.tx.try_send(Job {
             requests,
@@ -471,18 +486,19 @@ pub(crate) fn spawn(
     bundle: LayaBundle,
     options: LoadOptions,
     reservation: Box<dyn Send>,
+    signals: Arc<Signals>,
 ) -> Result<DecisionModel> {
     #[cfg(feature = "backend-laya-onnx")]
     {
         let b = bundle.clone();
         let o = options.clone();
-        spawn_with(bundle, options, reservation, move || {
+        spawn_with(bundle, options, reservation, signals, move || {
             Ok(Box::new(super::onnx::OnnxBackend::load(b, o)?))
         })
     }
     #[cfg(not(feature = "backend-laya-onnx"))]
     {
-        let _ = (bundle, options, reservation);
+        let _ = (bundle, options, reservation, signals);
         Err(DecisionError::BackendUnavailable(
             "enable backend-laya-onnx (app-linked) or laya-dynamic (desktop library)".into(),
         ))
@@ -493,6 +509,7 @@ fn spawn_with<F>(
     bundle: LayaBundle,
     options: LoadOptions,
     reservation: Box<dyn Send>,
+    signals: Arc<Signals>,
     factory: F,
 ) -> Result<DecisionModel>
 where
@@ -506,6 +523,7 @@ where
     let (tx, rx) = mpsc::sync_channel::<Job>(options.queue_capacity);
     let (ready_tx, ready_rx) = mpsc::channel();
     let state = Arc::new(State {
+        signals,
         status: Mutex::new(DecisionStatus::Ready),
         done: Condvar::new(),
         stop: AtomicBool::new(false),
@@ -557,6 +575,7 @@ where
                     let result = job
                         .options
                         .check()
+                        .and_then(|_| worker_state.check_start())
                         .and_then(|_| {
                             let started = Instant::now();
                             let queue_micros = started
@@ -622,12 +641,13 @@ where
                     }
                 }
             }));
-            drop(reservation);
             worker_state.stop.store(true, Ordering::Release);
-            worker_state.set(DecisionStatus::Unloaded);
             for job in rx.try_iter() {
                 let _ = job.reply.send(Err(DecisionError::Unloaded));
             }
+            drop(rx);
+            drop(reservation);
+            worker_state.set(DecisionStatus::Unloaded);
             if result.is_err() {
                 tracing::error!("decision worker panicked; session and reservation released");
             }
@@ -737,6 +757,97 @@ mod tests {
         }
     }
     #[test]
+    fn emergency_refuses_queued_and_new_decisions_but_preserves_active_work() {
+        use crate::planning::{HostSignals, Pressure};
+        let runtime = crate::Runtime::new().unwrap();
+        let (started, calls) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let model = spawn_with(
+            bundle(),
+            LoadOptions {
+                queue_capacity: 2,
+                ..Default::default()
+            },
+            Box::new(()),
+            runtime.worker_signals(),
+            move || {
+                Ok(Box::new(Fake {
+                    started,
+                    release: wait,
+                    drops: Arc::default(),
+                }))
+            },
+        )
+        .unwrap();
+
+        let active = model.clone();
+        let task = std::thread::spawn(move || {
+            active.decide(DecisionRequest::text("active"), Default::default())
+        });
+        calls.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (reply, pending) = mpsc::channel();
+        for scan in [None, Some(LongStateOptions::default())] {
+            model
+                .inner
+                .tx
+                .try_send(Job {
+                    requests: vec![DecisionRequest::text("queued")],
+                    scan,
+                    options: DecisionOptions::default(),
+                    reply: reply.clone(),
+                    queued_at: Instant::now(),
+                })
+                .unwrap();
+        }
+        let mut sample = HostSignals::at(Instant::now());
+        sample.pressure = Some(Pressure::Emergency);
+        assert!(runtime.update_host_signals(sample));
+        let cancelled = DecisionOptions::default();
+        cancelled.cancellation.cancel();
+        assert!(matches!(
+            model.decide(DecisionRequest::text("cancelled"), cancelled),
+            Err(DecisionError::Cancelled)
+        ));
+        let expired = DecisionOptions {
+            deadline: Some(Instant::now()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            model.decide(DecisionRequest::text("expired"), expired),
+            Err(DecisionError::DeadlineExceeded)
+        ));
+        assert!(matches!(
+            model.decide_long(
+                DecisionRequest::text("new"),
+                LongStateOptions::default(),
+                Default::default()
+            ),
+            Err(DecisionError::ResourceLimit(_))
+        ));
+        assert!(matches!(
+            model.decide_batch(
+                vec![DecisionRequest::text("a"), DecisionRequest::text("b")],
+                Default::default()
+            ),
+            Err(DecisionError::ResourceLimit(_))
+        ));
+        release.send(()).unwrap();
+        task.join().unwrap().unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                pending.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Err(DecisionError::ResourceLimit(_))
+            ));
+        }
+        assert!(matches!(calls.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        model.shutdown();
+        assert!(matches!(
+            model.decide(DecisionRequest::text("stopped"), Default::default()),
+            Err(DecisionError::Unloaded)
+        ));
+    }
+
+    #[test]
     fn bounded_queue_unload_and_reservations_survive_inflight_work() {
         check_bounded_queue_unload(false);
     }
@@ -748,7 +859,25 @@ mod tests {
         let (started, rx) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let drops = Arc::new(AtomicUsize::new(0));
-        let resources = drops.clone();
+        struct Reservation {
+            queued: std::sync::Weak<AtomicBool>,
+            drained: Arc<AtomicBool>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for Reservation {
+            fn drop(&mut self) {
+                self.drained
+                    .store(self.queued.upgrade().is_none(), Ordering::SeqCst);
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let options = DecisionOptions::default();
+        let drained = Arc::new(AtomicBool::new(false));
+        let reservation = Reservation {
+            queued: Arc::downgrade(&options.cancellation.0),
+            drained: drained.clone(),
+            drops: drops.clone(),
+        };
         let backend_drops = drops.clone();
         let model = spawn_with(
             bundle(),
@@ -756,7 +885,8 @@ mod tests {
                 queue_capacity: 1,
                 ..Default::default()
             },
-            Box::new(Guard(resources)),
+            Box::new(reservation),
+            Arc::default(),
             move || {
                 Ok(Box::new(Fake {
                     started,
@@ -790,7 +920,7 @@ mod tests {
             .try_send(Job {
                 requests: vec![DecisionRequest::text("queued")],
                 scan: long.then(LongStateOptions::default),
-                options: DecisionOptions::default(),
+                options,
                 reply,
                 queued_at: Instant::now(),
             })
@@ -813,6 +943,10 @@ mod tests {
         release.send(()).unwrap();
         model.shutdown();
         assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert!(
+            drained.load(Ordering::SeqCst),
+            "queued job retained through reservation release"
+        );
         assert!(matches!(call.join().unwrap(), Err(DecisionError::Unloaded)));
         assert!(matches!(
             pending.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -827,6 +961,7 @@ mod tests {
             bundle(),
             LoadOptions::default(),
             Box::new(Guard(drops.clone())),
+            Arc::default(),
             || Err(DecisionError::Execution("load failed".into())),
         );
         assert!(result.is_err());
@@ -843,6 +978,7 @@ mod tests {
                 ..Default::default()
             },
             Box::new(()),
+            Arc::default(),
             move || {
                 Ok(Box::new(Fake {
                     started,
@@ -897,6 +1033,7 @@ mod tests {
                 ..Default::default()
             },
             Box::new(()),
+            Arc::default(),
             move || {
                 Ok(Box::new(Fake {
                     started,
@@ -935,13 +1072,19 @@ mod tests {
         let (started, rx) = mpsc::channel();
         let (_release, wait) = mpsc::channel();
         let drops = Arc::new(AtomicUsize::new(0));
-        let model = spawn_with(bundle(), LoadOptions::default(), Box::new(()), move || {
-            Ok(Box::new(Fake {
-                started,
-                release: wait,
-                drops,
-            }))
-        })
+        let model = spawn_with(
+            bundle(),
+            LoadOptions::default(),
+            Box::new(()),
+            Arc::default(),
+            move || {
+                Ok(Box::new(Fake {
+                    started,
+                    release: wait,
+                    drops,
+                }))
+            },
+        )
         .unwrap();
         let options = DecisionOptions::default();
         options.cancellation.cancel();
@@ -983,6 +1126,7 @@ mod tests {
             bundle(),
             LoadOptions::default(),
             Box::new(Guard(drops.clone())),
+            Arc::default(),
             move || {
                 Ok(Box::new(Fake {
                     started,

@@ -68,7 +68,7 @@ pub type Result<T> = std::result::Result<T, SpeechError>;
 pub(crate) fn check_transcription_start(
     signals: &crate::api::runtime::host::Signals,
 ) -> Result<()> {
-    if !signals.schedule().host.allows_local_start() {
+    if !signals.allows_local_start() {
         return Err(SpeechError::ResourceLimit(
             "emergency memory pressure prevents starting transcription".into(),
         ));

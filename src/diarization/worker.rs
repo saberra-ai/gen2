@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::runtime::host::Signals;
 use std::{
     sync::{
         Arc, Condvar, Mutex, Weak,
@@ -17,6 +18,7 @@ pub enum Status {
     Unloaded,
 }
 struct State {
+    signals: Arc<Signals>,
     status: Mutex<Status>,
     done: Condvar,
     stop: AtomicBool,
@@ -24,6 +26,18 @@ struct State {
     active: Mutex<Option<Cancellation>>,
 }
 impl State {
+    fn check_start(&self) -> Result<()> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(DiarizationError::Unloaded);
+        }
+        if !self.signals.allows_local_start() {
+            return Err(DiarizationError::ResourceLimit(
+                "emergency memory pressure prevents starting diarization inference".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -61,6 +75,20 @@ enum Job {
 }
 #[cfg(feature = "backend-diar-nemo")]
 impl Job {
+    fn reject(self, state: &State, error: DiarizationError) {
+        match self {
+            Self::Recording { audio, reply, .. } => {
+                drop(audio);
+                state.busy.store(false, Ordering::Release);
+                let _ = reply.send(Err(error));
+            }
+            Self::Stream { ready, .. } => {
+                state.busy.store(false, Ordering::Release);
+                let _ = ready.send(Err(error));
+            }
+        }
+    }
+
     fn options(&self) -> &DiarizeOptions {
         match self {
             Self::Recording { options, .. } => options,
@@ -156,9 +184,7 @@ impl Diarizer {
         Ok(DiarizationStream::new(self.clone(), tx, shared))
     }
     fn claim(&self) -> Result<()> {
-        if self.inner.state.stop.load(Ordering::Acquire) {
-            return Err(DiarizationError::Unloaded);
-        }
+        self.inner.state.check_start()?;
         if self
             .inner
             .state
@@ -183,10 +209,11 @@ pub(crate) fn spawn(
     bundle: DiarizationBundle,
     options: LoadOptions,
     reservation: Box<dyn Send>,
+    signals: Arc<Signals>,
 ) -> Result<Diarizer> {
     #[cfg(not(feature = "backend-diar-nemo"))]
     {
-        let _ = (bundle, options, reservation);
+        let _ = (bundle, options, reservation, signals);
         Err(DiarizationError::BackendUnavailable(
             "enable backend-diar-nemo".into(),
         ))
@@ -194,6 +221,7 @@ pub(crate) fn spawn(
     #[cfg(feature = "backend-diar-nemo")]
     {
         let state = Arc::new(State {
+            signals,
             status: Mutex::new(Status::Ready),
             done: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -225,13 +253,19 @@ pub(crate) fn spawn(
                             Err(_) => break,
                         };
                         let controls = job.options().clone();
-                        *worker_state
-                            .active
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) =
-                            Some(controls.cancellation.clone());
-                        if worker_state.stop.load(Ordering::Acquire) {
-                            controls.cancellation.cancel();
+                        {
+                            let mut active = worker_state
+                                .active
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if let Err(error) =
+                                controls.check().and_then(|_| worker_state.check_start())
+                            {
+                                drop(active);
+                                job.reject(&worker_state, error);
+                                continue;
+                            }
+                            *active = Some(controls.cancellation.clone());
                         }
                         {
                             let mut status = worker_state
@@ -314,5 +348,69 @@ pub(crate) fn spawn(
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "backend-diar-nemo"))]
+#[test]
+#[ignore = "requires GEN2_NEMOTRON_ASSETS and GEN2_NEMO_LIBRARY"]
+fn emergency_after_slot_claim_rejects_recordings_and_streams() {
+    use crate::planning::{HostSignals, Pressure};
+    use std::time::Instant;
+    for stream in [false, true] {
+        let runtime = crate::Runtime::new().unwrap();
+        let model = runtime
+            .load_diarizer(
+                std::env::var_os("GEN2_NEMOTRON_ASSETS").unwrap(),
+                LoadOptions::cpu(std::env::var_os("GEN2_NEMO_LIBRARY").unwrap()),
+            )
+            .unwrap();
+        let state = &model.inner.state;
+        let gate = state.active.lock().unwrap();
+        model.claim().unwrap();
+        let publish = || {
+            let mut sample = HostSignals::at(Instant::now());
+            sample.pressure = Some(Pressure::Emergency);
+            assert!(runtime.update_host_signals(sample));
+            drop(gate);
+        };
+        let error = if stream {
+            let (_tx, input) = mpsc::sync_channel(2);
+            let (ready, rx) = mpsc::channel();
+            model
+                .submit(Job::Stream {
+                    input,
+                    shared: super::stream::Shared::new(Default::default()),
+                    ready,
+                })
+                .unwrap();
+            publish();
+            rx.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap_err()
+        } else {
+            let (reply, rx) = mpsc::channel();
+            model
+                .submit(Job::Recording {
+                    audio: Audio::mono_16khz(vec![0.; 16000]).unwrap(),
+                    options: Default::default(),
+                    reply,
+                })
+                .unwrap();
+            publish();
+            rx.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap_err()
+        };
+        assert!(
+            matches!(error, DiarizationError::ResourceLimit(_)),
+            "{error:?}"
+        );
+        assert!(!state.busy.load(Ordering::Acquire));
+        assert!(state.active.lock().unwrap().is_none());
+        assert_eq!(model.status(), Status::Ready);
+        assert_eq!(runtime.diarization_reserved_mb(), 1024);
+        model.shutdown();
+        assert_eq!(runtime.diarization_reserved_mb(), 0);
     }
 }

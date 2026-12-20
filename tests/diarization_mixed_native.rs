@@ -130,22 +130,41 @@ fn mixed(chat_first: bool, real_laya: bool) {
         Err(gen2::Error::Diarization(DiarizationError::ResourceLimit(_)))
     ));
     assert_eq!(runtime.diarization_reserved_mb(), 1024);
-    assert!(
-        diarizer
-            .diarize(
-                Audio::mono_16khz(vec![0.; 16000]).unwrap(),
-                Default::default()
+    let recording = || {
+        diarizer.diarize(
+            Audio::mono_16khz(vec![0.; 16000]).unwrap(),
+            Default::default(),
+        )
+    };
+    let baseline = recording().unwrap();
+    assert!(baseline.turns.is_empty());
+    let decide = || {
+        laya.decide(
+            gen2::decision::DecisionRequest::text("a b")
+                .question("q", gen2::decision::Question::yes_no("a?")),
+            Default::default(),
+        )
+    };
+    let answers = decide().unwrap().answers;
+    assert_eq!(answers.len(), 1);
+    let refused = || {
+        let errors = (
+            decide().err().map(|e| e.code()),
+            recording().err().map(|e| e.code()),
+            diarizer
+                .start_stream(Default::default())
+                .err()
+                .map(|e| e.code()),
+        );
+        assert_eq!(
+            errors,
+            (
+                Some("decision_resource_limit"),
+                Some("diarization_resource_limit"),
+                Some("diarization_resource_limit"),
             )
-            .unwrap()
-            .turns
-            .is_empty()
-    );
-    laya.decide(
-        gen2::decision::DecisionRequest::text("a b")
-            .question("q", gen2::decision::Question::yes_no("a?")),
-        Default::default(),
-    )
-    .unwrap();
+        );
+    };
     let transcribe = || {
         speech.transcribe(
             gen2::speech::Audio::mono_16khz(vec![0.; 320]).unwrap(),
@@ -153,10 +172,19 @@ fn mixed(chat_first: bool, real_laya: bool) {
         )
     };
     transcribe().unwrap();
+    let mut active = diarizer.start_stream(Default::default()).unwrap();
+    active.try_push(vec![0.; 8000], 16000).unwrap();
     let mut emergency = HostSignals::at(Instant::now());
     emergency.pressure = Some(Pressure::Emergency);
     assert!(runtime.update_host_signals(emergency));
     assert_eq!(runtime.trim_idle().unwrap(), 0);
+    active.try_push(vec![0.; 8000], 16000).unwrap();
+    let completed = active.finish().unwrap();
+    assert_eq!(completed.audio_duration_seconds, 1.);
+    assert_eq!(completed.native_frame_count, baseline.native_frame_count);
+    assert_eq!(completed.turns, baseline.turns);
+    drop(active);
+    refused();
     assert!(matches!(transcribe(), Err(SpeechError::ResourceLimit(_))));
     assert_eq!(runtime.admission_ledger().unwrap().total_mb, Some(budget));
     observe("emergency");
@@ -171,12 +199,28 @@ fn mixed(chat_first: bool, real_laya: bool) {
     let mut normal = HostSignals::at(Instant::now());
     normal.pressure = Some(Pressure::Normal);
     assert!(runtime.update_host_signals(normal));
+    refused();
     let limit = Instant::now() + Duration::from_secs(7);
     while runtime.host_state().cooling_down {
         assert!(Instant::now() < limit);
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(generate().unwrap().text(), first.text());
+    assert_eq!(
+        recording().unwrap().native_frame_count,
+        baseline.native_frame_count
+    );
+    let mut restored = diarizer.start_stream(Default::default()).unwrap();
+    restored.try_push(vec![0.; 16000], 16000).unwrap();
+    assert_eq!(
+        restored.finish().unwrap().native_frame_count,
+        baseline.native_frame_count
+    );
+    drop(restored);
+    assert_eq!(
+        serde_json::to_value(decide().unwrap().answers).unwrap(),
+        serde_json::to_value(answers).unwrap()
+    );
     observe("restored");
     diarizer.shutdown();
     laya.shutdown();

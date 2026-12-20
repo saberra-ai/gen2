@@ -23,6 +23,20 @@ Each row covers four fresh release processes, two per load order. Managed amount
 
 The [Metal probe](../../../../tests/support/metal.rs) first verified a 4 MiB allocation and released it. Across all runs the default device reported 80 KiB before model loads, 873.58 MiB with chat resident and 720 KiB after either eviction and after dropping the runtime. These are checkpoints. They can miss peaks, and the device allocation can overlap process RSS. The repeated eviction showed no further increase at these checkpoints. The direct backend control below reproduces the same remaining allocation. Its owner and long-run behavior remain open. The test establishes neither 72-hour stability nor model accuracy.
 
+## Decision and diarization workers
+
+The [extended mixed test](../../../../tests/diarization_mixed_native.rs) opened a NeMo stream before emergency pressure. It pushed half a second of silence on each side of the signal. The one-second stream finished with the same frame count and turns as the initial recording. Before the fix, a new decision, a new recording and a new stream all started during the emergency. The updated workers refused all three requests during pressure and again during the recovery hold.
+
+In [eight fresh processes](activation.jsonl) the workers recovered without reloading Laya or NeMo. The new recording and stream matched the initial native frame count. The decision returned the original answer including probabilities. Each run restored the chat reply, released all charges, and left Metal 640 KiB above the initial reading. The median peak process RSS across four runs per decision model was 2,817.21 MiB (2,814.30–2,819.62) for English and 1,349.92 MiB (1,349.09–1,351.88) for the smoke fixture. The [same commands and fixtures](#reproduce) apply. These rows label the first pass `fixed` and the reverse pass `show`. The one-second silent clip tests lifetime and transport, without establishing speaker accuracy.
+
+The [decision tests](../../../../src/decision/worker.rs) held one active call while a batch and a long scan waited. Only the active call reached the backend. Separate shutdown checks observed a queued job's cancellation token at the instant the reservation dropped. Previously the token survived release. Both shutdown paths now drop the queued job first. The [native diarization test](../../../../src/diarization/worker.rs) held the worker's activation lock for a recording and a stream in turn. Both returned a typed refusal, freed the slot and retained the 1,024 MiB model reservation until shutdown.
+
+```sh
+cargo test --locked --offline --no-default-features --lib decision::worker::tests
+cargo test --locked --offline --no-default-features --features backend-diar-nemo \
+  --lib emergency_after_slot_claim_rejects_recordings_and_streams -- --ignored
+```
+
 ## Reproduce
 
 Run from the repository root. Set `GEN2_CHAT_GGUF`, `GEN2_NEMOTRON_ASSETS`, `GEN2_NEMO_LIBRARY`, `GEN2_BARK_BUNDLE`, `GEN2_ORT_LIBRARY` and `GEN2_LAYA_BUNDLE` to local paths. Use the [pinned CPU SDK](../../../../tools/nemotron-diarization/runtime.lock.json). An initial trial with a separate local pooled CPU build failed the native frame-count check. The recorded runs used the CPU library found in the build directory of checkout `083861c241061562b8ec29eb06d7f6cdc3af8775`. The library digest below identifies the binary. Its source provenance has not been independently verified.

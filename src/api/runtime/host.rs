@@ -104,6 +104,10 @@ impl Observation {
 }
 
 impl Signals {
+    pub(crate) fn allows_local_start(&self) -> bool {
+        self.state(Instant::now()).allows_local_start()
+    }
+
     pub(crate) fn schedule(&self) -> crate::planning::SchedulePlan {
         self.state(Instant::now()).schedule()
     }

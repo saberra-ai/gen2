@@ -318,6 +318,10 @@ impl Loaded {
 }
 
 impl Runtime {
+    pub(crate) fn worker_signals(&self) -> Arc<host::Signals> {
+        self.inner.scheduler.signals.clone()
+    }
+
     /// Load the pinned Nemotron Q8 bundle on an admitted native CPU worker.
     pub fn load_diarizer(
         &self,
@@ -354,7 +358,12 @@ impl Runtime {
                 mb,
             }
         };
-        let model = crate::diarization::spawn(bundle, options, Box::new(reservation))?;
+        let model = crate::diarization::spawn(
+            bundle,
+            options,
+            Box::new(reservation),
+            self.worker_signals(),
+        )?;
         self.inner
             .diarization_models
             .lock()
@@ -421,7 +430,7 @@ impl Runtime {
             bundle,
             options,
             Box::new(reservation),
-            self.inner.scheduler.signals.clone(),
+            self.worker_signals(),
         )?;
         self.inner
             .speech_models
@@ -461,7 +470,7 @@ impl Runtime {
             bundle,
             options,
             Box::new(reservation),
-            self.inner.scheduler.signals.clone(),
+            self.worker_signals(),
         )?)
     }
 
@@ -810,7 +819,12 @@ impl Runtime {
                 mb,
             }
         };
-        let model = crate::decision::spawn_worker(bundle, options, Box::new(reservation))?;
+        let model = crate::decision::spawn_worker(
+            bundle,
+            options,
+            Box::new(reservation),
+            self.worker_signals(),
+        )?;
         self.inner
             .decision_models
             .lock()
@@ -3098,13 +3112,8 @@ mod tests {
                 .reserve_speech(options.reservation_mb, || "speech budget exhausted".into())
                 .unwrap(),
         };
-        let worker = speech::spawn(
-            bundle,
-            options,
-            Box::new(guard),
-            runtime.inner.scheduler.signals.clone(),
-        )
-        .unwrap();
+        let worker =
+            speech::spawn(bundle, options, Box::new(guard), runtime.worker_signals()).unwrap();
         worker
             .transcribe(
                 speech::Audio::mono_16khz(vec![0.; 320]).unwrap(),
