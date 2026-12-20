@@ -23,6 +23,17 @@ In the [2K and 8K Metal checks](../../benches/results/embedded/long-context/READ
 
 These are sequential functional checks. Simultaneous forks, the 32-token addition used in the warm p95 target and production workloads need separate evidence.
 
+## Match task approvals to context size
+
+The [window selection tests](../../tests/context_quality.rs) use synthetic scores to exercise automatic sizing, memory limits, minimum sizes, explicit pins and retries. The [shared catalog](../../bindings/gen2-ffi/README.md) takes the same exact window approvals for the assistant task. The Python two-model test denied a retry without a smaller approval, then loaded at 2,048 tokens with a score of 80 after a 16,384-token memory refusal at 95.
+
+The [Qwen](../../benches/results/embedded/quality/qwen.json) and [Llama](../../benches/results/embedded/quality/llama.json) scorecards reproduced all nine answer receipts each on the pinned artifacts. Each ranking score covers just two qualification cases per task. The remaining case per task is held out. With a floor of 80, an open size selected Llama for Assistant and Qwen for Tools. Both loaded at 2,048 tokens. Llama returned the expected word on the instruction case. Both tasks refused 8,192 tokens even with warm weights. This checks enforcement of host approvals. It does not qualify either model at larger sizes or establish a general quality floor.
+
+```sh
+# Set PIO_TEST_MODEL to the pinned Qwen and PIO_TEST_SECOND_MODEL to the pinned Llama.
+cargo test --offline --locked --test context_quality -- --include-ignored --test-threads=1
+```
+
 ## Select a configuration for the same weights
 
 The [catalog API](../embedded-runtime.md#offer-multiple-ways-to-run-one-model) lets a host give different offload and cache choices independent task scores and measured costs. Request pins exclude conflicts before admission. The [selection fixtures](../../tests/catalog_variants.rs) cover ordering, runtime defaults, mismatches and a lower-quality option that meets the time target. A quality floor rules it out. In the [calibration test](../../tests/verified_calibration.rs), the same verified file keeps its name while the layer count or KV type changes. The two-window promotion no longer applies. Those timings are synthetic. [Header tests](../../tests/fit.rs) exclude Q8 when a known key or value head width is misaligned. A [CPU profile test](../../src/api/runtime/planning/recovery.rs) excludes GPU-only entries. A backend compiled into a build can still fail at load if the driver or device is unavailable.

@@ -329,6 +329,8 @@ Create a versioned task scorecard alongside the M0 fixtures. For chat, score ret
 
 Tie scores to the model digest, quantization, template, reasoning policy, and backend. The host sets the minimum acceptable task score or supplies an approved list. Exclude unknown variants when a measured floor is required. Compare success per submitted task, including errors and refusals. Require a review of any changed answer on the small critical fixture set before promoting a faster configuration.
 
+Scope approval to the [exact configured context](../embedded-runtime.md#limit-task-scores-to-tested-context-windows) when quality depends on the window. For an open size, rank the approved windows that fit the minimum and budget. Recheck the score after an authorized reduction. Refuse unlisted sizes even for resident weights. The [selection tests](../../tests/context_quality.rs) cover a crossover, a constrained host, and a refusal. Preserve task-wide scores for hosts that explicitly approve every window.
+
 ### 2.4 Commit the selected configuration safely
 
 Have `Runtime::load_plan` verify the runtime identity, artifact version, and live budget under the existing admission protocol. Reject a stale selection with a fresh report before evicting anything when possible. Recheck after any authorized eviction. Store the effective settings on the loaded target for restoration. Confirm actual backend, offload, and context against the plan. Surface any deviation.

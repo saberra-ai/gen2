@@ -98,6 +98,33 @@ Zero GPU layers selects CPU. A positive count pins the exact offload. A CPU-only
 
 Q8 changes the target's key and value cache. The planner rounds context up to the native 256-token allocation and charges Q8 on recognized, block-aligned Llama, Qwen2 and Qwen3 layouts. On these dense architectures, a known key or value head width that is not divisible by 32 excludes Q8. Unqualified layouts retain the F16 estimate pending native checks. Draft memory is separate. Explicitly disabling flash attention excludes Q8 because native quantized values require it. The default lets llama.cpp choose attention automatically.
 
+### Limit task scores to tested context windows
+
+Use `quality_by_context` when results depend on the configured context size. A short answer in a 2,048-token window provides no evidence for a 32,768-token window. The key is the configured token capacity, including room for output. It does not describe the current prompt length or the padded allocation.
+
+```rust
+use gen2::{Runtime, planning::{Candidate, Task}};
+
+fn choose_window(model: Candidate, short_score: u8, long_score: u8)
+    -> gen2::Result<gen2::Model>
+{
+    let model = model.quality_by_context(Task::Assistant, [
+        (2048, short_score), (8192, long_score),
+    ])?;
+    let runtime = Runtime::builder().catalog([model]).build()?;
+    let request = runtime.auto().task(Task::Assistant)
+        .context_at_least(1500).min_quality(80);
+    println!("{}", request.explain()?);
+    request.load()
+}
+```
+
+With no fixed size, Gen2 compares the approved windows that meet the minimum. It applies admission and the normal ranking rules to each window, keeping one alternative per catalog ID in EXPLAIN. An exact tie goes to the smaller window. Supply a minimum large enough for the rendered prompt and maximum output across candidate tokenizers. An explicit request size or inherited runtime size fixes the window. Only a declared `context_window` reservation with authorized `ReduceContext` permits a smaller retry. The retry must pass its own quality check.
+
+Supply 1 to 16 distinct positive window sizes per task and scores from 0 to 100. An unlisted size yields `UnqualifiedContext` even without a floor. The table applies only when the request names that task. A quality floor also excludes candidates with no task evidence. The last setter for a task replaces the previous one. Use `quality` only when approving a single score across all sizes.
+
+Bind the scores to the verified weights and settings used to measure them. The host still controls the template, sampling, reasoning and validation policy. Candidate cost estimates cover every listed window. Use separate IDs with one approved size each when those costs differ. See the [qualification test](../tests/context_quality.rs) for two verified models.
+
 ### Price a load separately from a resident hit
 
 When only the warm measurement is known, attach it with `Candidate::resident_costs`. A fresh request will leave that configuration's estimate unknown after eviction. Use `cold_costs` when the model needs loading. Include the load in the cold first-visible time and energy. Both estimates should cover the same task, device and configuration.
