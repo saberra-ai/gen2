@@ -293,6 +293,13 @@ impl Slot {
         self.clock.prefill_policy.get().copied().unwrap_or_default()
     }
 
+    fn generation_context(&self) -> Option<super::GenerationContext> {
+        self.clock
+            .native
+            .get()?
+            .generation_context(self.clock.schedule.get()?)
+    }
+
     pub(crate) fn prefill_schedule(
         &self,
         plan: super::SchedulePlan,
@@ -305,8 +312,18 @@ impl Slot {
             background.adaptive_prefill_limit = std::num::NonZeroUsize::new(super::PROBE_TOKENS);
             return background.for_prefill(policy, crate::Priority::Background);
         }
-        self.prefill
-            .at_boundary(plan, self.prefill_policy(), quiet, window)
+        let request = self.prefill_policy();
+        let mut next = self.prefill.at_boundary(plan, request, quiet, window);
+        if self.prefill.steps == 0
+            && next.prefill_fallback.is_none()
+            && let super::PrefillRequest::Calibrated(review, _) = request
+            && let Some(expected) = review.generation_context
+            && self.generation_context() != Some(expected)
+        {
+            next.prefill_fallback = Some(super::PrefillFallback::Incompatible);
+            next.prefill_policy = super::PrefillPolicy::Responsive;
+        }
+        next
     }
 
     pub(crate) fn note_emergency_cancellation(&self) {

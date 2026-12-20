@@ -338,6 +338,9 @@ impl fmt::Display for ExecutionAnalysis {
                 writeln!(f, "Context expected {expected:?}   Actual {actual:?}")?;
             }
             if let Some(r) = plan.prefill_review {
+                if let Some(context) = r.generation_context {
+                    writeln!(f, "Prefill measured with {context:?} context")?;
+                }
                 writeln!(
                     f,
                     "Prefill calibration {:?}   Objective {:?}   {} pairs   Retained {} of {} tokens   Longest {} µs   Budget {} µs",

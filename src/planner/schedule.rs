@@ -480,6 +480,13 @@ impl SchedulePlan {
         false
     }
 
+    pub(crate) fn projected_context(&self) -> Option<super::GenerationContext> {
+        self.one_shot.then_some(
+            self.expected_context
+                .unwrap_or(super::GenerationContext::Created),
+        )
+    }
+
     pub(crate) fn for_generation(mut self, enabled: bool, eligible: bool, greedy: bool) -> Self {
         self.one_shot = true;
         self.context_policy = Some(if !enabled {
@@ -593,8 +600,12 @@ impl SchedulePlan {
         }
     }
 
+    pub(crate) fn uses_prefill_calibration(&self) -> bool {
+        self.prefill_trial || self.prefill_review.is_some()
+    }
+
     pub(crate) fn measuring(&self) -> bool {
-        (self.prefill_trial || self.prefill_review.is_some()) && self.prefill_fallback.is_none()
+        self.uses_prefill_calibration() && self.prefill_fallback.is_none()
     }
 }
 
@@ -921,6 +932,7 @@ mod measured {
             recommendation: PrefillRecommendation::Candidate,
             pairs: 60,
             measured_on_cpu: false,
+            generation_context: None,
             residency_generation: 0,
             power_saving: None,
             prompt_tokens,
@@ -929,6 +941,47 @@ mod measured {
             max_step_us: 20_000,
         };
         PrefillRequest::Calibrated(profile, Duration::from_millis(20))
+    }
+
+    #[test]
+    fn a_lost_spare_declines_the_measured_batch_before_the_first_step() {
+        use crate::planning::{ControllerClock, GenerationContext, NativePhase, NativeRecorder};
+        use std::{sync::Arc, time::Instant};
+
+        let PrefillRequest::Calibrated(mut review, budget) = eligible_for(80) else {
+            unreachable!()
+        };
+        review.retained_tokens = 0;
+        review.generation_context = Some(GenerationContext::Reused);
+        let request = PrefillRequest::Calibrated(review, budget);
+        let host = HostState::default().schedule();
+        let mut dispatch = host.for_generation(true, true, true);
+        dispatch.expected_context = review.generation_context;
+        for phase in [
+            Some(NativePhase::ContextReuse),
+            Some(NativePhase::ContextCreate),
+            None,
+        ] {
+            let clock = Arc::new(ControllerClock::default());
+            clock.schedule.set(dispatch).unwrap();
+            clock.prefill_policy.set(request).unwrap();
+            let mut slot = clock.clone().acquire().unwrap();
+            if let Some(phase) = phase {
+                let _scope = clock.native.get_or_init(Default::default).enter();
+                NativeRecorder::observe(phase, 10, None);
+            }
+            let first = slot.prefill_schedule(host, true, || Some((0, 80)));
+            if phase == Some(NativePhase::ContextReuse) {
+                assert_eq!(first.prefill_policy, PrefillPolicy::FirstText);
+                assert_eq!(first.prefill_fallback, None);
+            } else {
+                assert_eq!(first.prefill_policy, PrefillPolicy::Responsive);
+                assert_eq!(first.prefill_fallback, Some(PrefillFallback::Incompatible));
+                slot.step(Instant::now(), first, Some(16), 0);
+                let next = slot.prefill_schedule(host, true, || Some((16, 64)));
+                assert_eq!(next.prefill_fallback, first.prefill_fallback);
+            }
+        }
     }
 
     #[test]

@@ -398,6 +398,7 @@ impl LookupCalibration {
             || plan.lookup_trial != width
             || plan.lookup_block_budget_us.is_some()
             || plan.prompt_lookup != width.map(|_| PromptLookupPolicy::TryLookup)
+            || plan.uses_prefill_calibration()
             || plan.prefill_policy != scope.policy
             || !scope.matches_prefill(&prefill, &trial.native)
             || r.prompt_tokens.is_some_and(|n| {

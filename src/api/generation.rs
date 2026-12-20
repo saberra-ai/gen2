@@ -250,6 +250,31 @@ impl<'m> Generation<'m> {
         self
     }
 
+    /// Compare Responsive and FirstText on resident greedy text with
+    /// a positive explicit output cap. Pair trials with the same native
+    /// context allocation and without prompt lookup.
+    /// The last prefill builder on this request wins.
+    pub fn prefill_trial(mut self, policy: crate::planning::PrefillPolicy) -> Self {
+        self.scheduling.prefill_request =
+            Some(Box::new(crate::planning::PrefillRequest::Trial(policy)));
+        self
+    }
+
+    /// Apply measured one-shot prefill to matching greedy text. Use the same
+    /// explicit output cap as the trials. The step budget applies to measured
+    /// performance and does not guarantee a deadline for future batches.
+    /// The last prefill builder on this request wins.
+    pub fn calibrated_prefill(
+        mut self,
+        profile: &crate::planning::PrefillCalibration,
+        max_step: std::time::Duration,
+    ) -> Self {
+        self.scheduling.prefill_request = Some(Box::new(
+            crate::planning::PrefillRequest::Calibrated(profile.snapshot(self.model), max_step),
+        ));
+        self
+    }
+
     /// Preview the schedule for run or stream without staging input or dispatching.
     /// A later structured request adds a schema and is planned at dispatch.
     pub fn explain_schedule(&self) -> crate::planning::SchedulePlan {
@@ -838,6 +863,52 @@ mod tests {
         let id = runtime.execution_reports()[0].request_id;
         assert_eq!(runtime.schedule_plan(id), Some(preview));
         assert_eq!(script.specs_seen()[0].speculative, None);
+    }
+
+    #[test]
+    fn independent_prefill_trials_require_capped_greedy_text() {
+        use crate::planning::{PrefillFallback::Incompatible, PrefillPolicy::*};
+        let runtime = Runtime::builder().execution_history(4).build().unwrap();
+        let model = runtime.scripted_in(Script::new().say(["ok"]), 0);
+        let trial = || model.generate("hello").greedy().prefill_trial(FirstText);
+        let capped = || trial().max_tokens(4);
+        assert_eq!(
+            trial().explain_schedule().prefill_fallback,
+            Some(Incompatible)
+        );
+        assert_eq!(
+            capped()
+                .temperature(0.4)
+                .explain_schedule()
+                .prefill_fallback,
+            Some(Incompatible)
+        );
+        #[cfg(feature = "validation")]
+        assert_eq!(
+            capped().explain_checked_schedule().prefill_fallback,
+            Some(Incompatible)
+        );
+        #[cfg(feature = "llama-prompt-lookup")]
+        assert_eq!(
+            capped().prompt_lookup().explain_schedule().prefill_fallback,
+            Some(Incompatible)
+        );
+        assert!(
+            !capped()
+                .prefill_policy(Responsive)
+                .explain_schedule()
+                .prefill_trial
+        );
+        let preview = capped().explain_schedule();
+        assert!(preview.prefill_trial);
+        assert_eq!(preview.prefill_policy, FirstText);
+        let id = capped()
+            .run()
+            .unwrap()
+            .execution_report()
+            .unwrap()
+            .request_id;
+        assert_eq!(runtime.schedule_plan(id), Some(preview));
     }
 
     #[test]

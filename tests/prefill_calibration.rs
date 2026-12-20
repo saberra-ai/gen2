@@ -37,7 +37,7 @@ struct Sample {
 impl Sample {
     fn summary(&self) -> Value {
         let a = &self.analysis;
-        json!({"id":a.report.request_id,"prompt":a.report.prompt_tokens,"reuse":a.report.kv_reuse,
+        json!({"id":a.report.request_id,"generation_context":a.generation_context(),"prompt":a.report.prompt_tokens,"reuse":a.report.kv_reuse,
             "first_us": a.report.first_visible_us, "completion_us":a.report.elapsed_us, "caller_us":self.visible_us, "reading":self.reading,
             "policy":a.schedule.unwrap().prefill_policy, "stats":a.prefill, "tokens":a.report.completion_tokens,
             "one_word":self.one_word,"managed_mb": self.managed_mb,"dispatch_fallback":a.schedule.unwrap().prefill_fallback,
@@ -47,6 +47,10 @@ impl Sample {
 
 fn copy_sequence() -> bool {
     env::var_os("GEN2_PREFILL_COPY").is_some()
+}
+
+fn independent() -> bool {
+    env::var_os("GEN2_PREFILL_GENERATE").is_some()
 }
 
 fn short_prompt() -> bool {
@@ -107,18 +111,34 @@ fn checked(
 ) -> Sample {
     let window = meter.start();
     let start = Instant::now();
-    let turn = model
-        .turn(session)
-        .user(input)
-        .greedy()
-        .reasoning(ThinkingMode::Off)
-        .max_tokens(cap());
-    let turn = match arm {
-        Arm::Default => turn,
-        Arm::Trial(p) => turn.prefill_trial(p),
-        Arm::Measured(profile, budget) => turn.calibrated_prefill(profile, budget),
+    let mut stream = if independent() {
+        let generation = model
+            .generate(input)
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(cap());
+        match arm {
+            Arm::Default => generation,
+            Arm::Trial(p) => generation.prefill_trial(p),
+            Arm::Measured(profile, budget) => generation.calibrated_prefill(profile, budget),
+        }
+        .stream()
+        .unwrap()
+    } else {
+        let turn = model
+            .turn(session)
+            .user(input)
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(cap());
+        match arm {
+            Arm::Default => turn,
+            Arm::Trial(p) => turn.prefill_trial(p),
+            Arm::Measured(profile, budget) => turn.calibrated_prefill(profile, budget),
+        }
+        .stream()
+        .unwrap()
     };
-    let mut stream = turn.stream().unwrap();
     assert!(stream.any(|e| matches!(e.unwrap(),Event::TextDelta(t) if !t.is_empty())));
     let visible_us = start.elapsed().as_micros() as u64;
     let response = stream.finish().unwrap();
@@ -194,7 +214,7 @@ fn measured_metal_batches() {
     let short = short_prompt();
     let words = if short { 16 } else { 128 };
     let cpu = env::var("GEN2_PREFILL_CPU").as_deref() == Ok("1");
-    let mut builder = Runtime::builder();
+    let mut builder = Runtime::builder().reuse_one_shot_contexts(independent());
     if cpu {
         let mut settings = gen2::advanced::generation::Settings::default();
         settings.system.threads = Some(4);
@@ -227,6 +247,16 @@ fn measured_metal_batches() {
     if copy_sequence() {
         profile.set_objective(PrefillObjective::Completion);
         shadow.set_objective(PrefillObjective::Completion);
+    }
+    if independent() {
+        assert!(short);
+        model
+            .generate("prepare")
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(cap())
+            .prepare_context()
+            .unwrap();
     }
     let trial = |p| sample(&model, &meter, &mut Session::new(), words, Arm::Trial(p));
     for i in 0..=pairs {
@@ -308,6 +338,20 @@ fn measured_metal_batches() {
     } else {
         assert_eq!(interactive_plan.prefill_policy, Responsive);
         assert_eq!(interactive.analysis.prefill.unwrap().first_text_requests, 0);
+    }
+    if independent() {
+        assert_eq!(
+            review.generation_context,
+            Some(gen2::planning::GenerationContext::Reused)
+        );
+        writeln!(
+            output,
+            "{}",
+            json!({"matched":check.summary(), "edited":changed.summary(),
+            "zero_budget":denied.summary(),"interactive":interactive.summary()})
+        )
+        .unwrap();
+        return held_out(&model, &meter, &profile, &mut output, words);
     }
     let warm = |p| {
         let mut session = Session::new();

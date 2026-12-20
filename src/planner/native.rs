@@ -153,6 +153,14 @@ impl NativeRecorder {
         }
     }
 
+    pub(super) fn generation_context(
+        &self,
+        schedule: &super::SchedulePlan,
+    ) -> Option<super::GenerationContext> {
+        let timings = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        super::GenerationContext::observed(schedule, &timings)
+    }
+
     pub(crate) fn snapshot(&self) -> NativeTimings {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }

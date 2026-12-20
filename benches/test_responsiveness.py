@@ -260,6 +260,31 @@ class ResponsivenessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checked stop"):
             responsiveness.checked_labels(rows)
 
+    def test_independent_prefill_binds_trials_and_holdout_to_the_empty_spare(self):
+        rows = records("independent/metal-qwen.jsonl")
+        self.assertEqual(responsiveness.measured_prefill(rows)["generation_context"], "Reused")
+        for record in (rows[2]["review"], rows[3]["first_text"], rows[61]["interactive"],
+                       rows[62]["default"], rows[-1]["planned"]):
+            record["generation_context"] = "Created"
+            with self.assertRaisesRegex(ValueError, "context"):
+                responsiveness.measured_prefill(rows)
+            record["generation_context"] = "Reused"
+        rows[-1]["default"]["id"] += 4
+        with self.assertRaisesRegex(ValueError, "order"):
+            responsiveness.measured_prefill(rows)
+
+    def test_independent_copy_separates_first_delivery_from_completion(self):
+        rows = records("independent/copy-qwen.jsonl")
+        report = responsiveness.measured_prefill(rows)["holdout"]
+        self.assertEqual(report["planned_faster_first"], 34)
+        self.assertEqual(report["planned_faster_completion"], 27)
+        self.assertEqual(report["paired_completion_median_us"], -4264.5)
+        self.assertEqual(report["planned"]["completed_under_100ms"], 31)
+        repeat = responsiveness.measured_prefill(records("independent/copy-qwen-repeat.jsonl"))
+        self.assertEqual(repeat["first_text_recommendation"], "Candidate")
+        self.assertEqual(repeat["recommendation"], "KeepControl")
+        self.assertEqual(repeat["holdout"]["policy"], "Responsive")
+
     def test_planned_replay_separates_answer_quality_and_cancellation(self):
         rows = records("qwen-plan-1.jsonl")
         report = responsiveness.measured_prefill(rows)["holdout"]

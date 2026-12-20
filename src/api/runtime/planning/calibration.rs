@@ -427,8 +427,9 @@ impl CalibrationTrial {
         if a.controller.slot_released_us.is_none() {
             return Pending;
         }
-        #[cfg(feature = "llama-prompt-lookup")]
-        if a.schedule.is_some_and(|s| s.prompt_lookup.is_some()) {
+        if a.schedule
+            .is_some_and(|s| s.lookup_requested() || s.uses_prefill_calibration())
+        {
             return Skipped(TrialSkip::Unsupported);
         }
         let Some(load) = &a.load else {
@@ -1051,6 +1052,19 @@ mod tests {
             previews.push(plan);
         }
         for plan in previews {
+            let mut measured = plan;
+            measured.prefill_trial = true;
+            a.schedule = Some(measured);
+            assert_eq!(
+                trial.profile(TrialKind::Generation, &a, true, None).1,
+                TrialOutcome::Skipped(TrialSkip::Unsupported)
+            );
+            assert_eq!(
+                measured
+                    .explain_generation_forecast(&table, trial.key())
+                    .outcome,
+                Err(crate::planning::ForecastMiss::MeasuredPrefill)
+            );
             assert_eq!(
                 plan.generation_forecast(&table, trial.key())
                     .unwrap()

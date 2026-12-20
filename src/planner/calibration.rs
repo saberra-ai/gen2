@@ -50,9 +50,20 @@ pub enum GenerationContext {
 impl super::ExecutionAnalysis {
     /// Classify a one-shot invocation independently of KV and weight residency.
     pub fn generation_context(&self) -> Option<GenerationContext> {
+        GenerationContext::observed(self.schedule.as_ref()?, &self.native)
+    }
+}
+
+impl GenerationContext {
+    pub(super) fn observed(
+        schedule: &super::SchedulePlan,
+        native: &super::NativeTimings,
+    ) -> Option<Self> {
         use super::{ContextPolicy, NativePhase};
-        let schedule = self.schedule.filter(|s| s.one_shot)?;
-        let calls = |phase| self.native.get(&phase).map(|timing| timing.calls);
+        if !schedule.one_shot {
+            return None;
+        }
+        let calls = |phase| native.get(&phase).map(|timing| timing.calls);
         Some(
             match (
                 calls(NativePhase::ContextCreate),
@@ -86,6 +97,7 @@ pub enum ForecastMiss {
     NoContextPlan,
     CheckedJson,
     PromptLookup,
+    MeasuredPrefill,
     ResidencyMismatch,
     ContextMismatch,
     VariantMismatch,
@@ -202,6 +214,9 @@ impl super::SchedulePlan {
         #[cfg(feature = "llama-prompt-lookup")]
         if self.prompt_lookup.is_some() {
             return Err(ForecastMiss::PromptLookup);
+        }
+        if self.uses_prefill_calibration() {
+            return Err(ForecastMiss::MeasuredPrefill);
         }
         let context = self
             .expected_context

@@ -1,7 +1,7 @@
 use super::{
-    Calibration, CalibrationEvidence, CalibrationKey, ExecutionAnalysis, FIRST_TEXT_BATCH, History,
-    Measurement, Outcome, PrefillPolicy, PrefillStats, Recommendation, RequestId,
-    calibration::HISTORY,
+    Calibration, CalibrationEvidence, CalibrationKey, ExecutionAnalysis, FIRST_TEXT_BATCH,
+    GenerationContext, History, Measurement, Outcome, PrefillPolicy, PrefillStats, Recommendation,
+    RequestId, calibration::HISTORY,
 };
 use crate::{Error, Model, Priority, Result, kv::KvReuse};
 use serde::Serialize;
@@ -44,6 +44,9 @@ pub struct PrefillReview {
     /// The accepted pairs used CPU-only contexts.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub measured_on_cpu: bool,
+    /// Observed allocation for independent generations. Absent for conversations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation_context: Option<GenerationContext>,
     pub recommendation: PrefillRecommendation,
     pub power_saving: Option<bool>,
     /// Full context at the start of decode, including retained tokens.
@@ -56,6 +59,7 @@ pub struct PrefillReview {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Workload {
+    generation_context: Option<GenerationContext>,
     cpu: bool,
     prompt: u32,
     retained: u32,
@@ -177,6 +181,7 @@ impl PrefillCalibration {
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(invalid)?;
         let workload = Workload {
+            generation_context: a.generation_context(),
             cpu: a.prefill.ok_or_else(invalid)?.measured_on_cpu,
             prompt,
             retained,
@@ -186,6 +191,8 @@ impl PrefillCalibration {
         if remaining == 0
             || cap == 0
             || self.workload.is_some_and(|w| w != workload)
+            || b.generation_context() != workload.generation_context
+            || (workload.generation_context.is_some() && retained != 0)
             || b.report.prompt_tokens != Some(prompt)
             || b.report.kv_reuse != a.report.kv_reuse
             || workload.cpu != b.prefill.ok_or_else(invalid)?.measured_on_cpu
@@ -237,6 +244,8 @@ impl PrefillCalibration {
         let schedule = trial.schedule.ok_or_else(invalid)?;
         let stats = trial.prefill.ok_or_else(invalid)?;
         if !schedule.prefill_trial
+            || schedule.checked_json
+            || trial.generation_context() != schedule.projected_context()
             || schedule.lookup_requested()
             || schedule.prefill_fallback.is_some()
             || schedule.prefill_policy != policy
@@ -301,6 +310,7 @@ impl PrefillCalibration {
             residency_generation: self.residency_generation,
             objective: self.objective,
             pairs: self.maxima.len(),
+            generation_context: self.workload.and_then(|w| w.generation_context),
             measured_on_cpu: self.workload.is_some_and(|w| w.cpu),
             recommendation: match recommendation {
                 Recommendation::Incompatible => PrefillRecommendation::Incompatible,

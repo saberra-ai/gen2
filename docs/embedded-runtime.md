@@ -961,6 +961,14 @@ fn identify(model: &Model, session: &mut Session, profile: &PrefillCalibration,
 }
 ```
 
+For independent calls, start both trials and subsequent requests with `model.generate(prompt).greedy()` in place of `model.turn(session).user(prompt).greedy()`. Use a separate profile for each of the following.
+
+- A conversation turn, including a fresh conversation.
+- A generation that allocates a new context (`Created`).
+- A generation that takes a cleared allocation (`Reused`). The prompt still runs from the beginning.
+
+Check `analysis.generation_context()` and `profile.review().generation_context`. A conversation has no generation context. The planner checks the expected allocation at dispatch and verifies the actual allocation before the first measured batch. If another request takes the spare, the waiting request uses Responsive and reports `Incompatible`. Measured generations require greedy plain text. For both turns and generations, requesting prompt lookup makes measured prefill ineligible. Keep trials and calibrated calls out of ordinary calibration tables and lookup comparisons. Independent forecasts return `MeasuredPrefill` for these requests when no earlier exclusion applies. See the [independent generation measurements](../benches/results/embedded/latency/independent/README.md).
+
 Gen2 checks two consecutive windows of 30 valid pairs. In each window the same metric must improve by at least 10%, with the other at most 5% worse. Gen2 compares mean energy per successful turn with the selected p95 latency. FirstText measures through the first visible text event. Completion uses the execution report's elapsed time, including queueing and all subsequent decode work. Neither includes later slot cleanup.
 
 `profile.evidence()` returns the measured windows or the reason they are unavailable. Inspect `first_visible_p95_us` and `completion_p95_us` for each arm. Use `first_visible_recommendation()` and `recommendation()` on that evidence to compare the two decisions. Picking Completion can trade a slower start for an earlier finish. A qualifying energy reduction can also justify a small latency increase. The turn freezes the selected objective and recommendation when you call `calibrated_prefill`. Inspect both in the schedule's `prefill_review`.
@@ -1856,7 +1864,7 @@ fn inspect(plan: &SchedulePlan, costs: &Calibration, key: CalibrationKey) {
 }
 ```
 
-`verified_load` says whether the schedule carries the loaded model's fingerprint. `VariantMismatch` can mean the key describes a different model, offload or KV precision. `ContextMismatch` concerns the configured window. `ResidencyMismatch` means a cold key cannot describe reuse of a cleared allocation. `PowerMismatch` means the host reported a different power mode. `NoContextPlan` and `PromptLookup` identify schedules outside this comparison. The request can run in all of these cases.
+`verified_load` says whether the schedule carries the loaded model's fingerprint. `VariantMismatch` can mean the key describes a different model, offload or KV precision. `ContextMismatch` concerns the configured window. `ResidencyMismatch` means a cold key cannot describe reuse of a cleared allocation. `PowerMismatch` means the host reported a different power mode. `NoContextPlan`, `CheckedJson`, `PromptLookup` and `MeasuredPrefill` identify schedules outside this comparison. The request can run in all of these cases.
 
 A preview reserves nothing. Another caller can take the spare and a host signal can revoke it. Dispatch samples availability again. Compare the dispatched schedule in `explain_analyze` with `generation_context()` after release. The trial trains on the observed operation. Keep both estimates for decisions where a miss is costly. The runtime does not promote a placement from a predicted hit. Keep the same device, model, workload and effective sampling and batching settings when comparing these estimates.
 

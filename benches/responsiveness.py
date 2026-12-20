@@ -867,14 +867,14 @@ def growth_routes(launches):
                 paired_update_saving_us=median(savings))
 
 
-def prefill_holdout(rows, fast, reason, verify):
+def prefill_holdout(rows, fast, reason, verify, start_id):
     """Check fresh default and planned turns after freezing the profile."""
     pairs, cancellations = rows[:35], rows[35:]
     policy = "FirstText" if fast else "Responsive"
     for i, row in enumerate(pairs):
         require(row["held_out"] == i and row["equal"] is True, "wrong holdout order or output")
         a, b = row["default"], row["planned"]
-        require(a["id"] == 131 + 2*i + i%2 and b["id"] == 132 + 2*i - i%2,
+        require(a["id"] == start_id + 2*i + i%2 and b["id"] == start_id + 1 + 2*i - i%2,
                 "holdout arms ran out of order")
         require(a["one_word"] is b["one_word"] and type(a["one_word"]) is bool
                 and 0 < a["tokens"] == b["tokens"] <= 32, "holdout quality mismatch")
@@ -905,11 +905,19 @@ def prefill_holdout(rows, fast, reason, verify):
                           live_veto=sum("fallback" in s["stats"] for s in group))
         if "completion_us" in group[0]:
             complete = [s["completion_us"] for s in group]
-            times[arm].update(first_p95_us=p95([s["first_us"] for s in group]),
+            times[arm].update(first_p50_us=median([s["first_us"] for s in group]),
+                              first_p95_us=p95([s["first_us"] for s in group]),
+                              after_first_p50_us=median([s["completion_us"] - s["first_us"] for s in group]),
                               completion_p50_us=median(complete), completion_p95_us=p95(complete),
                               completed_under_100ms=sum(t < 100_000 for t in complete))
     delta = [r["planned"]["reading"]["elapsed_us"] - r["default"]["reading"]["elapsed_us"]
              for r in pairs[1:]]
+    if "completion_us" in pairs[0]["planned"]:
+        for clock in ("first", "completion"):
+            key = clock + "_us"
+            changes = [r["planned"][key] - r["default"][key] for r in pairs[1:]]
+            times["paired_" + clock + "_median_us"] = median(changes)
+            times["planned_faster_" + clock] = sum(v < 0 for v in changes)
     if cancellations:
         times["cancel_p95_us"] = p95([r["release_us"] for r in cancellations[1:]])
         times["terminal_p95_us"] = p95([r["terminal_us"] for r in cancellations[1:]])
@@ -971,6 +979,10 @@ def measured_prefill(rows):
             and first["debug"] is False and re.fullmatch("[0-9a-f]{40}", first["native"]),
             "expected pinned release Metal or short CPU build")
     prompt = first["responsive"]["prompt"]
+    context = first["responsive"].get("generation_context")
+    if context is not None:
+        require(context == "Reused" and short and "warm_responsive" not in checks
+                and "warm_first_text" not in checks, "invalid independent generation")
     version = checks.get("warm_comparison_version", 1)
     require(version in (1, 2), "unknown warm comparison version")
 
@@ -981,6 +993,7 @@ def measured_prefill(rows):
             require("measured_on_cpu" not in record, "unexpected CPU measurement")
 
     def verify(s, policy, total, skipped=0, measured=True, held=False):
+        require(s.get("generation_context") == context, "mixed generation contexts")
         if copying:
             expected = " ".join(["blue" if held else "apple"] * cap)
             require(s["tokens"] == cap and s["one_word"] is False
@@ -988,7 +1001,7 @@ def measured_prefill(rows):
                     "wrong copy output")
         elif not held or short:
             require(s["tokens"] == 1 and s.get("one_word", not holdout) is True, "wrong calibration reply")
-            if cpu:
+            if cpu or context:
                 expected = b"blue" if held else b"apple"
                 require(s.get("output_sha256") == hashlib.sha256(expected).hexdigest(), "wrong CPU output")
         require(s["policy"] == policy and s["prompt"] == total
@@ -1056,6 +1069,7 @@ def measured_prefill(rows):
             maximum = max(maximum, b["stats"]["max_step_us"])
         review = row["review"]
         verify_cpu_marker(review, i > 0)
+        require(review.get("generation_context") == (context if i else None), "wrong context review")
         require(review.get("objective") == first["review"].get("objective")
                 and (i == 60 or row.get("evidence") is None), "mixed objective or premature evidence")
         require(review["pairs"] == i and review["max_step_us"] == maximum
@@ -1104,18 +1118,23 @@ def measured_prefill(rows):
             require(interactive["dispatch_fallback"] == checks["zero_budget"]["dispatch_fallback"],
                     "expected interactive fallback")
         metrics["interactive"] = interactive["policy"]
-    warm = checks["warm_responsive"]
-    skipped = warm["reuse"]["WarmAppend"]
-    require(0 < skipped < warm["prompt"], "expected warm prefix")
-    for key, policy in zip(arms, ("Responsive", "FirstText")):
-        sample = checks["warm_" + key]
-        verify(sample, policy, warm["prompt"], skipped)
-        if cpu:
-            remaining = warm["prompt"] - skipped
-            require(remaining <= 64 and (sample["stats"]["steps"] > 1) ==
-                    (policy == "Responsive" and remaining > 32), "wrong CPU warm batches")
-        elif short and (version == 1 or not 33 <= warm["prompt"] - skipped <= 48):
-            require(sample["stats"]["steps"] == 1, "expected one warm batch")
+    if context:
+        metrics["generation_context"] = context
+        for n, key in enumerate(("matched", "edited", "zero_budget", "interactive"), 123):
+            require(checks[key]["id"] == n, "wrong generation check order")
+    else:
+        warm = checks["warm_responsive"]
+        skipped = warm["reuse"]["WarmAppend"]
+        require(0 < skipped < warm["prompt"], "expected warm prefix")
+        for key, policy in zip(arms, ("Responsive", "FirstText")):
+            sample = checks["warm_" + key]
+            verify(sample, policy, warm["prompt"], skipped)
+            if cpu:
+                remaining = warm["prompt"] - skipped
+                require(remaining <= 64 and (sample["stats"]["steps"] > 1) ==
+                        (policy == "Responsive" and remaining > 32), "wrong CPU warm batches")
+            elif short and (version == 1 or not 33 <= warm["prompt"] - skipped <= 48):
+                require(sample["stats"]["steps"] == 1, "expected one warm batch")
     if holdout:
         require("interactive" in checks, "missing interactive gate")
         budget = holdout[0].get("step_budget_us", 20_000)
@@ -1127,7 +1146,8 @@ def measured_prefill(rows):
         reason = None if planned else checks["zero_budget"]["dispatch_fallback"]
         metrics["holdout"] = prefill_holdout(
             holdout, planned, reason,
-            lambda s, policy, measured: verify(s, policy, prompt, measured=measured, held=True))
+            lambda s, policy, measured: verify(s, policy, prompt, measured=measured, held=True),
+            start_id=127 if context else 131)
         metrics["holdout"]["step_budget_us"] = budget
     return dict(recommendation=choice, **metrics)
 

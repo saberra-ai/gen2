@@ -252,8 +252,8 @@ impl GenerationOptions {
         {
             plan.calibration_variant = model.loaded().calibration_variant.get().copied();
         }
+        let greedy = spec.as_ref().is_some_and(|s| s.temperature == Some(0.0));
         if one_shot {
-            let greedy = spec.as_ref().is_some_and(|s| s.temperature == Some(0.0));
             plan = plan.for_generation(enabled, candidate && plain, greedy);
             plan.checked_json = checked;
             #[cfg(feature = "backend-llamacpp")]
@@ -290,10 +290,19 @@ impl GenerationOptions {
             }
             plan.prompt_lookup = Some(policy.with_block_budget(plan.lookup_block_budget_us));
         }
+        let measurable = !lookup && (!one_shot || greedy);
+        let compatible = match request {
+            PrefillRequest::Fixed(_) => true,
+            PrefillRequest::Trial(_) => measurable,
+            PrefillRequest::Calibrated(review, _) => {
+                measurable
+                    && (review.pairs == 0 || review.generation_context == plan.projected_context())
+            }
+        };
         plan = plan.for_request(
             request,
             priority,
-            prefill && plain && !checked,
+            prefill && plain && !checked && compatible,
             self.max_tokens,
         );
         #[cfg(feature = "llama-prompt-lookup")]

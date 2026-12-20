@@ -32,8 +32,7 @@ impl RetainedInput {
             return false;
         }
         !schedule.one_shot
-            && !schedule.prefill_trial
-            && schedule.prefill_review.is_none()
+            && !schedule.uses_prefill_calibration()
             && plan.priority == Priority::Foreground
             && !plan.requires_restore
             && !plan.grammar
