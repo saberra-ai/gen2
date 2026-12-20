@@ -1,6 +1,10 @@
 import asyncio
+from contextlib import redirect_stdout
+import io
 import json
+from pathlib import Path
 import signal
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -87,8 +91,11 @@ class ProcessLossTests(unittest.IsolatedAsyncioTestCase):
             "asyncio.create_subprocess_exec", side_effect=[origin, compute]
         ) as spawn:
             with self.assertRaisesRegex(RuntimeError, "comparison differs") as exc:
-                await process_loss.launch("binary", ".", "gen2", "pin", "compute")
+                await process_loss.launch("origin-bin", ".", "gen2", "pin", "compute",
+                                          compute_binary="compute-bin")
             self.assertNotIn("private", str(exc.exception))
+            self.assertEqual([call.args[3] for call in spawn.call_args_list],
+                             ["origin-bin", "compute-bin"])
             for call in spawn.call_args_list:
                 self.assertIn(process_loss.paired.SANDBOX, call.args)
             for proc in (origin, compute):
@@ -97,7 +104,60 @@ class ProcessLossTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(any(b"confirm" in c.args[0] for c in proc.stdin.write.call_args_list))
 
 
+class NegotiationTests(unittest.TestCase):
+    def test_only_upgraded_pairs_use_the_disconnect_deadline(self):
+        with tempfile.TemporaryDirectory() as root:
+            old, new = Path(root) / "old", Path(root) / "new"
+            old.write_bytes(b"standard")
+            new.write_bytes(b"negotiated")
+            runs = []
+
+            async def simulate(binary, native, engine, flock, victim, *, compute_binary=None):
+                runs.append((binary, compute_binary or binary, victim))
+                return dict(lost=victim, observation_us=6_000_000 if victim == "neither" else 950_000)
+
+            log = io.StringIO()
+            with patch.object(process_loss.paired, "build", return_value=new), \
+                    patch.object(process_loss, "launch", simulate), redirect_stdout(log):
+                process_loss.replay(root, "gen2", "pin", old)
+                old.write_bytes(new.read_bytes())
+                with self.assertRaisesRegex(RuntimeError, "distinct binaries"):
+                    process_loss.replay(root, "gen2", "pin", old)
+            self.assertEqual(runs, [
+                (old, new, "neither"), (new, old, "neither"), (new, new, "neither"),
+                (new, new, "compute"), (new, new, "origin"),
+            ])
+            rows = [json.loads(s) for s in log.getvalue().splitlines() if s.startswith("{")]
+            self.assertEqual([row.get("standard_endpoint") for row in rows],
+                             ["origin", "compute", None, None, None])
+
+    def test_brief_controls_and_slow_disconnects_cannot_qualify(self):
+        for lost, elapsed in (("neither", 1_000_000), ("compute", 2_000_001), ("origin", 2_000_001)):
+            with self.subTest(lost=lost), self.assertRaises(RuntimeError):
+                process_loss.check_lease_timing(dict(lost=lost, observation_us=elapsed))
+
+
 class ArchivedLossTests(unittest.TestCase):
+    def test_negotiated_v1_in_both_upgrade_orders_and_both_loss_directions(self):
+        record = json.loads((process_loss.HERE / "negotiated-loss-record.json").read_text())
+        self.assertFalse(record["gen2_dirty"])
+        self.assertNotEqual(record["standard_fixture_sha256"], record["process_fixture_sha256"])
+        process_loss.paired.check_receipts("\n".join(record["paired"]),
+                                          record["gen2_inventory"], record["flock"])
+        outcomes = [(row.get("standard_endpoint"), row["lost"], row["outcome"])
+                    for row in record["attempts"]]
+        self.assertCountEqual(outcomes, [
+            ("origin", "neither", "delivered"), ("compute", "neither", "delivered"),
+            (None, "neither", "delivered"), (None, "compute", "interrupted"),
+            (None, "origin", "native_cancelled"),
+        ])
+        for row in record["attempts"]:
+            self.assertEqual((row["before_grant"], row["control"], row["shutdown"]),
+                             ("denied", "bound", "ok"))
+            self.assertTrue(row["partial"] and row["pending"])
+            self.assertGreater(row["observation_us"], 0)
+            process_loss.check_lease_timing(row)
+
     def test_service_comparison_keeps_the_failed_control(self):
         record = json.loads((process_loss.HERE / "process-loss-record.json").read_text())
         self.assertFalse(record["gen2_dirty"])

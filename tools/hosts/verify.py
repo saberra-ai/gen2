@@ -84,7 +84,16 @@ def prepare(work, source, engine):
     return pio
 
 
-def verify(pio, engine, smoke, sockets=False, loss=False, lease=False):
+def install_lease(pio, negotiated):
+    run(pio, "git", "apply", HERE / "peer_lease.patch")
+    dest = pio / "native/pio-flock/src/inference"
+    dest.mkdir(exist_ok=True)
+    shutil.copyfile(HERE / "peer_lease.rs", dest / "peer_lease.rs")
+    if negotiated:
+        run(pio, "git", "apply", HERE / "negotiate_lease.patch")
+
+
+def verify(pio, engine, smoke, sockets=False, loss=False, lease=False, negotiated=False):
     native = pio / "native"
     target = next(line.split()[1] for line in run(native, "rustc", "-vV", capture=True).splitlines()
                   if line.startswith("host:"))
@@ -98,11 +107,14 @@ def verify(pio, engine, smoke, sockets=False, loss=False, lease=False):
     manifest = native / "pio-gen2/candidate.json"
     if not manifest.exists() or manifest.read_bytes() != pin:
         manifest.write_bytes(pin)
+    lease_inputs = ["peer_lease.patch", "peer_lease.rs"]
+    if negotiated:
+        lease_inputs.append("negotiate_lease.patch")
     print(json.dumps({
         "paired_fixture": paired.identity() if sockets or loss else None,
         "loss_fixture": process_loss.identity() if loss else None,
         "peer_lease": {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest()
-                       for name in ("peer_lease.patch", "peer_lease.rs")} if lease else None,
+                       for name in lease_inputs} if lease or negotiated else None,
         "pio": PIO, "flock": FLOCK, "gen2_path": str(engine),
         "gen2_head": run(engine, "git", "rev-parse", "HEAD", capture=True).strip(),
         "gen2_dirty": bool(run(engine, "git", "status", "--porcelain", capture=True)),
@@ -110,6 +122,12 @@ def verify(pio, engine, smoke, sockets=False, loss=False, lease=False):
         "host_lock": hashlib.sha256((native / "Cargo.lock").read_bytes()).hexdigest(),
         "target": target, "host_patch": hashlib.sha256((HERE / "pio.patch").read_bytes()).hexdigest(),
     }, indent=2), flush=True)
+    legacy = None
+    if negotiated and loss:
+        legacy = pio.parent / "standard_compute"
+        shutil.copy2(paired.build(native), legacy)
+    if lease or negotiated:
+        install_lease(pio, negotiated)
     if smoke:
         test = ["cargo", "test", "--offline", "--locked", "-p", "pio-flock",
                 "--features", "dictation", "--lib"]
@@ -122,7 +140,7 @@ def verify(pio, engine, smoke, sockets=False, loss=False, lease=False):
     if sockets:
         paired.replay(native, hashlib.sha256(pin).hexdigest(), FLOCK)
     if loss:
-        process_loss.replay(native, hashlib.sha256(pin).hexdigest(), FLOCK)
+        process_loss.replay(native, hashlib.sha256(pin).hexdigest(), FLOCK, legacy)
     if (smoke or sockets or loss) and inventory(engine) != pin:
         raise RuntimeError("candidate changed during verification")
 
@@ -136,11 +154,14 @@ def main():
                         help="run two disposable macOS Pio profiles over local Flock sockets")
     parser.add_argument("--process-loss", action="store_true",
                         help="test abrupt origin and compute process loss on macOS loopback")
-    parser.add_argument("--peer-lease", action="store_true",
-                        help="use a separate heartbeat service in the disposable paired hosts")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--peer-lease", action="store_true",
+                      help="use a separate heartbeat service in the disposable paired hosts")
+    mode.add_argument("--negotiate-lease", action="store_true",
+                      help="opt in on v1 and check both mixed pairs with --process-loss")
     args = parser.parse_args()
-    if args.peer_lease and not (args.process_loss or args.paired):
-        parser.error("--peer-lease requires --process-loss or --paired")
+    if (args.peer_lease or args.negotiate_lease) and not (args.process_loss or args.paired):
+        parser.error("heartbeat modes require --process-loss or --paired")
     engine = args.engine.resolve(strict=True)
     os.environ.update(CARGO_NET_OFFLINE="true", CARGO_BUILD_JOBS="1", CMAKE_BUILD_PARALLEL_LEVEL="1",
                       CARGO_PROFILE_TEST_DEBUG="0")
@@ -165,12 +186,8 @@ def main():
             dest = pio / "native/pio-flock/examples/paired_compute"
             dest.mkdir()
             shutil.copyfile(process_loss.FIXTURE, dest / "process_loss.rs")
-        if args.peer_lease:
-            run(pio, "git", "apply", HERE / "peer_lease.patch")
-            dest = pio / "native/pio-flock/src/inference"
-            dest.mkdir(exist_ok=True)
-            shutil.copyfile(HERE / "peer_lease.rs", dest / "peer_lease.rs")
-        verify(pio, engine, args.smoke, args.paired, args.process_loss, args.peer_lease)
+        verify(pio, engine, args.smoke, args.paired, args.process_loss,
+               args.peer_lease, args.negotiate_lease)
 
 
 if __name__ == "__main__":

@@ -168,3 +168,33 @@ The two loss scenarios then run independently. A normal finish while the
 origin is gone fails the cancellation check. These timings are observations
 on one Mac. A stalled device or link could interrupt valid work under this
 policy. It requires compatible peers and stays confined to the test build.
+
+### Negotiate heartbeats on the standard service
+
+Use the same approved text model to check both upgrade orders. Add
+`--paired` with the speech inputs to run the chat and dictation checks
+on the upgraded executable too.
+
+```sh
+nice -n 14 python3 -B tools/hosts/verify.py /path/to/pio --process-loss --negotiate-lease
+```
+
+The [negotiation patch](negotiate_lease.patch) keeps `pio.inference.v1`
+and its existing two slots. The compute endpoint advertises
+`pio.inference.lease.v1` in Flock service metadata. Only an exact match
+makes a new origin send `leased_generate`. The compute endpoint starts
+heartbeats only for that request type. Both request types use the same
+permission and generation checks. A missing or unfamiliar advertisement
+selects ordinary generation before submission. A stale advertisement
+can fail the call. The origin never retries a submitted generation.
+
+The verifier builds a standard executable first and saves a separate copy
+before applying the heartbeat patches. It requires different executable
+hashes. Each mixed pair must complete a healthy long request, with
+`standard_endpoint` identifying the older side. The upgraded pair then
+runs the healthy control and both process terminations. Each healthy
+observation must exceed one second. The test allows up to two seconds
+from the kill request through the survivor's receipt, including the
+one-second expiry and time to report the result. An overrun prints the
+observation and fails the command. This limit applies only to this
+loopback experiment. Mixed pairs retain the original disconnect behavior.

@@ -138,3 +138,34 @@ two-process runs used text only. These checks leave real devices, packet
 loss, suspended apps, false interruptions, energy costs and a compatible
 protocol rollout open. Neither the 250 ms pulse interval nor the one-second
 timeout is a release setting.
+
+## Negotiated generation on v1
+
+The [negotiation test](README.md#negotiate-heartbeats-on-the-standard-service)
+used Gen2 `c688cf3e` with the same Pio, Flock, Mac and model as the earlier
+experiment. Both executables used the same rebuilt native package. The
+[record](negotiated-loss-record.json) identifies each executable, the host
+patches, inputs and observed outcomes. The standard executable included
+the test instrumentation. Only the upgraded executable supported
+heartbeats on `pio.inference.v1`.
+
+| Origin | Compute | Observation | Seconds |
+| --- | --- | --- | ---: |
+| Standard | Upgraded | Pending to delivered | 6.896 |
+| Upgraded | Standard | Pending to delivered | 6.823 |
+| Upgraded | Upgraded | Pending to delivered | 6.869 |
+| Upgraded | Upgraded | Killed compute to interrupted origin | 0.949 |
+| Upgraded | Upgraded | Killed origin to native cancellation receipt | 0.974 |
+
+Each row is one observation with fresh profiles. Every pair denied access
+before the grant and returned the control reply afterward. Each second
+request was pending with partial output before the timed interval began.
+Both healthy mixed pairs delivered after the one-second expiry window.
+Only the upgraded pair was tested for abrupt loss. The two-second check
+includes transport detection and reporting. The supervisor cannot measure
+the exact moment the native slot became available.
+
+The upgraded host also passed all 14 paired checks with chat and dictation
+in one process. This is a disposable host patch. Deployed Pio, mixed-pair
+loss detection, network stalls, suspended apps and cross-device behavior
+remain unqualified.

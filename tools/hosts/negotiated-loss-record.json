@@ -1,0 +1,115 @@
+{
+  "paired_fixture": {
+    "paired.patch": "da2c9a41acd0fe7046207323cbe0adf2ba9fdf041eb475c20dca64e3e3714b77",
+    "loopback.sb": "ce7d9926903acfb42e03cfaf587c79201ff8acb4f61c8396f1a0fe8d43159182",
+    "paired.py": "de9af873430f7a6ce7bf1dfa9ca98fe4686f1be12fd2300f1718093ed5b4d921"
+  },
+  "loss_fixture": {
+    "process_loss.patch": "84a7d24c40b2863f71e131f45b3651d0591fd27590ca521493c362ab916e697a",
+    "process_loss.rs": "c2d39d555b5247b49552f266b1a80d14094bd48865973ca245d1a9553aa7d1ec",
+    "process_loss.py": "d87ec7d5d83b055ae5c8caee33cadb2695bb5847d6f5db2eca9534ec02731118"
+  },
+  "peer_lease": {
+    "peer_lease.patch": "3f9fb4938a94bdc9040da510e9f6f92790f984e0686f35e15afd81a2c0edc7e1",
+    "peer_lease.rs": "4ccd4ada989de689687d7e3ea43611591cd02e23afc5e7802a93a816341d91f5",
+    "negotiate_lease.patch": "00e2cfb3aeba24a7936d850dc6ea39bfbffb50acb9893898f6c9e55363630dc1"
+  },
+  "pio": "adfabed13c6106df5240f2e90e729bac8c173308",
+  "flock": "4c086272fe40ff6de7afc34cbbe3c8ebbd1d4946",
+  "gen2_head": "c688cf3e388dc372e9ddf997a27470bbdee57ec2",
+  "gen2_dirty": false,
+  "gen2_inventory": "6c74b53d3d08f9247976aebf0e8ba032e83668bc3f6ec281c7afbebccefca727",
+  "gen2_features": [
+    "asr-dynamic",
+    "backend-asr-onnx",
+    "backend-llamacpp",
+    "onnx-dynamic"
+  ],
+  "host_lock": "b343f64aa74f8ef7db51546affb7bdd85bb6ade726fd5e5e8a9fba61d753693d",
+  "target": "aarch64-apple-darwin",
+  "host_patch": "a51a5c72d965b3c1f610dfd0ebdb3f1f234d5cd0dd038566e7f80e17dceabaeb",
+  "standard_fixture_sha256": "101176c9f9826dd502a86660ff5ae096cea8da86142d50c60b54e71704a5511e",
+  "process_fixture_sha256": "11c15c8124ad52ef9d0e3508c363df7c4f9518f392ac6564af7e15e1aa736688",
+  "attempts": [
+    {
+      "before_grant": "denied",
+      "control": "bound",
+      "lost": "neither",
+      "observation_us": 6895589,
+      "outcome": "delivered",
+      "partial": true,
+      "pending": true,
+      "shutdown": "ok",
+      "standard_endpoint": "origin"
+    },
+    {
+      "before_grant": "denied",
+      "control": "bound",
+      "lost": "neither",
+      "observation_us": 6823362,
+      "outcome": "delivered",
+      "partial": true,
+      "pending": true,
+      "shutdown": "ok",
+      "standard_endpoint": "compute"
+    },
+    {
+      "before_grant": "denied",
+      "control": "bound",
+      "lost": "neither",
+      "observation_us": 6868921,
+      "outcome": "delivered",
+      "partial": true,
+      "pending": true,
+      "shutdown": "ok"
+    },
+    {
+      "before_grant": "denied",
+      "control": "bound",
+      "lost": "compute",
+      "observation_us": 948824,
+      "outcome": "interrupted",
+      "partial": true,
+      "pending": true,
+      "shutdown": "ok"
+    },
+    {
+      "before_grant": "denied",
+      "control": "bound",
+      "lost": "origin",
+      "observation_us": 974283,
+      "outcome": "native_cancelled",
+      "partial": true,
+      "pending": true,
+      "shutdown": "ok"
+    }
+  ],
+  "paired": [
+    "paired=true flock=4c086272fe40ff6de7afc34cbbe3c8ebbd1d4946",
+    "before_grant=denied",
+    "grants=chat_and_dictation",
+    "engine=local.6c74b53d3d08f9247976aebf0e8ba032e83668bc3f6ec281c7afbebccefca727 model=approved",
+    "chat=bound nonce=matched",
+    "overflow=context_limit",
+    "competing_chat=busy",
+    "foreground=ok dictation=ok peer=pending",
+    "cancel=native_cancelled_after_partial",
+    "receiver_drop=native_cancelled_after_partial",
+    "revoke=native_cancelled_after_partial",
+    "after_revoke=denied",
+    "origin_stop=native_cancelled_after_partial",
+    "paired_shutdown=ok"
+  ],
+  "native": "8642541b255bfb5dc39cd351a178be09013a55d6",
+  "wrapper_sha256": "7291100dc20207f6e4c06849295eefa83f57072dd6cfb1c44dfb10782cdd6c89",
+  "native_manifest_sha256": "d457688d3f11433297fcb724c18435c3504833e5e846eea31295ee7d02cca977",
+  "host": "Apple M4 Pro 64 GB, macOS 26.3 arm64",
+  "rustc": "1.95.0",
+  "native_export_rustc": "1.98.0",
+  "model": "LFM2.5-1.2B-Instruct Q4_K_M",
+  "model_sha256": "856aeee6d85ac684b1db8dee48795b44fc06731ecda03aee36ece682413a9b9a",
+  "speech_manifest_sha256": "8cd94f24f677b74f9e92306039491f23e3e22863205e59a5bdda322026f98f8c",
+  "onnx_runtime_sha256": "f958c8c8f50a787f64cd13aa5f07710b97075d9869c6983dc0001d2452100eaa",
+  "wav_sha256": "796da0040d50887b05a7a5217b5b29cc0876d2e817a53e19e8bdeb5bcae71c41",
+  "supervisor_sha256": "524b8819a467f2ad9d19dca40e0be9c99d82b6e7ae37808352e893a2baabe6cb"
+}

@@ -1,0 +1,67 @@
+--- a/native/pio-flock/src/inference.rs
++++ b/native/pio-flock/src/inference.rs
+@@ -15,7 +15,8 @@
+ };
+ use tokio::sync::{Semaphore, watch};
+ mod peer_lease;
+-const SERVICE: &str = "pio.inference.lease.v1";
++const SERVICE: &str = "pio.inference.v1";
++const LEASE: &[u8] = b"pio.inference.lease.v1";
+ const REQUEST_LIMIT: u32 = 8 * 1024 * 1024;
+ const RESPONSE_LIMIT: u32 = 512 * 1024;
+ #[derive(Serialize, Deserialize)]
+@@ -23,6 +24,7 @@
+ enum Query {
+     Model {},
+     Generate { request: Request },
++    LeasedGenerate { request: Request },
+     Transcribe { id: Id, samples: Vec<i16> },
+ }
+ #[derive(Serialize, Deserialize)]
+@@ -38,7 +40,7 @@
+     stopped: watch::Receiver<bool>,
+ ) -> flock::Result<flock::ServiceHandle> {
+     let slots = Arc::new(Semaphore::new(2));
+-    node.service(SERVICE).version(1).serve(move|session|{
++    node.service(SERVICE).version(1).metadata_bytes(LEASE)?.serve(move|session|{
+         let slot=slots.clone().try_acquire_owned().ok();let host=host.clone();let mut stopped=stopped.clone();
+         async move {
+             let Some(slot)=slot else{return Ok(());};if *stopped.borrow(){return Ok(());}
+@@ -112,7 +114,7 @@
+     };
+     let query: Query = serde_json::from_slice(&bytes)
+         .map_err(|_| flock::Error::Codec("Invalid bounded compute request".into()))?;
+-    let leased = matches!(query, Query::Generate { .. });
++    let leased = matches!(query, Query::LeasedGenerate { .. });
+     let task = if matches!(query, Query::Transcribe { .. }) {
+         PeerService::DictationInference
+     } else {
+@@ -152,7 +154,7 @@
+             Query::Model {} => host
+                 .local_inference_model(&job_permit, generation)
+                 .map(Response::Model),
+-            Query::Generate { request } => {
++            Query::Generate { request } | Query::LeasedGenerate { request } => {
+                 request.validate()?;
+                 let run = host.start_peer_generation(&job_permit, request, generation)?;
+                 settle_peer(run, &token).map(Response::Generated)
+@@ -307,12 +309,18 @@
+         };
+         self.runtime.block_on(async {
+             let remote=service.node.find(SERVICE).best_by(|s|(s.version()==1&&s.peer_id().to_hex()==peer).then_some(0)).ok_or_else(||error(ErrorCode::Busy,"Selected inference Pio is offline or does not offer compute"))?;
++            let query = match query {
++                Query::Generate { request } if remote.metadata_bytes() == LEASE => {
++                    Query::LeasedGenerate { request }
++                }
++                other => other,
++            };
+             let request=serde_json::to_vec(&query).map_err(|_|error(ErrorCode::Invalid,"Invalid compute request"))?;
+             if request.len()>REQUEST_LIMIT as usize{return Err(error(ErrorCode::Invalid,"Compute request exceeds bounds"));}
+             tokio::select!{biased;_=stopped.changed()=>Err(error(ErrorCode::Interrupted,"Instance connections stopped")),_=async{loop{if cancel.load(Ordering::Acquire)||!service.node.peers().iter().any(|p|p.id().to_hex()==peer){break;}tokio::time::sleep(Duration::from_millis(50)).await;}}=>Err(error(ErrorCode::Interrupted,"Inference cancelled or selected Pio removed")),result=tokio::time::timeout(deadline,async{
+                 let mut session=remote.connect().await.map_err(|_|error(ErrorCode::Interrupted,"Cannot connect to selected inference Pio"))?;
+                 session.send_bytes(&request).await.map_err(|_|error(ErrorCode::Interrupted,"Inference send was not confirmed; it was not retried"))?;
+-                let response=peer_lease::response(session,matches!(query, Query::Generate { .. })).await.map_err(|_|error(ErrorCode::Interrupted,"Inference response was not confirmed; it was not retried"))?.ok_or_else(||error(ErrorCode::Interrupted,"Inference host closed the request"))?;
++                let response=peer_lease::response(session,matches!(query, Query::LeasedGenerate { .. })).await.map_err(|_|error(ErrorCode::Interrupted,"Inference response was not confirmed; it was not retried"))?.ok_or_else(||error(ErrorCode::Interrupted,"Inference host closed the request"))?;
+                 serde_json::from_slice::<Result<Response>>(&response).map_err(|_|error(ErrorCode::Invalid,"Invalid inference response"))?
+             })=>result.map_err(|_|error(ErrorCode::Interrupted,"Inference timed out; no local fallback was used"))?}
+         }).and_then(|response|{

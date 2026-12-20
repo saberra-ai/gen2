@@ -107,15 +107,15 @@ async def exchange(origin, compute, engine, flock, victim):
                 pending=True, outcome=outcome, observation_us=elapsed_us, shutdown="ok")
 
 
-async def launch(binary, native, engine, flock, victim):
+async def launch(binary, native, engine, flock, victim, *, compute_binary=None):
     children = []
     with tempfile.TemporaryDirectory(prefix="gen2-pair-") as root:
         try:
-            for role in ("origin", "compute"):
+            for role, executable in (("origin", binary), ("compute", compute_binary or binary)):
                 directory = Path(root) / role
                 directory.mkdir(mode=0o700)
                 proc = await asyncio.create_subprocess_exec(
-                    "/usr/bin/sandbox-exec", "-f", paired.SANDBOX, binary, "--process-loss",
+                    "/usr/bin/sandbox-exec", "-f", paired.SANDBOX, executable, "--process-loss",
                     role, os.environ["PIO_MODEL"], cwd=native, env=dict(os.environ, TMPDIR=str(directory)),
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL)
@@ -131,9 +131,31 @@ async def launch(binary, native, engine, flock, victim):
                 await proc.wait()
 
 
-def replay(native, engine, flock):
+def check_lease_timing(outcome):
+    if outcome["lost"] == "neither":
+        if outcome["observation_us"] <= 1_000_000:
+            raise RuntimeError("healthy control must outlast one lease")
+    elif outcome["observation_us"] > 2_000_000:
+        raise RuntimeError("peer loss exceeded the two-second observation limit")
+
+
+def replay(native, engine, flock, legacy=None):
     binary = paired.build(native)
-    print("process_fixture_sha256=" + hashlib.sha256(binary.read_bytes()).hexdigest(), flush=True)
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+    print("process_fixture_sha256=" + digest, flush=True)
+    if legacy is not None:
+        standard = hashlib.sha256(legacy.read_bytes()).hexdigest()
+        if standard == digest:
+            raise RuntimeError("mixed pairs require two distinct binaries")
+        print("standard_fixture_sha256=" + standard, flush=True)
+        for role, origin, compute in (("origin", legacy, binary), ("compute", binary, legacy)):
+            outcome = asyncio.run(launch(origin, native, engine, flock, "neither",
+                                         compute_binary=compute))
+            outcome["standard_endpoint"] = role
+            print(json.dumps(outcome, sort_keys=True), flush=True)
+            check_lease_timing(outcome)
     for victim in ("neither", "compute", "origin"):
         outcome = asyncio.run(launch(binary, native, engine, flock, victim))
         print(json.dumps(outcome, sort_keys=True), flush=True)
+        if legacy is not None:
+            check_lease_timing(outcome)
