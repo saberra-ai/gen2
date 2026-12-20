@@ -7,7 +7,7 @@ use crate::{Error, Model, Result, kv::KvReuse};
 use serde::Serialize;
 use std::{
     collections::VecDeque,
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
 
@@ -55,6 +55,7 @@ pub struct DraftCalibration {
     table: Calibration,
     replies: bool,
     work: VecDeque<DraftObservation>,
+    forecast: OnceLock<(DraftCosts, DraftReview)>,
 }
 
 fn invalid() -> Error {
@@ -84,6 +85,7 @@ impl DraftCalibration {
             table: Calibration::new(2),
             replies: false,
             work: VecDeque::new(),
+            forecast: OnceLock::new(),
         })
     }
 
@@ -99,6 +101,7 @@ impl DraftCalibration {
 
     /// Discard all evidence without allowing previously used IDs again.
     pub fn reset(&mut self) {
+        self.forecast.take();
         self.table.reset();
         self.work.clear();
         self.workload = None;
@@ -209,6 +212,7 @@ impl DraftCalibration {
         }
         let left = self.measure(&a, Speculation::Off, energy_microjoules.map(|e| e[0]))?;
         let right = self.measure(&b, Speculation::DFlash2, energy_microjoules.map(|e| e[1]))?;
+        self.forecast.take();
         self.workload = Some(scope);
         self.table.record(self.key(false), left)?;
         self.table.record(self.key(true), right)?;
@@ -269,6 +273,14 @@ impl DraftCalibration {
     }
 
     pub fn review(&self) -> DraftReview {
+        self.forecast().1
+    }
+
+    fn forecast(&self) -> (DraftCosts, DraftReview) {
+        *self.forecast.get_or_init(|| (self.costs(), self.assess()))
+    }
+
+    fn assess(&self) -> DraftReview {
         let mut recommendation = self.table.compare(self.key(false), self.key(true));
         if recommendation == Recommendation::Candidate
             && [0, WINDOW].into_iter().any(|start| {
@@ -321,7 +333,8 @@ impl DraftCalibration {
         model: &Model,
         first_visible_target: Option<Duration>,
     ) -> (DraftCosts, DraftReview) {
-        let mut review = self.review();
+        let (mut costs, mut review) = self.forecast();
+        costs.first_visible_target = first_visible_target;
         if model.id().0 != self.model_id
             || model.loaded().residency_generation() != self.residency_generation
             || model
@@ -330,6 +343,10 @@ impl DraftCalibration {
         {
             review.recommendation = Recommendation::Incompatible;
         }
+        (costs, review)
+    }
+
+    fn costs(&self) -> DraftCosts {
         let costs = |drafted| {
             let key = self.key(drafted);
             if self.replies {
@@ -352,14 +369,11 @@ impl DraftCalibration {
             lengths.sort_unstable();
             lengths[(lengths.len() - 1) / 2]
         };
-        (
-            DraftCosts {
-                ordinary: costs(false),
-                drafted: costs(true),
-                expected_output_tokens,
-                first_visible_target,
-            },
-            review,
-        )
+        DraftCosts {
+            ordinary: costs(false),
+            drafted: costs(true),
+            expected_output_tokens,
+            first_visible_target: None,
+        }
     }
 }

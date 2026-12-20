@@ -1086,6 +1086,8 @@ After 30 pairs, `DraftPlan.output_tokens` estimates the lower median token count
 
 The same two 30-pair windows, energy checks, first-text target, step limit and host vetoes apply. Inspect `profile.evidence()` for each window's first-visible p95, completion p95 and energy totals. `profile.review()` also checks whether the draft contributed any accepted tokens in both windows. A qualified turn in balanced mode prefers the faster completion p95. In power-saving mode it compares mean energy. Missing evidence or a tie keeps drafting off.
 
+A profile [reuses its forecast](../benches/results/embedded/draft-decisions/README.md) until you record another pair or reset it. Calling `review()` after recording the last pair computes that forecast before the next interactive request. Applying it still checks the model and live constraints. A turn already configured keeps its own snapshot.
+
 ### Bound the observed cost of a draft step
 
 For a host that must return control frequently, use the longest recorded backend call as an additional condition. This example allows a 100 ms first-visible target and up to 16 ms for any measured decode step.

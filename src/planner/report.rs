@@ -1272,16 +1272,23 @@ mod resident_tests {
         let model = rt.scripted_pair(script.clone());
         let mut fixed = DraftCalibration::new(&model, 4).unwrap();
         let mut replies = DraftCalibration::for_replies(&model, 4).unwrap();
-        for _ in 0..60 {
+        let add = |fixed: &mut DraftCalibration, replies: &mut DraftCalibration| {
             let a = trial(&model, arm(Speculation::Off), None, 10);
             let b = trial(&model, arm(Speculation::DFlash2), Some(2), 10);
-            for profile in [&mut fixed, &mut replies] {
+            for profile in [fixed, replies] {
                 profile.record_pair(a, b, true, Some([100, 100])).unwrap();
             }
+        };
+        for _ in 0..60 {
+            add(&mut fixed, &mut replies);
         }
+        let refresh = std::env::var_os("GEN2_DRAFT_REFRESH").is_some();
         let static_costs = fixed.snapshot(&model, None).0;
         let mut order = [0, 1, 2];
         for group in 0..360 {
+            if refresh {
+                add(&mut fixed, &mut replies);
+            }
             let mut nanos = [0u128; 3];
             for mode in order {
                 let mut session = Session::new();
