@@ -45,7 +45,7 @@ impl Device {
             .ok_or(crate::Error::Busy)
     }
 
-    pub(super) fn stats(&self) -> GpuPermitStats {
+    pub(crate) fn stats(&self) -> GpuPermitStats {
         let state = self.0.lock().unwrap();
         GpuPermitStats {
             waiters: state.waiters.len(),

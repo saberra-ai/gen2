@@ -440,6 +440,46 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    #[ignore = "requires a local Qwen3 GEN2_TEST_EMBEDDER"]
+    fn native_decode_failure_releases_the_retrieval_permit() -> Result<()> {
+        let embedder = LlamaEmbedder::load_from_path_with_kind(
+            crate::backend::llama::engine::get_backend().unwrap(),
+            std::env::var_os("GEN2_TEST_EMBEDDER").unwrap(),
+            ModelConfig::default(),
+            EmbedderKind::Qwen3,
+        )?;
+        let params = LlamaContextParams::default()
+            .with_n_ctx(std::num::NonZeroU32::new(512))
+            .with_embeddings(true)
+            .with_pooling_type(embedder.kind().pooling_type());
+        let mut ctx = embedder.model.new_context(&embedder.backend, params)?;
+        let mut batch = LlamaBatch::new(512, 1);
+        let device = Arc::new(crate::controller::ComputeDevice::default());
+        let mut output = Vec::new();
+        let err =
+            batch_decode(&mut ctx, &mut batch, 1, &mut output, true, Some(&device)).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<llama_cpp_2::DecodeError>(),
+            Some(&llama_cpp_2::DecodeError::NTokensZero)
+        );
+        assert!(output.is_empty());
+        let failed = device.stats();
+        assert_eq!(failed.retrieval_grants, 1);
+        assert!(!failed.busy && failed.waiters == 0);
+
+        let tokens = embedder.model.str_to_token("apple", AddBos::Always)?;
+        batch.add_sequence(&tokens, 0, false)?;
+        batch_decode(&mut ctx, &mut batch, 1, &mut output, true, Some(&device))?;
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].len(), embedder.output_width());
+        assert!(output[0].iter().all(|v| v.is_finite()));
+        let recovered = device.stats();
+        assert_eq!(recovered.retrieval_grants, 2);
+        assert!(!recovered.busy && recovered.waiters == 0);
+        Ok(())
+    }
+
+    #[test]
     fn embedding_batch_budget_covers_all_sequences() {
         for count in [0, 1, 2, 7, 8, 9, 128] {
             for longest in [0, 1, 256, 257, 384, 1024, 1025, 2048, 8192] {

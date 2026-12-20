@@ -32,6 +32,10 @@ Each launch warmed all three models once. It ran ten idle replies, started both 
 
 ## Reproduce
 
+The timed binary (`e2895aaa…`) preceded a formatting change to one assertion in the compatibility test at `8df6192b`. A separate post-format run (`70525cb0…`) passed the native smoke test and one pair. The table excludes that pair.
+
+The smoke test rejects malformed strings before decode. A separate [recovery test](../../../../../src/backend/llama/embedder.rs) passed an empty batch to llama.cpp while holding the permit. The backend returned `NTokensZero`. The permit had no owner or waiters afterward, and the same context returned a finite vector on the next grant. Run it with `GEN2_TEST_EMBEDDER` set to the Qwen embedding file and `cargo test --locked --offline --lib native_decode_failure_releases_the_retrieval_permit -- --ignored`.
+
 From the repository root, replay the recorded rows with `python3 -B benches/retrieval.py`. For live measurements set `PIO_TEST_MODEL`, `GEN2_TEST_EMBEDDER` and `GEN2_TEST_RERANKER` to the three local GGUF files, then run the following in Bash.
 
 ```bash
