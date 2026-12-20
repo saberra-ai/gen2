@@ -1023,6 +1023,14 @@ The [admission fixture](../../benches/fixtures/embedded/admission-v1.json) conta
 
 The [C ABI](../../bindings/gen2-ffi/README.md) at `3d054825` adds `gen2_v1_explain_analyze`. A short read holds the same serialized bytes for the retry. C11 and C++17 consumers on macOS compared the embedded report with the original for completion and cancellation. They tested pending, idle, stale and undersized reads. The external-only build passed the model-free checks. Swift and JNI clients at `b1776709` also compared the reports. The updated Swift probe passed in the iOS simulator with SDK 26.5. The stripped arm64 iOS device executable measured 46,755,600 bytes. The unsigned Android arm64 APK measured 47,323,613 bytes. Neither contains weights. No physical device was exercised.
 
+### Preparing complete input from a host
+
+The [ABI v1 extension](../../bindings/gen2-ffi/README.md#prepare-the-next-message) at `742f70a9` transfers a single queued hint from the idle conversation to a successfully started worker. The previous report survives preparation. C11 and C++17 consumers on Qwen and Llama checked exact reuse, edits, withdrawal, a rejected start, immediate submission, power saving and shutdown. Older v1 libraries can still serve the existing Python and Node methods.
+
+The [installed client measurements](../../benches/results/embedded/hosts/README.md) used the handoff indicator added at `6ef72d03`. All 120 prepared turns in the final four runs reused the scores and all 120 ordinary turns appended to live history. Prepared first nonblank text arrived in 2.73–2.80 ms at p95 after submission. Preparation itself took 41–138 ms at p95. These short conversations on a shared machine do not qualify the 2K warm append target.
+
+One Node slow-reader run observed natural completion before cancellation during a 100 ms pause. Both the original prompt and an explicit copy request passed ten subsequent cancellation checks. At `0cb57777` the test uses the copy request and still requires cancellation. Three independent installations passed all 12 tests each. A model can still finish before an interruption. The Python wheel passed nine tests.
+
 ### Regression results for the analysis changes
 
 These configurations overlap. The Rust runtime was unchanged from `d83bdc90` through the package checks at `c2b69e4b`. The replay tests added at `34275ede` ran separately.
