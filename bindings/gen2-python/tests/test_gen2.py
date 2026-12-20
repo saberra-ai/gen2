@@ -160,16 +160,23 @@ class CatalogTests(unittest.TestCase):
                 self.assertIsNone(chat.preparation())
                 return chat.report()
 
-            async def prepare(text):
-                chat.prepare_message(text)
-                with self.assertRaises(Gen2Error) as busy:
+            async def prepare(text=None):
+                if text is None:
+                    chat.prepare_opening()
+                else:
                     chat.prepare_message(text)
+                with self.assertRaises(Gen2Error) as busy:
+                    chat.prepare_message("other")
+                self.assertEqual(busy.exception.code, 6)
+                with self.assertRaises(Gen2Error) as busy:
+                    chat.prepare_opening()
                 self.assertEqual(busy.exception.code, 6)
                 while (receipt := chat.preparation()) is None:
                     await asyncio.sleep(0.002)
                 self.assertEqual(receipt["status"], "Prepared")
                 self.assertEqual(chat.preparation(), receipt)
-                self.assertNotIn(text, repr(receipt))
+                if text is not None:
+                    self.assertNotIn(text, repr(receipt))
                 return receipt["tokens"]
 
             self.assertFalse(chat.withdraw())
@@ -185,6 +192,10 @@ class CatalogTests(unittest.TestCase):
             result = await send(text)
             self.assertEqual(result["kv_reuse"], {"PreparedMessage": tokens})
             self.assertEqual(chat.explain_analyze()["report"], result)
+            opening = await prepare()
+            self.assertEqual(chat.report(), result)
+            followup = await send("Name a yellow fruit.")
+            self.assertEqual(followup["kv_reuse"], {"WarmAppend": opening})
             await prepare(text)
             self.assertTrue(chat.withdraw())
             self.assertFalse(chat.withdraw())

@@ -24,6 +24,8 @@ mod forecast;
 mod growing;
 #[path = "warm_history/message.rs"]
 mod message;
+#[path = "warm_history/opening.rs"]
+mod opening;
 #[path = "warm_history/stops.rs"]
 mod stops;
 

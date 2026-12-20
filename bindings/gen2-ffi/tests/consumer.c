@@ -136,10 +136,12 @@ int main(int argc, char **argv) {
     assert(gen2_v1_load_report(h, buf, sizeof buf).code == GEN2_OK && strstr(buf, "\"id\":2,"));
     assert(gen2_v1_start(h, "hello", 8).code == GEN2_IDLE);
     assert(gen2_v1_prepare_message(h, "hello").code == GEN2_IDLE);
+    assert(gen2_v1_prepare_opening(h).code == GEN2_IDLE);
     assert(gen2_v1_preparation(h, NULL, 0).code == GEN2_IDLE);
     assert(gen2_v1_withdraw(h).code == GEN2_IDLE);
     shutdown_race(h);
     assert(gen2_v1_prepare_message(h, "hello").code == GEN2_STALE);
+    assert(gen2_v1_prepare_opening(h).code == GEN2_STALE);
     assert(gen2_v1_preparation(h, NULL, 0).code == GEN2_STALE);
     assert(gen2_v1_withdraw(h).code == GEN2_STALE);
     assert(gen2_v1_load_report(h, NULL, 0).code == GEN2_STALE);
@@ -174,6 +176,7 @@ int main(int argc, char **argv) {
             assert(gen2_v1_explain_analyze(model, NULL, 0).code == GEN2_PENDING);
             assert(gen2_v1_start(model, "busy", 8).code == GEN2_BUSY);
             assert(gen2_v1_prepare_message(model, "busy").code == GEN2_BUSY);
+            assert(gen2_v1_prepare_opening(model).code == GEN2_BUSY);
             if (turn) assert(gen2_v1_cancel(model).code == GEN2_OK);
             int events = 0;
             for (;;) {

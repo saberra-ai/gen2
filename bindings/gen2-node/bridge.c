@@ -8,7 +8,7 @@
 #define V1_FUNCTIONS(F) \
     F(open) F(open_catalog) F(explain) F(load) F(load_report) F(signals) \
     F(report) F(explain_analyze) F(start) F(poll) F(cancel) F(close) F(error)
-#define V1_PREPARATION(F) F(prepare_message) F(preparation) F(withdraw)
+#define V1_PREPARATION(F) F(prepare_message) F(prepare_opening) F(preparation) F(withdraw)
 
 typedef struct {
     void *library;
@@ -223,6 +223,14 @@ static napi_value prepare_message(napi_env env, napi_callback_info info) {
     return submit(env, info, true);
 }
 
+static napi_value prepare_opening(napi_env env, napi_callback_info info) {
+    bridge *b = arguments(env, info, 0, NULL, true);
+    if (!b) return NULL;
+    if (!b->prepare_opening)
+        return fail(env, GEN2_ERROR, "This Gen2 library lacks opening preparation");
+    return checked(env, b, b->prepare_opening(b->handle));
+}
+
 static napi_value signals(napi_env env, napi_callback_info info) {
     napi_value args[5];
     bridge *b = arguments(env, info, 5, args, true);
@@ -313,7 +321,8 @@ NAPI_MODULE_INIT() {
         METHOD("explain", explain), METHOD("load", load), METHOD("loadReport", load_report),
         METHOD("signals", signals), METHOD("report", report),
         METHOD("explainAnalyze", explain_analyze), METHOD("start", start),
-        METHOD("prepareMessage", prepare_message), METHOD("preparation", preparation),
+        METHOD("prepareMessage", prepare_message), METHOD("prepareOpening", prepare_opening),
+        METHOD("preparation", preparation),
         METHOD("withdraw", withdraw),
         METHOD("poll", poll), METHOD("cancel", cancel),
     };

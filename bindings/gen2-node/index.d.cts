@@ -74,6 +74,7 @@ export interface Conversation {
   loadReport(): Promise<LoadReport | null>
   report(): Promise<ExecutionReport | null>
   explainAnalyze(): Promise<ExecutionAnalysis | null>
+  prepareOpening(): Promise<void>
   prepareMessage(prompt: string): Promise<void>
   preparation(): Promise<{ status: string, tokens: number, bytes: number } | null>
   withdraw(): Promise<boolean>

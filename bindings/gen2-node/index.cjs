@@ -129,6 +129,7 @@ async function open(source, {
     loadReport: () => call('loadReport'),
     report: () => call('report'),
     explainAnalyze: () => call('explainAnalyze'),
+    prepareOpening: () => call('prepareOpening'),
     prepareMessage: async prompt => {
       if (typeof prompt !== 'string' || !prompt.isWellFormed()) throw new TypeError('Expected valid text')
       await call('prepareMessage', prompt)

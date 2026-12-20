@@ -433,31 +433,41 @@ pub unsafe extern "C" fn gen2_v1_explain_analyze(id: u64, out: *mut c_char, cap:
 /// prompt must be null or a readable NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gen2_v1_prepare_message(id: u64, prompt: *const c_char) -> Reply {
-    boundary(|| {
-        access(id, |c| {
-            if c.active.is_some() {
+    boundary(|| prepare(id, || unsafe { text(prompt) }.map(Some)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gen2_v1_prepare_opening(id: u64) -> Reply {
+    boundary(|| prepare(id, || Ok(None)))
+}
+
+fn prepare(id: u64, input: impl FnOnce() -> Result<Option<String>>) -> Result<Reply> {
+    access(id, |c| {
+        if c.active.is_some() {
+            return Ok(status(BUSY));
+        }
+        #[cfg(feature = "llama")]
+        {
+            let Some(model) = &c.model else {
+                return Ok(status(IDLE));
+            };
+            if c.preparation.is_some() {
                 return Ok(status(BUSY));
             }
-            #[cfg(feature = "llama")]
-            {
-                let Some(model) = &c.model else {
-                    return Ok(status(IDLE));
-                };
-                if c.preparation.is_some() {
-                    return Ok(status(BUSY));
-                }
-                let prompt = unsafe { text(prompt) }?;
-                let session = c.session.lock().map_err(|_| panic_error())?;
-                let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
-                c.preparation = Some(Box::new(hint.queue_user_message(&session, &prompt)));
-                Ok(status(OK))
-            }
-            #[cfg(not(feature = "llama"))]
-            {
-                let _ = prompt;
-                Ok(status(IDLE))
-            }
-        })
+            let prompt = input()?;
+            let session = c.session.lock().map_err(|_| panic_error())?;
+            let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
+            c.preparation = Some(Box::new(match prompt {
+                Some(text) => hint.queue_user_message(&session, &text),
+                None => hint.queue_user_opening(&session),
+            }));
+            Ok(status(OK))
+        }
+        #[cfg(not(feature = "llama"))]
+        {
+            let _ = input;
+            Ok(status(IDLE))
+        }
     })
 }
 

@@ -13,6 +13,7 @@ use std::time::Instant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PromptInput<T> {
     History,
+    Opening,
     Prefix(T),
     Message(T),
 }
@@ -21,6 +22,7 @@ impl<'a> PromptInput<&'a str> {
     fn text(self) -> Option<&'a str> {
         match self {
             Self::History => None,
+            Self::Opening => Some(""),
             Self::Prefix(text) | Self::Message(text) => Some(text),
         }
     }
@@ -28,6 +30,7 @@ impl<'a> PromptInput<&'a str> {
     fn lengths(self) -> PromptInput<usize> {
         match self {
             Self::History => PromptInput::History,
+            Self::Opening => PromptInput::Opening,
             Self::Prefix(text) => PromptInput::Prefix(text.len()),
             Self::Message(text) => PromptInput::Message(text.len()),
         }
@@ -71,7 +74,7 @@ pub struct PromptPreparation<'a> {
     state: Preparation,
 }
 
-/// A complete-message preparation that owns its hint. Keep it alive through
+/// A message preparation that owns its hint. Keep it alive through
 /// submission. Dropping it withdraws any unused work.
 #[must_use]
 pub struct QueuedMessage {
@@ -80,7 +83,7 @@ pub struct QueuedMessage {
 }
 
 impl QueuedMessage {
-    /// Poll without waiting for prefill or consuming the prepared message.
+    /// Poll without waiting for prefill or consuming the prepared input.
     pub fn try_finish(&mut self) -> Option<PromptReport> {
         self.state.try_finish(&self.hint)
     }
@@ -231,6 +234,12 @@ impl PromptHint {
         self.eligibility(session, PromptInput::History)
     }
 
+    /// Check whether this session can prepare the next user turn's opening.
+    /// The template can still yield no reusable tokens at dispatch.
+    pub fn explain_user_opening(&self, session: &Session) -> PromptStatus {
+        self.eligibility(session, PromptInput::Opening)
+    }
+
     /// Preview a draft without committing a message or running the model.
     pub fn explain_user_prefix(&self, session: &Session, text: &str) -> PromptStatus {
         self.eligibility(session, PromptInput::Prefix(text))
@@ -286,12 +295,14 @@ impl PromptHint {
         if !model.source.is_local() || !model.is_resident() || model.draft_configured {
             return Ineligible;
         }
-        if matches!(input, PromptInput::Message(_)) && self.request.resident_policy.is_none() {
+        if matches!(input, PromptInput::Opening | PromptInput::Message(_))
+            && self.request.resident_policy.is_none()
+        {
             return Ineligible;
         }
         let text = input.text();
         if !session.tools().is_empty()
-            || text.is_some_and(|s| s.trim().is_empty())
+            || matches!(input, PromptInput::Prefix(s) | PromptInput::Message(s) if s.trim().is_empty())
             || (text.is_none() && session.messages().is_empty() && session.system().is_none())
             || session.messages().iter().any(|m| {
                 !matches!(m.role.as_str(), "system" | "user" | "assistant")
@@ -325,6 +336,18 @@ impl PromptHint {
         self.start(session, PromptInput::History).wait()
     }
 
+    /// Queue the next user turn's template opening on this idle session.
+    /// No user text is needed. Keep the hint alive through submission or
+    /// use [Self::extend] once a prefix or complete message is available.
+    pub fn start_user_opening(&self, session: &Session) -> PromptPreparation<'_> {
+        self.start(session, PromptInput::Opening)
+    }
+
+    /// Queue the same work as [Self::start_user_opening] with one movable owner.
+    pub fn queue_user_opening(self, session: &Session) -> QueuedMessage {
+        self.queue(session, PromptInput::Opening)
+    }
+
     /// Prepare an authorized prefix of a future user message on a worker.
     /// Supply the entire known text, including any part already prepared by
     /// the parent. This neither submits the turn nor changes the session.
@@ -355,7 +378,11 @@ impl PromptHint {
     /// Queue the same work as [Self::start_user_message] with one movable
     /// owner. Use this when a host stores the pending hint between calls.
     pub fn queue_user_message(self, session: &Session, text: &str) -> QueuedMessage {
-        let state = self.begin(session, PromptInput::Message(text));
+        self.queue(session, PromptInput::Message(text))
+    }
+
+    fn queue(self, session: &Session, input: PromptInput<&str>) -> QueuedMessage {
+        let state = self.begin(session, input);
         QueuedMessage { hint: self, state }
     }
 

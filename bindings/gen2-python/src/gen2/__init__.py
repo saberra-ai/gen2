@@ -67,6 +67,8 @@ class Gen2:
             self._bind(native, "prepare_message", handle, c.c_char_p)
             self._bind(native, "preparation", handle, c.POINTER(c.c_char), c.c_size_t)
             self._bind(native, "withdraw", handle)
+        if hasattr(native, "gen2_v1_prepare_opening"):
+            self._bind(native, "prepare_opening", handle)
         self._native = native
 
     @staticmethod
@@ -150,6 +152,12 @@ class Conversation:
         """Queue authorized input on an idle session without submitting it."""
         self._require_preparation()
         _check(self._native.gen2_v1_prepare_message(self._handle, _encode(prompt)), "prepare_message")
+
+    def prepare_opening(self):
+        """Prepare the next user turn's template before any text is known."""
+        if not hasattr(self._native, "gen2_v1_prepare_opening"):
+            raise NotImplementedError("This Gen2 library lacks opening preparation")
+        _check(self._native.gen2_v1_prepare_opening(self._handle), "prepare_opening")
 
     def preparation(self):
         """Read the receipt, or None while pending or without a hint."""

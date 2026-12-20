@@ -145,7 +145,9 @@ impl Session {
             return Err(Ineligible);
         }
         let boundary = match request.input.get() {
-            Some(PromptInput::Prefix(_)) => self.stable_boundary(messages, &tokens, true)?,
+            Some(PromptInput::Opening | PromptInput::Prefix(_)) => {
+                self.stable_boundary(messages, &tokens, true)?
+            }
             Some(PromptInput::Message(_)) => tokens.len(),
             _ => return Err(Ineligible),
         };
@@ -393,7 +395,11 @@ fn small_context() -> crate::backend::llama::Engine {
 #[ignore = "requires a local text GGUF in PIO_TEST_MODEL"]
 fn a_staged_input_is_never_a_conversation_snapshot() {
     let engine = small_context();
-    for input in [PromptInput::Prefix(1), PromptInput::Message(1)] {
+    for input in [
+        PromptInput::Opening,
+        PromptInput::Prefix(1),
+        PromptInput::Message(1),
+    ] {
         check_snapshot_fence(&engine, input);
     }
 }
@@ -423,7 +429,11 @@ fn check_snapshot_fence(engine: &crate::backend::llama::Engine, input: PromptInp
     clock.prompt.set(request.clone()).unwrap();
     let mut messages = vec![
         Message::assistant_structured("apple", None),
-        Message::user("What other fruits are in season?"),
+        Message::user(if input == PromptInput::Opening {
+            ""
+        } else {
+            "What other fruits are in season?"
+        }),
     ];
     session
         .stage_resident_prefix(messages.clone(), &clock)
@@ -457,7 +467,11 @@ fn check_snapshot_fence(engine: &crate::backend::llama::Engine, input: PromptInp
 #[ignore = "requires a local text GGUF in PIO_TEST_MODEL"]
 fn resident_continuation_reserves_the_new_output_limit() {
     let engine = small_context();
-    for input in [PromptInput::Prefix(1), PromptInput::Message(1)] {
+    for input in [
+        PromptInput::Opening,
+        PromptInput::Prefix(1),
+        PromptInput::Message(1),
+    ] {
         check_output_reserve(&engine, input);
     }
 }
@@ -483,7 +497,14 @@ fn check_output_reserve(engine: &crate::backend::llama::Engine, input: PromptInp
     let reply = Message::assistant_structured("Red.", None);
     session
         .stage_resident_prefix(
-            vec![reply.clone(), Message::user("What other colors are there?")],
+            vec![
+                reply.clone(),
+                Message::user(if input == PromptInput::Opening {
+                    ""
+                } else {
+                    "What other colors are there?"
+                }),
+            ],
             &clock,
         )
         .unwrap();

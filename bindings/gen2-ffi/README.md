@@ -94,8 +94,15 @@ or withdrawing it returns `GEN2_IDLE`. Once the turn drains, look for
 can invalidate the prepared scores. `gen2_v1_cancel` applies to the real
 turn. Closing releases both kinds of work.
 
-Use a matching header and library. Older v1 libraries can lack all three
-symbols. The default build includes the `llama` feature. External-only
+When the next message is unknown, call `gen2_v1_prepare_opening(handle)`
+on the idle chat. It takes no input and uses the same hint slot, receipt
+and withdrawal operation. Submit the real text immediately when ready.
+Check `kv_reuse.WarmAppend` for the number of matching tokens, including
+the retained history.
+
+Use a matching header and library. Some v1 libraries support message
+preparation alone. Earlier builds lack both preparation methods.
+The default build includes the `llama` feature. External-only
 builds retain the ABI and return `GEN2_IDLE` for this extension.
 
 ## Approve a local catalog

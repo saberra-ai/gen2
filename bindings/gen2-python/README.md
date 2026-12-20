@@ -76,6 +76,12 @@ for the actual reuse. Only one hint can be outstanding. Older native v1
 libraries without [this extension](../gen2-ffi/README.md#prepare-the-next-message)
 raise `NotImplementedError` on these three methods.
 
+If the user has returned to the chat but has yet to type, call
+`chat.prepare_opening()` in place of `prepare_message`. It takes
+no text and shares the same hint slot. Check `chat.report()["kv_reuse"]`
+for `WarmAppend` after submission. A library with only message preparation
+raises `NotImplementedError` on `prepare_opening()`.
+
 ## Approve more than one model
 
 Pass a dictionary in place of the path. Rust evaluates the

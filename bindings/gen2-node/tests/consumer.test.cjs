@@ -212,8 +212,10 @@ test('a prepared message only applies to the actual next turn', { skip: !small }
     assert.equal(await chat.preparation(), null)
     return chat.report()
   }
-  async function prepare() {
-    await chat.prepareMessage(prompt)
+  async function prepare(opening = false) {
+    if (opening) await chat.prepareOpening()
+    else await chat.prepareMessage(prompt)
+    await assert.rejects(chat.prepareOpening(), status(6))
     await assert.rejects(chat.prepareMessage(prompt), status(6))
     let receipt
     while (!(receipt = await chat.preparation())) await delay(2)
@@ -229,6 +231,9 @@ test('a prepared message only applies to the actual next turn', { skip: !small }
   const submitted = await send(prompt)
   assert.deepEqual(submitted.kv_reuse, { PreparedMessage: tokens })
   assert.deepEqual((await chat.explainAnalyze()).report, submitted)
+  const opening = await prepare(true)
+  assert.deepEqual(await chat.report(), submitted)
+  assert.deepEqual((await send('Name a yellow fruit.')).kv_reuse, { WarmAppend: opening })
   await prepare()
   assert.equal(await chat.withdraw(), true)
   assert.equal(await chat.withdraw(), false)

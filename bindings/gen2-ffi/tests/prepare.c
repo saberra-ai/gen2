@@ -66,12 +66,18 @@ int main(int argc, char **argv) {
     strcpy(previous, buf);
     assert(gen2_v1_prepare_message(h, draft).code == GEN2_OK);
     assert(gen2_v1_prepare_message(h, draft).code == GEN2_BUSY);
+    assert(gen2_v1_prepare_opening(h).code == GEN2_BUSY);
     assert(gen2_v1_cancel(h).code == GEN2_IDLE);
     receipt(h, "Prepared");
     assert(gen2_v1_report(h, buf, sizeof buf).code == GEN2_OK && !strcmp(previous, buf));
     assert(gen2_v1_start(h, draft, 0).code == GEN2_INVALID);
     receipt(h, "Prepared");
     answer(h, draft, 1, 1);
+    assert(gen2_v1_prepare_opening(h).code == GEN2_OK);
+    assert(gen2_v1_prepare_message(h, draft).code == GEN2_BUSY);
+    receipt(h, "Prepared");
+    answer(h, "Name a yellow fruit.", 1, 0);
+    assert(strstr(buf, "WarmAppend"));
     assert(gen2_v1_prepare_message(h, draft).code == GEN2_OK);
     receipt(h, "Prepared");
     answer(h, "A private question. Name a pink fruit.", 1, 0);

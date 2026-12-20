@@ -134,6 +134,12 @@ for actual reuse. Older native v1 libraries without
 [this extension](../gen2-ffi/README.md#prepare-the-next-message) reject
 these three methods with `Gen2Error`.
 
+If the user has returned to the chat but has yet to type, call
+`await chat.prepareOpening()` in place of `prepareMessage`. It takes
+no text and shares the same hint slot. Check `kv_reuse.WarmAppend`
+after submission. A library with only message preparation rejects
+`prepareOpening()` with `Gen2Error`.
+
 ## Verify an installed package
 
 From the repository root, set `GEN2_LIBRARY` and run

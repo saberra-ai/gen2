@@ -127,6 +127,7 @@ impl PromptRequest {
         if let Some(parent) = &self.parent {
             let parent = parent.upgrade().ok_or(PromptStatus::Revoked)?;
             match (parent.input.get(), input) {
+                (Some(PromptInput::Opening), PromptInput::Prefix(_) | PromptInput::Message(_)) => {}
                 (Some(PromptInput::Prefix(old)), PromptInput::Prefix(new)) if new > *old => {}
                 (Some(PromptInput::Prefix(old)), PromptInput::Message(new)) if new >= *old => {}
                 _ => return Err(PromptStatus::Ineligible),
@@ -749,6 +750,27 @@ mod tests {
         assert!(next.take_suffix().is_none());
         assert_eq!(third.take_suffix().unwrap(), [1, 2, 3, 5]);
         assert!(!third.owns_suffix());
+    }
+
+    #[test]
+    fn an_opening_can_only_grow_into_user_input() {
+        use PromptInput::{History, Message, Opening, Prefix};
+        let cache = Cache::new(Some(KvCachePolicy::disabled())).unwrap();
+        let opening = cache.new_prompt_request(Some(Default::default()));
+        opening.input.set(Opening).unwrap();
+        let next = opening.successor();
+        for input in [History, Opening] {
+            assert_eq!(next.check_growth(input), Err(PromptStatus::Ineligible));
+        }
+        for input in [Prefix(1), Message(1)] {
+            assert_eq!(next.check_growth(input), Ok(()));
+            let parent = opening.successor();
+            parent.input.set(input).unwrap();
+            assert_eq!(
+                parent.successor().check_growth(Opening),
+                Err(PromptStatus::Ineligible)
+            );
+        }
     }
 
     #[test]

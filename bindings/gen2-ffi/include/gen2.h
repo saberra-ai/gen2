@@ -63,6 +63,9 @@ gen2_result gen2_v1_explain_analyze(uint64_t handle, char *out, size_t cap);
  * Preparation returns content-free JSON, PENDING or IDLE. Withdraw
  * discards the hint and returns IDLE if there is none. */
 gen2_result gen2_v1_prepare_message(uint64_t handle, const char *prompt);
+/* Prepare only the next user turn's template opening before input is
+ * known. Shares the one hint slot, receipt and withdrawal operation. */
+gen2_result gen2_v1_prepare_opening(uint64_t handle);
 gen2_result gen2_v1_preparation(uint64_t handle, char *out, size_t cap);
 gen2_result gen2_v1_withdraw(uint64_t handle);
 /* Start returns after worker setup. On success value is 1 if a hint was
