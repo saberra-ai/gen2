@@ -69,6 +69,8 @@ python3 -B benches/responsiveness.py history.jsonl
 
 ## Time inside the first token
 
+The [resident input comparison](resident/README.md) uses the same 2K history and 32-token addition to test how much of the final prompt batch Gen2 can evaluate before submission.
+
 How much earlier could a caller see text if the runtime handed over the first sampled token before advancing the context? The [warm history test](../../../../tests/warm_history.rs) now records both intervals on the same controller as the request. Ordinary llama.cpp text still advances the context before delivery. In both models that step accounts for a small fraction of the wait. Even removing it entirely in the timing model leaves Llama above 100 ms at p95.
 
 ### Caller measurements

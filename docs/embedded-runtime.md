@@ -687,6 +687,37 @@ The controller renders the history with and without the assistant generation suf
 
 Measure time from hint creation to completed preparation, the interval until the real request, and time from request to first text. Count abandoned predictions too. Only use hints when work can finish in spare time. See [measured lead time and unused work](../benches/results/embedded/latency/README.md#preparing-a-known-prompt).
 
+### Prepare input on a live conversation
+
+Use `resident_prompt_hint()` when the user has already finished a text turn and the same llama.cpp session is still warm. The app must have permission to process the draft locally before submission. Gen2 borrows that session's idle context. It works with one slot and the snapshot cache disabled.
+
+`start_user_prefix` queues work and returns a handle that borrows only the hint. Submit the complete input as soon as it arrives, even if the worker is still running. Here the host waits for a submission on a worker thread. A streaming app can start its usual stream at the same point.
+
+```rust
+use gen2::{Model, Session, model::ThinkingMode};
+
+pub fn reply(model: &Model, chat: &mut Session, draft: &str,
+             on_submit: impl FnOnce() -> String) -> gen2::Result<String> {
+    let hint = model.resident_prompt_hint().reasoning(ThinkingMode::Off);
+    let work = hint.start_user_prefix(chat, draft);
+    let submitted = on_submit();
+    let answer = model.turn(chat).user(submitted)
+        .reasoning(ThinkingMode::Off).run()?;
+    let preparation = work.wait();
+    eprintln!("prefix {:?}, worker {:?}", preparation.status, hint.timing());
+    Ok(answer.text())
+}
+```
+
+Use the same reasoning mode on the previous turn, hint and submission. `explain_user_prefix` checks eligibility. The controller checks the live owner, available slot and rendered input. A fork, evicted session, dropped history, media, tools or draft model can make the hint ineligible. Send the real request normally in every case.
+
+- Keep both handles until the turn starts, or collect the result earlier with `work.try_finish()` and keep the hint. An uncollected handle keeps the model pinned. Collect it promptly or drop it to withdraw the work. Call `hint.revoke()` if the prediction changes. Start a fresh hint after withdrawal. Only shared checkpoints support `extend()`.
+- A foreground request can interrupt preparation between batches of up to eight tokens. The worker can return `Busy`. A native call already in progress may delay takeover. `ready_by` sets a publication cutoff. Resident hints have no copy-time forecast.
+- `Prepared` means Gen2 evaluated a candidate prefix without sampling a reply. Its byte count is zero because Gen2 copied no snapshot. The context still occupies memory. A staged context cannot be saved as a KV snapshot until a real turn reconciles it. The saved conversation contains only committed messages.
+- The next append compares actual token IDs and reuses only the matching prefix. Check `KvReuse::WarmAppend(n)` on the turn. Compare it with `hint.restored_tokens()` for the original boundary. An edit can preserve part of the gain. A withdrawal, cache clear or host veto prevents use of the draft. Continuing without any new user message restores the previous input and sampled tokens.
+
+Compare `hint.prefill_stats()` after release with the time available before submission. The [paired Metal trials](../benches/results/embedded/latency/resident/README.md) include waiting for preparation, hiding it behind user input, editing, withdrawing and interrupting the worker. If the user has already submitted, start the real turn directly.
+
 ### Prepare text while the input grows
 
 An editor can prepare a long, stable part of the next user message on a worker. Pass only text the app is authorized to process before submission. Use a private shared-prompt cache and a spare session slot as above. Keep the hint alive through the real turn. The app still submits the entire message.

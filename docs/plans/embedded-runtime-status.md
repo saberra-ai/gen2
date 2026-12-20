@@ -335,6 +335,14 @@ With a 2,048-token seed and a 32-token user addition, Qwen retained 2,043 tokens
 
 The selected regression run passed 1,476 tests and ignored 48. Separate native runs passed seven library and 18 integration checks. All-target Clippy with the features below and a build without default features passed. The Metal measurements predate the v4 snapshot change and use no persistence.
 
+## Preparing input on the current session
+
+For a [live text session](../embedded-runtime.md#prepare-input-on-a-live-conversation), the caller can queue an authorized draft and submit the full turn without waiting for the worker. The planner limits preparation to eight tokens per step. The controller uses the original idle slot, retains the last committed token sequence and validates the rendered prefix again on submission. There is no snapshot copy. The default request path does no speculative input work.
+
+In the [20-trial Metal comparison](../../benches/results/embedded/latency/resident/README.md), first visible text p95 fell from 26.8 to 15.0 ms on Qwen and 100.6 to 26.5 ms on Llama when the prediction was ready and matched. The same answer with an edited prediction took 20.8 and 63.3 ms respectively. Starting preparation at submission raised serial first-text p95 to 58.4 and 151.2 ms. Interrupted workers released the slot in 6.7 and 19.96 ms p95. One Llama interruption took 20.17 ms.
+
+These figures describe a single shared M4 Pro launch per model per workload. The synthetic one-word reply tests input reuse. Check varied output lengths, actual lead time, abandoned work and host contention before enabling automatic preparation.
+
 ## Preparing known history
 
 An opt-in [prompt hint](../embedded-runtime.md#prepare-a-known-prompt-before-a-request) can prefill a stable conversation without sampling. The planner checks scope, residency, host availability and cache capacity. The controller runs it as background work in a free slot. The real request validates the input tokens and native position. A hint shares one revocable in-memory slot with disk preparation. Real work can reclaim its queue reservation or its active session slot.
