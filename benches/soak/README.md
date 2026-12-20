@@ -154,3 +154,32 @@ and trends separately. Balanced Rust owners cannot rule out
 leaks inside native code. The probe does not cover GPU memory, internal
 reservation transitions between samples, speculative contexts or other
 backends. A 72-hour result records duration and visible checks only.
+
+## Check token buffers at process exit on macOS
+
+Use the same pinned Qwen file for the two-cycle smoke run below. The
+`leaks` tool enables allocation tracking, which changes memory use and
+timing. Keep this diagnostic separate from duration and latency runs.
+
+```sh
+cargo build --offline --locked --release --features resource-audit --example embedded_soak
+GEN2_SOAK_ANALYSIS=1 GEN2_SOAK_CONTEXT_REUSE=1 GEN2_SOAK_PRESSURE=1 \
+  leaks -q --noContent --atExit -- target/release/examples/embedded_soak 0 > exit.log 2>&1
+rc=$?
+grep 'leaks for' exit.log
+grep '^{' exit.log > exit.jsonl
+python3 -B benches/soak/check.py --require-context-reuse exit.jsonl
+test "$rc" -eq 0
+```
+
+Require a successful probe, a complete smoke replay and zero reported leaks.
+A balanced ownership log alone missed a leaked token buffer on the error
+path. The probe creates seven sessions in warmup and seven per timed
+cycle. If an allocation survives each session, use the stacks in
+`exit.log` to locate it. Also test the raw byte decoder with each
+[pinned model](../fixtures/embedded/models.json) through `PIO_TEST_MODEL`.
+
+```sh
+cargo test --offline --locked -p gen2-llama-cpp-2 --lib --features mtmd,llguidance \
+  -- --ignored token_bytes_keep_nul_and_retry_long_pieces
+```

@@ -1,0 +1,18 @@
+old at exit, status 1
+Process 27200: 11408 nodes malloced for 1641 KB
+Process 27200: 21 leaks for 672 total leaked bytes.
+STACK OF 10 INSTANCES OF 'ROOT LEAK: <realloc in _RNvMs5_NtCs6KVRSXc8uZF_5alloc7raw_vecNtB5_11RawVecInner11finish_growB7_>':
+4   embedded_soak                         0x104e8a27c _RNvMs3_NtCsg1RamvnH5Xw_11llama_cpp_25modelNtB5_10LlamaModel20token_to_piece_bytes + 216
+3   embedded_soak                         0x105a2c5e0 _RNvMs_NtNtCs6KVRSXc8uZF_5alloc3ffi5c_strNtB4_7CString19__from_vec_unchecked + 152
+STACK OF 5 INSTANCES OF 'ROOT LEAK: <realloc in _RNvMs5_NtCs6KVRSXc8uZF_5alloc7raw_vecNtB5_11RawVecInner11finish_growB7_>':
+4   embedded_soak                         0x104e8a27c _RNvMs3_NtCsg1RamvnH5Xw_11llama_cpp_25modelNtB5_10LlamaModel20token_to_piece_bytes + 216
+3   embedded_soak                         0x105a2c5e0 _RNvMs_NtNtCs6KVRSXc8uZF_5alloc3ffi5c_strNtB4_7CString19__from_vec_unchecked + 152
+STACK OF 4 INSTANCES OF 'ROOT LEAK: <realloc in _RNvMs5_NtCs6KVRSXc8uZF_5alloc7raw_vecNtB5_11RawVecInner11finish_growB7_>':
+4   embedded_soak                         0x104e8a27c _RNvMs3_NtCsg1RamvnH5Xw_11llama_cpp_25modelNtB5_10LlamaModel20token_to_piece_bytes + 216
+3   embedded_soak                         0x105a2c5e0 _RNvMs_NtNtCs6KVRSXc8uZF_5alloc3ffi5c_strNtB4_7CString19__from_vec_unchecked + 152
+STACK OF 2 INSTANCES OF 'ROOT LEAK: <realloc in _RNvMs5_NtCs6KVRSXc8uZF_5alloc7raw_vecNtB5_11RawVecInner11finish_growB7_>':
+4   embedded_soak                         0x104e8a27c _RNvMs3_NtCsg1RamvnH5Xw_11llama_cpp_25modelNtB5_10LlamaModel20token_to_piece_bytes + 216
+3   embedded_soak                         0x105a2c5e0 _RNvMs_NtNtCs6KVRSXc8uZF_5alloc3ffi5c_strNtB4_7CString19__from_vec_unchecked + 152
+fixed at exit, status 0
+Process 28216: 14025 nodes malloced for 1925 KB
+Process 28216: 0 leaks for 0 total leaked bytes.

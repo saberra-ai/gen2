@@ -444,16 +444,14 @@ impl LlamaModel {
         special: bool,
         lstrip: Option<NonZeroU16>,
     ) -> Result<Vec<u8>, TokenToStringError> {
-        let string = CString::new(vec![b'*'; buffer_size]).expect("no null");
-        let len = string.as_bytes().len();
-        let len = c_int::try_from(len).expect("length fits into c_int");
-        let buf = string.into_raw();
+        let len = c_int::try_from(buffer_size).expect("length fits into c_int");
+        let mut bytes = vec![0u8; buffer_size];
         let lstrip = lstrip.map_or(0, |it| i32::from(it.get()));
         let size = unsafe {
             llama_cpp_sys_2::llama_token_to_piece(
                 self.vocab_ptr(),
                 token.0,
-                buf,
+                bytes.as_mut_ptr().cast(),
                 len,
                 lstrip,
                 special,
@@ -464,8 +462,6 @@ impl LlamaModel {
             0 => Err(TokenToStringError::UnknownTokenType),
             i if i.is_negative() => Err(TokenToStringError::InsufficientBufferSpace(i)),
             size => {
-                let string = unsafe { CString::from_raw(buf) };
-                let mut bytes = string.into_bytes();
                 let len = usize::try_from(size).expect("size is positive and fits into usize");
                 bytes.truncate(len);
                 Ok(bytes)
@@ -548,33 +544,7 @@ impl LlamaModel {
             Special::Plaintext => false,
         };
 
-        let string = CString::new(vec![b'*'; buffer_size]).expect("no null");
-        let len = string.as_bytes().len();
-        let len = c_int::try_from(len).expect("length fits into c_int");
-        let buf = string.into_raw();
-        let lstrip = lstrip.map_or(0, |it| i32::from(it.get()));
-        let size = unsafe {
-            llama_cpp_sys_2::llama_token_to_piece(
-                self.vocab_ptr(),
-                token.0,
-                buf,
-                len,
-                lstrip,
-                special,
-            )
-        };
-
-        match size {
-            0 => Err(TokenToStringError::UnknownTokenType),
-            i if i.is_negative() => Err(TokenToStringError::InsufficientBufferSpace(i)),
-            size => {
-                let string = unsafe { CString::from_raw(buf) };
-                let mut bytes = string.into_bytes();
-                let len = usize::try_from(size).expect("size is positive and fits into usize");
-                bytes.truncate(len);
-                Ok(bytes)
-            }
-        }
+        self.token_to_piece_bytes(token, buffer_size, special, lstrip)
     }
     /// The number of tokens the model was trained on.
     ///
@@ -1178,6 +1148,41 @@ impl TryFrom<llama_cpp_sys_2::llama_vocab_type> for VocabType {
 #[cfg(test)]
 mod tests {
     use super::decode_piece;
+
+    #[test]
+    #[ignore = "requires PIO_TEST_MODEL pointing to the pinned Qwen3 or Llama 3.2 GGUF"]
+    fn token_bytes_keep_nul_and_retry_long_pieces() {
+        use super::{LlamaBackend, LlamaModel, LlamaModelParams, LlamaToken, TokenToStringError};
+
+        let backend = LlamaBackend::init().unwrap();
+        let params = LlamaModelParams::default().with_vocab_only(true);
+        let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+        let model = LlamaModel::load_from_file(&backend, path, &params).unwrap();
+
+        for size in [1, 8] {
+            let bytes = model
+                .token_to_piece_bytes(LlamaToken(188), size, true, None)
+                .unwrap();
+            assert_eq!(bytes, [0]);
+        }
+        let eos = model.token_eos();
+        let Err(TokenToStringError::InsufficientBufferSpace(needed)) =
+            model.token_to_piece_bytes(eos, 8, true, None)
+        else {
+            panic!("expected a long end-of-sequence piece");
+        };
+        assert!(needed < -8);
+        let exact = model
+            .token_to_piece_bytes(eos, needed.unsigned_abs() as usize, true, None)
+            .unwrap();
+        let mut decoder = encoding_rs::UTF_8.new_decoder();
+        let retried = model.token_to_piece(eos, &mut decoder, true, None).unwrap();
+        assert_eq!(retried.as_bytes(), exact);
+        assert!(matches!(
+            model.token_to_piece_bytes(eos, 8, false, None),
+            Err(TokenToStringError::UnknownTokenType)
+        ));
+    }
 
     #[test]
     fn token_decoder_preserves_utf8_split_across_pieces() {
