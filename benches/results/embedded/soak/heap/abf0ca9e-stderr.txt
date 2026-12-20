@@ -1,0 +1,6 @@
+
+thread 'main' (24091320) panicked at examples/embedded_soak.rs:393:17:
+assertion `left == right` failed
+  left: Stop
+ right: Cancelled
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

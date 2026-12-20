@@ -12,7 +12,11 @@ cargo run --example embedded_soak --no-default-features --features backend-llama
 
 Set `GEN2_SOAK_ANALYSIS=1` to exercise planned loads with a 2,048-token
 context and two retained reports. Each cycle after the first obtains a new
-planned handle for the same model. The probe checks the cancellation,
+planned handle for the same model. The probe requests cancellation as
+soon as it receives the first text delta. It requires a single terminal
+event and a final response that both report `Cancelled`. A turn that
+finishes first fails the run. Check the cycle and controller timings on
+that assertion if available. The probe checks the cancellation,
 recovery and post-restore reports against their analyses, verifies that
 they share a load ID, and checks that the first has left the two-entry
 history by the end of the cycle.

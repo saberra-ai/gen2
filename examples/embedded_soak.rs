@@ -400,13 +400,18 @@ fn exercise(path: &str, run_id: uuid::Uuid, seconds: u64, warmup: bool) -> Resul
             stream.next().ok_or("empty stream")??,
             Event::TextDelta(_)
         ));
-        std::thread::sleep(Duration::from_millis(25));
-        stream.canceller().cancel();
+        let canceller = stream.canceller();
+        canceller.cancel();
         let mut terminal = false;
         for event in stream.by_ref() {
             assert!(!terminal, "event after terminal");
             if let Event::Finished(reason) = event? {
-                assert_eq!(reason, FinishReason::Cancelled);
+                assert_eq!(
+                    reason,
+                    FinishReason::Cancelled,
+                    "cycle {cycle}, controller {:?}",
+                    canceller.controller_timing()
+                );
                 terminal = true;
             }
         }

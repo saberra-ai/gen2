@@ -35,6 +35,12 @@ Changes below compare teardown with the warmed baseline in that process. The liv
 
 The Metal run overlapped the end of a short smoke test. The CPU run overlapped startup of the new pilot. These runs investigate memory accounting. They cannot rank backend performance. Neither establishes why all the remaining allocations survived teardown.
 
+## Cancellation in the longer CPU pilot
+
+A separate [incomplete zero-layer run](abf0ca9e-incomplete.jsonl.gz) at `abf0ca9e` recorded 389 cycles in 2,924.047 seconds. The [next cycle](abf0ca9e-stderr.txt) observed `Stop` where the probe required `Cancelled`. The process exited with status 101 before teardown. The probe waited 25 ms after the first text delta before requesting cancellation. The trace lacks controller timing for the failed turn, so it cannot establish when completion won the race. This pilot failed qualification.
+
+The revised probe requests cancellation on the first text delta and reports controller timing on failure when available. The [two-cycle replay](first-event.jsonl) used the same Qwen file, zero GPU layers, analysis, context reuse, pressure, region sampling and heap tracking. It passed six analyses, eight temporary generation checks and two pressure trims in 14.652 seconds. The teardown heap delta was +10,176 bytes across 31 allocations. The smoke test cannot establish long-term reliability.
+
 ## Reproduce
 
 Use the [heap and placement instructions](../../../../soak/README.md#compare-live-heap-and-rss-at-a-known-placement) with `nice -n 12` before the executable. Set the requested and required layer counts to 29 for Metal and 0 for CPU. The runs used Rust 1.98.0, native revision `8642541` and the source of `abf0ca9e`, built before commit on `e07bd42e` with the example changes. Model SHA-256 was `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a`. Executable SHA-256 was `974d994a5c93f965b7ad3fab2599e714f0eaf3af519dae1b75e430cdbaf07dd6`.
