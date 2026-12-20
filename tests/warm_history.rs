@@ -537,3 +537,93 @@ fn resident_prefix_interruptions() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires a pinned local Metal GGUF and a new GEN2_LATENCY_OUTPUT file"]
+fn resident_prefix_deadline() {
+    let mut output = File::create_new(env::var_os("GEN2_LATENCY_OUTPUT").unwrap()).unwrap();
+    let (model, profile, repeats) = warm_model(1);
+    let mut control = foreground(&model, &mut history(&model, repeats).0, 0, "ordinary");
+    let Some(KvReuse::WarmAppend(retained)) = control.reuse else {
+        panic!("expected a warm control");
+    };
+    let (mut chat, total) = history(&model, repeats);
+    assert_eq!(total, HISTORY);
+    let transcript = serde_json::to_vec(&chat).unwrap();
+    let draft = " apple".repeat(30);
+    let mut prepare = |case: &str, trial: usize, text: &str, lead: Duration| {
+        let start = Instant::now();
+        let hint = model
+            .resident_prompt_hint()
+            .reasoning(ThinkingMode::Off)
+            .ready_by(start + lead);
+        let report = hint.prepare_user_prefix(&chat, text);
+        let elapsed_us = start.elapsed().as_micros();
+        let plan = hint.plan();
+        let sample = json!({"case":case,"trial":trial,"lead_us":lead.as_micros(),
+            "elapsed_us":elapsed_us,"work_us":hint.measured_work_us(),"report":report,
+            "plan":plan,"restored":hint.restored_tokens(),"timing":hint.timing(),
+            "stats":hint.prefill_stats()});
+        writeln!(output, "{sample}").unwrap();
+        assert_eq!(serde_json::to_vec(&chat).unwrap(), transcript);
+        let plan = plan.unwrap_or_else(|| panic!("{sample}"));
+        assert_eq!(plan.parent_tokens, retained);
+        assert_eq!(plan.available_bytes, 0);
+        assert_eq!(plan.incomplete, 0);
+        if case == "veto" {
+            assert_eq!(report.status, PromptStatus::PredictedLate, "{sample}");
+            assert_eq!(plan.status, report.status);
+            assert_eq!(hint.restored_tokens(), 0);
+            assert_eq!(hint.timing().cooperative_steps, 0);
+            assert!(hint.measured_work_us().is_none());
+        } else {
+            assert_eq!(report.status, PromptStatus::Prepared, "{sample}");
+            assert_eq!(report.tokens, plan.prefix_tokens);
+            assert_eq!(hint.restored_tokens(), retained);
+            assert!(hint.measured_work_us().is_some());
+        }
+        plan
+    };
+    let long = Duration::from_secs(10);
+    let initial = prepare("initial", 0, &draft, long);
+    assert_eq!(initial.rewind_tokens, Some(HISTORY - retained));
+    let rewind = initial.prefix_tokens - retained;
+    let prior = prepare("before_clear", 0, &draft, long);
+    assert_eq!(prior.rewind_tokens, Some(rewind));
+    assert_eq!(prior.observations, 0);
+    model.runtime().clear_kv_cache().unwrap();
+    for trial in 0_usize..90 {
+        let mut text = draft.clone();
+        if let Some(index) = trial.checked_sub(60_usize) {
+            let start = index * " apple".len();
+            text.replace_range(start..start + " apple".len(), " orange");
+        }
+        let plan = prepare("rolling", trial, &text, long);
+        assert_eq!(plan.rewind_tokens, Some(rewind));
+        assert_eq!(plan.observations, trial.min(60));
+        assert_eq!(plan.p95_us.is_some(), trial >= 60);
+    }
+    for trial in 0..2 {
+        let plan = prepare("veto", trial, &draft, Duration::from_millis(20));
+        assert_eq!(plan.rewind_tokens, Some(rewind));
+        assert_eq!(plan.observations, 60);
+    }
+    let mut response = foreground(&model, &mut chat, 0, "after_veto");
+    assert_eq!(response.reuse, control.reuse);
+    assert_eq!(response.text, control.text);
+    assert_eq!(response.prompt, control.prompt);
+    assert_eq!(response.completion, control.completion);
+    assert_eq!(response.sample["correct"], true);
+    for measurement in [&mut control, &mut response] {
+        measurement.sample["answer"] = json!(measurement.text);
+        measurement.sample["prompt_tokens"] = json!(measurement.prompt);
+        measurement.sample["completion_tokens"] = json!(measurement.completion);
+    }
+    writeln!(
+        output,
+        "{}",
+        json!({"profile":profile,"control":control.sample,
+        "after":response.sample})
+    )
+    .unwrap();
+}

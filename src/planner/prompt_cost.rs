@@ -17,10 +17,14 @@ use std::{
 pub struct PromptPlan {
     pub status: PromptStatus,
     pub prefix_tokens: usize,
+    /// Tokens restored from a checkpoint or kept on the live session.
     pub parent_tokens: usize,
+    /// Native positions to discard before resident preparation. Absent for a checkpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewind_tokens: Option<usize>,
     /// Time left after dispatch, setup and rendering.
     pub remaining_us: u64,
-    /// Spare cache capacity with the parent still charged.
+    /// Spare cache capacity with the parent still charged. Zero for resident work.
     pub available_bytes: u64,
     pub observations: usize,
     /// Admitted attempts without a matching successful publication. These
@@ -28,17 +32,23 @@ pub struct PromptPlan {
     pub incomplete: usize,
     /// Median remaining work across both qualified windows.
     pub median_us: Option<u64>,
-    /// Time through checkpoint copy, in two successive 30-sample windows.
+    /// Time through publication in two successive 30-sample windows.
     pub p95_us: Option<[u64; 2]>,
     /// Largest additional payload in the qualified windows.
     pub checkpoint_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptExecution {
+    Checkpoint([u8; 32]),
+    Resident { identity: [u8; 32], rewind: usize },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Shape {
     model: u64,
     residency: u64,
-    execution: [u8; 32],
+    execution: PromptExecution,
     host: HostState,
     prefix: usize,
     parent: usize,
@@ -94,7 +104,7 @@ impl PromptDeadline {
 
     pub(crate) fn evaluate(
         &self,
-        execution: [u8; 32],
+        execution: PromptExecution,
         tokens: (usize, usize),
         host: HostState,
         history: &mut PromptHistory,
@@ -221,6 +231,10 @@ impl PromptHistory {
             status,
             prefix_tokens: shape.prefix,
             parent_tokens: shape.parent,
+            rewind_tokens: match shape.execution {
+                PromptExecution::Checkpoint(_) => None,
+                PromptExecution::Resident { rewind, .. } => Some(rewind),
+            },
             remaining_us,
             available_bytes,
             observations,
@@ -241,7 +255,7 @@ mod tests {
         Shape {
             model: 1,
             residency: 1,
-            execution: [1; 32],
+            execution: PromptExecution::Checkpoint([1; 32]),
             host: HostState::default(),
             prefix: 544,
             parent: 288,
@@ -253,6 +267,53 @@ mod tests {
             at,
             sample: Arc::new(OnceLock::from(Sample { us, bytes })),
         }
+    }
+
+    #[test]
+    fn resident_work_uses_separate_windows_even_at_the_same_token_boundary() {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(60);
+        let mut history = PromptHistory::default();
+        let execution = PromptExecution::Resident {
+            identity: [1; 32],
+            rewind: 7,
+        };
+        let resident = Shape {
+            execution,
+            ..shape()
+        };
+        for _ in 0..HISTORY {
+            history.record(shape(), sample(now, 1, 80));
+            history.record(resident, sample(now, 2_000_000, 0));
+        }
+        let deadline = PromptDeadline::new(now + Duration::from_secs(1), 1, 1);
+        assert_eq!(
+            deadline.evaluate(
+                execution,
+                (544, 288),
+                HostState::default(),
+                &mut history,
+                0,
+                ttl
+            ),
+            Err(PredictedLate)
+        );
+        let plan = deadline.plan().unwrap();
+        assert_eq!(plan.rewind_tokens, Some(7));
+        assert_eq!(plan.p95_us, Some([2_000_000; 2]));
+        assert_eq!(plan.checkpoint_bytes, Some(0));
+        assert_eq!(history.plan(shape(), now, ttl, ttl, 80).rewind_tokens, None);
+        let retry = history.plan(resident, now, ttl, ttl, 0);
+        assert_eq!(retry.status, Eligible);
+        assert_eq!(retry.incomplete, 0);
+        let changed = Shape {
+            execution: PromptExecution::Resident {
+                identity: [1; 32],
+                rewind: 0,
+            },
+            ..resident
+        };
+        assert_eq!(history.plan(changed, now, ttl, ttl, 0).observations, 0);
     }
 
     #[test]
@@ -332,7 +393,7 @@ mod tests {
                 ..shape()
             },
             Shape {
-                execution: [2; 32],
+                execution: PromptExecution::Checkpoint([2; 32]),
                 ..shape()
             },
             Shape {
@@ -371,7 +432,7 @@ mod tests {
         let end = Instant::now() + Duration::from_secs(60);
         let d = PromptDeadline::new(end, 1, 1);
         d.evaluate(
-            [1; 32],
+            shape().execution,
             (544, 288),
             HostState::default(),
             &mut h,
@@ -418,14 +479,28 @@ mod tests {
         }
         let rejected = PromptDeadline::new(now + Duration::from_secs(1), 1, 1);
         assert_eq!(
-            rejected.evaluate([1; 32], (544, 288), HostState::default(), &mut h, 80, ttl),
+            rejected.evaluate(
+                shape().execution,
+                (544, 288),
+                HostState::default(),
+                &mut h,
+                80,
+                ttl
+            ),
             Err(PredictedLate)
         );
         let before = h.plan(shape(), now, ttl, ttl, 80);
         assert_eq!((before.observations, before.incomplete), (HISTORY, 0));
         let interrupted = PromptDeadline::new(now + ttl, 1, 1);
         interrupted
-            .evaluate([1; 32], (544, 288), HostState::default(), &mut h, 80, ttl)
+            .evaluate(
+                shape().execution,
+                (544, 288),
+                HostState::default(),
+                &mut h,
+                80,
+                ttl,
+            )
             .unwrap();
         for i in 0..HISTORY {
             let decision = h.plan(shape(), now, ttl, ttl, 80);

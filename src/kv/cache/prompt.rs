@@ -1,5 +1,6 @@
 use super::prewarm::{self, Source};
 use super::{Cache, Key, PromptCache, State};
+use crate::planning::PromptExecution;
 use bytes::Bytes;
 use serde::Serialize;
 use std::sync::{
@@ -168,8 +169,40 @@ impl PromptRequest {
             .then_some(tokens)
     }
 
+    pub(crate) fn plan_resident(
+        &self,
+        identity: [u8; 32],
+        boundary: usize,
+        retained: usize,
+        rewind: usize,
+    ) -> Result<(), PromptStatus> {
+        let mut state = self.cache.state.try_lock().ok_or(PromptStatus::CacheBusy)?;
+        let status = self.check(&state);
+        if status != PromptStatus::Eligible {
+            return Err(status);
+        }
+        let Some(deadline) = self.deadline.get() else {
+            return Ok(());
+        };
+        let retention = state
+            .policy
+            .as_ref()
+            .map_or(crate::kv::KvCachePolicy::DEFAULT_RETENTION, |p| p.retention);
+        deadline.evaluate(
+            PromptExecution::Resident { identity, rewind },
+            (boundary, retained),
+            state.signals.schedule().host,
+            &mut state.prompt_history,
+            0,
+            retention,
+        )
+    }
+
     pub(crate) fn publish_resident(&self) {
-        let status = self.status();
+        let Some(state) = self.cache.state.try_lock() else {
+            return self.finish(PromptStatus::CacheBusy);
+        };
+        let status = self.check(&state);
         if status != PromptStatus::Eligible {
             self.finish(status);
             return;
@@ -178,11 +211,22 @@ impl PromptRequest {
             self.finish(PromptStatus::Failed);
             return;
         };
-        let _ = self.report.set(PromptReport {
-            status: PromptStatus::Prepared,
-            tokens: self.restored() + length,
-            bytes: 0,
-        });
+        let at = Instant::now();
+        if self.deadline.get().is_some_and(|d| at >= d.at) {
+            return self.finish(PromptStatus::DeadlineExceeded);
+        }
+        if self
+            .report
+            .set(PromptReport {
+                status: PromptStatus::Prepared,
+                tokens: self.restored() + length,
+                bytes: 0,
+            })
+            .is_ok()
+            && let Some(deadline) = self.deadline.get()
+        {
+            deadline.published(state.signals.schedule().host, 0, at);
+        }
     }
 
     pub(crate) fn finish(&self, status: PromptStatus) {
@@ -328,7 +372,7 @@ impl PromptCache {
             .sum();
         let available = state.available().saturating_add(expired);
         deadline.evaluate(
-            self.identity.clone().finalize().into(),
+            PromptExecution::Checkpoint(self.identity.clone().finalize().into()),
             (tokens, parent),
             state.signals.schedule().host,
             &mut state.prompt_history,
@@ -504,6 +548,62 @@ mod tests {
             buf.copy_from_slice(b"test");
             buf.len()
         });
+    }
+
+    #[test]
+    fn resident_work_observes_actual_publications_and_honors_cache_clear() {
+        for policy in [None, Some(KvCachePolicy::disabled())] {
+            let cache = Cache::new(policy).unwrap();
+            let start = |rewind| {
+                let request = cache.new_prompt_request(true);
+                assert!(
+                    request
+                        .deadline
+                        .set(crate::planning::PromptDeadline::new(
+                            Instant::now() + Duration::from_secs(60),
+                            1,
+                            1
+                        ))
+                        .is_ok()
+                );
+                request.plan_resident(PREFIX, 103, 100, rewind).unwrap();
+                request
+            };
+            let first = start(3);
+            first.stage(100, vec![1, 2, 3]);
+            first.publish_resident();
+            let deadline = first.deadline.get().unwrap();
+            assert!(deadline.measured_us().is_some());
+            assert_eq!(deadline.plan().unwrap().rewind_tokens, Some(3));
+            let separate = start(0);
+            assert_eq!(
+                separate
+                    .deadline
+                    .get()
+                    .unwrap()
+                    .plan()
+                    .unwrap()
+                    .observations,
+                0
+            );
+            let stopped = start(3);
+            stopped.stage(100, vec![1, 2, 3]);
+            stopped.finish(PromptStatus::Busy);
+            stopped.publish_resident();
+            assert_eq!(stopped.deadline.get().unwrap().measured_us(), None);
+            let next = start(3);
+            let plan = next.deadline.get().unwrap().plan().unwrap();
+            assert_eq!(
+                (plan.observations, plan.incomplete, plan.available_bytes),
+                (1, 1, 0)
+            );
+            assert_eq!(plan.p95_us, None);
+            assert_eq!(deadline.plan().unwrap().observations, 0);
+            cache.clear().unwrap();
+            let clean = start(3);
+            let plan = clean.deadline.get().unwrap().plan().unwrap();
+            assert_eq!((plan.observations, plan.incomplete), (0, 0));
+        }
     }
 
     #[test]

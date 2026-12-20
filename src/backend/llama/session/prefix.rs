@@ -173,9 +173,15 @@ impl Session {
             .staged
             .as_ref()
             .map_or(common, |s| s.retained.min(common));
-        if retained == 0 || retained >= boundary || request.status() != PromptStatus::Eligible {
+        if retained == 0 || retained >= boundary || retained > state.cur_pos as usize {
             return Err(Ineligible);
         }
+        request.plan_resident(
+            self.execution,
+            boundary,
+            retained,
+            state.cur_pos as usize - retained,
+        )?;
         let restored = state.retain_kv(retained);
         state.staged = Some(super::StagedPrefix {
             retained: restored,

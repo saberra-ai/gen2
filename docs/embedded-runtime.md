@@ -712,7 +712,7 @@ pub fn reply(model: &Model, chat: &mut Session, draft: &str,
 Use the same reasoning mode on the previous turn, hint and submission. `explain_user_prefix` checks eligibility. The controller checks the live owner, available slot and rendered input. A fork, evicted session, dropped history, media, tools or draft model can make the hint ineligible. Send the real request normally in every case.
 
 - Keep both handles until the turn starts, or collect the result earlier with `work.try_finish()` and keep the hint. An uncollected handle keeps the model pinned. Collect it promptly or drop it to withdraw the work. Call `hint.revoke()` if the prediction changes. Start a fresh hint after withdrawal. Only shared checkpoints support `extend()`.
-- A foreground request can interrupt preparation between batches of up to eight tokens. The worker can return `Busy`. A native call already in progress may delay takeover. `ready_by` sets a publication cutoff. Resident hints have no copy-time forecast.
+- A foreground request can interrupt preparation between batches of up to eight tokens. The worker can return `Busy`. A native call already in progress may delay takeover. Use [`ready_by`](#decide-whether-a-hint-has-time-to-finish) to set a publication cutoff and let the planner skip a likely late update before it changes the live context.
 - `Prepared` means Gen2 evaluated a candidate prefix without sampling a reply. Its byte count is zero because Gen2 copied no snapshot. The context still occupies memory. A staged context cannot be saved as a KV snapshot until a real turn reconciles it. The saved conversation contains only committed messages.
 - The next append compares actual token IDs and reuses only the matching prefix. Check `KvReuse::WarmAppend(n)` on the turn. Compare it with `hint.restored_tokens()` for the original boundary. An edit can preserve part of the gain. A withdrawal, cache clear or host veto prevents use of the draft. Continuing without any new user message restores the previous input and sampled tokens.
 
@@ -757,7 +757,7 @@ In the [growing message benchmark](../benches/results/embedded/latency/README.md
 
 ### Decide whether a hint has time to finish
 
-If an application can estimate when the input will be submitted, give the worker that deadline. Use the same private cache, authorization and spare slot as above. Keep submission independent of the worker.
+If an application can estimate when the input will be submitted, give the worker that deadline. Keep submission independent of the worker. The checkpoint example below requires a private cache and spare slot. For an authorized draft on an idle live conversation, replace `model.prompt_hint()` with `model.resident_prompt_hint()`.
 
 ```rust
 use gen2::{Model, Session, model::ThinkingMode, planning::{PromptHint, PromptStatus}};
@@ -778,15 +778,17 @@ fn prepare_edit(
 }
 ```
 
-The deadline also works with `prepare` for known history. Set a new deadline on each `hint.extend().ready_by(next_submit_at)`. Keep the previous hint if an extension fails. Untimed calls neither consult nor train this forecast.
+For shared checkpoints, the deadline also works with `prepare` for known history. Set a new deadline on each `hint.extend().ready_by(next_submit_at)`. Keep the previous hint if an extension fails. Untimed calls neither consult nor train this forecast.
 
 The controller checks the clock between batches and before publication. A running native call can overrun the deadline. `DeadlineExceeded` means time ran out. An already expired request can return before dispatch. The optional plan appears only after setup, rendering and token checks. Its `Eligible` status still requires the final report to confirm publication.
 
-- `PredictedLate` skips the parent copy and prompt batches if both recent 30-attempt windows have a p95 more than 10% above the time left.
-- `PredictedBudget` skips that work when the largest measured checkpoint would exceed spare cache space. The parent stays charged. Gen2 checks actual bytes on publication.
-- `measured_work_us()` covers the time from the decision through the checkpoint copy for a successful publication with an unchanged host profile. It excludes work before the decision and final cleanup. See the [worker measurements](../benches/results/embedded/latency/README.md#forecasting-the-time-left-for-input-preparation).
+- `PredictedLate` skips the checkpoint copy or live context rewind and all prompt batches if both recent 30-attempt windows have a p95 more than 10% above the time left.
+- `PredictedBudget` applies to shared checkpoints when the largest measured checkpoint would exceed spare cache space. The parent stays charged. Gen2 checks actual bytes on publication.
+- `measured_work_us()` measures time from the decision through successful publication with an unchanged host profile. It excludes work before the decision and final cleanup. See the [worker measurements](../benches/results/embedded/latency/README.md#forecasting-the-time-left-for-input-preparation).
 
-Gen2 keeps the last 60 admitted attempts for up to 32 combinations of resident model generation, execution settings and scope, host state, and exact parent and prefix lengths. An incomplete attempt occupies a slot and prevents predictions until both windows contain successful measurements. Repeated short deadlines can prevent the planner from ever learning a forecast. The clock checks still apply. Skipped work contributes no samples. Timing history is local to the cache, contains no prompt text, expires with its retention policy and resets on clear or suspension.
+For a live session, `plan.rewind_tokens` gives the number of positions the worker would remove before evaluating the new prefix. A first draft and an edit can have the same input length and different rewind costs. The planner measures each rewind length separately. It never uses checkpoint timings for live work. A qualified resident plan reports zero checkpoint bytes. In the [live deadline test](../benches/results/embedded/latency/resident/deadline/README.md), two successive refusals left the next turn’s retained prefix and answer unchanged.
+
+Gen2 keeps the last 60 admitted attempts for up to 32 combinations of resident model generation, execution settings, preparation method, host state and exact token counts. Shared checkpoint keys include cache scope. An incomplete attempt occupies a slot and prevents predictions until both windows contain successful measurements. Repeated short deadlines can prevent the planner from ever learning a forecast. The clock checks still apply. Skipped work contributes no samples. Timing history is local to the cache, contains no prompt text, expires with its retention policy and resets on clear or suspension. Without a configured snapshot policy, resident samples expire after one hour.
 
 ### Prepare a saved conversation on a worker
 

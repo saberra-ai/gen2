@@ -86,6 +86,8 @@ pub struct KvCachePolicy {
 }
 
 impl KvCachePolicy {
+    pub(crate) const DEFAULT_RETENTION: std::time::Duration = std::time::Duration::from_secs(3600);
+
     /// Override environment settings and prevent automatic snapshot I/O.
     pub fn disabled() -> Self {
         Self {
@@ -100,7 +102,7 @@ impl KvCachePolicy {
             namespace: namespace.into(),
             memory: max_bytes,
             disk: None,
-            retention: std::time::Duration::from_secs(3600),
+            retention: Self::DEFAULT_RETENTION,
             mode: CacheMode::Enabled,
             snapshots: Snapshots::Continuations,
             #[cfg(feature = "snapshot-compression")]

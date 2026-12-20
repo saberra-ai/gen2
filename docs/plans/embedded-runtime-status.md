@@ -343,6 +343,8 @@ In the [20-trial Metal comparison](../../benches/results/embedded/latency/reside
 
 A [three-launch repeat](../../benches/results/embedded/latency/resident/series/README.md) after the continuation fix scored 102 paired trials per model. With a matching draft ready, first text p95 fell from 31.6 to 16.8 ms on Qwen and 126.0 to 29.4 ms on Llama. Completion p95 fell from 37.5 to 21.6 ms and 142.2 to 45.8 ms respectively. Including the worker raised first-text p95 to 67.6 and 172.3 ms. The synthetic one-word reply tests input reuse on a shared M4 Pro. Check varied output lengths, actual lead time, abandoned work and host contention before enabling automatic preparation.
 
+With an optional `ready_by` deadline, the planner can decline an update before it rewinds the live conversation. In the [timed edit comparison](../../benches/results/embedded/latency/resident/deadline/README.md) both models declined both late hints in under 7 ms. The next turn used the ordinary number of retained tokens and returned the same answer. For 30 new edits per model, median absolute percentage error on remaining work was 2.51% on Qwen and 0.96% on Llama. Both were slightly worse than a frozen forecast. The comparison holds token lengths fixed.
+
 ## Preparing known history
 
 An opt-in [prompt hint](../embedded-runtime.md#prepare-a-known-prompt-before-a-request) can prefill a stable conversation without sampling. The planner checks scope, residency, host availability and cache capacity. The controller runs it as background work in a free slot. The real request validates the input tokens and native position. A hint shares one revocable in-memory slot with disk preparation. Real work can reclaim its queue reservation or its active session slot.

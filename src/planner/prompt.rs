@@ -116,7 +116,7 @@ impl PromptHint {
         self
     }
 
-    /// Set a publication deadline. Shared checkpoints also use local forecasts.
+    /// Set a publication deadline and use local forecasts at the token boundary.
     /// The controller checks between batches and at publication. A running
     /// native call can finish later. Each extension needs its own deadline.
     pub fn ready_by(mut self, deadline: Instant) -> Self {
@@ -130,7 +130,7 @@ impl PromptHint {
         self.request.deadline.get()?.plan()
     }
 
-    /// Observed time from the planning boundary through a successful copy.
+    /// Observed time from the planning boundary through successful publication.
     /// Absent for untimed work, failures and a changed host profile.
     pub fn measured_work_us(&self) -> Option<u64> {
         self.request.deadline.get()?.measured_us()

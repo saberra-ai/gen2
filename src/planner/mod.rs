@@ -18,7 +18,7 @@ mod prompt_cost;
 #[cfg(feature = "backend-llamacpp")]
 pub use prompt_cost::PromptPlan;
 #[cfg(feature = "backend-llamacpp")]
-pub(crate) use prompt_cost::{PromptDeadline, PromptHistory};
+pub(crate) use prompt_cost::{PromptDeadline, PromptExecution, PromptHistory};
 mod calibration;
 pub(crate) use calibration::Pair;
 pub use calibration::{

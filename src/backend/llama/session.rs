@@ -2459,7 +2459,15 @@ impl BackendSession for Session {
         messages: Vec<Message>,
         clock: &Arc<crate::planning::ControllerClock>,
     ) -> bool {
-        self.stage_resident_prefix(messages, clock).is_ok()
+        match self.stage_resident_prefix(messages, clock) {
+            Ok(()) => true,
+            Err(status) => {
+                if let Some(request) = clock.prompt.get() {
+                    request.finish(status);
+                }
+                false
+            }
+        }
     }
 
     fn withdraw_prefix(&self) {
