@@ -237,7 +237,23 @@ fn probe_one_shot(
     Ok(snapshots)
 }
 
+#[cfg(all(
+    target_os = "macos",
+    feature = "resource-audit",
+    feature = "backend-llamacpp"
+))]
+#[path = "embedded_soak/reload.rs"]
+mod reload;
+
 fn main() -> Result<()> {
+    #[cfg(all(
+        target_os = "macos",
+        feature = "resource-audit",
+        feature = "backend-llamacpp"
+    ))]
+    if std::env::args().nth(1).as_deref() == Some("--reload-only") {
+        return reload::run();
+    }
     let seconds: u64 = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "0".into())
