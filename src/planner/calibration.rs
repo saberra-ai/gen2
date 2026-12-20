@@ -127,6 +127,18 @@ impl super::SchedulePlan {
 }
 
 impl CalibrationKey {
+    /// Profile for a complete text reply at this output limit, with no token-rate model.
+    pub fn for_reply(mut self, max_tokens: usize) -> Self {
+        use sha2::{Digest, Sha256};
+        self.workload = Sha256::new()
+            .chain_update(b"gen2.reply.v1")
+            .chain_update((max_tokens as u64).to_le_bytes())
+            .chain_update(self.workload)
+            .finalize()
+            .into();
+        self
+    }
+
     /// Derive a distinct one-shot workload from the original planning key.
     pub fn for_generation(mut self, context: GenerationContext) -> Self {
         use sha2::{Digest, Sha256};
@@ -233,11 +245,8 @@ impl Measurement {
         peak_bytes: u64,
         energy_microjoules: Option<u64>,
     ) -> Option<Self> {
-        if matches!(report.outcome, Outcome::Cancelled | Outcome::Dropped) {
-            return Some(Self::Cancelled);
-        }
-        if !accepted || !matches!(report.outcome, Outcome::Stop | Outcome::Length) {
-            return Some(Self::Failed);
+        if let Some(outcome) = Self::unsuccessful(report, accepted) {
+            return Some(outcome);
         }
         if report.first_reasoning_us.is_some()
             || report.first_tool_call_us.is_some()
@@ -254,14 +263,32 @@ impl Measurement {
         )
     }
 
-    pub(super) fn whole_reply(
+    pub(crate) fn whole_reply(
         report: &ExecutionReport,
+        accepted: bool,
+        setup_us: u64,
         energy_microjoules: Option<u64>,
     ) -> Option<Self> {
-        if report.text_events == 0 || report.first_tool_call_us.is_some() {
+        if let Some(outcome) = Self::unsuccessful(report, accepted) {
+            return Some(outcome);
+        }
+        if report.text_events == 0
+            || report.first_tool_call_us.is_some()
+            || report.completion_tokens? == 0
+        {
             return None;
         }
-        Self::text_timing(report, 0, 0, 0, energy_microjoules)
+        Self::text_timing(report, 0, setup_us, 0, energy_microjoules)
+    }
+
+    fn unsuccessful(report: &ExecutionReport, accepted: bool) -> Option<Self> {
+        if matches!(report.outcome, Outcome::Cancelled | Outcome::Dropped) {
+            return Some(Self::Cancelled);
+        }
+        if !accepted || !matches!(report.outcome, Outcome::Stop | Outcome::Length) {
+            return Some(Self::Failed);
+        }
+        None
     }
 
     fn text_timing(
@@ -422,6 +449,10 @@ impl MemoryPeaks {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Record {
+    Reply {
+        reply: CostSample,
+        peaks: MemoryPeaks,
+    },
     Scoped {
         sample: CostSample,
         peaks: MemoryPeaks,
@@ -432,7 +463,9 @@ enum Record {
 impl Record {
     fn measurement(self) -> Measurement {
         match self {
-            Self::Scoped { sample, .. } => Measurement::Success(sample),
+            Self::Scoped { sample, .. } | Self::Reply { reply: sample, .. } => {
+                Measurement::Success(sample)
+            }
             Self::Plain(m) => m,
         }
     }
@@ -490,11 +523,21 @@ impl Calibration {
         self.push(key, Record::Scoped { sample, peaks })
     }
 
+    #[cfg(feature = "backend-llamacpp")]
+    pub(crate) fn record_reply(
+        &mut self,
+        key: CalibrationKey,
+        reply: CostSample,
+        peaks: MemoryPeaks,
+    ) -> Result<()> {
+        self.push(key, Record::Reply { reply, peaks })
+    }
+
     /// Independent maxima across the retained observations for this profile.
     pub fn memory_peaks(&self, key: CalibrationKey) -> Option<MemoryPeaks> {
         let mut high = MemoryPeaks::default();
         for record in self.observations(key)? {
-            if let Record::Scoped { peaks, .. } = record {
+            if let Record::Scoped { peaks, .. } | Record::Reply { peaks, .. } = record {
                 high.include(*peaks);
             }
         }
@@ -507,6 +550,7 @@ impl Calibration {
         }
         if key.context_tokens == 0
             || key.output_tokens == 0
+            || matches!(record, Record::Reply { reply, .. } if reply.decode_intervals != 0)
             || matches!(record.measurement(),Measurement::Success(m) if m.duration().is_none_or(|v|v==0) || m.energy_microjoules==Some(0))
         {
             return Err(Error::InvalidRequest("invalid calibration sample".into()));
@@ -550,6 +594,9 @@ impl Calibration {
     pub fn expected_visible_tokens(&self, key: CalibrationKey) -> Option<u32> {
         let mut lengths = Vec::new();
         for observation in self.observations(key)? {
+            if matches!(observation, Record::Reply { .. }) {
+                return None;
+            }
             if let Measurement::Success(sample) = observation.measurement() {
                 lengths.push(sample.decode_intervals.checked_add(1)?);
             }
@@ -604,7 +651,16 @@ impl Calibration {
         })
     }
 
+    /// Whole-reply observations cannot be extrapolated to different lengths.
+    /// Use [`Self::reply_forecast`] for those profiles.
     pub fn estimate(&self, key: CalibrationKey) -> Option<Estimate> {
+        if self
+            .observations(key)?
+            .iter()
+            .any(|r| matches!(r, Record::Reply { .. }))
+        {
+            return None;
+        }
         let profile = self.samples(key)?;
         let p95_us = profile.completion_us(95);
         let first_visible = profile.visible(50);
@@ -740,12 +796,16 @@ impl Calibration {
     }
 
     fn archive_version(&self) -> u8 {
-        let scoped = self
-            .entries
+        self.entries
             .iter()
             .flat_map(|p| &p.observations)
-            .any(|row| matches!(row, Record::Scoped { .. }));
-        if scoped { 2 } else { 1 }
+            .map(|row| match row {
+                Record::Plain(_) => 1,
+                Record::Scoped { .. } => 2,
+                Record::Reply { .. } => 3,
+            })
+            .max()
+            .unwrap_or(1)
     }
 
     pub fn export(&self) -> Result<Vec<u8>> {
@@ -765,7 +825,7 @@ impl Calibration {
         }
         let archive: Archive<VecDeque<Profile>> =
             serde_json::from_slice(data).map_err(|_| invalid())?;
-        if !matches!(archive.version, 1 | 2) || archive.entries.len() > table.capacity {
+        if !matches!(archive.version, 1..=3) || archive.entries.len() > table.capacity {
             return Err(invalid());
         }
         for p in archive.entries {

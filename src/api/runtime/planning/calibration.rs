@@ -185,6 +185,7 @@ enum TrialState {
 #[derive(Clone, Copy)]
 enum TrialKind {
     Turn,
+    Reply,
     Retained,
     Generation,
 }
@@ -275,6 +276,17 @@ impl CalibrationTrial {
         Ok(crate::Turn::new(&self.model, session, Some(id)))
     }
 
+    /// Measure elapsed text reply time, including reasoning and merged deliveries.
+    /// Set a positive token limit. Use `recorded_key` and `reply_forecast` after
+    /// recording. Zero decode intervals here means the token rate is unknown.
+    pub fn reply_turn<'a>(
+        &'a mut self,
+        session: &'a mut crate::Session,
+    ) -> Result<crate::Turn<'a>> {
+        let id = self.issue(TrialKind::Reply)?;
+        Ok(crate::Turn::new(&self.model, session, Some(id)))
+    }
+
     /// Record an ordinary foreground text append under its observed retained
     /// prefix, full prompt length, prefill policy and output limit. A success
     /// without matching live-context evidence is skipped.
@@ -321,6 +333,9 @@ impl CalibrationTrial {
         };
         match outcome {
             Pending => return Ok(Pending),
+            Recorded(Measurement::Success(cost)) if matches!(kind, TrialKind::Reply) => {
+                table.record_reply(key, cost, peaks)?
+            }
             Recorded(Measurement::Success(cost)) if peaks != MemoryPeaks::default() => {
                 table.record_with_memory(key, cost, peaks)?
             }
@@ -338,20 +353,29 @@ impl CalibrationTrial {
         accepted: bool,
         energy: Option<u64>,
     ) -> (CalibrationKey, TrialOutcome) {
-        let context = matches!(kind, TrialKind::Generation).then(|| {
-            a.generation_context()
-                .unwrap_or(GenerationContext::Unobserved)
-        });
-        let outcome = self.assess(a, accepted, energy, context);
+        let outcome = self.assess(a, accepted, energy, kind);
         let key = a.schedule.map_or(self.key, |s| s.prefill_key(self.key));
-        if let Some(context) = context {
-            return (key.for_generation(context), outcome);
-        }
-        if matches!(kind, TrialKind::Turn) {
-            return (key, outcome);
-        }
+        let base = match kind {
+            TrialKind::Turn => return (key, outcome),
+            TrialKind::Reply => {
+                let Some(cap) = a.report.plan.max_tokens.filter(|&n| n > 0) else {
+                    return (key, TrialOutcome::Skipped(TrialSkip::Unsupported));
+                };
+                if a.report.kv_reuse == Some(crate::kv::KvReuse::Cold) {
+                    return (key.for_reply(cap), outcome);
+                }
+                self.key.for_reply(cap)
+            }
+            TrialKind::Generation => {
+                let context = a
+                    .generation_context()
+                    .unwrap_or(GenerationContext::Unobserved);
+                return (key.for_generation(context), outcome);
+            }
+            TrialKind::Retained => self.key,
+        };
         let input = a.retained_input();
-        let key = self.key.retained_key(input);
+        let key = base.retained_key(input);
         if matches!(outcome, TrialOutcome::Recorded(Measurement::Success(_)))
             && (!key.warm || input.is_none_or(|i| i.prompt_tokens > key.context_tokens))
         {
@@ -365,7 +389,7 @@ impl CalibrationTrial {
         a: &ExecutionAnalysis,
         accepted: bool,
         energy: Option<u64>,
-        context: Option<GenerationContext>,
+        kind: TrialKind,
     ) -> TrialOutcome {
         use TrialOutcome::*;
         if a.report.outcome == crate::planning::Outcome::Refused
@@ -388,7 +412,7 @@ impl CalibrationTrial {
         };
         let report = &a.report;
         let setup = commit.elapsed_us;
-        if context.is_some() {
+        if matches!(kind, TrialKind::Generation | TrialKind::Reply) {
             #[cfg(feature = "validation")]
             if a.validation.is_some() {
                 return Skipped(TrialSkip::Unsupported);
@@ -402,6 +426,9 @@ impl CalibrationTrial {
         let text = || {
             if report.plan.grammar {
                 return None;
+            }
+            if matches!(kind, TrialKind::Reply) {
+                return Measurement::whole_reply(report, accepted, setup, energy);
             }
             Measurement::visible_text(report, accepted, setup, 0, energy)
         };
@@ -422,7 +449,10 @@ impl CalibrationTrial {
         if !matches!(m, Measurement::Success(_)) {
             return Recorded(m);
         }
-        if let Some(context) = context {
+        if matches!(kind, TrialKind::Generation) {
+            let context = a
+                .generation_context()
+                .unwrap_or(GenerationContext::Unobserved);
             if context == GenerationContext::Unobserved {
                 return Skipped(TrialSkip::Unsupported);
             }
@@ -553,7 +583,7 @@ mod tests {
     fn trial_waits_for_teardown_and_excludes_each_scheduling_delay() {
         use TrialOutcome::*;
         let (trial, mut a) = fixture();
-        let assess = |a: &_| trial.assess(a, true, None, None);
+        let assess = |a: &_| trial.assess(a, true, None, TrialKind::Turn);
         let released = a.controller.slot_released_us.take().unwrap();
         assert_eq!(assess(&a), Pending);
         a.controller.slot_released_us = Some(released);
@@ -587,7 +617,7 @@ mod tests {
             a.yields = Some(waits);
             assert_eq!(assess(&a), Skipped(reason));
             assert_eq!(
-                trial.assess(&a, false, None, None),
+                trial.assess(&a, false, None, TrialKind::Turn),
                 Recorded(Measurement::Failed)
             );
         }
@@ -596,10 +626,96 @@ mod tests {
     }
 
     #[test]
+    fn reply_profiles_time_merged_text_after_reasoning_without_inventing_token_rates() {
+        use crate::{kv::KvReuse, planning::Outcome};
+        use TrialOutcome::*;
+        use std::time::Duration;
+        let (trial, mut a) = fixture();
+        a.report.plan.max_tokens = Some(2);
+        a.report.kv_reuse = Some(KvReuse::Cold);
+        a.report.text_events = 1;
+        a.report.first_reasoning_us = Some(6);
+        let observe = |a: &_, accepted| trial.profile(TrialKind::Reply, a, accepted, Some(9));
+        let (key, Recorded(Measurement::Success(cost))) = observe(&a, true) else {
+            panic!("missing elapsed observation")
+        };
+        assert_eq!(key, trial.key().for_reply(2));
+        assert_ne!(key, trial.key());
+        assert_ne!(key, trial.key().for_reply(3));
+        assert_eq!(cost.energy_microjoules, Some(9));
+        assert_eq!(cost.decode_intervals, 0);
+        let mut table = Calibration::new(1);
+        let peaks = MemoryPeaks {
+            managed_bytes: Some(42),
+            process_bytes: None,
+        };
+        for _ in 0..30 {
+            assert!(table.reply_forecast(key).is_none());
+            table.record_reply(key, cost, peaks).unwrap();
+        }
+        for (outcome, expected) in [
+            (Outcome::Length, Measurement::Failed),
+            (Outcome::Cancelled, Measurement::Cancelled),
+        ] {
+            a.report.outcome = outcome;
+            assert_eq!(observe(&a, false), (key, Recorded(expected)));
+            table.record(key, expected).unwrap();
+        }
+        let data = table.export().unwrap();
+        let table = Calibration::import(&data, 1).unwrap();
+        let whole = table.reply_forecast(key).unwrap();
+        assert_eq!(
+            (whole.successes, whole.failures, whole.cancellations),
+            (30, 1, 1)
+        );
+        assert_eq!(whole.first_visible_p95, Duration::from_micros(88));
+        assert_eq!(whole.completion_p95, Duration::from_micros(102));
+        let turn = table.turn_forecast(key).unwrap();
+        assert_eq!(turn.first_visible_p95, Duration::from_micros(11));
+        assert_eq!(turn.completion_p95, Duration::from_micros(25));
+        assert_eq!(table.memory_peaks(key), Some(peaks));
+        assert_eq!(table.estimate(key), None);
+        assert_eq!(table.expected_visible_tokens(key), None);
+        let mut archive: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        archive["version"] = 2.into();
+        assert!(Calibration::import(&serde_json::to_vec(&archive).unwrap(), 1).is_err());
+        archive["version"] = 3.into();
+        archive["entries"][0]["observations"][0]["reply"]["decode_intervals"] = 1.into();
+        assert!(Calibration::import(&serde_json::to_vec(&archive).unwrap(), 1).is_err());
+    }
+
+    #[test]
+    fn reply_profiles_require_visible_text_and_verifiable_reuse() {
+        use crate::kv::KvReuse;
+        let (trial, mut a) = fixture();
+        a.report.kv_reuse = Some(KvReuse::Cold);
+        a.report.plan.max_tokens = Some(2);
+        a.report.text_events = 1;
+        let observe = |a: &_| trial.profile(TrialKind::Reply, a, true, None).1;
+        assert!(matches!(
+            observe(&a),
+            TrialOutcome::Recorded(Measurement::Success(_))
+        ));
+        for edit in [
+            |a: &mut ExecutionAnalysis| a.report.text_events = 0,
+            |a: &mut ExecutionAnalysis| a.report.plan.max_tokens = None,
+            |a: &mut ExecutionAnalysis| a.report.first_visible_us = None,
+            |a: &mut ExecutionAnalysis| a.report.first_tool_call_us = Some(7),
+            |a: &mut ExecutionAnalysis| a.report.plan.grammar = true,
+        ] {
+            let mut bad = a.clone();
+            edit(&mut bad);
+            assert_eq!(observe(&bad), TrialOutcome::Skipped(TrialSkip::Unsupported));
+        }
+        a.report.kv_reuse = Some(KvReuse::PreparedMessage(32));
+        assert_eq!(observe(&a), TrialOutcome::Skipped(TrialSkip::Residency));
+    }
+
+    #[test]
     fn changed_conditions_and_raw_grammars_cannot_train_the_clean_profile() {
         use TrialOutcome::Skipped;
         let (trial, mut a) = fixture();
-        let assess = |a: &_| trial.assess(a, true, None, None);
+        let assess = |a: &_| trial.assess(a, true, None, TrialKind::Turn);
         a.report.text_events = 1;
         assert_eq!(assess(&a), Skipped(TrialSkip::Unsupported));
         a.report.text_events = 2;
@@ -900,7 +1016,7 @@ mod tests {
         use TrialOutcome::*;
         let (mut trial, mut a) = fixture();
         let assess = |trial: &CalibrationTrial, a: &ExecutionAnalysis| {
-            trial.assess(a, true, None, a.generation_context())
+            trial.assess(a, true, None, TrialKind::Generation)
         };
         assert_eq!(a.generation_context(), None);
         a.schedule.as_mut().unwrap().one_shot = true;

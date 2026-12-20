@@ -252,11 +252,13 @@ impl PrefillCalibration {
         {
             return Err(invalid());
         }
-        if r.first_visible_us.is_none_or(|us| us < stats.max_step_us) {
+        if r.first_reasoning_us.is_some()
+            || r.first_visible_us.is_none_or(|us| us < stats.max_step_us)
+        {
             return Err(invalid());
         }
         let Some(measurement @ Measurement::Success(_)) =
-            Measurement::visible_text(r, true, 0, 0, energy)
+            Measurement::whole_reply(r, true, 0, energy)
         else {
             return Err(invalid());
         };
@@ -477,6 +479,31 @@ mod tests {
         );
         assert_eq!(calibration.review().pairs, 0);
         assert!(calibration.record_trials(&a, &b, None).is_err());
+    }
+
+    #[test]
+    fn merged_deliveries_count_for_prefill_but_hidden_work_does_not() {
+        let history = History::new(2).unwrap();
+        let mut calibration = profile(&history);
+        for _ in 0..HISTORY {
+            let mut a = trial(&history, PrefillPolicy::Responsive);
+            let mut b = trial(&history, PrefillPolicy::FirstText);
+            a.report.text_events = 2;
+            b.report.text_events = 2;
+            b.report.first_reasoning_us = Some(500);
+            assert!(calibration.record_trials(&a, &b, None).is_err());
+            b.report.first_reasoning_us = None;
+            calibration.record_trials(&a, &b, Some([100, 100])).unwrap();
+        }
+        assert_eq!(
+            calibration.review().recommendation,
+            PrefillRecommendation::Candidate
+        );
+        calibration.set_objective(PrefillObjective::Completion);
+        assert_eq!(
+            calibration.review().recommendation,
+            PrefillRecommendation::KeepControl
+        );
     }
 
     #[test]

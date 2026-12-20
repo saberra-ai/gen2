@@ -260,7 +260,7 @@ impl DraftCalibration {
             return Err(invalid());
         }
         if self.replies {
-            Measurement::whole_reply(r, energy).ok_or_else(invalid)
+            Measurement::whole_reply(r, true, 0, energy).ok_or_else(invalid)
         } else {
             Measurement::visible_text(r, true, 0, 0, energy).ok_or_else(invalid)
         }
