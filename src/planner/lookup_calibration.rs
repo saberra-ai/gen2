@@ -19,6 +19,9 @@ pub enum LookupDecision {
     NoAcceptance,
     FirstVisibleLimit,
     BlockLimit,
+    MissingCancellations,
+    DeliveryGapLimit,
+    CancellationLimit,
     Qualified,
 }
 
@@ -40,12 +43,28 @@ pub struct LookupReview {
     pub first_visible_limit: Duration,
     pub block_limit: Duration,
     pub comparisons: [LookupComparison; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<LookupDelivery>,
     /// Advisory only. None keeps ordinary decoding.
     pub preferred: Option<LookupWidth>,
 }
 
+/// Delivery measurements paired with completed trials. Each row is a
+/// 30-group window, oldest first, in ordinary, two, four order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct LookupDelivery {
+    pub gap_limit: Duration,
+    pub cancellation_limit: Duration,
+    pub cancellation_groups: usize,
+    pub gap_p95_us: Option<[[u64; 3]; 2]>,
+    pub release_p95_us: Option<[[u64; 3]; 2]>,
+}
+
 #[derive(Clone, Copy)]
 struct Observation {
+    gap_us: u64,
+    release_us: Option<u64>,
     cost: CostSample,
     accepted: u64,
     verified: u64,
@@ -113,39 +132,18 @@ impl LookupCalibration {
         accepted: bool,
         energy_microjoules: Option<[u64; 3]>,
     ) -> Result<()> {
-        let mut sorted = ids;
-        sorted.sort_unstable();
-        if !accepted {
-            self.reset();
-            self.last = self.last.max(Some(sorted[2]));
+        let ([a, b, c], newest) = self.fresh(ids, accepted)?;
+        if energy_microjoules.is_some_and(|energy| energy.contains(&0)) {
             return Err(invalid());
         }
-        if self.last.is_some_and(|last| sorted[0] <= last)
-            || sorted[0] == sorted[1]
-            || sorted[1] == sorted[2]
-            || energy_microjoules.is_some_and(|energy| energy.contains(&0))
-        {
-            return Err(invalid());
-        }
-        let history = self.history.upgrade().ok_or_else(invalid)?;
-        let [Some(a), Some(b), Some(c)] = ids.map(|id| history.analysis(id)) else {
-            return Err(invalid());
-        };
         let trials = [&a, &b, &c];
-        if trials.iter().any(|t| {
-            t.report.plan.model_id != self.model_id
-                || t.schedule
-                    .is_none_or(|s| s.residency_generation != self.generation)
-        }) {
-            return Err(invalid());
-        }
         if trials.iter().any(|t| {
             t.failure_code.is_some()
                 || t.report.outcome != Outcome::Length
                 || t.report.completion_tokens != Some(self.tokens)
         }) {
             self.reset();
-            self.last = Some(sorted[2]);
+            self.last = Some(newest);
             return Err(invalid());
         }
         let scope = Scope {
@@ -166,8 +164,86 @@ impl LookupCalibration {
         }
         self.groups.push_back(group);
         self.scope = Some(scope);
-        self.last = Some(sorted[2]);
+        self.last = Some(newest);
         Ok(())
+    }
+
+    /// Attach three fresh cancellations to the most recent complete group,
+    /// before recording another group. The caller attests matching inputs,
+    /// interruption points and correct output prefixes in ordinary, two, four
+    /// order. Rejecting an answer clears the profile. A normal completion
+    /// racing cancellation cannot supply a release sample.
+    pub fn record_cancellations(&mut self, ids: [RequestId; 3], accepted: bool) -> Result<()> {
+        let ([a, b, c], newest) = self.fresh(ids, accepted)?;
+        let scope = self.scope.as_ref().ok_or_else(invalid)?;
+        let mut releases = [0; 3];
+        for ((trial, width), release) in [
+            (&a, None),
+            (&b, Some(LookupWidth::Two)),
+            (&c, Some(LookupWidth::Four)),
+        ]
+        .into_iter()
+        .zip(&mut releases)
+        {
+            let r = &trial.report;
+            if r.outcome != Outcome::Cancelled
+                || trial.failure_code.is_some()
+                || r.first_visible_us.is_none()
+                || r.first_reasoning_us.is_some()
+                || r.first_tool_call_us.is_some()
+                || r.text_events == 0
+                || trial.native.contains_key(&super::NativePhase::ContextReset)
+            {
+                return Err(invalid());
+            }
+            let work = self.check_arm(trial, scope, width)?;
+            if width.is_some() && work.blocks == 0 {
+                return Err(invalid());
+            }
+            *release = trial.controller.cancel_to_release_us.ok_or_else(invalid)?;
+        }
+        let latest = self.groups.back_mut().ok_or_else(invalid)?;
+        if latest[0].release_us.is_some() {
+            return Err(invalid());
+        }
+        for (arm, us) in latest.iter_mut().zip(releases) {
+            arm.release_us = Some(us);
+        }
+        self.last = Some(newest);
+        Ok(())
+    }
+
+    fn fresh(
+        &mut self,
+        ids: [RequestId; 3],
+        accepted: bool,
+    ) -> Result<([ExecutionAnalysis; 3], RequestId)> {
+        let mut sorted = ids;
+        sorted.sort_unstable();
+        if !accepted {
+            self.reset();
+            self.last = self.last.max(Some(sorted[2]));
+            return Err(invalid());
+        }
+        if self.last.is_some_and(|last| sorted[0] <= last)
+            || sorted[0] == sorted[1]
+            || sorted[1] == sorted[2]
+        {
+            return Err(invalid());
+        }
+        let history = self.history.upgrade().ok_or_else(invalid)?;
+        let [Some(a), Some(b), Some(c)] = ids.map(|id| history.analysis(id)) else {
+            return Err(invalid());
+        };
+        let trials = [&a, &b, &c];
+        if trials.iter().any(|t| {
+            t.report.plan.model_id != self.model_id
+                || t.schedule
+                    .is_none_or(|s| s.residency_generation != self.generation)
+        }) {
+            return Err(invalid());
+        }
+        Ok(([a, b, c], sorted[2]))
     }
 
     fn observe(
@@ -177,6 +253,31 @@ impl LookupCalibration {
         width: Option<LookupWidth>,
         energy: Option<u64>,
     ) -> Result<Observation> {
+        let r = &trial.report;
+        let work = self.check_arm(trial, scope, width)?;
+        if r.prompt_tokens.is_none() {
+            return Err(invalid());
+        }
+        let Some(Measurement::Success(cost)) = Measurement::visible_text(r, true, 0, 0, energy)
+        else {
+            return Err(invalid());
+        };
+        Ok(Observation {
+            gap_us: r.longest_text_gap_us.ok_or_else(invalid)?,
+            release_us: None,
+            cost,
+            accepted: work.accepted,
+            verified: work.verified,
+            block_us: work.max_block_us,
+        })
+    }
+
+    fn check_arm(
+        &self,
+        trial: &ExecutionAnalysis,
+        scope: &Scope,
+        width: Option<LookupWidth>,
+    ) -> Result<super::DraftStats> {
         let r = &trial.report;
         let plan = trial.schedule.ok_or_else(invalid)?;
         let prefill = trial.prefill.ok_or_else(invalid)?;
@@ -191,7 +292,13 @@ impl LookupCalibration {
             || prefill.batch_tokens() != scope.batches
             || prefill.fallback.is_some()
             || scope.batches.is_empty()
-            || r.prompt_tokens.map(|n| n as usize) != Some(scope.batches.iter().sum())
+            || r.prompt_tokens
+                .is_some_and(|n| n as usize != scope.batches.iter().sum::<usize>())
+            || trial
+                .native
+                .get(&super::NativePhase::Prefill)
+                .and_then(|n| n.submitted_tokens)
+                != Some(scope.batches.iter().sum::<usize>() as u64)
             || trial.generation_context() != Some(GenerationContext::Reused)
             || r.kv_reuse != Some(KvReuse::Cold)
             || r.plan.priority != Priority::Foreground
@@ -222,22 +329,27 @@ impl LookupCalibration {
         {
             return Err(invalid());
         }
-        let Some(Measurement::Success(cost)) = Measurement::visible_text(r, true, 0, 0, energy)
-        else {
-            return Err(invalid());
-        };
-        Ok(Observation {
-            cost,
-            accepted: work.accepted,
-            verified: work.verified,
-            block_us: work.max_block_us,
-        })
+        Ok(work)
     }
 
     /// Assess the last 60 groups. Limits apply to each window's first visible
     /// p95 and the single longest completed verification block, respectively.
     pub fn review(&self, first_visible_limit: Duration, block_limit: Duration) -> LookupReview {
         review(&self.groups, first_visible_limit, block_limit)
+    }
+
+    /// Also require a p95 longest gap at or below the limit and p95
+    /// cancellation-to-release strictly below its limit in both windows.
+    pub fn stream_review(
+        &self,
+        first_visible_limit: Duration,
+        block_limit: Duration,
+        gap_limit: Duration,
+        cancellation_limit: Duration,
+    ) -> LookupReview {
+        let mut result = self.review(first_visible_limit, block_limit);
+        result.check_delivery(&self.groups, gap_limit, cancellation_limit);
+        result
     }
 }
 
@@ -285,7 +397,18 @@ fn review(
             longest_block_us,
         }
     });
-    let preferred = comparisons
+    LookupReview {
+        groups: groups.len(),
+        first_visible_limit,
+        block_limit,
+        delivery: None,
+        comparisons,
+        preferred: preferred(&comparisons),
+    }
+}
+
+fn preferred(comparisons: &[LookupComparison; 2]) -> Option<LookupWidth> {
+    comparisons
         .iter()
         .filter(|c| c.decision == LookupDecision::Qualified)
         .min_by_key(|c| {
@@ -296,13 +419,54 @@ fn review(
                 .into_iter()
                 .max()
         })
-        .map(|c| c.width);
-    LookupReview {
-        groups: groups.len(),
-        first_visible_limit,
-        block_limit,
-        comparisons,
-        preferred,
+        .map(|c| c.width)
+}
+
+impl LookupReview {
+    fn check_delivery(
+        &mut self,
+        groups: &VecDeque<[Observation; 3]>,
+        gap_limit: Duration,
+        cancellation_limit: Duration,
+    ) {
+        let cancellation_groups = groups.iter().filter(|g| g[0].release_us.is_some()).count();
+        let p95 = |metric: fn(Observation) -> u64| {
+            [0, WINDOW].map(|start| {
+                [0, 1, 2].map(|arm| {
+                    let mut values: [u64; WINDOW] =
+                        std::array::from_fn(|i| metric(groups[start + i][arm]));
+                    values.sort_unstable();
+                    values[(WINDOW * 95).div_ceil(100) - 1]
+                })
+            })
+        };
+        let gaps = (self.groups == HISTORY).then(|| p95(|o| o.gap_us));
+        let releases = (cancellation_groups == HISTORY).then(|| p95(|o| o.release_us.unwrap()));
+        self.delivery = Some(LookupDelivery {
+            gap_limit,
+            cancellation_limit,
+            cancellation_groups,
+            gap_p95_us: gaps,
+            release_p95_us: releases,
+        });
+        for (i, candidate) in [1, 2].into_iter().zip(&mut self.comparisons) {
+            if candidate.decision != LookupDecision::Qualified {
+                continue;
+            }
+            let (Some(gaps), Some(releases)) = (gaps, releases) else {
+                candidate.decision = LookupDecision::MissingCancellations;
+                continue;
+            };
+            if gaps.iter().any(|w| Duration::from_micros(w[i]) > gap_limit) {
+                candidate.decision = LookupDecision::DeliveryGapLimit;
+            } else if releases
+                .iter()
+                .any(|w| Duration::from_micros(w[i]) >= cancellation_limit)
+            {
+                candidate.decision = LookupDecision::CancellationLimit;
+            }
+        }
+        self.preferred = preferred(&self.comparisons);
     }
 }
 
@@ -314,6 +478,8 @@ mod tests {
 
     fn observation(total: u64, energy: u64) -> Observation {
         Observation {
+            gap_us: 8,
+            release_us: None,
             cost: CostSample {
                 setup_us: 0,
                 queue_us: 1,

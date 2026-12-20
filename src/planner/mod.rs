@@ -53,7 +53,9 @@ pub use schedule::{LookupWidth, PromptLookupPolicy};
 #[cfg(feature = "llama-prompt-lookup")]
 mod lookup_calibration;
 #[cfg(feature = "llama-prompt-lookup")]
-pub use lookup_calibration::{LookupCalibration, LookupComparison, LookupDecision, LookupReview};
+pub use lookup_calibration::{
+    LookupCalibration, LookupComparison, LookupDecision, LookupDelivery, LookupReview,
+};
 pub use schedule::{ContextPolicy, PrefillPolicy, PrefillStats, PriorityHandle, SchedulePlan};
 pub(crate) use schedule::{FIRST_TEXT_BATCH, PrefillRequest};
 #[cfg(feature = "backend-llamacpp")]

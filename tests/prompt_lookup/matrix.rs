@@ -3,6 +3,7 @@ use gen2::planning::{LookupCalibration, LookupWidth, RequestId};
 use serde_json::{Value, json};
 use std::{io::Write, time::Duration};
 
+const WIDTHS: [Option<LookupWidth>; 3] = [None, Some(LookupWidth::Two), Some(LookupWidth::Four)];
 const CAP: usize = 16;
 const ORDERS: [[usize; 3]; 6] = [
     [0, 1, 2],
@@ -30,19 +31,24 @@ fn task(case: &str) -> (String, String) {
     }
 }
 
-fn measure(model: &Model, meter: &Meter, word: &str, arm: usize) -> (RequestId, u64, Value) {
-    let width = [None, Some(LookupWidth::Two), Some(LookupWidth::Four)][arm];
-    let (input, expected) = task(word);
+fn trial(model: &Model, input: String, arm: usize) -> gen2::model::Generation<'_> {
+    let width = WIDTHS[arm];
     let request = model
         .generate(input)
         .greedy()
         .reasoning(ThinkingMode::Off)
         .max_tokens(CAP);
-    let request = if let Some(w) = width {
+    if let Some(w) = width {
         request.prompt_lookup_trial(w)
     } else {
         request
-    };
+    }
+}
+
+fn measure(model: &Model, meter: &Meter, word: &str, arm: usize) -> (RequestId, u64, Value) {
+    let (input, expected) = task(word);
+    let request = trial(model, input, arm);
+    let width = WIDTHS[arm];
     let plan = request.explain_schedule();
     assert_eq!(plan.lookup_trial, width);
     assert_eq!(plan.expected_context, Some(GenerationContext::Reused));
@@ -78,6 +84,7 @@ fn measure(model: &Model, meter: &Meter, word: &str, arm: usize) -> (RequestId, 
             "id": id,"arm": arm, "batches": analysis.prefill.unwrap().batch_tokens(),
             "first_us":report.first_visible_us,"completion_us":report.elapsed_us,
             "longest_gap_us":report.longest_text_gap_us, "managed_mb":stats.estimated_resident_mb,
+            "text_events":report.text_events, "tokens":report.completion_tokens,
             "decodes":decodes, "draft":draft, "reading":reading,
         }),
     )
@@ -203,4 +210,175 @@ fn trial_groups_cannot_reuse_rejected_evidence() {
     trials.reset();
     assert_eq!(count(&trials), 0);
     assert!(trials.record_trials(last, true, None).is_err());
+}
+
+fn interrupt_copy(
+    model: &Model,
+    meter: &Meter,
+    arm: usize,
+    after: usize,
+    offset_us: u64,
+) -> (RequestId, bool, Value) {
+    let (input, expected) = task("copy");
+    let request = trial(model, input, arm);
+    let plan = request.explain_schedule();
+    assert_eq!(plan.expected_context, Some(GenerationContext::Reused));
+    assert_eq!(plan.lookup_trial, WIDTHS[arm]);
+    let runtime = model.runtime();
+    let window = meter.start();
+    let mut stream = request.stream().unwrap();
+    let handle = stream.canceller();
+    let mut seen = String::new();
+    let mut events = 0;
+    for item in stream.by_ref() {
+        if let Event::TextDelta(t) = item.unwrap()
+            && !t.is_empty()
+        {
+            seen.push_str(&t);
+            events += 1;
+            if events == after {
+                break;
+            }
+        }
+    }
+    let boundary = Instant::now();
+    assert_eq!(events, after);
+    std::thread::sleep(Duration::from_micros(offset_us));
+    let start = Instant::now();
+    handle.cancel();
+    let cancel_us = start.elapsed().as_micros();
+    let reply = stream.finish().unwrap();
+    let terminal_us = start.elapsed().as_micros();
+    let release_us = loop {
+        let timing = handle.controller_timing().unwrap();
+        if timing.slot_released_us.is_some() {
+            break timing.cancel_to_release_us;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::yield_now();
+    };
+    let stats = runtime.stats();
+    let reading = window.finish();
+    assert_eq!(stats.active_sessions, 0);
+    assert!(stats.estimated_resident_mb <= 4096);
+    let partial = reply.text();
+    assert!(partial.starts_with(&seen) && expected.starts_with(&partial));
+    let report = reply.execution_report().unwrap();
+    let id = report.request_id;
+    let analysis = runtime.explain_analyze(id).unwrap();
+    assert_eq!(analysis.schedule, Some(plan));
+    assert_eq!(
+        analysis.generation_context(),
+        Some(GenerationContext::Reused)
+    );
+    assert_eq!(analysis.controller.cancel_to_release_us, release_us);
+    let reset = analysis.native.contains_key(&NativePhase::ContextReset);
+    let next = trial(model, task("copy").0, arm);
+    let context = next.explain_schedule().expected_context.unwrap();
+    let cancelled = report.outcome == Outcome::Cancelled;
+    if cancelled {
+        assert!(release_us.is_some() && !reset);
+        assert_eq!(context, GenerationContext::Created);
+        next.prepare_context().unwrap();
+    } else {
+        assert_eq!(report.outcome, Outcome::Length);
+        assert_eq!(report.completion_tokens, Some(CAP as u32));
+        assert!(partial == expected && reset);
+        assert_eq!(context, GenerationContext::Reused);
+    }
+    let draft = analysis.decode.unwrap().draft.unwrap_or_default();
+    (
+        id,
+        cancelled,
+        json!({
+            "id":id, "arm":arm, "batches":analysis.prefill.unwrap().batch_tokens(),
+            "first_us":report.first_visible_us, "completion_us":report.elapsed_us,
+            "longest_gap_us":report.longest_text_gap_us, "managed_mb":stats.estimated_resident_mb,
+            "text_events":report.text_events, "tokens":report.completion_tokens,
+            "decodes":analysis.native[&NativePhase::Decode].calls, "draft":draft, "reading":reading,
+            "cancelled":cancelled, "pause_us":start.duration_since(boundary).as_micros(),
+            "cancel_us":cancel_us, "terminal_us":terminal_us, "release_us":release_us,
+            "accepted":draft.accepted, "max_block_us":draft.max_block_us
+        }),
+    )
+}
+
+#[test]
+#[ignore = "requires a pinned Metal GGUF and a fresh GEN2_LOOKUP_OUTPUT"]
+fn lookup_delivery() {
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    let mut file = File::create_new(env::var_os("GEN2_LOOKUP_OUTPUT").unwrap()).unwrap();
+    let meter = Meter::open();
+    let (model, capture) = pinned(1);
+    let offset: usize = env::var("GEN2_LOOKUP_ORDER")
+        .unwrap_or_else(|_| "0".to_owned())
+        .parse()
+        .unwrap();
+    assert!(offset < ORDERS.len());
+    let seed = env::var("GEN2_LOOKUP_SEED")
+        .unwrap_or_else(|_| "7830".to_owned())
+        .parse()
+        .unwrap();
+    let mut rng = StdRng::seed_from_u64(seed);
+    writeln!(
+        file,
+        "{}",
+        json!({
+            "model":capture.model, "sha256":capture.sha256, "device":capture.device,
+            "native":capture.native, "offset":offset, "cap":CAP, "seed":seed
+        })
+    )
+    .unwrap();
+    trial(&model, task("copy").0, 0).prepare_context().unwrap();
+    for arm in 0..3 {
+        measure(&model, &meter, "copy", arm);
+    }
+    let mut trials = LookupCalibration::new(&model, CAP as u32).unwrap();
+    let mut attempts = 0;
+    for group in 0..60 {
+        let order = ORDERS[(group + offset) % ORDERS.len()];
+        let mut rows = order.map(|arm| measure(&model, &meter, "copy", arm));
+        writeln!(
+            file,
+            "{}",
+            json!({"group":group,"rows":rows.each_ref().map(|r|&r.2)})
+        )
+        .unwrap();
+        rows.sort_by_key(|r| r.2["arm"].as_u64().unwrap());
+        let ids = rows.each_ref().map(|r| r.0);
+        let energy = rows.each_ref().map(|r| r.1);
+        trials.record_trials(ids, true, Some(energy)).unwrap();
+
+        let after = rng.random_range(4..=6);
+        let offset_us = rng.random_range(0..=2500);
+        let order = ORDERS[(group + offset + 1) % ORDERS.len()];
+        loop {
+            assert!(attempts < 75, "too many cancellation races");
+            attempts += 1;
+            let mut stops = order.map(|arm| interrupt_copy(&model, &meter, arm, after, offset_us));
+            let matched = stops.iter().all(|r| r.1);
+            writeln!(
+                file,
+                "{}",
+                json!({
+                    "group":group,"attempt":attempts,"matched":matched,"after":after,
+                    "offset_us":offset_us,"rows":stops.each_ref().map(|r|&r.2)
+                })
+            )
+            .unwrap();
+            if matched {
+                stops.sort_by_key(|r| r.2["arm"].as_u64().unwrap());
+                trials
+                    .record_cancellations(stops.map(|r| r.0), true)
+                    .unwrap();
+                break;
+            }
+        }
+    }
+    let first = Duration::from_millis(100);
+    let limit = Duration::from_millis(20);
+    for gap in [limit, Duration::from_millis(10)] {
+        let review = trials.stream_review(first, limit, gap, limit);
+        writeln!(file, "{}", json!({"review":review})).unwrap();
+    }
 }
