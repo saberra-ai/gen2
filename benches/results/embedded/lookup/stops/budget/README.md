@@ -65,3 +65,24 @@ GEN2_FIRST_TEXT_MODEL=qwen3-0.6b cargo test --release --locked --offline \
   --features llama-prompt-lookup --test prompt_lookup -- --ignored --exact \
   interrupt::lookup_yields_to_a_second_generation lookup_backoff_preserves_edits --test-threads=1
 ```
+
+## Fixed two-proposal comparison
+
+One exploratory Llama run at seed 7833 met both thresholds at two proposals, with 37.30% median paired saving and 18.17 ms release p95. To check that result, we reran the same experimental build on both models with the three seeds above. The planner experiment aimed to retain four proposals on fast devices and react to slow blocks on other devices. A fixed ceiling tests whether that extra decision helps.
+
+This is a separate build and time window on the shared host. The 18 full pairs per model used the same ordinary controls, prompts, order rules and validation. The table reports the median of the individual savings, then cancellation p95 over actual cancellations after excluding the first pair of each launch.
+
+| Model | Median paired saving by launch | Overall saving | Ordinary release p95 | Lookup release p95 | Lookup release ≥20 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen | 43.63%, 43.18%, 43.87% | 43.83% | 5.829 ms | 6.338 ms | 0 of 72 |
+| Llama | 37.66%, 37.48%, 36.01% | 37.07% | 12.073 ms | 17.800 ms | 0 of 72 |
+
+All 36 full pairs were correct. Every launch saved at least 10% at the median and had release p95 under 20 ms. The slowest Llama release took 19.915 ms. On the same passages the ordinary Llama control had release p95 of 12.073 ms here, 14.880 ms alongside limited lookup and 15.836 ms alongside standard lookup. Those differences show how much the host varied. Fixed two is a candidate for a matched comparison across load levels before the planner chooses an initial width automatically. No public width setting or default changed.
+
+The benchmark-only executable at `9ca6ce39` had SHA-256 `a68a9230bdb3adadf0211c1842f86d20eac9c26de3fd67c7f639d8783db84024`. To repeat it, in a separate checkout at that commit add this line immediately after the `let rows = LOOKUP_ROWS.min(...)` line in `prepare_prompt_lookup` in [lookup.rs](../../../../../../src/backend/llama/puller/lookup.rs). The extra row allows the anchor. The runtime memory estimate stays unchanged.
+
+```rust
+let rows = rows.min(1 + std::env::var("GEN2_PROBE_WIDTH").unwrap().parse::<usize>().unwrap());
+```
+
+Use the standard command above with `GEN2_PROBE_WIDTH=2` set in the environment. Only the experimental binary reads this variable. The archived runs were [Qwen](qwen-fixed-5.json) then [Llama](llama-fixed-5.json) at seed 7834, [Llama](llama-fixed-6.json) then [Qwen](qwen-fixed-6.json) at 7835, and [Qwen](qwen-fixed-7.json) then [Llama](llama-fixed-7.json) at 7836.

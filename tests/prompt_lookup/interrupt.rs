@@ -318,6 +318,7 @@ fn replay_paired_stops() {
             ("recheck", 4..=4, None),
             ("standard", 5..=7, None),
             ("limited", 5..=7, Some(16_000)),
+            ("fixed", 5..=7, None),
         ] {
             let launches = runs
                 .map(|i| {
@@ -337,6 +338,14 @@ fn replay_paired_stops() {
                     assert_eq!(batch.seed, 7829 + i);
                     assert_eq!(batch.block_budget_us, budget);
                     batch.validate();
+                    if series == "fixed" {
+                        for row in capture.pairs.iter().flatten() {
+                            assert!(row.verified <= 2 * row.blocks);
+                        }
+                        for row in batch.trials.iter().flat_map(|trial| &trial.stops) {
+                            assert!(row.accepted <= 2 * row.blocks);
+                        }
+                    }
                     let mut savings = batch
                         .copies
                         .pairs
