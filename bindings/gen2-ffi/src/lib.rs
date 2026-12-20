@@ -12,15 +12,16 @@ use gen2::{
 };
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::{CStr, c_char},
     panic::catch_unwind,
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, Condvar, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
-        mpsc::{self, Receiver, TryRecvError},
+        mpsc,
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 #[repr(C)]
@@ -134,12 +135,86 @@ enum Decoding {
     Lookup(std::time::Duration),
 }
 
+#[derive(Default)]
+struct EventQueue {
+    state: Mutex<QueueState>,
+    readable: Condvar,
+    writable: Condvar,
+}
+
+#[derive(Default)]
+struct QueueState {
+    events: VecDeque<(i32, String)>,
+    finished: bool,
+    closed: bool,
+}
+
+impl EventQueue {
+    fn wait(&self, timeout: Duration) -> Result<Reply> {
+        let state = self.state.lock().map_err(|_| panic_error())?;
+        self.wait_locked(state, timeout)
+    }
+
+    fn wait_locked(
+        &self,
+        state: std::sync::MutexGuard<'_, QueueState>,
+        timeout: Duration,
+    ) -> Result<Reply> {
+        let (state, timeout) = self
+            .readable
+            .wait_timeout_while(state, timeout, |s| {
+                s.events.is_empty() && !s.finished && !s.closed
+            })
+            .map_err(|_| panic_error())?;
+        if state.closed {
+            return Err(stale());
+        }
+        Ok(status(if timeout.timed_out() { PENDING } else { OK }))
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.readable.notify_all();
+        self.writable.notify_one();
+    }
+}
+
+struct Producer(Arc<EventQueue>);
+impl Producer {
+    fn send(&self, event: (i32, String)) -> bool {
+        let queue = &self.0;
+        let state = queue.state.lock().unwrap();
+        let mut state = queue
+            .writable
+            .wait_while(state, |s| s.events.len() >= 16 && !s.closed)
+            .unwrap();
+        if state.closed {
+            return false;
+        }
+        state.events.push_back(event);
+        if state.events.len() == 1 {
+            queue.readable.notify_all();
+        }
+        true
+    }
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finished = true;
+        self.0.readable.notify_all();
+    }
+}
+
 struct Worker {
     #[cfg(feature = "llama")]
     preparation: Option<Box<gen2::planning::QueuedMessage>>,
     cancel: Canceller,
-    events: Receiver<(i32, String)>,
-    pending: Option<(i32, String)>,
+    events: Arc<EventQueue>,
     thread: JoinHandle<Result<()>>,
 }
 impl Worker {
@@ -152,7 +227,8 @@ impl Worker {
     ) -> Result<(Self, Option<ExecutionReceipt>)> {
         let session = conversation.session.clone();
         let (ready, setup) = mpsc::channel();
-        let (tx, events) = mpsc::sync_channel(16);
+        let events = Arc::new(EventQueue::default());
+        let tx = Producer(events.clone());
         let thread = thread::Builder::new()
             .spawn(move || {
                 let mut session = session.lock().map_err(|_| panic_error())?;
@@ -176,16 +252,14 @@ impl Worker {
                 let mut stream = turn.stream().map_err(failure)?;
                 for e in stream.by_ref() {
                     if let Event::TextDelta(text) = e.map_err(failure)?
-                        && tx
-                            .send((EVENT, serde_json::json!({"text":text}).to_string()))
-                            .is_err()
+                        && !tx.send((EVENT, serde_json::json!({"text":text}).to_string()))
                     {
                         return Ok(());
                     }
                 }
                 let response = stream.finish().map_err(failure)?;
                 let done = serde_json::json!({"finish":response.finish_reason().to_string()});
-                let _ = tx.send((DONE, done.to_string()));
+                tx.send((DONE, done.to_string()));
                 Ok(())
             })
             .map_err(|e| (RESOURCE, e.to_string()))?;
@@ -199,14 +273,12 @@ impl Worker {
                 preparation: conversation.preparation.take(),
                 cancel,
                 events,
-                pending: None,
                 thread,
             },
             receipt,
         ))
     }
     fn join(self) -> Result<()> {
-        drop(self.events);
         self.thread.join().map_err(|_| panic_error())?
     }
 }
@@ -215,28 +287,26 @@ impl Conversation {
         let Some(active) = self.active.as_mut() else {
             return Ok(status(IDLE));
         };
-        if active.pending.is_none() {
-            match active.events.try_recv() {
-                Ok(e) => active.pending = Some(e),
-                Err(TryRecvError::Empty) => return Ok(status(PENDING)),
-                Err(TryRecvError::Disconnected) if !active.thread.is_finished() => {
-                    return Ok(status(PENDING));
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.active.take().unwrap().join()?;
-                    return Err(failure("worker exited without terminal event"));
-                }
+        let mut state = active.events.state.lock().map_err(|_| panic_error())?;
+        let Some((code, event)) = state.events.front() else {
+            if !state.finished || !active.thread.is_finished() {
+                return Ok(status(PENDING));
             }
-        }
-        let (code, event) = active.pending.as_ref().unwrap();
+            drop(state);
+            self.active.take().unwrap().join()?;
+            return Err(failure("worker exited without terminal event"));
+        };
         if *code == DONE && !active.thread.is_finished() {
             return Ok(status(PENDING));
         }
         let reply = buf.write(*code, event);
-        match reply.code {
-            EVENT => active.pending = None,
-            DONE => self.active.take().unwrap().join()?,
-            _ => {}
+        if reply.code == EVENT {
+            state.events.pop_front();
+            active.events.writable.notify_one();
+        }
+        drop(state);
+        if reply.code == DONE {
+            self.active.take().unwrap().join()?;
         }
         Ok(reply)
     }
@@ -248,7 +318,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 fn stale() -> Failure {
     (STALE, "unknown handle".into())
 }
-fn access(id: u64, f: impl FnOnce(&mut Conversation) -> Result<Reply>) -> Result<Reply> {
+fn access<T>(id: u64, f: impl FnOnce(&mut Conversation) -> Result<T>) -> Result<T> {
     let slot = HANDLES
         .lock()
         .unwrap()
@@ -606,6 +676,17 @@ pub unsafe extern "C" fn gen2_v1_poll(id: u64, out: *mut c_char, cap: usize) -> 
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gen2_v1_wait(id: u64, timeout_ms: u32) -> Reply {
+    boundary(|| {
+        let events = access(id, |c| Ok(c.active.as_ref().map(|w| w.events.clone())))?;
+        match events {
+            Some(events) => events.wait(Duration::from_millis(timeout_ms.into())),
+            None => Ok(status(IDLE)),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gen2_v1_cancel(id: u64) -> Reply {
     boundary(|| {
         access(id, |c| {
@@ -629,6 +710,7 @@ pub extern "C" fn gen2_v1_close(id: u64) -> Reply {
             .ok_or_else(stale)?;
         if let Some(worker) = c.active.take() {
             worker.cancel.cancel();
+            worker.events.close();
             worker.join()?;
         }
         Ok(status(OK))
@@ -643,4 +725,73 @@ pub unsafe extern "C" fn gen2_v1_error(out: *mut c_char, cap: usize) -> Reply {
         let buf = unsafe { Buffer::new(out, cap) }?;
         Ok(LAST.with(|s| buf.write(OK, &s.borrow())))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observe(events: &Arc<EventQueue>) -> mpsc::Receiver<i32> {
+        let (ready, parked) = mpsc::channel();
+        let (sent, result) = mpsc::channel();
+        let events = events.clone();
+        thread::spawn(move || {
+            let state = events.state.lock().unwrap();
+            ready.send(()).unwrap();
+            let reply = events.wait_locked(state, Duration::from_secs(30));
+            let _ = sent.send(match reply {
+                Ok(reply) => reply.code,
+                Err((code, _)) => code,
+            });
+        });
+        parked.recv().unwrap();
+        result
+    }
+
+    #[test]
+    fn empty_wait_expires_and_worker_exit_wakes_observers() {
+        let events = Arc::new(EventQueue::default());
+        let tx = Producer(events.clone());
+        assert_eq!(events.wait(Duration::ZERO).unwrap().code, PENDING);
+        assert_eq!(events.wait(Duration::from_millis(1)).unwrap().code, PENDING);
+        let waits = [observe(&events), observe(&events)];
+        drop(tx);
+        for wait in waits {
+            assert_eq!(wait.recv_timeout(Duration::from_secs(2)).unwrap(), OK);
+        }
+    }
+
+    #[test]
+    fn waits_preserve_the_event_and_close_releases_a_full_producer() {
+        let events = Arc::new(EventQueue::default());
+        let tx = Producer(events.clone());
+        let waits = [observe(&events), observe(&events)];
+        assert!(tx.send((EVENT, "first".into())));
+        for wait in waits {
+            assert_eq!(wait.recv_timeout(Duration::from_secs(2)).unwrap(), OK);
+        }
+        assert_eq!(events.wait(Duration::ZERO).unwrap().code, OK);
+        for i in 1..16 {
+            assert!(tx.send((EVENT, i.to_string())));
+        }
+        let (sent, receiver) = mpsc::channel();
+        let producer = thread::spawn(move || {
+            let _ = sent.send(tx.send((DONE, String::new())));
+        });
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_millis(10)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        events.close();
+        assert!(!receiver.recv_timeout(Duration::from_secs(2)).unwrap());
+        producer.join().unwrap();
+    }
+
+    #[test]
+    fn close_wakes_a_parked_observer() {
+        let events = Arc::new(EventQueue::default());
+        let wait = observe(&events);
+        events.close();
+        assert_eq!(wait.recv_timeout(Duration::from_secs(2)).unwrap(), STALE);
+    }
 }

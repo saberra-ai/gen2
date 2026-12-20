@@ -19,8 +19,15 @@ Check `gen2_abi_version()` before opening a handle. Call
 Close and reopen to refresh it. Use one handle per conversation. The
 Rust session retains conversation history, including partial output
 after cooperative cancellation. A bounded queue holds up to 16
-events plus one pending read. Poll until completion or close to discard
+events including a pending read. Poll until completion or close to discard
 the queue and join the worker. Shutdown can wait for the backend.
+
+A consumer on a background thread can call `gen2_v1_wait(handle, timeout_ms)`
+after poll returns `GEN2_PENDING`. On `GEN2_OK`, retry poll to get the event
+or worker error. A timeout returns `GEN2_PENDING`. Zero checks immediately.
+Wait leaves the event available even after a short read. Cancellation and
+close can proceed while the consumer sleeps. If you support older v1
+libraries, check for the symbol at runtime or keep using poll alone.
 
 After `gen2_v1_load` returns `GEN2_OK` or `GEN2_ERROR`, use
 `gen2_v1_load_report` to inspect the [load report](../../docs/embedded-runtime.md#inspect-a-load-that-never-reached-generation).

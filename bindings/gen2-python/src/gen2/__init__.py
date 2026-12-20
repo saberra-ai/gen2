@@ -5,6 +5,7 @@ import ctypes as c
 import json
 import os
 from pathlib import Path
+from threading import Event
 from weakref import finalize
 
 _OK, _PENDING, _EVENT, _DONE, _SHORT, _IDLE = range(6)
@@ -61,6 +62,8 @@ class Gen2:
             self._bind(native, name, handle)
         for name in ("explain", "load_report", "poll", "report", "explain_analyze"):
             self._bind(native, name, handle, c.POINTER(c.c_char), c.c_size_t)
+        if hasattr(native, "gen2_v1_wait"):
+            self._bind(native, "wait", handle, c.c_uint32)
         self._bind(native, "start", handle, c.c_char_p, c.c_uint32)
         if hasattr(native, "gen2_v1_start_greedy"):
             self._bind(native, "start_greedy", handle, c.c_char_p, c.c_uint32, c.c_uint32)
@@ -99,6 +102,7 @@ class Conversation:
     def __init__(self, native, handle):
         self._native = native
         self._handle = handle
+        self._wait = getattr(native, "gen2_v1_wait", None)
         self._release = finalize(self, native.gen2_v1_close, handle)
 
     def __enter__(self):
@@ -211,22 +215,41 @@ class Conversation:
         _check(result, operation)
         return True
 
-    async def _next_event(self, early_checks=0):
-        for _ in range(early_checks):
-            if (event := self.poll()) is not None:
-                return event
-            await asyncio.sleep(0.001)
-        while (event := self.poll()) is None:
-            await asyncio.sleep(0.005)
-        return event
+    async def _wait_ready(self, interval):
+        started = Event()
+
+        def wait():
+            started.set()
+            return self._wait(self._handle, 25)
+
+        # A cancelled await can leave a native wait running. Only poll consumes events.
+        pending = asyncio.get_running_loop().run_in_executor(None, wait)
+        try:
+            done, _ = await asyncio.wait([pending], timeout=interval)
+            if not done and not started.is_set():
+                return False
+            result = await pending
+            if result.code != _PENDING:
+                _check(result, "wait")
+            return True
+        finally:
+            pending.cancel()
 
     async def stream(self, prompt, tokens=128, *, greedy=False, lookup_block_us=None):
         """Yield text deltas. Use contextlib.aclosing when exiting early."""
         early_checks = 3 if self._start(prompt, tokens, greedy, lookup_block_us) == 1 else 0
+        native_wait = self._wait is not None
         finished = False
         try:
             while True:
-                event = await self._next_event(early_checks)
+                while (event := self.poll()) is None:
+                    interval = 0.001 if early_checks else 0.005
+                    if early_checks:
+                        early_checks -= 1
+                    if native_wait:
+                        native_wait = await self._wait_ready(interval)
+                    else:
+                        await asyncio.sleep(interval)
                 early_checks = 0
                 if "finish" in event:
                     finished = True
@@ -234,5 +257,7 @@ class Conversation:
                 yield event["text"]
         finally:
             if not finished and self._release.alive and self.cancel():
-                while "finish" not in await self._next_event():
-                    pass
+                # Cleanup must also work when the application occupies every executor thread.
+                while (event := self.poll()) is None or "finish" not in event:
+                    if event is None:
+                        await asyncio.sleep(0.001)

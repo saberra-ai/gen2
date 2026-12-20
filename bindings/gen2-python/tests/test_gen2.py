@@ -2,8 +2,10 @@ import asyncio
 import hashlib
 import os
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, aclosing
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -17,6 +19,70 @@ SECOND = os.environ.get("PIO_TEST_SECOND_MODEL")
 
 
 class TurnOptionsTests(unittest.TestCase):
+    def test_wait_runs_off_loop_and_only_poll_consumes(self):
+        native = Mock()
+        native.gen2_v1_close.return_value.code = 0
+        caller = threading.get_ident()
+        statuses = iter([1, 0, -2])
+
+        def wait(handle, timeout):
+            self.assertNotEqual(threading.get_ident(), caller)
+            self.assertEqual(handle, 7)
+            self.assertGreater(timeout, 0)
+            return Mock(code=next(statuses))
+
+        native.gen2_v1_wait.side_effect = wait
+
+        async def run(chat):
+            chat.poll = Mock(side_effect=[None, None, {"text": "Hi"}, {"text": "!"}, None])
+            chat._start = Mock(return_value=1)
+            chat.cancel = Mock(return_value=False)
+            stream = chat.stream("hello")
+            self.assertEqual(await anext(stream), "Hi")
+            self.assertEqual(await anext(stream), "!")
+            with self.assertRaises(Gen2Error) as error:
+                await anext(stream)
+            self.assertEqual(error.exception.code, -2)
+
+        with Conversation(native, 7) as chat:
+            asyncio.run(run(chat))
+
+    def test_occupied_executor_does_not_block_stream_or_cancellation(self):
+        async def run(chat):
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+            release = threading.Event()
+            busy = loop.run_in_executor(None, release.wait, 5)
+            try:
+                chat._start = Mock(return_value=0)
+                chat.cancel = Mock(return_value=True)
+                for handed, interval in ((0, 0.005), (1, 0.001)):
+                    chat._start.return_value = handed
+                    chat.poll = Mock(side_effect=[None, {"text": "Hi"}, None, {"finish": "stop"}])
+                    stream = chat.stream("hello")
+                    with patch("asyncio.wait", wraps=asyncio.wait) as readiness:
+                        self.assertEqual(await asyncio.wait_for(anext(stream), 1), "Hi")
+                        self.assertEqual(readiness.await_args.kwargs["timeout"], interval)
+                    await asyncio.wait_for(stream.aclose(), 1)
+                self.assertFalse(busy.done())
+                chat.poll = Mock(side_effect=[None, None, {"finish": "cancelled"}])
+                task = asyncio.create_task(anext(chat.stream("hello")))
+                await asyncio.sleep(0)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)
+                self.assertEqual(chat.cancel.call_count, 3)
+                self.assertFalse(busy.done())
+            finally:
+                release.set()
+                await busy
+
+        native = Mock()
+        native.gen2_v1_close.return_value.code = 0
+        with Conversation(native, 7) as chat:
+            asyncio.run(run(chat))
+            native.gen2_v1_wait.assert_not_called()
+
     def test_invalid_options(self):
         native = Mock()
         native.gen2_v1_close.return_value.code = 0
@@ -71,7 +137,8 @@ class CatalogTests(unittest.TestCase):
 
             for handed, expected in ((0, [5] * 5), (1, [1, 1, 1, 5, 5])):
                 events = [None] * 4 + [{"text": "OK"}, None, {"finish": "stop"}]
-                with (patch.object(chat, "_start", return_value=handed),
+                with (patch.object(chat, "_wait", None),
+                      patch.object(chat, "_start", return_value=handed),
                       patch.object(chat, "poll", side_effect=events),
                       patch("asyncio.sleep") as sleep):
                     self.assertEqual(asyncio.run(collect()), ["OK"])
@@ -94,6 +161,41 @@ class CatalogTests(unittest.TestCase):
             with self.subTest(policy=policy), self.assertRaises(Gen2Error) as exc:
                 self.ai.open({"models": [{"id": "a", "path": "missing"}], "prefill_policy": policy})
             self.assertEqual(exc.exception.code, -1)
+
+    @unittest.skipUnless(MODEL, "requires a local GGUF")
+    def test_cancel_during_wait_then_reuse(self):
+        async def run(chat):
+            wait = chat._wait
+            if wait is None:
+                self.skipTest("v1 library lacks event wait")
+            loop = asyncio.get_running_loop()
+            waiting = asyncio.Event()
+            release = threading.Event()
+            returned = threading.Event()
+
+            def hold_result(handle, timeout):
+                result = wait(handle, timeout)
+                loop.call_soon_threadsafe(waiting.set)
+                release.wait(5)
+                returned.set()
+                return result
+
+            with patch.object(chat, "_wait", hold_result):
+                work = asyncio.create_task(anext(chat.stream("Count to 1000", 512)))
+                try:
+                    await asyncio.wait_for(waiting.wait(), 5)
+                    work.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(work, 5)
+                    self.assertEqual(chat.report()["outcome"], "Cancelled")
+                    self.assertFalse(returned.is_set())
+                finally:
+                    release.set()
+            self.assertTrue([text async for text in chat.stream("Say hello", 16)])
+
+        with self.ai.open(MODEL) as chat:
+            chat.load()
+            asyncio.run(run(chat))
 
     @unittest.skipUnless(MODEL, "requires a local GGUF")
     def test_planner_controls_prefill_across_independent_sessions(self):

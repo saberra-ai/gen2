@@ -39,7 +39,10 @@ static void *race(void *arg) {
     assert(write(args->signal_ready, "!", 1) == 1);
     char buf[512];
     for (;;) {
-        gen2_result r = gen2_v1_poll(h, buf, sizeof buf);
+        gen2_result r = gen2_v1_wait(h, 250);
+        if (r.code == GEN2_STALE) break;
+        assert(r.code == GEN2_IDLE || r.code == GEN2_PENDING || r.code == GEN2_OK);
+        r = gen2_v1_poll(h, buf, sizeof buf);
         if (r.code == GEN2_STALE) break;
         assert(r.code == GEN2_IDLE || r.code == GEN2_PENDING ||
                r.code == GEN2_SHORT || r.code == GEN2_EVENT || r.code == GEN2_DONE);
@@ -47,6 +50,25 @@ static void *race(void *arg) {
         assert(r.code == GEN2_OK || r.code == GEN2_IDLE || r.code == GEN2_STALE);
     }
     return NULL;
+}
+
+static void wait_for_context_error(uint64_t model) {
+    gen2_result session = gen2_v1_new_session(model);
+    assert(session.code == GEN2_OK);
+    uint64_t h = session.value;
+    char prompt[16385];
+    for (size_t i = 0; i < sizeof prompt - 1; ++i) prompt[i] = i % 2 ? 'x' : ' ';
+    prompt[sizeof prompt - 1] = '\0';
+    assert(gen2_v1_start(h, prompt, 4).code == GEN2_OK);
+    assert(gen2_v1_wait(h, 5000).code == GEN2_OK);
+    assert(gen2_v1_wait(h, 0).code == GEN2_OK);
+    gen2_result r;
+    do {
+        r = gen2_v1_poll(h, NULL, 0);
+    } while (r.code == GEN2_PENDING);
+    assert(r.code == GEN2_ERROR);
+    assert(gen2_v1_wait(h, 0).code == GEN2_IDLE);
+    assert(gen2_v1_close(h).code == GEN2_OK);
 }
 
 static void shutdown_race(uint64_t h) {
@@ -177,6 +199,7 @@ int main(int argc, char **argv) {
     assert(gen2_v1_prepare_message(h, "hello").code == GEN2_STALE);
     assert(gen2_v1_prepare_opening(h).code == GEN2_STALE);
     assert(gen2_v1_preparation(h, NULL, 0).code == GEN2_STALE);
+    assert(gen2_v1_wait(h, 0).code == GEN2_STALE);
     assert(gen2_v1_withdraw(h).code == GEN2_STALE);
     assert(gen2_v1_load_report(h, NULL, 0).code == GEN2_STALE);
     if (argc == 2) {
@@ -208,6 +231,8 @@ int main(int argc, char **argv) {
             assert(gen2_v1_start_greedy(model, "hello", 8, 16000).code == GEN2_INVALID);
             assert(gen2_v1_poll(model, NULL, 0).code == GEN2_IDLE);
         }
+        wait_for_context_error(model);
+        assert(gen2_v1_wait(model, 0).code == GEN2_IDLE);
         char previous_id[64] = {0};
         for (int turn = 0; turn < 2; ++turn) {
             assert(gen2_v1_start(model, "Say hello", 16).code == GEN2_OK);
@@ -224,11 +249,13 @@ int main(int argc, char **argv) {
             for (;;) {
                 r = gen2_v1_poll(model, NULL, 0);
                 if (r.code == GEN2_PENDING) {
-                    struct timespec wait = {0, 1000000};
-                    nanosleep(&wait, NULL);
+                    gen2_result ready = gen2_v1_wait(model, 50);
+                    assert(ready.code == GEN2_OK || ready.code == GEN2_PENDING);
                     continue;
                 }
                 assert(r.code == GEN2_SHORT && r.value <= sizeof buf);
+                assert(gen2_v1_wait(model, 0).code == GEN2_OK);
+                assert(gen2_v1_wait(model, 50).code == GEN2_OK);
                 gen2_result retry = read_event(model, r.value, fail_alloc);
                 assert(retry.code == GEN2_SHORT && retry.value == r.value);
                 r = gen2_v1_poll(model, buf, retry.value);

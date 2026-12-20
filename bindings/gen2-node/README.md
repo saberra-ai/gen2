@@ -93,7 +93,7 @@ another row in that approval supplies one.
   recovery. It returns `null` before load. A failed load rejects its promise.
 - `stream(prompt, { tokens, signal })` starts on the first read. The default
   output limit is 128 tokens. One consumer can read at a time. The worker
-  requests the next event on demand. Rust queues up to 16 events plus a pending
+  requests the next event on demand. Rust queues up to 16 events including a pending
   read. A slow reader can hold an active session.
 - An already aborted signal ends the iterator without starting a turn. Later
   aborts and `await chat.cancel()` request a cooperative stop. Keep reading

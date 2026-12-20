@@ -9,7 +9,7 @@ extern "C" {
 
 /* Each handle owns an independent mutable session.
  * Calls on different handles can run concurrently. Calls on one handle
- * serialize. Assign one consumer to each conversation. Another thread
+ * serialize except while wait sleeps. Assign one consumer per handle. Another thread
  * may cancel or close. Synchronize between turns to avoid cancelling a
  * later turn. No callbacks. Keep the library loaded until all calls return.
  *
@@ -85,6 +85,11 @@ gen2_result gen2_v1_start(uint64_t handle, const char *prompt, uint32_t tokens);
 gen2_result gen2_v1_start_greedy(uint64_t handle, const char *prompt, uint32_t tokens,
                                   uint32_t lookup_block_us);
 gen2_result gen2_v1_poll(uint64_t handle, char *out, size_t cap);
+/* Optional v1 extension. Wait off the UI thread without consuming an event.
+ * OK means retry poll (including for worker failure), PENDING means timeout.
+ * Zero checks immediately. IDLE means no active turn, STALE a closed handle.
+ * Cancel and close remain available during wait. */
+gen2_result gen2_v1_wait(uint64_t handle, uint32_t timeout_ms);
 gen2_result gen2_v1_cancel(uint64_t handle);
 /* Close invalidates the handle, requests cancellation and joins the worker. */
 gen2_result gen2_v1_close(uint64_t handle);
