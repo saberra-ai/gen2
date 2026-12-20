@@ -14,8 +14,8 @@ use super::runtime::{Runtime, WorkingMemoryReservation};
 use crate::utilities::RerankResult;
 
 mod memory;
-pub(crate) use memory::UtilityMemory;
 pub use memory::UtilityMemoryPlan;
+pub(crate) use memory::{UtilityBatch, UtilityMemory};
 
 struct Utility {
     engine: Engine,

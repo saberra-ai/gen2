@@ -48,18 +48,29 @@ impl super::ControllerHandle {
         &self,
         inputs: impl Iterator<Item = impl Into<String>>,
         query_bytes: usize,
+        mut charge: impl FnMut(usize) -> crate::Result<()>,
     ) -> crate::Result<Vec<String>> {
-        let super::CommandSender::Local { queue, .. } = &self.tx else {
-            return Ok(inputs.map(Into::into).collect());
+        let limit = match &self.tx {
+            super::CommandSender::Local { queue, .. } => {
+                if queue.policy.max_jobs == 0 {
+                    return Err(crate::Error::Busy);
+                }
+                queue
+                    .policy
+                    .max_bytes
+                    .checked_sub(size_of::<ControllerCmd>())
+                    .ok_or(crate::Error::Busy)?
+            }
+            super::CommandSender::Raw(_) => usize::MAX,
         };
-        let mut remaining = queue
-            .policy
-            .max_bytes
-            .checked_sub(size_of::<ControllerCmd>() + query_bytes)
-            .ok_or(crate::Error::Busy)?;
+        let mut bytes = query_bytes;
         let count = inputs.size_hint().0;
-        if queue.policy.max_jobs == 0 || count > remaining / size_of::<String>() {
+        let header = size_of::<String>();
+        if bytes > limit || count > (limit - bytes) / header {
             return Err(crate::Error::Busy);
+        }
+        if count > 0 {
+            charge(bytes + count * header)?;
         }
         let mut batch = Vec::new();
         batch
@@ -67,13 +78,25 @@ impl super::ControllerHandle {
             .map_err(|_| crate::Error::Busy)?;
         for input in inputs {
             let text = input.into();
-            remaining = remaining
-                .checked_sub(size_of::<String>() + text.capacity())
+            bytes = bytes
+                .checked_add(text.capacity())
                 .ok_or(crate::Error::Busy)?;
-            batch.try_reserve(1).map_err(|_| crate::Error::Busy)?;
+            let slots = limit.checked_sub(bytes).ok_or(crate::Error::Busy)? / header;
+            if batch.len() >= slots {
+                return Err(crate::Error::Busy);
+            }
+            if batch.len() == batch.capacity() {
+                let capacity = batch.len().saturating_mul(2).max(4).min(slots);
+                charge(bytes + capacity * header)?;
+                batch
+                    .try_reserve_exact(capacity - batch.len())
+                    .map_err(|_| crate::Error::Busy)?;
+            } else {
+                charge(bytes + batch.capacity() * header)?;
+            }
             batch.push(text);
         }
-        if batch.capacity() - batch.len() > remaining / size_of::<String>() {
+        if batch.capacity() > (limit - bytes) / header {
             batch.shrink_to_fit();
         }
         Ok(batch)

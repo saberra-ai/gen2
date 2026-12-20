@@ -410,14 +410,12 @@ impl Engine {
             return Ok(Vec::new());
         }
         let query = query.into();
-        let documents = self.handle.utility_inputs(documents, query.capacity())?;
-        let _work = memory
-            .map(|m| m.reserve(&documents, query.capacity()))
-            .transpose()?;
+        let batch =
+            super::embed::UtilityBatch::collect(&self.handle, documents, query.capacity(), memory)?;
         let (resp, rx) = channel();
         self.send(ControllerCmd::Rerank {
             query,
-            documents,
+            documents: batch.inputs,
             resp,
         })?;
         rx.recv()
@@ -484,13 +482,16 @@ impl Engine {
         inputs: impl IntoIterator<Item = impl Into<String>>,
         memory: Option<&super::embed::UtilityMemory>,
     ) -> Result<Vec<Vec<f32>>> {
-        let inputs = self.handle.utility_inputs(inputs.into_iter(), 0)?;
-        if inputs.is_empty() && memory.is_some() {
+        let batch =
+            super::embed::UtilityBatch::collect(&self.handle, inputs.into_iter(), 0, memory)?;
+        if batch.inputs.is_empty() && memory.is_some() {
             return Ok(Vec::new());
         }
-        let _work = memory.map(|m| m.reserve(&inputs, 0)).transpose()?;
         let (resp, rx) = channel();
-        self.send(ControllerCmd::GenerateEmbeddings { inputs, resp })?;
+        self.send(ControllerCmd::GenerateEmbeddings {
+            inputs: batch.inputs,
+            resp,
+        })?;
         rx.recv()
             .map_err(|_| Error::ControllerGone)?
             .map_err(|e| Error::Generation {

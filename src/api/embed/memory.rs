@@ -115,28 +115,69 @@ impl UtilityMemory {
         }
     }
 
-    pub(crate) fn reserve(
-        &self,
-        inputs: &Vec<String>,
-        query: usize,
-    ) -> crate::Result<(WorkingMemoryReservation, Arc<WorkingMemoryReservation>)> {
-        let plan = self.estimate(inputs, inputs.capacity(), query);
+    fn reserve(&self, request_mb: u64) -> crate::Result<UtilityWork> {
         let mut current = self
             .active
             .lock()
             .map_err(|_| crate::Error::Load("utility admission lock poisoned".into()))?;
         if let Some(scratch) = current.upgrade() {
-            return Ok((
-                self.runtime.reserve_working_memory(plan.request_mb)?,
-                scratch,
-            ));
+            return Ok(UtilityWork {
+                request: self.runtime.reserve_working_memory(request_mb)?,
+                _scratch: scratch,
+            });
         }
         let mut request = self
             .runtime
-            .reserve_working_memory(plan.scratch_mb.saturating_add(plan.request_mb))?;
-        let scratch = Arc::new(request.split_off(plan.scratch_mb));
+            .reserve_working_memory(self.scratch_mb.saturating_add(request_mb))?;
+        let scratch = Arc::new(request.split_off(self.scratch_mb));
         *current = Arc::downgrade(&scratch);
-        Ok((request, scratch))
+        Ok(UtilityWork {
+            request,
+            _scratch: scratch,
+        })
+    }
+}
+
+struct UtilityWork {
+    request: WorkingMemoryReservation,
+    _scratch: Arc<WorkingMemoryReservation>,
+}
+
+pub(crate) struct UtilityBatch {
+    pub(crate) inputs: Vec<String>,
+    _work: Option<UtilityWork>,
+}
+
+impl UtilityBatch {
+    pub(crate) fn collect(
+        controller: &crate::controller::ControllerHandle,
+        inputs: impl Iterator<Item = impl Into<String>>,
+        query: usize,
+        memory: Option<&UtilityMemory>,
+    ) -> crate::Result<Self> {
+        let mut work: Option<UtilityWork> = None;
+        let mut covered = 0;
+        let inputs = controller.utility_inputs(inputs, query, |bytes| {
+            let Some(memory) = memory else { return Ok(()) };
+            let mb = (bytes as u64).div_ceil(1024 * 1024);
+            if mb <= covered {
+                return Ok(());
+            }
+            match &mut work {
+                Some(hold) => hold.request.grow_to(mb)?,
+                None => work = Some(memory.reserve(mb)?),
+            }
+            covered = mb;
+            Ok(())
+        })?;
+        if let (Some(memory), Some(hold)) = (memory, work.as_mut()) {
+            let plan = memory.estimate(&inputs, inputs.capacity(), query);
+            hold.request.grow_to(plan.request_mb)?;
+        }
+        Ok(Self {
+            inputs,
+            _work: work,
+        })
     }
 }
 
@@ -241,6 +282,81 @@ mod tests {
     }
 
     #[test]
+    fn stop_collecting_when_the_next_owned_string_would_exceed_the_budget() {
+        let rt = Runtime::builder()
+            .resident_memory_budget_mb(513)
+            .build()
+            .unwrap();
+        let memory = budget(&rt, Some(1));
+        let engine =
+            Engine::scripted_with(crate::test_support::Script::new(), Default::default(), None);
+        let mut reads = 0;
+        let mut during = Vec::new();
+        let documents = std::iter::from_fn(|| {
+            during.push(rt.working_memory_reserved_mb());
+            reads += 1;
+            (reads <= 4).then(|| String::with_capacity(768 * 1024))
+        });
+        assert!(matches!(
+            engine.embed_inputs(documents, Some(&memory)),
+            Err(crate::Error::ResourceLimit { .. })
+        ));
+        assert_eq!(rt.working_memory_reserved_mb(), 0);
+        assert_eq!(during, [0, 513]);
+    }
+
+    #[test]
+    fn refuse_large_header_arrays_before_reading_and_release_partial_growth() {
+        let rt = Runtime::builder()
+            .resident_memory_budget_mb(514)
+            .build()
+            .unwrap();
+        let memory = budget(&rt, Some(1));
+        let engine =
+            Engine::scripted_with(crate::test_support::Script::new(), Default::default(), None);
+        let count = (2 << 20) / size_of::<String>() + 1;
+        let oversized = (0..count).map(|_| -> String { panic!("read before vector admission") });
+        assert!(matches!(
+            engine.embed_inputs(oversized, Some(&memory)),
+            Err(crate::Error::ResourceLimit { requested_mb: 515 })
+        ));
+        let mut during = Vec::new();
+        let docs = (0..3).map(|_| {
+            during.push(rt.working_memory_reserved_mb());
+            String::with_capacity(600 * 1024)
+        });
+        assert!(matches!(
+            engine.embed_inputs(docs, Some(&memory)),
+            Err(crate::Error::ResourceLimit { .. })
+        ));
+        assert_eq!(during, [513, 513, 514]);
+        assert_eq!(rt.working_memory_reserved_mb(), 0);
+    }
+
+    #[test]
+    fn recheck_pressure_before_submitting_a_collected_request() {
+        let rt = Runtime::builder()
+            .resident_memory_budget_mb(513)
+            .build()
+            .unwrap();
+        let memory = budget(&rt, None);
+        let engine =
+            Engine::scripted_with(crate::test_support::Script::new(), Default::default(), None);
+        let docs = ["one", "two"].into_iter().inspect(|doc| {
+            if *doc == "two" {
+                let mut signal = HostSignals::at(Instant::now());
+                signal.pressure = Some(Pressure::Severe);
+                assert!(rt.update_host_signals(signal));
+            }
+        });
+        assert!(matches!(
+            engine.rerank_inputs("q", docs, Some(&memory)),
+            Err(crate::Error::ResourceLimit { .. })
+        ));
+        assert_eq!(rt.working_memory_reserved_mb(), 0);
+    }
+
+    #[test]
     fn large_vector_batches_and_ranking_queries_change_admission() {
         let rt = Runtime::builder()
             .resident_memory_budget_mb(514)
@@ -253,15 +369,15 @@ mod tests {
         assert_eq!(rank.plan(&docs, 0).request_mb, 1);
         assert!(rank.plan(&docs, 1 << 20).request_mb > 2);
         assert!(matches!(
-            embed.reserve(&docs, 0),
+            embed.reserve(embed.plan(&docs, 0).request_mb),
             Err(crate::Error::ResourceLimit { .. })
         ));
         assert!(matches!(
-            rank.reserve(&docs, 1 << 20),
+            rank.reserve(rank.plan(&docs, 1 << 20).request_mb),
             Err(crate::Error::ResourceLimit { .. })
         ));
         assert_eq!(rt.working_memory_reserved_mb(), 0);
-        let hold = rank.reserve(&docs, 0).unwrap();
+        let hold = rank.reserve(rank.plan(&docs, 0).request_mb).unwrap();
         assert_eq!(rt.working_memory_reserved_mb(), 513);
         drop(hold);
         assert_eq!(rt.working_memory_reserved_mb(), 0);

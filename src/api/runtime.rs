@@ -134,6 +134,16 @@ pub struct WorkingMemoryReservation {
 }
 
 impl WorkingMemoryReservation {
+    pub(super) fn grow_to(&mut self, target_mb: u64) -> Result<()> {
+        let extra_mb = target_mb.saturating_sub(self.mb);
+        let runtime = Runtime {
+            inner: self.inner.clone(),
+        };
+        runtime.charge_working_memory(extra_mb, target_mb)?;
+        self.mb += extra_mb;
+        Ok(())
+    }
+
     pub(super) fn split_off(&mut self, mb: u64) -> Self {
         assert!(mb > 0 && mb < self.mb);
         self.mb -= mb;
@@ -475,26 +485,35 @@ impl Runtime {
                 "working memory must be positive MiB".into(),
             ));
         }
-        let _admission = self
-            .inner
-            .admission
-            .lock()
-            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        self.make_room(peak_mb, None);
-        if !self.can_admit(peak_mb) {
-            return Err(Error::ResourceLimit {
-                requested_mb: peak_mb,
-            });
-        }
-        self.inner
-            .working_memory_reserved_mb
-            .fetch_add(peak_mb, Ordering::SeqCst);
+        self.charge_working_memory(peak_mb, peak_mb)?;
         Ok(WorkingMemoryReservation {
             #[cfg(feature = "resource-audit")]
             _owner: crate::advanced::ownership::Owner::new("reservations"),
             inner: self.inner.clone(),
             mb: peak_mb,
         })
+    }
+
+    fn charge_working_memory(&self, extra_mb: u64, requested_mb: u64) -> Result<()> {
+        let _admission = self
+            .inner
+            .admission
+            .lock()
+            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
+        if extra_mb == 0 {
+            return self
+                .can_admit(0)
+                .then_some(())
+                .ok_or(Error::ResourceLimit { requested_mb });
+        }
+        self.make_room(extra_mb, None);
+        if !self.can_admit(extra_mb) {
+            return Err(Error::ResourceLimit { requested_mb });
+        }
+        self.inner
+            .working_memory_reserved_mb
+            .fetch_add(extra_mb, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn working_memory_reserved_mb(&self) -> u64 {
