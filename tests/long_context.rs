@@ -306,10 +306,16 @@ fn live_long_context() {
 }
 
 fn archived(model: &str, kv: &str, depth: usize, prompts_only: bool) -> Capture {
+    read_run("", model, kv, depth, prompts_only)
+}
+
+fn read_run(directory: &str, model: &str, kv: &str, depth: usize, prompts_only: bool) -> Capture {
     let policy = if prompts_only { "prompts" } else { "both" };
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("benches/results/embedded/long-context");
-    let path = root.join(format!("{policy}-{model}-{kv}-{depth}.json"));
+    let path = root
+        .join(directory)
+        .join(format!("{policy}-{model}-{kv}-{depth}.json"));
     let run: Capture = serde_json::from_reader(File::open(path).unwrap()).unwrap();
     let pins: serde_json::Value =
         serde_json::from_str(include_str!("../benches/fixtures/embedded/models.json")).unwrap();
@@ -328,6 +334,18 @@ fn archived(model: &str, kv: &str, depth: usize, prompts_only: bool) -> Capture 
     );
     run.check();
     run
+}
+
+fn assert_same_workload(a: &Capture, b: &Capture) {
+    assert_eq!(a.total_mb, b.total_mb);
+    assert_eq!(a.cache_mb, b.cache_mb);
+    assert_eq!(a.context_mb, b.context_mb);
+    for (x, y) in a.samples.iter().zip(&b.samples) {
+        assert_eq!(
+            (&x.text, x.prompt, x.completion),
+            (&y.text, y.prompt, y.completion)
+        );
+    }
 }
 
 #[test]
@@ -354,13 +372,14 @@ fn replay_long_context() {
                     )
                 {
                     let prompts = archived(model, &control.kv, depth, true);
-                    assert_eq!(control.total_mb, prompts.total_mb);
-                    assert_eq!(control.cache_mb, prompts.cache_mb);
-                    for (a, b) in control.samples.iter().zip(&prompts.samples) {
-                        assert_eq!(
-                            (&a.text, a.prompt, a.completion),
-                            (&b.text, b.prompt, b.completion)
-                        );
+                    assert_same_workload(control, &prompts);
+                    if depth == 8192 {
+                        let repeat = read_run("repeat", model, &control.kv, depth, false);
+                        let prefixes = read_run("repeat", model, &control.kv, depth, true);
+                        assert_same_workload(control, &repeat);
+                        assert_same_workload(&repeat, &prefixes);
+                        assert_eq!(repeat.samples[2].retained, 0);
+                        assert_eq!(prefixes.samples[2].retained, 8192);
                     }
                     assert!(control.samples[4].copy_us > 0);
                 }
@@ -371,15 +390,24 @@ fn replay_long_context() {
 
 #[test]
 fn retained_input_does_not_qualify_an_invalid_answer() {
-    let run = archived("qwen", "q8", 32768, false);
-    assert_eq!(
-        run.wrong_answers(),
-        ["seed", "left", "right", "edit", "parent"]
-    );
-    for s in &run.samples {
-        let repeats = if s.path == "right" { 2 } else { 1 };
-        assert_eq!(s.text, "</think>\n\n".repeat(repeats));
-        assert_eq!(s.completion, repeats as u64 * 2);
+    let f16 = archived("llama", "f16", 32768, false);
+    let q8 = archived("llama", "q8", 32768, false);
+    assert!(q8.context_mb < f16.context_mb);
+    for llama in [f16, q8] {
+        assert!(llama.wrong_answers().is_empty());
+        assert_eq!(llama.samples[2].submitted, 32952);
+        assert_eq!(llama.samples[4].submitted, 52);
+    }
+    for (kv, repeats) in [("q8", [1, 1, 2, 1, 1]), ("f16", [1, 2, 2, 1, 2])] {
+        let run = archived("qwen", kv, 32768, false);
+        assert_eq!(
+            run.wrong_answers(),
+            ["seed", "left", "right", "edit", "parent"]
+        );
+        for (s, count) in run.samples.iter().zip(repeats) {
+            assert_eq!(s.text, "</think>\n\n".repeat(count));
+            assert_eq!(s.completion, count as u64 * 2);
+        }
     }
 }
 

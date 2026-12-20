@@ -1,6 +1,8 @@
 # Long conversations on Metal
 
-An 8K prefix was useful twice when the cache held only prompt checkpoints. Saving full continuations displaced that prefix after the first fork. A live parent stayed warm in both cases. The two policies served the same text in all six matched runs, including one incomplete answer.
+An 8K prefix was useful twice when the cache held only prompt checkpoints. Saving full continuations displaced that prefix after the first fork. A live parent stayed warm in both cases. The policies served the same text in all six original comparisons and both repeats, including the incomplete Qwen edit.
+
+The archive covers 110 turns in 22 fresh processes. Exact word sequences matched on 40 of 40 turns at 2K, 45 of 50 at 8K and 10 of 20 at 32K. Every miss was a Qwen output. These are repeated cases, including deliberate failures, so the fractions describe this archive only.
 
 ## Second fork at 8K
 
@@ -17,6 +19,17 @@ The first fork restored 8,192 positions in all four controls. Its continuation c
 
 The Qwen F16 second fork finished prefill sooner but delivery from first to last text took 15 ms longer. A fast start alone cannot make these replies finish within 100 ms.
 
+### Repeat on one executable
+
+The first comparison used two builds. The following repeat used the same release test executable for both policies, SHA-256 `c239f65e0457f1bf1c2b1fcb04ad9b26f79a49d62f4c237968bc3ca6299dc6ca`. Qwen ran with continuation storage first. Llama ran with prefix storage first. No other long-context case ran concurrently. The machine remained shared. All five outputs per configuration matched the original captures.
+
+| Target and cache | Save continuations | New prefill positions | First text | Last minus first text | Caller finished |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Qwen3 0.6B F16](repeat/both-qwen-f16-8192.json) | Yes | 8,353 | 6,666.5 ms | 384.3 ms | 7,765.2 ms |
+| [Qwen3 0.6B F16](repeat/prompts-qwen-f16-8192.json) | No | 161 | 462.7 ms | 492.5 ms | 955.5 ms |
+| [Llama 3.2 3B Q8](repeat/both-llama-q8-8192.json) | Yes | 8,376 | 16,364.6 ms | 456.9 ms | 17,055.4 ms |
+| [Llama 3.2 3B Q8](repeat/prompts-llama-q8-8192.json) | No | 184 | 602.4 ms | 531.4 ms | 1,134.0 ms |
+
 ## Returning to the parent at 2K
 
 The parent used 88 new positions on Qwen and 52 on Llama. Both branches reused 2,048 positions, and the edit reused zero. Each cell compares full continuation storage with input prefixes alone, in that order. Values are in milliseconds.
@@ -30,9 +43,13 @@ The parent used 88 new positions on Qwen and 52 on Llama. Both branches reused 2
 
 All six input-only parent returns recorded zero copy time. Llama Q8 at 2K took longer overall. Treat these single measurements as functional observations on shared hardware. The trial does not qualify a percentile, an automatic cache choice or a decode speedup.
 
-## Output failures at 32K
+## At 32K
 
-[Qwen3 0.6B Q8](both-qwen-q8-32768.json) submitted 32,845 positions in the first request. The left fork reused 32,768 and evaluated 129. All five replies contained only one or two closing thinking tags and whitespace. None earned credit. The parent and left fork produced the same invalid reply. A successful backend stop and a correct prefix match are insufficient to qualify a model.
+[Llama 3.2 3B F16](both-llama-f16-32768.json) returned all five requested sequences. The first fork submitted 184 positions. The second replayed 32,952 after losing the shared prefix. The parent retained 32,900 positions and submitted 52. Its first text arrived at 283 ms, the next 31 tokens took 1,335 ms, and the remaining 2,524 ms included 2,522 ms of snapshot copying. The parent finished in 4,142 ms. The admission ledger charged 20,754 MiB.
+
+[Llama 3.2 3B Q8](both-llama-q8-32768.json) also matched all five answers. It retained the same number of positions on each path as F16. Its two contexts cost 3,868 MiB against 7,280 MiB for F16. At 12,224 MiB total admission charge the parent finished in 2,180 ms, including 1,061 ms copying the continuation. Cold first text took 113.2 seconds with Q8 and 97.7 seconds with F16. These measurements give no universal speed preference.
+
+Qwen3 0.6B with either [Q8](both-qwen-q8-32768.json) or [F16](both-qwen-f16-32768.json) submitted 32,845 positions in the first request. The left fork reused 32,768 and evaluated 129. All ten replies contained only one or two closing thinking tags and whitespace. None earned credit. The parent matched the left fork in each layout. Q8 returned a single closing tag for that request and F16 returned two. A successful backend stop and a correct prefix match are insufficient to qualify a model.
 
 ## Work and correctness
 
@@ -58,6 +75,6 @@ GEN2_LONG_OUTPUT=prefix.json GEN2_LONG_PROMPTS_ONLY=1 \
   -- --ignored --exact live_long_context --nocapture --test-threads=1
 ```
 
-The live test writes the capture before checking all five answers. It fails if any requested sequence is incomplete or wrong. In particular, expect the Qwen 8K edit and Q8 32K run to fail on the measured build. The archived binaries collected these failures before the live assertion was added.
+The live test writes the capture before checking all five answers. It fails if any requested sequence is incomplete or wrong. In particular, expect the Qwen 8K edit and both Qwen 32K layouts to fail on the measured build. The archived binaries collected these failures before the live assertion was added.
 
 Run `cargo test --locked --test long_context` to check the archived results without loading weights. In these captures the older control binary omitted `prompts_only`. The reader treats an absent field as false.
