@@ -275,10 +275,17 @@ impl<'m> Generation<'m> {
         self
     }
 
-    /// Preview the schedule for run or stream without staging input or dispatching.
+    /// Preview the streaming schedule without staging input or dispatching.
+    /// For a blocking request use [`Self::explain_blocking_schedule`].
     /// A later structured request adds a schema and is planned at dispatch.
     pub fn explain_schedule(&self) -> crate::planning::SchedulePlan {
         self.schedule(Invocation::OneShot)
+    }
+
+    /// Preview [`Self::run`] or [`Self::text`]. The controller rechecks
+    /// host pressure, competing work and backend support at each batch.
+    pub fn explain_blocking_schedule(&self) -> crate::planning::SchedulePlan {
+        self.schedule(Invocation::Blocking)
     }
 
     /// Forecast elapsed time for a whole one-shot text reply at this generation's
@@ -403,7 +410,10 @@ impl<'m> Generation<'m> {
     }
 
     /// Run it and return the full [`Response`].
-    pub fn run(self) -> Result<Response> {
+    /// By default, blocking one-shot text favors throughput on idle Metal.
+    /// Set [`Self::prefill_policy`] to Responsive to retain smaller batches.
+    pub fn run(mut self) -> Result<Response> {
+        self.scheduling.blocking = true;
         let (model, mut session, staged) = self.prepare();
         let done = staged.turn(model, &mut session).run();
         // The conversation is over whether or not it succeeded; the engine

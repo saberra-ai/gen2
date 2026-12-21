@@ -1017,7 +1017,11 @@ impl Runtime {
     }
 
     pub(crate) fn prefill_policy(&self) -> crate::planning::PrefillPolicy {
-        self.inner.scheduler.prefill_policy
+        self.inner.scheduler.prefill_policy.unwrap_or_default()
+    }
+
+    pub(super) fn automatic_prefill(&self) -> bool {
+        self.inner.scheduler.prefill_policy.is_none()
     }
 
     pub(super) fn apply_generation_defaults(&self, spec: &mut crate::generation::GenSpec) {
@@ -1803,10 +1807,11 @@ impl RuntimeBuilder {
     }
 
     /// Choose the scheduling tradeoff for ordinary foreground text prompts.
-    /// FirstText can increase cancellation latency while a batch runs.
+    /// FirstText and Throughput can increase cancellation latency during a batch.
+    /// Set Responsive explicitly to keep adaptive sizing for blocking generation.
     /// Interruptible also limits preparation on idle resident sessions.
     pub fn prefill_policy(mut self, policy: crate::planning::PrefillPolicy) -> Self {
-        self.scheduler.prefill_policy = policy;
+        self.scheduler.prefill_policy = Some(policy);
         self
     }
 

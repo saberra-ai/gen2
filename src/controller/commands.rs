@@ -2148,7 +2148,7 @@ pub(super) fn tick_active_chats(
                             && !matches!(
                                 slot.prefill_policy(),
                                 crate::planning::PrefillRequest::Fixed(policy)
-                                    if policy != crate::planning::PrefillPolicy::GraphCheckpoints
+                                    if !policy.requires_metal()
                             )
                         {
                             plan.cpu_prefill =

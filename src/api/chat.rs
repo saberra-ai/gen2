@@ -333,14 +333,7 @@ impl<'a> Chat<'a> {
     /// decode, and the session ends up holding the finished reply.
     pub fn send_streaming(mut self, mut on_token: impl FnMut(&str)) -> Result<Completion> {
         let Some(mut handler) = self.handler.take() else {
-            // No handler: one turn, and tool calls are the caller's to act on.
-            let engine = self.engine;
-            let (mut stream, session) = self.begin()?;
-            let done = stream.drain_streaming(on_token)?;
-            settle(engine, session, &stream);
-            session.note_shed(done.dropped + done.compacted);
-            session.push(Message::assistant_structured(done.text.clone(), None));
-            return Ok(done);
+            return self.send_once(Schedule::default(), on_token);
         };
 
         let engine = self.engine;
@@ -427,6 +420,20 @@ impl<'a> Chat<'a> {
     /// As with [`Chat::stream`], the reply is not appended to the session.
     pub fn tokens(self) -> Result<Tokens> {
         Ok(self.stream()?.tokens())
+    }
+
+    pub(super) fn send_once(
+        self,
+        schedule: Schedule,
+        on_token: impl FnMut(&str),
+    ) -> Result<Completion> {
+        let engine = self.engine;
+        let (mut stream, session) = self.begin_turn(Vec::new(), Arc::default(), schedule)?;
+        let done = stream.drain_streaming(on_token)?;
+        settle(engine, session, &stream);
+        session.note_shed(done.dropped + done.compacted);
+        session.push(Message::assistant_structured(done.text.clone(), None));
+        Ok(done)
     }
 
     /// Dispatch the turn, handing back the stream and the session to append to.

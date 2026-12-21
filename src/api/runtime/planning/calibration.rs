@@ -652,7 +652,7 @@ impl CalibrationTrial {
             return Recorded(m);
         }
         if a.schedule
-            .is_some_and(|s| s.prefill_policy == crate::planning::PrefillPolicy::GraphCheckpoints)
+            .is_some_and(|s| s.prefill_policy.requires_metal())
             && a.prefill
                 .is_none_or(|stats| stats.fallback.is_some() || stats.adaptive_steps == 0)
         {

@@ -10,7 +10,7 @@ pub(crate) struct Scheduling {
     pub(crate) reuse_one_shot_contexts: bool,
     max_jobs: usize,
     max_bytes: usize,
-    pub(crate) prefill_policy: crate::planning::PrefillPolicy,
+    pub(crate) prefill_policy: Option<crate::planning::PrefillPolicy>,
     pub(crate) signals: Arc<crate::api::runtime::host::Signals>,
     pub(crate) scope: GpuPermitScope,
     pub(super) gpu: Option<Arc<super::compute::Device>>,

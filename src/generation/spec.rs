@@ -124,6 +124,17 @@ pub struct GenSpec {
     pub speculative: Option<crate::backend::common::speculative::SpeculativeMode>,
 }
 
+impl GenSpec {
+    pub(crate) fn plain_text(&self) -> bool {
+        self.grammar.is_none()
+            && self.output_mode == OutputMode::Text
+            && matches!(
+                self.speculative,
+                None | Some(crate::backend::common::speculative::SpeculativeMode::Off)
+            )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

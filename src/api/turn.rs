@@ -95,6 +95,7 @@ pub(super) enum PromptLookupRequest {
 pub(super) enum Invocation {
     Conversation,
     OneShot,
+    Blocking,
     CheckedJson,
 }
 
@@ -214,12 +215,6 @@ impl GenerationOptions {
     ) -> crate::planning::SchedulePlan {
         use crate::planning::PrefillRequest;
         let runtime = model.runtime();
-        let request = request.unwrap_or_else(|| PrefillRequest::Fixed(runtime.prefill_policy()));
-        let residency_generation = model.loaded().residency_generation();
-        let prefill = request != PrefillRequest::default()
-            && !matches!(request, PrefillRequest::Calibrated(r, _) if r.residency_generation != residency_generation)
-            && (matches!(request, PrefillRequest::Fixed(_))
-                || (!requires_restore && self.max_tokens.is_some_and(|n| n > 0)));
         let one_shot = invocation != Invocation::Conversation;
         let checked = invocation == Invocation::CheckedJson;
         let enabled = one_shot && runtime.reuse_one_shot_contexts();
@@ -227,6 +222,23 @@ impl GenerationOptions {
         let lookup = self.prompt_lookup.is_some();
         #[cfg(not(feature = "llama-prompt-lookup"))]
         let lookup = false;
+        let request = request.unwrap_or_else(|| {
+            if invocation == Invocation::Blocking
+                && !lookup
+                && !model.loaded().draft_configured
+                && model.loaded().header.is_some()
+                && runtime.automatic_prefill()
+            {
+                PrefillRequest::blocking()
+            } else {
+                PrefillRequest::Fixed(runtime.prefill_policy())
+            }
+        });
+        let residency_generation = model.loaded().residency_generation();
+        let prefill = request != PrefillRequest::default()
+            && !matches!(request, PrefillRequest::Calibrated(r, _) if r.residency_generation != residency_generation)
+            && (matches!(request, PrefillRequest::Fixed(_))
+                || (!requires_restore && self.max_tokens.is_some_and(|n| n > 0)));
         let candidate = (enabled || lookup)
             && cfg!(feature = "backend-llamacpp")
             && model.loaded().source.is_local()
@@ -237,14 +249,7 @@ impl GenerationOptions {
             runtime.apply_generation_defaults(&mut spec);
             spec
         });
-        let plain = spec.as_ref().is_some_and(|spec| {
-            spec.grammar.is_none()
-                && spec.output_mode == OutputMode::Text
-                && matches!(
-                    spec.speculative,
-                    None | Some(crate::backend::common::speculative::SpeculativeMode::Off)
-                )
-        });
+        let plain = spec.as_ref().is_some_and(GenSpec::plain_text);
         let mut plan = runtime.host_schedule();
         plan.runtime_prefill = runtime.prefill_policy();
         plan.residency_generation = residency_generation;
@@ -347,6 +352,7 @@ enum DraftPolicy {
 
 #[derive(Default)]
 pub(super) struct InvocationSchedule {
+    pub(super) blocking: bool,
     pub(super) prefill_request: Option<Box<crate::planning::PrefillRequest>>,
     priority: crate::Priority,
     priority_handle: std::sync::OnceLock<crate::planning::PriorityHandle>,
@@ -661,6 +667,8 @@ impl<'a> Turn<'a> {
             Invocation::Conversation
         } else if self.request_schema && self.require_full_context {
             Invocation::CheckedJson
+        } else if self.scheduling.blocking {
+            Invocation::Blocking
         } else {
             Invocation::OneShot
         };

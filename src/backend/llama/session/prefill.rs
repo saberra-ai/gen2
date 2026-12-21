@@ -6,7 +6,7 @@ pub(super) enum Batch {
     Fixed,
     Responsive(Option<NonZeroUsize>),
     Interruptible(NonZeroUsize),
-    FirstText(usize),
+    Bounded(usize),
     GraphCheckpoints,
 }
 
@@ -14,7 +14,8 @@ impl Batch {
     pub(super) fn scheduled(plan: SchedulePlan) -> Self {
         match (plan.prefill_policy, plan.adaptive_prefill_limit) {
             (PrefillPolicy::GraphCheckpoints, None) => Self::GraphCheckpoints,
-            (PrefillPolicy::FirstText, None) => Self::FirstText(plan.first_text_batch),
+            (PrefillPolicy::FirstText, None) => Self::Bounded(plan.first_text_batch),
+            (PrefillPolicy::Throughput, None) => Self::Bounded(512),
             (PrefillPolicy::Interruptible, Some(n)) => Self::Interruptible(n),
             (_, limit) => Self::Responsive(limit),
         }
@@ -23,7 +24,7 @@ impl Batch {
     pub(super) fn resolve(self, aligned: bool, supports_first_text: bool) -> Self {
         match self {
             _ if aligned => Self::Fixed,
-            Self::FirstText(_) if !supports_first_text => Self::Responsive(None),
+            Self::Bounded(_) if !supports_first_text => Self::Responsive(None),
             _ => self,
         }
     }
@@ -31,7 +32,7 @@ impl Batch {
     pub(super) fn limit(self, capacity: usize, responsive: usize) -> usize {
         match self {
             Self::Fixed | Self::GraphCheckpoints => responsive,
-            Self::FirstText(limit) => capacity.min(limit),
+            Self::Bounded(limit) => capacity.min(limit),
             Self::Interruptible(n) => responsive.min(n.get()),
             Self::Responsive(limit) => limit.map_or(responsive, |n| responsive.min(n.get())),
         }
@@ -46,7 +47,7 @@ impl Batch {
     ) -> usize {
         match self {
             Self::Fixed => capacity,
-            Self::FirstText(_) => PROBE_TOKENS.min(capacity),
+            Self::Bounded(_) => PROBE_TOKENS.min(capacity),
             Self::Responsive(_) | Self::Interruptible(_) | Self::GraphCheckpoints => {
                 let next = next_limit(count, elapsed, capacity);
                 if metal {
@@ -90,6 +91,20 @@ mod tests {
             assert_eq!(adaptive.limit(512, next), 4);
             assert_eq!(batch.resolve(true, metal).limit(512, 42), 42);
         }
+    }
+
+    #[test]
+    fn throughput_caps_native_work_and_resets_before_a_responsive_step() {
+        let plan = HostState::default()
+            .schedule()
+            .for_prefill(PrefillPolicy::Throughput, crate::Priority::Foreground);
+        let request = Batch::scheduled(plan);
+        let fast = request.resolve(false, true);
+        assert_eq!(fast.limit(2048, 8), 512);
+        assert_eq!(fast.limit(127, 8), 127);
+        assert_eq!(request.resolve(false, false).limit(512, 8), 8);
+        assert_eq!(request.resolve(true, true), Batch::Fixed);
+        assert_eq!(fast.after_step(512, 260_000, 512, true), PROBE_TOKENS);
     }
 
     #[test]

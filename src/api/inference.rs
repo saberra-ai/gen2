@@ -96,7 +96,23 @@ impl<'e> Inference<'e> {
 
     /// Run it and return the full outcome — text, stats, finish reason.
     pub fn run(self) -> Result<Completion> {
-        self.run_streaming(|_| {})
+        use crate::planning::{ControllerClock, PrefillRequest};
+        let (engine, mut session, (text, spec)) = self.build();
+        let policy = PrefillRequest::blocking();
+        let mut schedule = super::chat::Schedule::default();
+        if policy != PrefillRequest::default()
+            && spec.as_ref().map_or_else(
+                || engine.default_gen_spec().plain_text(),
+                GenSpec::plain_text,
+            )
+        {
+            let clock = ControllerClock::default();
+            let _ = clock.prefill_policy.set(policy);
+            schedule.clock = Some(clock.into());
+        }
+        let done = chat_with(engine, &mut session, (text, spec)).send_once(schedule, |_| {});
+        engine.forget(&session);
+        done
     }
 
     /// [`Self::run`], with `on_token` called per fragment.

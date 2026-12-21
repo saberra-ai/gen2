@@ -71,7 +71,7 @@ fn replay_prompt_partitions() -> Result<(), Box<dyn std::error::Error>> {
                 p.limit = size;
             }
             let batch = if shape.len() == 1 {
-                Batch::FirstText(crate::planning::FIRST_TEXT_BATCH)
+                Batch::Bounded(crate::planning::FIRST_TEXT_BATCH)
             } else {
                 Batch::Responsive(None)
             };

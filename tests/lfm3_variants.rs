@@ -198,3 +198,104 @@ fn lfm3_omni() -> gen2::Result<()> {
 fn lfm3_speech() -> gen2::Result<()> {
     probe(Work::Speech)
 }
+
+/// Compare actual controller submissions on a resident model. Keep both
+/// strategies on the same clock, prompt and context configuration.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires GEN2_LFM3_FIXTURES and Metal"]
+fn lfm3_blocking_prefill() -> gen2::Result<()> {
+    use gen2::planning::PrefillPolicy::{Responsive, Throughput};
+    let root = PathBuf::from(std::env::var_os("GEN2_LFM3_FIXTURES").unwrap());
+    let mut settings = gen2::advanced::generation::Settings::default();
+    settings.system.ctx_size = Some(2048);
+    settings.system.batch_size = Some(512);
+    settings.system.gpu_layers = Some(25);
+    let runtime = Runtime::builder()
+        .execution_history(8)
+        .settings(settings)
+        .build()?;
+    let model = runtime.load(root.join("LFM3-1.7B-Q4_K_M.gguf"))?;
+    assert_eq!(
+        model.info().offload.unwrap().backend.as_deref(),
+        Some("MTL")
+    );
+    let prompt = format!(
+        "{} Summarize this.",
+        "The river carried a boat past the old houses. ".repeat(42)
+    );
+    let request = || {
+        model
+            .generate(prompt.clone())
+            .greedy()
+            .reasoning(ThinkingMode::Off)
+            .max_tokens(8)
+    };
+    assert_eq!(request().explain_schedule().prefill_policy, Responsive);
+    assert_eq!(
+        request().explain_blocking_schedule().prefill_policy,
+        Throughput
+    );
+    for round in 0..=5 {
+        for fast in [round % 2 == 0, round % 2 != 0] {
+            let arm = if fast {
+                request()
+            } else {
+                request().prefill_policy(Responsive)
+            };
+            let expected = arm.explain_blocking_schedule().prefill_policy;
+            let reply = arm.run()?;
+            assert!(!reply.text().trim().is_empty());
+            let report = reply.execution_report().unwrap();
+            let tokens = report.prompt_tokens.unwrap() as usize;
+            assert!((256..=512).contains(&tokens), "{tokens}");
+            model.info(); // Wait for the controller to release the slot.
+            let analysis = runtime.explain_analyze(report.request_id).unwrap();
+            assert_eq!(analysis.schedule.unwrap().prefill_policy, expected);
+            let stats = analysis.prefill.unwrap();
+            if fast {
+                assert_eq!(stats.batch_tokens(), [tokens]);
+            } else {
+                assert!(stats.steps > 1);
+            }
+            let row = serde_json::json!({"round":round,"policy":expected,"tokens":tokens,
+                "steps":stats.steps,"max_batch":stats.max_adaptive_tokens,
+                "first_us":report.first_visible_us.unwrap(),"backend_us":report.backend_first_token_us.unwrap()});
+            eprintln!("LFM3_PREFILL {row}");
+        }
+    }
+    let reply = request().stream()?.finish()?;
+    let id = reply.execution_report().unwrap().request_id;
+    model.info();
+    assert_eq!(
+        runtime.schedule_plan(id).unwrap().prefill_policy,
+        Responsive
+    );
+    assert!(runtime.prefill_stats(id).unwrap().steps > 1);
+
+    // Respect both the native batch capacity and the remaining prompt.
+    let reply = model
+        .generate(prompt.repeat(2))
+        .greedy()
+        .max_tokens(1)
+        .run()?;
+    let report = reply.execution_report().unwrap();
+    model.info();
+    let stats = runtime.prefill_stats(report.request_id).unwrap();
+    let tokens = report.prompt_tokens.unwrap() as usize;
+    assert!((513..1024).contains(&tokens));
+    assert_eq!(stats.batch_tokens(), [512, tokens - 512]);
+
+    let mut signals = gen2::planning::HostSignals::at(Instant::now());
+    signals.power_saving = Some(true);
+    assert!(runtime.update_host_signals(signals));
+    assert_eq!(
+        request().explain_blocking_schedule().prefill_policy,
+        Responsive
+    );
+    let reply = request().run()?;
+    let id = reply.execution_report().unwrap().request_id;
+    model.info();
+    assert!(runtime.prefill_stats(id).unwrap().max_adaptive_tokens <= 8);
+    Ok(())
+}

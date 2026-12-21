@@ -402,11 +402,11 @@ In [12 paired launches per model](../benches/results/embedded/grammar/README.md#
 
 ## Preview an independent generation
 
-Call `explain_schedule()` on the same request you intend to run or stream. It reads the current host state without loading weights, tokenizing input, reserving a request ID or consuming a spare. It works with execution history off.
+Call `explain_blocking_schedule()` before `run()` or `text()` and `explain_schedule()` before `stream()`. Both read current host state without loading weights, tokenizing input, reserving a request ID or consuming a spare. They work with execution history off.
 
 ```rust
 let request = model.generate("Name a river in Egypt.").greedy().max_tokens(8);
-let preview = request.explain_schedule();
+let preview = request.explain_blocking_schedule();
 eprintln!("Policy {:?}   Expected allocation {:?}",
     preview.context_policy, preview.expected_context);
 let answer = request.run()?;
@@ -904,7 +904,9 @@ Use `gen2::model::RequestCapabilities::ADAPTIVE_PREFILL` with `require` during m
 
 ### Favor earlier text on a quiet device
 
-The default `Responsive` policy adapts long prompt batches to the step target. A short warm request can still go to the GPU in one batch. For an app that can tolerate longer waits during prefill, opt into `FirstText` when building the runtime.
+For independent, blocking text generation on macOS, Gen2 requests `PrefillPolicy::Throughput` when the app leaves prefill selection automatic. The llama.cpp backend can process up to 512 tokens at once on idle Metal, within native capacity. This also applies to blocking `Engine::infer` calls. Competing work, constrained host state or unsupported execution paths restore responsive sizing. The controller rechecks between batches. A newly arriving request can wait hundreds of milliseconds for a batch already in progress. Batch shape can change the generated tokens even under greedy sampling.
+
+Use `Runtime::builder().prefill_policy(PrefillPolicy::Responsive)` to keep smaller batches for blocking requests too. An explicit per-request preference takes precedence. When comparing forecast profiles, choose the same explicit policy for collecting measurements, previewing and running the request. Streaming and conversation turns still default to `Responsive`, which adapts long prompt batches to the step target. A short warm request can still go to the GPU in one batch. For an app that can tolerate longer waits during prefill, opt into `FirstText` when building the runtime.
 
 ```rust
 use gen2::{Runtime, planning::PrefillPolicy};

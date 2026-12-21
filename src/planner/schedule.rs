@@ -74,6 +74,10 @@ pub enum PrefillPolicy {
     /// batches can use up to 64 tokens even when that exceeds the step target.
     /// CPU-only inference requires a trial or calibrated profile for this sizing.
     FirstText,
+    /// Process up to 512 prompt tokens per call on uncontended foreground Metal.
+    /// A large call can hold the device for hundreds of milliseconds. Use
+    /// Responsive or Interruptible when a prompt must yield quickly.
+    Throughput,
     /// Ask adaptive text backends to yield after at most four prompt tokens,
     /// even on short warm turns. This can delay the first token. Native calls
     /// and fixed batches have no wall-time guarantee.
@@ -89,6 +93,22 @@ pub(crate) enum PrefillRequest {
     Fixed(PrefillPolicy),
     Trial(PrefillPolicy),
     Calibrated(PrefillReview, Duration),
+}
+
+impl PrefillPolicy {
+    pub(crate) fn requires_metal(self) -> bool {
+        matches!(self, Self::Throughput | Self::GraphCheckpoints)
+    }
+}
+
+impl PrefillRequest {
+    pub(crate) fn blocking() -> Self {
+        if cfg!(all(feature = "backend-llamacpp", target_os = "macos")) {
+            Self::Fixed(PrefillPolicy::Throughput)
+        } else {
+            Self::default()
+        }
+    }
 }
 
 impl Default for PrefillRequest {
@@ -505,8 +525,10 @@ impl SchedulePlan {
 
     pub(crate) fn for_prefill(mut self, policy: PrefillPolicy, priority: Priority) -> Self {
         self.requested = policy;
-        if policy == PrefillPolicy::GraphCheckpoints {
-            self.prefill_fallback = if option_env!("GEN2_METAL_CHECKPOINTS").is_none() {
+        if policy.requires_metal() {
+            self.prefill_fallback = if policy == PrefillPolicy::GraphCheckpoints
+                && option_env!("GEN2_METAL_CHECKPOINTS").is_none()
+            {
                 Some(PrefillFallback::Unsupported)
             } else if priority != Priority::Foreground || self.adaptive_prefill_limit.is_some() {
                 Some(PrefillFallback::Host)
@@ -715,7 +737,7 @@ impl PrefillStats {
     ) -> SchedulePlan {
         use PrefillFallback::*;
         if let PrefillRequest::Fixed(policy) = request {
-            if policy == PrefillPolicy::GraphCheckpoints {
+            if policy.requires_metal() {
                 let mut step = plan.for_prefill(policy, Priority::Foreground);
                 step.prefill_fallback = self.fallback.or(step.prefill_fallback).or_else(|| {
                     if !quiet {
@@ -807,23 +829,26 @@ impl PrefillStats {
 }
 
 #[test]
-fn graph_checkpoints_require_a_supported_uncontended_foreground_batch() {
+fn metal_policies_require_a_supported_uncontended_foreground_batch() {
+    for policy in [PrefillPolicy::GraphCheckpoints, PrefillPolicy::Throughput] {
+        check_metal_policy(policy);
+    }
+}
+
+#[cfg(test)]
+fn check_metal_policy(policy: PrefillPolicy) {
     use PrefillFallback::*;
     use PrefillPolicy::*;
     let normal = HostState::default().schedule();
-    let request = PrefillRequest::Fixed(GraphCheckpoints);
-    let available = option_env!("GEN2_METAL_CHECKPOINTS").is_some();
+    let request = PrefillRequest::Fixed(policy);
+    let available = policy == Throughput || option_env!("GEN2_METAL_CHECKPOINTS").is_some();
     let stats = PrefillStats::default();
     let step = |plan, quiet, window| stats.at_boundary(plan, request, quiet, || window);
     let warm = Some((2048, 42));
     let live = step(normal, true, warm);
     assert_eq!(
         live.prefill_policy,
-        if available {
-            GraphCheckpoints
-        } else {
-            Responsive
-        }
+        if available { policy } else { Responsive }
     );
     assert_eq!(live.prefill_fallback, (!available).then_some(Unsupported));
     let mut interrupted = stats;
@@ -834,7 +859,7 @@ fn graph_checkpoints_require_a_supported_uncontended_foreground_batch() {
     assert_eq!(
         normal
             .for_request(
-                PrefillRequest::Trial(GraphCheckpoints),
+                PrefillRequest::Trial(policy),
                 Priority::Foreground,
                 true,
                 Some(4)
@@ -854,10 +879,7 @@ fn graph_checkpoints_require_a_supported_uncontended_foreground_batch() {
         (step(normal, true, None), Unsupported),
         (step(normal, false, warm), Contention),
         (step(restricted, true, warm), Host),
-        (
-            normal.for_prefill(GraphCheckpoints, Priority::Background),
-            Host,
-        ),
+        (normal.for_prefill(policy, Priority::Background), Host),
     ] {
         assert_eq!(plan.prefill_policy, Responsive);
         assert_eq!(

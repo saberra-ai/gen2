@@ -88,6 +88,7 @@ impl super::PrefillPolicy {
             Self::FirstText => 2,
             Self::Interruptible => 3,
             Self::GraphCheckpoints => 4,
+            Self::Throughput => 5,
         }
     }
 }
