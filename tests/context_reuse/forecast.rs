@@ -85,7 +85,9 @@ fn predict(table: &Calibration, pooled: &Calibration, base: CalibrationKey) -> [
     assert!(table.estimate(base).is_none());
     [Some(false), Some(true), None].map(|hit| {
         let forecast = match hit {
-            Some(hit) => table.reply_forecast(base.for_generation(context(hit))),
+            Some(hit) => table.reply_forecast(
+                base.for_generation_delivery(context(hit), gen2::planning::Delivery::Complete),
+            ),
             None => pooled.reply_forecast(base),
         }
         .unwrap();
@@ -169,7 +171,7 @@ fn live_generation_forecast() {
                 .greedy()
                 .reasoning(ThinkingMode::Off)
                 .max_tokens(CAP as usize);
-            let preview = generation.explain_schedule();
+            let preview = generation.explain_blocking_schedule();
             assert_eq!(preview.context_policy, Some(ContextPolicy::TryReuse));
             let forecast = preview.generation_forecast(&table, base);
             let prediction = (pair >= TRAIN).then(|| {
@@ -184,7 +186,7 @@ fn live_generation_forecast() {
             if revoke {
                 discard_spare(&rt);
             }
-            let dispatch = generation.explain_schedule();
+            let dispatch = generation.explain_blocking_schedule();
             assert_eq!(dispatch.context_policy, Some(ContextPolicy::TryReuse));
             assert_eq!(dispatch.expected_context, Some(context(reused)));
             assert_eq!(preview.expected_context, Some(context(reused || revoke)));
@@ -215,7 +217,12 @@ fn live_generation_forecast() {
             };
             assert_eq!(
                 trial.recorded_key(),
-                Some(base.for_generation(context(reused)))
+                Some(
+                    base.for_generation_delivery(
+                        context(reused),
+                        gen2::planning::Delivery::Complete
+                    )
+                )
             );
             assert_eq!(cost.setup_us, analysis.load.unwrap().commits[0].elapsed_us);
             assert_eq!(
@@ -276,7 +283,10 @@ fn errors(run: &Capture, predispatch: bool) -> [[f64; 2]; 2] {
         assert_eq!(c.validation_us, 0);
         if pair < TRAIN {
             assert!(sample.preview.is_none());
-            let key = run.base.for_generation(context(sample.reused));
+            let key = run.base.for_generation_delivery(
+                context(sample.reused),
+                gen2::planning::Delivery::Complete,
+            );
             split.record(key, Measurement::Success(c)).unwrap();
             mixed.record(run.base, Measurement::Success(c)).unwrap();
             continue;

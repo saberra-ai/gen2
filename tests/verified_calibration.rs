@@ -616,7 +616,7 @@ fn native_one_shot_forecasts_stay_with_their_batch_policy() {
     let base = request().calibration_key(scope, "fixture").unwrap();
     let mut keys = vec![];
     for policy in [Responsive, Interruptible] {
-        let preview = generate(policy).explain_schedule();
+        let preview = generate(policy).explain_blocking_schedule();
         assert_eq!(preview.expected_context, Some(Reused));
         assert_eq!(preview.generation_forecast(&table, base), None);
         for _ in 0..30 {
@@ -629,7 +629,7 @@ fn native_one_shot_forecasts_stay_with_their_batch_policy() {
                 .reasoning(ThinkingMode::Off)
                 .max_tokens(1)
                 .prefill_policy(policy);
-            let plan = turn.explain_schedule();
+            let plan = turn.explain_blocking_schedule();
             assert_eq!(plan.expected_context, Some(Reused));
             let response = turn.run().unwrap();
             assert_eq!(response.text(), "apple");
@@ -650,7 +650,10 @@ fn native_one_shot_forecasts_stay_with_their_batch_policy() {
                 assert_eq!(stats.limited_requests, 0);
             }
             let key = trial.recorded_key().unwrap();
-            assert_eq!(key == base.for_generation(Reused), policy == Responsive);
+            assert_eq!(
+                key == base.for_generation_delivery(Reused, gen2::planning::Delivery::Complete),
+                policy == Responsive
+            );
             if !keys.contains(&key) {
                 keys.push(key);
             }
@@ -658,7 +661,7 @@ fn native_one_shot_forecasts_stay_with_their_batch_policy() {
     }
     assert_eq!(keys.len(), 2);
     for policy in [Responsive, Interruptible] {
-        let plan = generate(policy).explain_schedule();
+        let plan = generate(policy).explain_blocking_schedule();
         assert_eq!(
             plan.generation_forecast(&table, base).unwrap().successes,
             30
@@ -666,7 +669,7 @@ fn native_one_shot_forecasts_stay_with_their_batch_policy() {
     }
     assert_eq!(
         generate(FirstText)
-            .explain_schedule()
+            .explain_blocking_schedule()
             .generation_forecast(&table, base),
         None
     );
@@ -685,7 +688,10 @@ fn native_generation_records_its_own_report_after_a_later_retained_turn() {
     let fresh = || trial_request(&rt).calibration_trial(SCOPE).unwrap();
     let mut trial = fresh();
     let base = trial.key();
-    let created = base.for_generation(GenerationContext::Created);
+    let created = base.for_generation_delivery(
+        GenerationContext::Created,
+        gen2::planning::Delivery::Complete,
+    );
     let reply = trial
         .generate("Say hello in English")
         .unwrap()
@@ -718,7 +724,7 @@ fn native_generation_records_its_own_report_after_a_later_retained_turn() {
         None
     );
 
-    let mut table = Calibration::new(2);
+    let mut table = Calibration::new(3);
     let outcome = finish_trial(&mut trial, &mut table, true, Default::default());
     let analysis = rt.explain_analyze(report.request_id).unwrap();
     assert_eq!(
@@ -761,8 +767,10 @@ fn native_generation_records_its_own_report_after_a_later_retained_turn() {
         finish_trial(&mut cancelled, &mut table, false, Default::default()),
         TrialOutcome::Recorded(Measurement::Cancelled)
     );
-    assert_eq!(cancelled.recorded_key(), Some(created));
-    assert_eq!(table.estimate(created).unwrap().cancellations, 1);
+    let streamed = base.for_generation(GenerationContext::Created);
+    assert_eq!(cancelled.recorded_key(), Some(streamed));
+    assert_eq!(table.estimate(created).unwrap().cancellations, 0);
+    assert_ne!(created, streamed);
     assert_eq!(table.estimate(base).unwrap().cancellations, 0);
 }
 
@@ -1430,11 +1438,13 @@ fn verified_profiles_follow_effective_meta_prompt() {
     };
     let default = key(None);
     let disabled = key(Some(false));
-    assert_eq!(key(Some(true)), default);
+    let enabled = key(Some(true));
+    let implicit = env!("CARGO_PKG_VERSION_MAJOR") == "0";
+    assert_eq!(default, if implicit { enabled } else { disabled });
     assert_eq!(default.variant, disabled.variant);
     assert_eq!(default.environment, disabled.environment);
     assert_eq!(
-        default.workload == disabled.workload,
+        enabled.workload == disabled.workload,
         std::env::var("PIO_DISABLE_META_PROMPT").as_deref() == Ok("1")
     );
 }
@@ -2628,7 +2638,12 @@ fn withdrawn_context_records_the_actual_whole_reply_allocation() {
         .reasoning(ThinkingMode::Off)
         .max_tokens(32);
     assert!(generation.prepare_context().unwrap());
-    let initial = generation.explain_reply_forecast(&table, base);
+    let preview = generation.explain_for(gen2::planning::Delivery::Complete);
+    assert_eq!(
+        preview.schedule().prefill_policy,
+        gen2::planning::PrefillPolicy::Responsive
+    );
+    let initial = preview.forecast(&table, base);
     assert_eq!(initial.expected_context, Some(Reused));
     for thermal in [Some(Thermal::Fair), None] {
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -2654,7 +2669,10 @@ fn withdrawn_context_records_the_actual_whole_reply_allocation() {
     );
     assert_eq!(
         trial.recorded_key(),
-        Some(base.for_generation(Created).for_reply(32))
+        Some(
+            base.for_generation_delivery(Created, gen2::planning::Delivery::Complete)
+                .for_reply(32)
+        )
     );
     let id = result.execution_report().unwrap().request_id;
     let analysis = rt.explain_analyze(id).unwrap();
@@ -2666,5 +2684,10 @@ fn withdrawn_context_records_the_actual_whole_reply_allocation() {
         .greedy()
         .reasoning(ThinkingMode::Off)
         .max_tokens(32);
-    assert_eq!(next.explain_reply_forecast(&table, base), initial);
+    assert_eq!(
+        next.explain_for(gen2::planning::Delivery::Complete)
+            .forecast(&table, base),
+        initial
+    );
+    assert_eq!(preview.forecast(&table, base), initial);
 }

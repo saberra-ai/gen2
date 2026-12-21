@@ -1,6 +1,23 @@
+export type FailureKind =
+  | 'invalid_request' | 'unsupported' | 'resource_limit' | 'busy' | 'deadline_exceeded'
+  | 'load_cancelled' | 'load_failed' | 'backend_capacity' | 'generation_failed'
+  | 'validation_rejected' | 'conflict' | 'storage_failed' | 'other'
+
+export interface FailureDetails {
+  version: 1
+  status: number
+  failure_kind: string
+  failure_code: string | null
+  reasons: string[]
+  [key: string]: unknown
+}
+
 export class Gen2Error extends Error {
   constructor(message: string, code: number)
   readonly code: number
+  readonly failureKind: FailureKind
+  readonly failureCode: string | null
+  readonly details: FailureDetails | null
 }
 
 type ColdCosts = {
@@ -27,6 +44,7 @@ type CatalogModel = {
 )
 
 export interface Catalog {
+  version?: 1
   models: readonly CatalogModel[]
   workload_id?: string
   min_quality?: number
@@ -106,7 +124,8 @@ export interface ExecutionAnalysis {
   version: number
   report: ExecutionReport
   schedule: {
-    prefill_policy: 'Responsive' | 'FirstText' | 'Interruptible' | 'GraphCheckpoints'
+    prefill_policy: 'Responsive' | 'FirstText' | 'Interruptible' | 'GraphCheckpoints' | 'Throughput'
+    delivery?: 'Complete' | 'Stream'
     prefill_fallback?: string
     adaptive_prefill_limit: number | null
     prompt_lookup?: string
@@ -153,7 +172,9 @@ export interface Conversation {
     paused?: boolean
   }): Promise<void>
   stream(prompt: string, options?: StreamOptions): AsyncGenerator<string, void>
-  cancel(): Promise<boolean>
+  newSession(): Promise<Conversation>
+  invocation(): Promise<bigint | null>
+  cancel(token?: bigint | null): Promise<boolean>
   close(): Promise<void>
 }
 

@@ -143,7 +143,7 @@ fn complete(
     assert_eq!(plan.expected_context, Some(GenerationContext::Reused));
     let runtime = model.runtime();
     let window = meter.start();
-    let reply = request.run().unwrap();
+    let reply = request.stream().unwrap().finish().unwrap();
     let stats = runtime.stats();
     let reading = window.finish();
     assert_eq!(stats.active_sessions, 0);
@@ -595,7 +595,7 @@ fn check_selection(model: &Model, trials: &LookupCalibration, first: Duration, b
             width.is_none().then_some(LookupFallback::NoQualifiedWidth)
         );
         assert!(plan.lookup_trial.is_none());
-        let reply = request.run().unwrap();
+        let reply = request.stream().unwrap().finish().unwrap();
         assert_eq!(reply.text(), expected.replace("market", "castle"));
         let rt = model.runtime();
         assert_eq!(rt.stats().active_sessions, 0);

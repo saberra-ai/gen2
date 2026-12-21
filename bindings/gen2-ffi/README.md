@@ -345,6 +345,44 @@ give `"Unknown"` in place of a `Linear` duration. Check each load
 commit's `completion` for the actual attempt, including a recovery.
 An attempt denied at preview has no commit.
 
+## Negotiate v1 extensions
+
+Check `gen2_abi_version() == 1`. Resolve `gen2_v1_features` dynamically if
+you also support earlier v1 libraries. When present, check that
+`gen2_v1_schema_version() == 1` before opening a handle. Test the
+`GEN2_FEATURE_*` bits in [gen2.h](include/gen2.h) before resolving optional
+functions. Ignore unknown bits. Without the feature query, probe older
+extensions such as `wait` by symbol and use the original cancellation and
+error functions.
+
+A catalog may specify `"version": 1`. Omitting it selects v1. Validate
+the version of the explanation before loading. Ignore unknown report fields.
+The text event format stays unversioned. Check the poll status and payload
+together. The known finish reasons are `stop`, `length`, `tool_call`,
+`cancelled` and `content_filter`. Treat unknown terminal statuses as errors.
+
+With `GEN2_FEATURE_INVOCATION`, capture a token on the consumer thread
+after a successful start, before polling. A delayed callback can pass the
+handle and token to `gen2_v1_cancel_invocation`. A mismatched token returns
+`GEN2_IDLE` and leaves the current turn alone. A closed handle returns
+`GEN2_STALE`. Repeated requests are safe. Continue polling until the turn
+ends. Synchronize legacy `gen2_v1_cancel` calls with the next start.
+
+With `GEN2_FEATURE_ERROR_DETAILS`, call `gen2_v1_error_details` on the thread
+that received a negative status, before another failure on that thread.
+Use the same size query and buffer protocol as for reports. A memory
+refusal can produce this record.
+
+```json
+{"version":1,"status":-3,"failure_kind":"resource_limit","failure_code":"resource_limit","reasons":["MemoryLimit"]}
+```
+
+`status` preserves the ABI integer. `failure_kind` gives the Rust recovery
+category. `failure_code` preserves the specific code when available and is
+otherwise null. `reasons` holds the planner's refusal reasons. Treat unknown
+categories as `other` and avoid automatic retries. A positive `GEN2_BUSY`
+does not replace the last negative status.
+
 ## Compatibility
 
 | ABI | Host | Backend | Coverage |

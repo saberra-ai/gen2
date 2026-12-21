@@ -185,7 +185,7 @@ fn preview_never_claims_a_spare_or_overrides_a_host_veto() {
     };
     let run =
         |generation: gen2::model::Generation<'_>, word: &str, policy: ContextPolicy, hit: bool| {
-            let preview = generation.explain_schedule();
+            let preview = generation.explain_blocking_schedule();
             assert!(preview.one_shot);
             assert_eq!(preview.context_policy, Some(policy));
             let expected = (policy == ContextPolicy::TryReuse).then_some(if hit {

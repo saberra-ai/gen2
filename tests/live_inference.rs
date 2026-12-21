@@ -499,13 +499,8 @@ fn weather_tool() -> gen2::advanced::wire::ToolSpec {
     }
 }
 
-/// A conversation that outgrows the context window keeps working, and says so.
-///
-/// The engine sheds its oldest messages to make room; the session keeps the
-/// whole transcript and records how much fell out of the model's view. Nothing
-/// errors, and later turns still generate.
 #[test]
-fn a_session_survives_outgrowing_the_context_window() {
+fn a_session_preserves_the_transcript_on_context_overflow() {
     let Some(model) = test_model() else {
         eprintln!("SKIP: set PIO_TEST_MODEL to run live inference");
         return;
@@ -530,8 +525,16 @@ fn a_session_survives_outgrowing_the_context_window() {
             .user(format!("{filler} (turn {turn}). Reply in one sentence."))
             .max_tokens(48)
             .greedy()
-            .send()
-            .unwrap_or_else(|e| panic!("turn {turn} should still generate, got: {e}"));
+            .send();
+        let done = match done {
+            Err(e) if env!("CARGO_PKG_VERSION_MAJOR") != "0" => {
+                assert_eq!(e.code(), Some("context_overflow"));
+                assert_eq!(session.shed(), 0);
+                assert!(session.len() >= 2 * (turn - 1));
+                return;
+            }
+            other => other.unwrap_or_else(|e| panic!("turn {turn} failed: {e}")),
+        };
 
         shed_reported += done.dropped + done.compacted;
         assert!(
@@ -546,7 +549,7 @@ fn a_session_survives_outgrowing_the_context_window() {
         session.shed()
     );
 
-    // The transcript is complete: two messages per turn, nothing rewritten.
+    assert_eq!(env!("CARGO_PKG_VERSION_MAJOR"), "0");
     assert_eq!(session.len(), 12, "the session keeps every message");
 
     // And the divergence is visible rather than silent.

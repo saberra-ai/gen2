@@ -10,8 +10,8 @@ extern "C" {
 /* Each handle owns an independent mutable session.
  * Calls on different handles can run concurrently. Calls on one handle
  * serialize except while wait sleeps. Assign one consumer per handle. Another thread
- * may cancel or close. Synchronize between turns to avoid cancelling a
- * later turn. No callbacks. Keep the library loaded until all calls return.
+ * may cancel or close. Use cancel_invocation for delayed cancellation.
+ * No callbacks. Keep the library loaded until all calls return.
  *
  * Strings are NUL-terminated UTF-8, borrowed for one call. Supply exclusive
  * writable storage of cap bytes, or NULL with cap zero for a size query.
@@ -26,6 +26,17 @@ enum {
     GEN2_PANIC = -4, GEN2_RESOURCE = -5
 };
 uint32_t gen2_abi_version(void);
+/* Resolve features dynamically on older v1 libraries. When present, check
+ * schema_version == 1 before opening and test bits before resolving optional
+ * symbols. Ignore unknown bits. Without features, probe legacy symbols only. */
+enum {
+    GEN2_FEATURE_WAIT = 1 << 0, GEN2_FEATURE_NEW_SESSION = 1 << 1,
+    GEN2_FEATURE_GREEDY = 1 << 2, GEN2_FEATURE_PREPARE_MESSAGE = 1 << 3,
+    GEN2_FEATURE_PREPARE_OPENING = 1 << 4, GEN2_FEATURE_INVOCATION = 1 << 5,
+    GEN2_FEATURE_ERROR_DETAILS = 1 << 6, GEN2_FEATURE_PROMPT_LOOKUP = 1 << 7
+};
+uint64_t gen2_v1_features(void);
+uint32_t gen2_v1_schema_version(void);
 /* Open returns the handle in value. Open, explain, load and close can
  * block. Explain returns planner JSON. Load uses that frozen selection. */
 gen2_result gen2_v1_open(const char *gguf, uint64_t budget_mb, uint32_t context);
@@ -90,11 +101,21 @@ gen2_result gen2_v1_poll(uint64_t handle, char *out, size_t cap);
  * Zero checks immediately. IDLE means no active turn, STALE a closed handle.
  * Cancel and close remain available during wait. */
 gen2_result gen2_v1_wait(uint64_t handle, uint32_t timeout_ms);
+/* Legacy cancel targets the current turn. Synchronize it with subsequent starts. */
 gen2_result gen2_v1_cancel(uint64_t handle);
+/* GEN2_FEATURE_INVOCATION. After either start, the sole consumer can capture
+ * the nonzero token in value before polling. Pass this token to a canceller.
+ * IDLE means no active turn or token mismatch. STALE means a closed handle. */
+gen2_result gen2_v1_invocation(uint64_t handle);
+gen2_result gen2_v1_cancel_invocation(uint64_t handle, uint64_t token);
 /* Close invalidates the handle, requests cancellation and joins the worker. */
 gen2_result gen2_v1_close(uint64_t handle);
 /* Last negative status message on the calling thread. */
 gen2_result gen2_v1_error(char *out, size_t cap);
+/* GEN2_FEATURE_ERROR_DETAILS. Last negative status on this thread as JSON
+ * with version, status, failure_kind, nullable failure_code and reasons.
+ * IDLE before the first error. Neither error reader consumes the record. */
+gen2_result gen2_v1_error_details(char *out, size_t cap);
 #ifdef __cplusplus
 }
 #endif

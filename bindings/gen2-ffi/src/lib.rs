@@ -2,9 +2,10 @@
 mod catalog;
 use catalog::{Catalog, Plan};
 use gen2::{
-    Event, Model, Runtime, Session,
+    Event, FailureKind, Model, Runtime, Session,
     event::Canceller,
     model::ThinkingMode,
+    output::FinishReason,
     planning::{
         Candidate, DegradationPolicy, ExecutionReceipt, HostSignals, Pressure, Request, Task,
         Thermal,
@@ -42,44 +43,94 @@ const ERROR: i32 = -3;
 const PANIC: i32 = -4;
 const RESOURCE: i32 = -5;
 
-type Failure = (i32, String);
+const SCHEMA_VERSION: u32 = 1;
+const WAIT: u64 = 1;
+const NEW_SESSION: u64 = 1 << 1;
+const GREEDY: u64 = 1 << 2;
+const PREPARE_MESSAGE: u64 = 1 << 3;
+const PREPARE_OPENING: u64 = 1 << 4;
+const INVOCATION: u64 = 1 << 5;
+const ERROR_DETAILS: u64 = 1 << 6;
+const PROMPT_LOOKUP: u64 = 1 << 7;
+
+#[derive(Debug, serde::Serialize)]
+struct Failure {
+    version: u32,
+    status: i32,
+    failure_kind: &'static str,
+    failure_code: Option<String>,
+    reasons: Vec<gen2::planning::Reason>,
+    #[serde(skip)]
+    message: String,
+}
 type Result<T> = std::result::Result<T, Failure>;
-fn failure(e: impl ToString) -> Failure {
-    (ERROR, e.to_string())
+
+impl Failure {
+    fn new(status: i32, kind: FailureKind, message: impl ToString) -> Self {
+        Self {
+            version: SCHEMA_VERSION,
+            status,
+            failure_kind: kind.as_str(),
+            failure_code: None,
+            reasons: Vec::new(),
+            message: message.to_string().replace('\0', "\\0"),
+        }
+    }
+}
+impl From<gen2::Error> for Failure {
+    fn from(error: gen2::Error) -> Self {
+        let mut failure = Self::new(ERROR, error.failure_kind(), &error);
+        failure.failure_code = error.code().map(str::to_owned);
+        if let gen2::Error::Admission(refusal) = error {
+            failure.reasons = refusal.reasons().to_vec();
+        }
+        failure
+    }
+}
+impl From<serde_json::Error> for Failure {
+    fn from(error: serde_json::Error) -> Self {
+        Self::new(ERROR, FailureKind::Other, error)
+    }
+}
+fn invalid(message: impl ToString) -> Failure {
+    Failure::new(INVALID, FailureKind::InvalidRequest, message)
+}
+fn resource(message: impl ToString) -> Failure {
+    Failure::new(RESOURCE, FailureKind::ResourceLimit, message)
 }
 fn panic_error() -> Failure {
-    (PANIC, "worker panicked; close the handle".into())
+    Failure::new(
+        PANIC,
+        FailureKind::Other,
+        "worker panicked; close the handle",
+    )
 }
 fn status(code: i32) -> Reply {
     Reply { code, value: 0 }
 }
 
-thread_local! { static LAST: RefCell<String> = const { RefCell::new(String::new()) }; }
+thread_local! { static LAST: RefCell<Option<Failure>> = const { RefCell::new(None) }; }
 fn boundary(f: impl FnOnce() -> Result<Reply> + std::panic::UnwindSafe) -> Reply {
-    catch_unwind(|| match f() {
-        Ok(reply) => reply,
-        Err((code, message)) => {
-            LAST.replace(message.replace('\0', "\\0"));
-            status(code)
-        }
-    })
-    .unwrap_or_else(|_| {
-        LAST.try_with(|s| s.replace("native boundary panicked".into()))
-            .ok();
-        status(PANIC)
-    })
+    let error = match catch_unwind(f) {
+        Ok(Ok(reply)) => return reply,
+        Ok(Err(error)) => error,
+        Err(_) => Failure::new(PANIC, FailureKind::Other, "native boundary panicked"),
+    };
+    let code = error.status;
+    let _ = LAST.try_with(|s| s.replace(Some(error)));
+    status(code)
 }
 
 unsafe fn text(p: *const c_char) -> Result<String> {
     if p.is_null() {
-        return Err((INVALID, "null string".into()));
+        return Err(invalid("null string"));
     }
     // SAFETY: The host guarantees a readable terminated string for the call.
     let input = unsafe { CStr::from_ptr(p) }
         .to_str()
-        .map_err(|_| (INVALID, "invalid UTF-8".into()))?;
+        .map_err(|_| invalid("invalid UTF-8"))?;
     if input.is_empty() {
-        return Err((INVALID, "empty string".into()));
+        return Err(invalid("empty string"));
     }
     Ok(input.to_owned())
 }
@@ -91,7 +142,7 @@ struct Buffer {
 impl Buffer {
     unsafe fn new(out: *mut c_char, cap: usize) -> Result<Self> {
         if out.is_null() && cap != 0 {
-            return Err((INVALID, "null output".into()));
+            return Err(invalid("null output"));
         }
         Ok(Self { out, cap })
     }
@@ -211,6 +262,7 @@ impl Drop for Producer {
 }
 
 struct Worker {
+    invocation: u64,
     #[cfg(feature = "llama")]
     preparation: Option<Box<gen2::planning::QueuedMessage>>,
     cancel: Canceller,
@@ -225,6 +277,8 @@ impl Worker {
         tokens: u32,
         decoding: Decoding,
     ) -> Result<(Self, Option<ExecutionReceipt>)> {
+        static NEXT_INVOCATION: AtomicU64 = AtomicU64::new(1);
+        let invocation = next_id(&NEXT_INVOCATION)?;
         let session = conversation.session.clone();
         let (ready, setup) = mpsc::channel();
         let events = Arc::new(EventQueue::default());
@@ -249,20 +303,34 @@ impl Worker {
                 {
                     return Ok(());
                 }
-                let mut stream = turn.stream().map_err(failure)?;
+                let mut stream = turn.stream()?;
                 for e in stream.by_ref() {
-                    if let Event::TextDelta(text) = e.map_err(failure)?
+                    if let Event::TextDelta(text) = e?
                         && !tx.send((EVENT, serde_json::json!({"text":text}).to_string()))
                     {
                         return Ok(());
                     }
                 }
-                let response = stream.finish().map_err(failure)?;
+                let response = stream.finish()?;
+                if !matches!(
+                    response.finish_reason(),
+                    FinishReason::Stop
+                        | FinishReason::Length
+                        | FinishReason::ToolCall
+                        | FinishReason::Cancelled
+                        | FinishReason::ContentFilter
+                ) {
+                    return Err(Failure::new(
+                        ERROR,
+                        FailureKind::GenerationFailed,
+                        "unsuccessful terminal status",
+                    ));
+                }
                 let done = serde_json::json!({"finish":response.finish_reason().to_string()});
                 tx.send((DONE, done.to_string()));
                 Ok(())
             })
-            .map_err(|e| (RESOURCE, e.to_string()))?;
+            .map_err(resource)?;
         let Ok((cancel, receipt)) = setup.recv() else {
             let _ = thread.join();
             return Err(panic_error());
@@ -271,6 +339,7 @@ impl Worker {
             Self {
                 #[cfg(feature = "llama")]
                 preparation: conversation.preparation.take(),
+                invocation,
                 cancel,
                 events,
                 thread,
@@ -294,7 +363,11 @@ impl Conversation {
             }
             drop(state);
             self.active.take().unwrap().join()?;
-            return Err(failure("worker exited without terminal event"));
+            return Err(Failure::new(
+                ERROR,
+                FailureKind::GenerationFailed,
+                "worker exited without terminal event",
+            ));
         };
         if *code == DONE && !active.thread.is_finished() {
             return Ok(status(PENDING));
@@ -314,9 +387,13 @@ impl Conversation {
 
 type Slot = Arc<Mutex<Option<Conversation>>>;
 static HANDLES: LazyLock<Mutex<HashMap<u64, Slot>>> = LazyLock::new(Default::default);
-static NEXT: AtomicU64 = AtomicU64::new(1);
+fn next_id(counter: &AtomicU64) -> Result<u64> {
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| resource("identifiers exhausted"))
+}
 fn stale() -> Failure {
-    (STALE, "unknown handle".into())
+    Failure::new(STALE, FailureKind::InvalidRequest, "unknown handle")
 }
 fn access<T>(id: u64, f: impl FnOnce(&mut Conversation) -> Result<T>) -> Result<T> {
     let slot = HANDLES
@@ -332,6 +409,23 @@ fn access<T>(id: u64, f: impl FnOnce(&mut Conversation) -> Result<T>) -> Result<
 #[unsafe(no_mangle)]
 pub extern "C" fn gen2_abi_version() -> u32 {
     1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gen2_v1_features() -> u64 {
+    let mut flags = WAIT | NEW_SESSION | GREEDY | INVOCATION | ERROR_DETAILS;
+    if cfg!(feature = "llama") {
+        flags |= PREPARE_MESSAGE | PREPARE_OPENING;
+    }
+    if cfg!(feature = "llama-prompt-lookup") {
+        flags |= PROMPT_LOOKUP;
+    }
+    flags
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gen2_v1_schema_version() -> u32 {
+    SCHEMA_VERSION
 }
 
 /// # Safety
@@ -380,13 +474,10 @@ fn register(plan: Arc<Plan>, model: Option<Model>, load_report: Option<Arc<str>>
         preparation: None,
         active: None,
     })));
-    let id = NEXT
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .map_err(|_| (RESOURCE, "handles exhausted".into()))?;
+    static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+    let id = next_id(&NEXT_HANDLE)?;
     let mut handles = HANDLES.lock().unwrap();
-    handles
-        .try_reserve(1)
-        .map_err(|e| (RESOURCE, e.to_string()))?;
+    handles.try_reserve(1).map_err(resource)?;
     handles.insert(id, slot);
     Ok(Reply {
         code: OK,
@@ -401,8 +492,8 @@ pub unsafe extern "C" fn gen2_v1_explain(id: u64, out: *mut c_char, cap: usize) 
     boundary(|| {
         access(id, |c| {
             let buf = unsafe { Buffer::new(out, cap) }?;
-            let plan = c.plan.request.explain_detailed().map_err(failure)?;
-            Ok(buf.write(OK, &serde_json::to_string(&plan).map_err(failure)?))
+            let plan = c.plan.request.explain_detailed()?;
+            Ok(buf.write(OK, &serde_json::to_string(&plan)?))
         })
     })
 }
@@ -413,8 +504,8 @@ pub extern "C" fn gen2_v1_load(id: u64) -> Reply {
         access(id, |c| {
             if c.model.is_none() {
                 let report = c.plan.request.load_with_policy(&c.plan.policy);
-                c.load_report = Some(serde_json::to_string(&report).map_err(failure)?.into());
-                c.model = Some(report.result.map_err(failure)?);
+                c.load_report = Some(serde_json::to_string(&report)?.into());
+                c.model = Some(report.result?);
             }
             Ok(status(OK))
         })
@@ -450,7 +541,7 @@ pub struct HostSample {
 pub extern "C" fn gen2_v1_signals(id: u64, sample: HostSample) -> Reply {
     boundary(|| {
         access(id, |c| {
-            let invalid = || (INVALID, "invalid host signal".to_owned());
+            let invalid = || invalid("invalid host signal");
             if sample.power_saving > 1 || sample.foreground > 1 || sample.paused > 1 {
                 return Err(invalid());
             }
@@ -496,7 +587,7 @@ pub unsafe extern "C" fn gen2_v1_report(id: u64, out: *mut c_char, cap: usize) -
             let Some(report) = c.latest.as_ref().and_then(ExecutionReceipt::report) else {
                 return Ok(status(IDLE));
             };
-            Ok(buf.write(OK, &serde_json::to_string(report).map_err(failure)?))
+            Ok(buf.write(OK, &serde_json::to_string(report)?))
         })
     })
 }
@@ -521,7 +612,7 @@ pub unsafe extern "C" fn gen2_v1_explain_analyze(id: u64, out: *mut c_char, cap:
                     else {
                         return Ok(status(IDLE));
                     };
-                    serde_json::to_string(&analysis).map_err(failure)?
+                    serde_json::to_string(&analysis)?
                 }
             };
             let reply = buf.write(OK, &json);
@@ -586,9 +677,7 @@ pub unsafe extern "C" fn gen2_v1_preparation(id: u64, out: *mut c_char, cap: usi
             if let Some(work) = &mut c.preparation {
                 return Ok(match work.try_finish() {
                     None => status(PENDING),
-                    Some(report) => {
-                        buf.write(OK, &serde_json::to_string(&report).map_err(failure)?)
-                    }
+                    Some(report) => buf.write(OK, &serde_json::to_string(&report)?),
                 });
             }
             #[cfg(not(feature = "llama"))]
@@ -634,7 +723,7 @@ pub unsafe extern "C" fn gen2_v1_start_greedy(
         #[cfg(feature = "llama-prompt-lookup")]
         us => Decoding::Lookup(std::time::Duration::from_micros(us.into())),
         #[cfg(not(feature = "llama-prompt-lookup"))]
-        _ => return boundary(|| Err((INVALID, "prompt lookup unavailable in this build".into()))),
+        _ => return boundary(|| Err(invalid("prompt lookup unavailable in this build"))),
     };
     unsafe { start(id, prompt, tokens, decoding) }
 }
@@ -649,10 +738,7 @@ unsafe fn start(id: u64, prompt: *const c_char, tokens: u32, decoding: Decoding)
                 return Ok(status(IDLE));
             };
             if tokens == 0 || c.plan.output_limit.is_some_and(|limit| tokens > limit) {
-                return Err((
-                    INVALID,
-                    "token limit outside the declared output range".into(),
-                ));
+                return Err(invalid("token limit outside the declared output range"));
             }
             let (worker, receipt) =
                 Worker::start(model.clone(), c, unsafe { text(prompt) }?, tokens, decoding)?;
@@ -687,12 +773,39 @@ pub extern "C" fn gen2_v1_wait(id: u64, timeout_ms: u32) -> Reply {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gen2_v1_invocation(id: u64) -> Reply {
+    boundary(|| {
+        access(id, |c| {
+            Ok(match &c.active {
+                Some(worker) => Reply {
+                    code: OK,
+                    value: worker.invocation,
+                },
+                None => status(IDLE),
+            })
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gen2_v1_cancel_invocation(id: u64, invocation: u64) -> Reply {
+    cancel(id, Some(invocation))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gen2_v1_cancel(id: u64) -> Reply {
+    cancel(id, None)
+}
+
+fn cancel(id: u64, invocation: Option<u64>) -> Reply {
     boundary(|| {
         access(id, |c| {
             let Some(worker) = &c.active else {
                 return Ok(status(IDLE));
             };
+            if invocation.is_some_and(|i| i != worker.invocation) {
+                return Ok(status(IDLE));
+            }
             worker.cancel.cancel();
             Ok(status(OK))
         })
@@ -723,7 +836,20 @@ pub extern "C" fn gen2_v1_close(id: u64) -> Reply {
 pub unsafe extern "C" fn gen2_v1_error(out: *mut c_char, cap: usize) -> Reply {
     boundary(|| {
         let buf = unsafe { Buffer::new(out, cap) }?;
-        Ok(LAST.with(|s| buf.write(OK, &s.borrow())))
+        Ok(LAST.with(|s| buf.write(OK, s.borrow().as_ref().map_or("", |e| &e.message))))
+    })
+}
+
+/// # Safety
+/// out must be writable for cap bytes or null for a size query.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_error_details(out: *mut c_char, cap: usize) -> Reply {
+    boundary(|| {
+        let buf = unsafe { Buffer::new(out, cap) }?;
+        LAST.with(|s| match s.borrow().as_ref() {
+            None => Ok(status(IDLE)),
+            Some(error) => Ok(buf.write(OK, &serde_json::to_string(error)?)),
+        })
     })
 }
 
@@ -741,7 +867,7 @@ mod tests {
             let reply = events.wait_locked(state, Duration::from_secs(30));
             let _ = sent.send(match reply {
                 Ok(reply) => reply.code,
-                Err((code, _)) => code,
+                Err(error) => error.status,
             });
         });
         parked.recv().unwrap();

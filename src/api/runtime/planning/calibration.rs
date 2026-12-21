@@ -555,9 +555,13 @@ impl CalibrationTrial {
         let outcome = self.assess(a, accepted, energy, kind);
         let key = a.schedule.map_or(self.key, |s| s.prefill_key(self.key));
         let key = if kind.one_shot() {
-            key.for_generation(
+            let Some(delivery) = a.schedule.and_then(|s| s.delivery) else {
+                return (key, TrialOutcome::Skipped(TrialSkip::Unsupported));
+            };
+            key.for_generation_delivery(
                 a.generation_context()
                     .unwrap_or(GenerationContext::Unobserved),
+                delivery,
             )
         } else {
             key
@@ -1373,7 +1377,7 @@ mod tests {
             .unwrap()
             .host
             .schedule()
-            .for_generation(true, true, true)
+            .for_generation(true, true, true, Some(crate::planning::Delivery::Stream))
             .for_prefill(PrefillPolicy::FirstText, crate::Priority::Foreground);
         plan.expected_context = Some(GenerationContext::Created);
         a.schedule = Some(plan);
@@ -1440,9 +1444,11 @@ mod tests {
         let bucket = std::num::NonZeroU32::new(4);
         let kind = TrialKind::GenerationReply(bucket);
         let plan = a.schedule.unwrap().host.schedule();
-        a.schedule = Some(plan.for_generation(true, false, true));
+        a.schedule =
+            Some(plan.for_generation(true, false, true, Some(crate::planning::Delivery::Stream)));
         assert_eq!(kind.input_bucket(&a), None);
-        let mut eligible = plan.for_generation(true, true, true);
+        let mut eligible =
+            plan.for_generation(true, true, true, Some(crate::planning::Delivery::Stream));
         eligible.expected_context = Some(GenerationContext::Created);
         a.schedule = Some(eligible);
         assert_eq!(kind.input_bucket(&a), bucket);
@@ -1522,7 +1528,7 @@ mod tests {
                 .unwrap()
                 .host
                 .schedule()
-                .for_generation(true, true, true)
+                .for_generation(true, true, true, Some(crate::planning::Delivery::Stream))
                 .for_prefill(policy, crate::Priority::Foreground);
             plan.expected_context = Some(GenerationContext::Created);
             a.schedule = Some(plan);

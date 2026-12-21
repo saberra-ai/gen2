@@ -177,6 +177,12 @@ impl Runtime {
 
     /// Inspect local text inference without loading weights or changing residency.
     pub fn explain_load(&self, path: impl AsRef<Path>) -> Result<crate::planning::LoadPreview> {
+        let path = path.as_ref();
+        if self.uses_gguf_planner(path) {
+            return self
+                .direct_request(path, None, super::ModelSourceKind::LocalFile)?
+                .direct_preview();
+        }
         let report = self.inspect_local_admission(path)?;
         Ok(crate::planning::LoadSnapshot::capture(
             report.plan,

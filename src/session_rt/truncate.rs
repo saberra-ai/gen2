@@ -91,7 +91,11 @@ impl ColdStart {
 
             let mut removed = 0usize;
             while removed < est_remove && messages.len() > 2 {
-                removed += drop_oldest_round(&mut messages, remove_idx);
+                let count = drop_oldest_round(&mut messages, remove_idx);
+                if count == 0 {
+                    break;
+                }
+                removed += count;
             }
 
             token_count = tokenizer.count_tokens(&messages)?;
@@ -171,9 +175,8 @@ impl WarmStart {
         // Phase 3: validate it actually fits.
         let final_count = tokenizer.count_tokens(&working)?;
         if final_count > ctx_limit {
-            return Err(ExecError::Other(anyhow::anyhow!(
-                "conversation too long even after compaction (ctx_limit={})",
-                ctx_limit
+            return Err(ExecError::ContextOverflow(format!(
+                "conversation too long after compaction ({final_count} tokens, limit {ctx_limit})"
             )));
         }
 
@@ -363,6 +366,19 @@ mod tests {
         assert_eq!(messages.len(), 2);
     }
 
+    #[test]
+    fn cold_trimming_stops_when_the_oldest_round_cannot_be_removed() {
+        let messages = vec![tool_call("c1"), tool_result("c1"), user("keep")];
+        let outcome = ColdStart::apply_with_limit(
+            Arc::new(UniformTokenizer { per_message: 10 }),
+            5,
+            messages.clone(),
+        )
+        .unwrap();
+        assert_eq!(outcome.messages, messages);
+        assert_eq!(outcome.dropped, 0);
+    }
+
     /// Parallel calls are one round and go together.
     #[test]
     fn parallel_calls_are_dropped_as_one_round() {
@@ -439,8 +455,6 @@ mod tests {
 
     #[test]
     fn cold_start_drops_oldest_non_system() {
-        // 10 messages @ 100 tokens each = 1000. ctx_size=500, max_tokens=16
-        // → gen_reserve = 125 (ctx_size/4), ctx_limit=375. Needs to fit in 3 messages (~300).
         let tok = Arc::new(UniformTokenizer { per_message: 100 }) as Arc<dyn SessionTokenizer>;
         let mut msgs = vec![system("sys")];
         for i in 0..10 {
@@ -453,8 +467,6 @@ mod tests {
             out.messages.first().map(|m| m.role.as_str()),
             Some("system")
         );
-        // ctx_limit = 500 - generation_reserve(500, Some(16)) = 500 - 64 = 436
-        // Must fit: messages.len() * 100 <= 436  →  len <= 4
         assert!(out.messages.len() <= 4);
     }
 
@@ -467,7 +479,6 @@ mod tests {
         }
         let out = WarmStart::apply(tok, &settings_with_max(Some(16)), 500, msgs).unwrap();
         assert!(out.dropped > 0);
-        // ctx_limit = 500 - 64 = 436, 100 tokens/msg → len <= 4
         assert!(out.messages.len() <= 4);
     }
 
@@ -479,6 +490,6 @@ mod tests {
         }) as Arc<dyn SessionTokenizer>;
         let msgs = vec![system("sys"), user("hi")];
         let err = WarmStart::apply(tok, &settings_with_max(Some(16)), 128, msgs).unwrap_err();
-        assert!(format!("{:?}", err).contains("too long"));
+        assert!(matches!(err, ExecError::ContextOverflow(_)));
     }
 }

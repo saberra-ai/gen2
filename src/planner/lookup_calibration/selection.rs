@@ -150,6 +150,10 @@ impl LookupSnapshot {
             Some(Priority)
         } else if requires_restore
             || self.one_shot != plan.one_shot
+            || self
+                .scope
+                .as_ref()
+                .is_some_and(|s| s.delivery != plan.delivery)
             || (self.one_shot && plan.expected_context != Some(GenerationContext::Reused))
         {
             Some(Context)
@@ -228,6 +232,7 @@ mod tests {
             host: plan.host,
             output: Output::Fixed(16),
             scope: Some(Scope {
+                delivery: plan.delivery,
                 policy: plan.prefill_policy,
                 batches: vec![38],
                 reuse: if plan.one_shot {
@@ -415,9 +420,12 @@ mod tests {
 
     #[test]
     fn measured_width_is_bound_to_the_dispatch_environment() {
-        let mut plan = HostState::default()
-            .schedule()
-            .for_generation(true, true, true);
+        let mut plan = HostState::default().schedule().for_generation(
+            true,
+            true,
+            true,
+            Some(crate::planning::Delivery::Stream),
+        );
         plan.expected_context = Some(GenerationContext::Reused);
         plan.prompt_lookup = Some(PromptLookupPolicy::TryLookup);
         let mut profile = qualified(plan, 0);
@@ -440,6 +448,9 @@ mod tests {
         };
         assert_eq!(choose(&profile, plan), None);
         let mut changed = plan;
+        changed.delivery = Some(crate::planning::Delivery::Complete);
+        assert_eq!(choose(&profile, changed), Some(LookupFallback::Context));
+        changed = plan;
         changed.expected_context = Some(GenerationContext::Created);
         assert_eq!(choose(&profile, changed), Some(LookupFallback::Context));
         changed = plan;
@@ -461,7 +472,8 @@ mod tests {
         let mut plan = HostState::default().schedule();
         plan.prompt_lookup = Some(PromptLookupPolicy::TryLookup);
         let conversation = qualified(plan, 13);
-        let mut generated = plan.for_generation(true, true, true);
+        let mut generated =
+            plan.for_generation(true, true, true, Some(crate::planning::Delivery::Stream));
         generated.expected_context = Some(GenerationContext::Reused);
         let independent = qualified(generated, 0);
         for (profile, mut dispatch, restore) in [

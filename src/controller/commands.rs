@@ -143,8 +143,14 @@ fn attempt_load(
     let concurrent = state.config.max_active_chats;
     let memory_plan = if planned {
         Some(
-            crate::residency_policy::plan_approved_gguf(&model_path, &settings, concurrent, budget)
-                .map_err(LoadAttemptError::Plan)?,
+            crate::residency_policy::plan_approved_gguf(
+                &model_path,
+                mmproj_path.as_deref(),
+                &settings,
+                concurrent,
+                budget,
+            )
+            .map_err(LoadAttemptError::Plan)?,
         )
     } else {
         crate::residency_policy::plan_gguf(
@@ -589,6 +595,36 @@ fn finish_model_load(state: &mut ControllerState, loaded_file_bytes: Option<u64>
     state.loaded_model_file_bytes = loaded_file_bytes;
 }
 
+fn load_planned_model(
+    state: &mut ControllerState,
+    model_path: std::path::PathBuf,
+    mmproj_path: Option<std::path::PathBuf>,
+    settings: crate::engine::Settings,
+    resp: std::sync::mpsc::Sender<crate::Result<()>>,
+) -> ControlFlow {
+    state.request_caps = None;
+    save_all_chat_kv(state);
+    state.cache_model = state.cache.model_key(&model_path);
+    let mut bytes = None;
+    let result = attempt_load(
+        state,
+        model_path,
+        mmproj_path,
+        settings,
+        None,
+        None,
+        None,
+        true,
+        &mut bytes,
+    )
+    .map_err(|err| err.into_planned(|error| format!("{error:?}")));
+    if result.is_ok() {
+        finish_model_load(state, bytes);
+    }
+    let _ = resp.send(result);
+    ControlFlow::Continue
+}
+
 fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> ControlFlow {
     state.release_spare();
     match cmd {
@@ -596,21 +632,13 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
             model_path,
             settings,
             resp,
-        } => {
-            state.request_caps = None;
-            save_all_chat_kv(state);
-            state.cache_model = state.cache.model_key(&model_path);
-            let mut bytes = None;
-            let result = attempt_load(
-                state, model_path, None, settings, None, None, None, true, &mut bytes,
-            )
-            .map_err(|err| err.into_planned(|error| format!("{error:?}")));
-            if result.is_ok() {
-                finish_model_load(state, bytes);
-            }
-            let _ = resp.send(result);
-            ControlFlow::Continue
-        }
+        } => load_planned_model(state, model_path, None, settings, resp),
+        ControllerCmd::LoadPlannedModelWithProjector {
+            model_path,
+            mmproj_path,
+            settings,
+            resp,
+        } => load_planned_model(state, model_path, Some(mmproj_path), settings, resp),
         ControllerCmd::LoadModel {
             model_path,
             mmproj_path,
@@ -1814,6 +1842,7 @@ pub(super) fn dispatch_immediate(
 ) -> ControlFlow {
     match cmd {
         ControllerCmd::LoadPlannedModel { .. }
+        | ControllerCmd::LoadPlannedModelWithProjector { .. }
         | ControllerCmd::LoadModel { .. }
         | ControllerCmd::ApplySettings { .. }
         | ControllerCmd::LoadEmbedder { .. }

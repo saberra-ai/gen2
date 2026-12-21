@@ -24,10 +24,13 @@ pub fn build_prompt_context(persona: Option<Persona>, include_meta: bool) -> Pro
     }
 }
 
-/// llama.cpp and ONNX honor the legacy process override. Resolve it the
-/// same way when identifying a calibration workload and rendering a turn.
+fn meta_for_version(major: &str, configured: Option<bool>) -> bool {
+    configured.unwrap_or(major == "0")
+}
+
 pub(crate) fn include_meta(configured: Option<bool>) -> bool {
-    configured.unwrap_or(true) && env::var("PIO_DISABLE_META_PROMPT").as_deref() != Ok("1")
+    meta_for_version(env!("CARGO_PKG_VERSION_MAJOR"), configured)
+        && env::var("PIO_DISABLE_META_PROMPT").as_deref() != Ok("1")
 }
 
 pub fn build_meta_prompt() -> String {
@@ -81,17 +84,13 @@ pub fn merge_prompts(
     sections.join("\n\n")
 }
 
-/// Compute how many tokens to reserve for generation output.
-/// Uses `max_tokens` when set, otherwise 25% of context. Clamped to [1, ctx_size/2].
-/// For very small contexts (< 128 tokens), the minimum is lowered to avoid
-/// a `clamp` panic where min > max.
+/// Ordinary turns reserve up to half the window. A small explicit output
+/// cap takes precedence over the default reserve.
 pub fn generation_reserve(ctx_size: usize, max_tokens: Option<usize>) -> usize {
-    let half = ctx_size / 2;
-    let min_reserve = half.min(64); // never panic: min ≤ max
-    let default = ctx_size / 4;
+    let default = (ctx_size / 4).max(64);
     max_tokens
         .unwrap_or(default)
-        .clamp(min_reserve.max(1), half.max(1))
+        .clamp(1, (ctx_size / 2).max(1))
 }
 
 #[cfg(test)]
@@ -168,9 +167,9 @@ mod tests {
     }
 
     #[test]
-    fn generation_reserve_clamp_min() {
-        // max_tokens = 10, but min is 64
-        assert_eq!(generation_reserve(4096, Some(10)), 64);
+    fn a_small_output_cap_never_needs_the_default_minimum() {
+        assert_eq!(generation_reserve(4096, Some(10)), 10);
+        assert_eq!(generation_reserve(2048, Some(4)), 4);
     }
 
     #[test]
@@ -194,9 +193,8 @@ mod tests {
     #[test]
     fn generation_reserve_very_tiny_context() {
         // 64 ctx: this used to panic with clamp(64, 32) where min > max.
-        // Now: half=32, min_reserve=min(32,64)=32, default=16, 16.clamp(32,32)=32
         assert_eq!(generation_reserve(64, None), 32);
-        assert_eq!(generation_reserve(64, Some(10)), 32);
+        assert_eq!(generation_reserve(64, Some(10)), 10);
         assert_eq!(generation_reserve(64, Some(100)), 32);
     }
 
@@ -210,6 +208,25 @@ mod tests {
     #[test]
     fn generation_reserve_one_context() {
         assert_eq!(generation_reserve(1, None), 1);
+    }
+
+    #[test]
+    fn standalone_and_pio_render_distinct_defaults_at_the_major_version_boundary() {
+        let meta = build_meta_prompt();
+        let render = |major, configured| {
+            let prefix = if meta_for_version(major, configured) {
+                &meta
+            } else {
+                ""
+            };
+            merge_prompts(prefix, Some("Write briefly."), None)
+        };
+        let standalone = render("1", None);
+        assert_eq!(standalone.trim(), "# User instructions\nWrite briefly.");
+        assert_eq!(render("0", Some(false)), standalone);
+        let legacy = render("0", None);
+        assert!(legacy.contains("Pio Chat"));
+        assert_eq!(legacy, render("1", Some(true)));
     }
 
     #[test]

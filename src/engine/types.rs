@@ -470,7 +470,7 @@ pub struct DFlash2Config {
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct PromptSettings {
     pub system_prompt: Option<String>,
-    /// Include device/date meta prompt in system message. Defaults to true when None.
+    /// Include the Pio identity, device and date. Defaults on in 0.x and off from 1.0.
     pub include_meta: Option<bool>,
 }
 

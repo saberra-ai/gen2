@@ -53,7 +53,7 @@ mod voice;
 // registry entry, and one-shot `Generation` is a `Chat` on a session it
 // throws away.
 pub use embed::{Embedder, Reranker, UtilityMemoryPlan};
-pub use error::{Error, Result};
+pub use error::{Error, FailureKind, Result};
 pub use event::{Event, EventStream};
 pub use generation::Generation;
 pub use input::Input;

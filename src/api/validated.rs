@@ -125,6 +125,15 @@ pub enum ValidationError {
 }
 
 impl ValidationError {
+    /// Preserve the cause of a dispatch failure and distinguish a rejected response.
+    pub fn failure_kind(&self) -> crate::FailureKind {
+        match self {
+            Self::Generation(error) => error.failure_kind(),
+            Self::UnsupportedSchema | Self::InvalidTools => crate::FailureKind::InvalidRequest,
+            Self::Rejected { .. } => crate::FailureKind::ValidationRejected,
+        }
+    }
+
     /// The original generation, if one was produced.
     pub fn response(&self) -> Option<&Response> {
         match self {

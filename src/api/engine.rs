@@ -1005,10 +1005,18 @@ impl EngineBuilder {
         if let Some(model_path) = self.model_path {
             if self.planned {
                 let (resp, rx) = channel();
-                engine.send(ControllerCmd::LoadPlannedModel {
-                    model_path,
-                    settings,
-                    resp,
+                engine.send(match self.mmproj_path {
+                    Some(mmproj_path) => ControllerCmd::LoadPlannedModelWithProjector {
+                        model_path,
+                        mmproj_path,
+                        settings,
+                        resp,
+                    },
+                    None => ControllerCmd::LoadPlannedModel {
+                        model_path,
+                        settings,
+                        resp,
+                    },
                 })?;
                 rx.recv().map_err(|_| Error::ControllerGone)??;
             } else {

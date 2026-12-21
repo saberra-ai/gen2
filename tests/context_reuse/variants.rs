@@ -95,7 +95,7 @@ fn train_generation(
             .greedy()
             .reasoning(ThinkingMode::Off)
             .max_tokens(1);
-        let plan = turn.explain_schedule();
+        let plan = turn.explain_blocking_schedule();
         assert_eq!(plan.expected_context, Some(context));
         assert!(plan.generation_forecast(table, variant.key).is_none());
         let reply = turn.run().unwrap();
@@ -108,7 +108,11 @@ fn train_generation(
         let cost = record(&mut trial, table);
         assert_eq!(
             trial.recorded_key(),
-            Some(variant.key.for_generation(context))
+            Some(
+                variant
+                    .key
+                    .for_generation_delivery(context, gen2::planning::Delivery::Complete)
+            )
         );
         samples.push(
             json!({"i":i, "request":report.request_id, "input":report.prompt_tokens,
@@ -274,11 +278,15 @@ fn verified_forecast_matrix() {
                 .greedy()
                 .reasoning(ThinkingMode::Off)
                 .max_tokens(1);
-            let plan = turn.explain_schedule();
+            let plan = turn.explain_blocking_schedule();
             assert_eq!(plan.expected_context, Some(context));
             for source in &variants {
                 let qualified = table
-                    .reply_forecast(source.key.for_generation(context))
+                    .reply_forecast(
+                        source
+                            .key
+                            .for_generation_delivery(context, gen2::planning::Delivery::Complete),
+                    )
                     .unwrap();
                 assert_eq!(qualified.successes, TRAIN);
                 let predicted = plan.generation_forecast(&table, source.key);

@@ -81,6 +81,7 @@ pub use selection::{LookupFallback, LookupLimits, LookupSelection};
 
 #[derive(Debug, Clone, PartialEq)]
 struct Scope {
+    delivery: Option<super::Delivery>,
     policy: PrefillPolicy,
     batches: Vec<usize>,
     reuse: KvReuse,
@@ -235,8 +236,10 @@ impl LookupCalibration {
             self.last = Some(newest);
             return Err(invalid());
         }
+        let schedule = a.schedule.ok_or_else(invalid)?;
         let scope = Scope {
-            policy: a.schedule.ok_or_else(invalid)?.prefill_policy,
+            delivery: schedule.delivery,
+            policy: schedule.prefill_policy,
             batches: a.prefill.unwrap_or_default().batch_tokens().to_vec(),
             reuse: self.reuse(&a)?,
         };
@@ -400,6 +403,7 @@ impl LookupCalibration {
             || plan.prompt_lookup != width.map(|_| PromptLookupPolicy::TryLookup)
             || plan.uses_prefill_calibration()
             || plan.prefill_policy != scope.policy
+            || plan.delivery != scope.delivery
             || !scope.matches_prefill(&prefill, &trial.native)
             || r.prompt_tokens.is_some_and(|n| {
                 (n as usize).checked_sub(scope.retained()) != Some(scope.batches.iter().sum())

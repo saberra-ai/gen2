@@ -323,6 +323,24 @@ count yield `"Unknown"`. The same comparison appears in the corresponding
 - `Gen2Error.code` is the C status. A busy status of 6 means the request
   was declined. Avoid retrying a generation that has emitted output.
 
+## Target a delayed cancellation
+
+After `chat.start(prompt)`, capture `token = chat.invocation()` before
+polling. A callback can call `chat.cancel(token)` from another thread.
+A stale token returns `False` even if a new turn is active. The consumer
+must still drain the turn. `invocation()` returns `None` while idle.
+Calling `cancel()` without a token targets the current turn.
+
+The package negotiates [v1 extensions](../gen2-ffi/README.md#negotiate-v1-extensions)
+when opening a library. Older v1 libraries still stream text. Token operations
+raise `NotImplementedError` when unavailable. Catalogs may specify
+`"version": 1`. Unknown major report versions and terminal statuses raise
+`Gen2Error`. Unknown report fields pass through.
+
+Inspect `Gen2Error.failure_kind` for the recovery category and `failure_code`
+for a specific code when present. `details` contains the native dictionary
+or `None` when unavailable. Unknown categories map to `other`.
+
 ## Verify
 
 Run `python3 -B -m unittest discover -s bindings/gen2-python/tests -v` after

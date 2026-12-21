@@ -85,9 +85,16 @@ let answer = model.generate("Why is the sky blue?").text()?;
 ```
 
 `gen2::load` takes a path just the same (`gen2::load("/models/model.gguf")`).
-It inspects the file and the machine, picks a backend, sizes the context
-window, loads the weights and hands back a `Model`. Nothing about backends,
-controllers or KV caches reaches this line.
+For a local llama.cpp GGUF, the execution planner keeps the requested weights,
+checks available memory, picks a context size and schedules each generation.
+No budget or hardware settings are required. Keep the model for repeated calls.
+Loading the same compatible model again on one `Runtime` shares its weights.
+
+Use `model.load_explanation()` for the frozen choice and `model.load_admission()`
+to see whether this load reused resident weights. Preview a complete reply with
+`model.generate("Hello").explain_for(gen2::planning::Delivery::Complete)`.
+See the [runtime guide](docs/embedded-runtime.md) and the
+[1.0 API contract and migration notes](docs/plans/gen2-1.0-api.md).
 
 Configured:
 

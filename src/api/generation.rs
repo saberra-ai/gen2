@@ -1,7 +1,7 @@
 //! [`Generation`] — one prompt against a conversation that is thrown away.
 
 use crate::generation::ThinkingMode;
-use crate::planning::RequestId;
+use crate::planning::{Delivery, ExecutionReceipt, GenerationPlan, RequestId};
 
 use super::error::Result;
 use super::event::{EventStream, SessionSlot, StreamCore};
@@ -275,20 +275,43 @@ impl<'m> Generation<'m> {
         self
     }
 
+    /// Keep this invocation's report through history eviction, even on failure
+    /// or cancellation. Repeated calls share a receipt. A dropped builder
+    /// never publishes a report. Returns None when execution history is off.
+    pub fn execution_receipt(&mut self) -> Option<ExecutionReceipt> {
+        self.scheduling.execution_receipt(self.model)
+    }
+
+    /// Snapshot the schedule and forecast inputs for this delivery method.
+    /// This reserves nothing. Dispatch rechecks host and model state.
+    pub fn explain_for(&self, delivery: Delivery) -> GenerationPlan {
+        let bucket = match self.input.parts() {
+            [super::input::InputPart::Text(text)] => {
+                crate::planning::InputSizeEstimate::bucket(text.len())
+            }
+            _ => None,
+        };
+        GenerationPlan::new(
+            self.schedule(Invocation::OneShot(delivery)),
+            self.options.max_tokens,
+            bucket,
+        )
+    }
+
     /// Preview the streaming schedule without staging input or dispatching.
     /// For a blocking request use [`Self::explain_blocking_schedule`].
     /// A later structured request adds a schema and is planned at dispatch.
     pub fn explain_schedule(&self) -> crate::planning::SchedulePlan {
-        self.schedule(Invocation::OneShot)
+        *self.explain_for(Delivery::Stream).schedule()
     }
 
     /// Preview [`Self::run`] or [`Self::text`]. The controller rechecks
     /// host pressure, competing work and backend support at each batch.
     pub fn explain_blocking_schedule(&self) -> crate::planning::SchedulePlan {
-        self.schedule(Invocation::Blocking)
+        *self.explain_for(Delivery::Complete).schedule()
     }
 
-    /// Forecast elapsed time for a whole one-shot text reply at this generation's
+    /// Forecast elapsed time for a streamed one-shot text reply at this generation's
     /// positive token limit. Supply the original trial key before any profile
     /// derivation. Enable `reuse_one_shot_contexts(true)` and use eligible greedy
     /// text. Without a context prediction this returns `ForecastMiss::NoContextPlan`.
@@ -298,14 +321,7 @@ impl<'m> Generation<'m> {
         table: &crate::planning::Calibration,
         base: crate::planning::CalibrationKey,
     ) -> crate::planning::GenerationForecast {
-        let bucket = match self.input.parts() {
-            [super::input::InputPart::Text(text)] => {
-                crate::planning::InputSizeEstimate::bucket(text.len())
-            }
-            _ => None,
-        };
-        self.explain_schedule()
-            .explain_reply_forecast(table, base, self.options.max_tokens, bucket)
+        self.explain_for(Delivery::Stream).forecast(table, base)
     }
 
     /// Preview the scheduling and allocation policy for [`Self::validated_request`].
@@ -412,14 +428,9 @@ impl<'m> Generation<'m> {
     /// Run it and return the full [`Response`].
     /// By default, blocking one-shot text favors throughput on idle Metal.
     /// Set [`Self::prefill_policy`] to Responsive to retain smaller batches.
-    pub fn run(mut self) -> Result<Response> {
-        self.scheduling.blocking = true;
-        let (model, mut session, staged) = self.prepare();
-        let done = staged.turn(model, &mut session).run();
-        // The conversation is over whether or not it succeeded; the engine
-        // must not keep bookkeeping for it.
-        model.engine().forget(&session);
-        Ok(done?.detached())
+    pub fn run(self) -> Result<Response> {
+        let (core, session) = self.begin(Delivery::Complete)?;
+        EventStream::new(core, session).finish()
     }
 
     /// Run it as a stream of semantic [`Event`](super::event::Event)s.
@@ -428,12 +439,18 @@ impl<'m> Generation<'m> {
     /// [`EventStream::finish`] returns the same [`Response`] as
     /// [`run`](Generation::run), with no message id to name.
     pub fn stream(self) -> Result<EventStream<'static>> {
+        let (core, session) = self.begin(Delivery::Stream)?;
+        Ok(EventStream::new(core, session))
+    }
+
+    pub(super) fn begin(
+        mut self,
+        delivery: Delivery,
+    ) -> Result<(StreamCore, SessionSlot<'static>)> {
+        self.scheduling.delivery = Some(delivery);
         let (model, session, staged) = self.prepare();
         let (core, session) = staged.begin(model, session)?;
-        Ok(EventStream::new(
-            core,
-            SessionSlot::Owned(Box::new(session)),
-        ))
+        Ok((core, SessionSlot::Owned(Box::new(session))))
     }
 
     /// Run it and decode the reply as `T` (api_spec.md §13, §28.11).
@@ -740,7 +757,7 @@ mod tests {
                     .prompt_lookup_trial(width)
                     .options(GenerationOptions::new().greedy().max_tokens(8))
             };
-            let preview = trial().explain_schedule();
+            let preview = trial().explain_blocking_schedule();
             assert_eq!(preview.lookup_trial, Some(width));
             assert_eq!(preview.lookup_block_budget_us, None);
             assert_eq!(preview.prompt_lookup, Some(TryLookup));
@@ -807,7 +824,7 @@ mod tests {
                 .prompt_lookup()
                 .prompt_lookup_with_block_limit(limit)
                 .options(GenerationOptions::new().greedy().max_tokens(4));
-            let preview = generation.explain_schedule();
+            let preview = generation.explain_blocking_schedule();
             assert_eq!(preview.prompt_lookup, Some(policy));
             assert_eq!(preview.lookup_block_budget_us, Some(budget_us));
             assert_eq!(
@@ -882,7 +899,7 @@ mod tests {
         let mut host = HostSignals::at(std::time::Instant::now());
         host.power_saving = Some(true);
         crate::api::runtime::host::publish_host_sample(&runtime, host);
-        let preview = capped().explain_schedule();
+        let preview = capped().explain_blocking_schedule();
         assert_eq!(preview.prompt_lookup, Some(Host));
         assert_eq!(policy(limited()), Host);
         assert_eq!(
@@ -1009,7 +1026,7 @@ mod tests {
                 .explain_schedule()
                 .prefill_trial
         );
-        let preview = capped().explain_schedule();
+        let preview = capped().explain_blocking_schedule();
         assert!(preview.prefill_trial);
         assert_eq!(preview.prefill_policy, FirstText);
         let id = capped()
@@ -1033,7 +1050,7 @@ mod tests {
         let script = Script::new().say(["ok"]);
         let model = runtime.scripted_in(script.clone(), 0);
         let generation = model.generate("hello").greedy();
-        let plan = generation.explain_schedule();
+        let plan = generation.explain_blocking_schedule();
         let expected = if cfg!(feature = "backend-llamacpp") {
             ContextPolicy::TryReuse
         } else {
@@ -1046,7 +1063,7 @@ mod tests {
                 .then_some(crate::planning::GenerationContext::Created)
         );
         assert_eq!(plan.prefill_policy, PrefillPolicy::FirstText);
-        assert_eq!(generation.explain_schedule(), plan);
+        assert_eq!(generation.explain_blocking_schedule(), plan);
         assert!(matches!(
             generation.prepare_context(),
             Err(crate::Error::Unsupported(_))
@@ -1146,6 +1163,153 @@ mod tests {
         assert_eq!(policy(text()), Host);
         assert!(matches!(text().prepare_context(), Err(crate::Error::Busy)));
         runtime.evict(&model).unwrap();
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn forecasts_freeze_context_and_keep_delivery_profiles_separate() {
+        use crate::planning::{
+            Calibration, CalibrationKey, CostSample, ForecastMiss, GenerationContext, HostSignals,
+            Measurement, PrefillPolicy,
+        };
+        let runtime = Runtime::builder()
+            .reuse_one_shot_contexts(true)
+            .execution_history(1)
+            .build()
+            .unwrap();
+        let model = runtime.scripted_in(Script::new().say(["done"]), 0);
+        let generation = model
+            .generate("go")
+            .greedy()
+            .max_tokens(4)
+            .prefill_policy(PrefillPolicy::Responsive);
+        let complete = generation.explain_for(Delivery::Complete);
+        let stream = generation.explain_for(Delivery::Stream);
+        assert_eq!(complete.schedule(), &generation.explain_blocking_schedule());
+        assert_eq!(stream.schedule(), &generation.explain_schedule());
+        assert_eq!(
+            complete.schedule().prefill_policy,
+            stream.schedule().prefill_policy
+        );
+        let base = CalibrationKey {
+            environment: [1; 32],
+            workload: [2; 32],
+            variant: [3; 32],
+            context_tokens: 2048,
+            output_tokens: 4,
+            warm: true,
+            power_saving: false,
+        };
+        let key = base
+            .for_generation_delivery(GenerationContext::Created, Delivery::Complete)
+            .for_reply(4);
+        let mut table = Calibration::new(1);
+        for _ in 0..30 {
+            table
+                .record(
+                    key,
+                    Measurement::Success(CostSample {
+                        setup_us: 0,
+                        queue_us: 0,
+                        first_visible_us: 1,
+                        remaining_decode_us: 20,
+                        decode_intervals: 3,
+                        validation_us: 0,
+                        peak_bytes: 0,
+                        energy_microjoules: None,
+                    }),
+                )
+                .unwrap();
+        }
+        let predicted = complete.forecast(&table, base);
+        assert_eq!(predicted.outcome.unwrap().successes, 30);
+        assert_eq!(predicted.max_tokens, Some(4));
+        let streamed = generation.explain_reply_forecast(&table, base);
+        assert_eq!(streamed, stream.forecast(&table, base));
+        assert!(matches!(
+            streamed.outcome,
+            Err(ForecastMiss::InsufficientEvidence { successes: 0, .. })
+        ));
+        let mut host = HostSignals::at(std::time::Instant::now());
+        host.power_saving = Some(true);
+        crate::api::runtime::host::publish_host_sample(&runtime, host);
+        assert_eq!(complete.forecast(&table, base), predicted);
+        assert_eq!(
+            generation
+                .explain_for(Delivery::Complete)
+                .forecast(&table, base)
+                .outcome,
+            Err(ForecastMiss::NoContextPlan)
+        );
+        assert!(runtime.execution_reports().is_empty());
+        let response = generation.run().unwrap();
+        let id = response.execution_report().unwrap().request_id;
+        assert_eq!(runtime.schedule_plan(id).unwrap().expected_context, None);
+    }
+
+    #[test]
+    fn generation_receipts_are_optional_and_keep_one_terminal_report() {
+        use crate::planning::Outcome;
+        let disabled = Runtime::scripted(Script::new());
+        assert!(disabled.generate("off").execution_receipt().is_none());
+        let rt = Runtime::builder().execution_history(1).build().unwrap();
+        let script = Script::new().say(["done"]);
+        let model = rt.scripted_in(script.clone(), 0);
+        let unused = model.generate("discard").execution_receipt().unwrap();
+        assert!(unused.report().is_none());
+        assert!(rt.execution_reports().is_empty());
+        let mut generation = model.generate("once");
+        let receipt = generation.execution_receipt().unwrap();
+        let duplicate = generation.execution_receipt().unwrap();
+        assert!(receipt.report().is_none());
+        assert_eq!(generation.text().unwrap(), "done");
+        let id = receipt.report().unwrap().request_id;
+        let mut expired = model
+            .generate("late")
+            .start_before(std::time::Instant::now());
+        let refusal = expired.execution_receipt().unwrap();
+        assert!(matches!(expired.run(), Err(crate::Error::DeadlineExceeded)));
+        assert_eq!(refusal.report().unwrap().outcome, Outcome::Refused);
+        assert!(rt.execution_report(id).is_none());
+        assert_eq!(receipt.report().unwrap().outcome, Outcome::Stop);
+        assert_eq!(duplicate.explain_analyze().unwrap().report.request_id, id);
+        assert_eq!(script.seen(), ["once"]);
+    }
+
+    #[test]
+    fn a_dropped_stream_and_a_drained_cancellation_have_distinct_receipts() {
+        use crate::planning::Outcome;
+        for drain in [false, true] {
+            let rt = Runtime::builder().execution_history(1).build().unwrap();
+            let gate = Gate::new();
+            let script = Script::new().program([
+                Step::token("first"),
+                Step::Hold(gate.clone()),
+                Step::eos(),
+            ]);
+            let model = rt.scripted_in(script, 1);
+            let mut generation = model.generate("go");
+            let receipt = generation.execution_receipt().unwrap();
+            let mut stream = generation.stream().unwrap();
+            assert_eq!(
+                stream.next().unwrap().unwrap(),
+                crate::Event::TextDelta("first".into())
+            );
+            assert!(gate.wait_until_reached());
+            if drain {
+                stream.canceller().cancel();
+                gate.open();
+                let response = stream.finish().unwrap();
+                assert_eq!(response.execution_report(), receipt.report());
+                assert_eq!(receipt.report().unwrap().outcome, Outcome::Cancelled);
+            } else {
+                drop(stream);
+                gate.open();
+                assert_eq!(receipt.report().unwrap().outcome, Outcome::Dropped);
+            }
+            assert_eq!(receipt.report().unwrap().text_events, 1);
+            assert_eq!(rt.execution_reports().len(), 1);
+        }
     }
 
     #[test]

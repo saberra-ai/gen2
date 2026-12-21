@@ -281,6 +281,14 @@ pub enum ControllerCmd {
         settings: Settings,
         resp: Sender<crate::Result<()>>,
     },
+    #[doc(hidden)]
+    #[non_exhaustive]
+    LoadPlannedModelWithProjector {
+        model_path: PathBuf,
+        mmproj_path: PathBuf,
+        settings: Settings,
+        resp: Sender<crate::Result<()>>,
+    },
     /// Apply new sampling/system settings without reloading the model.
     ApplySettings {
         settings: Settings,
@@ -1367,7 +1375,7 @@ fn run_loop_with_engine(
     state.model = model;
     state.cache = cache;
     #[cfg(feature = "backend-llamacpp")]
-    if policy.reuse_one_shot_contexts {
+    if policy.reuse_one_shot_contexts.unwrap_or(true) {
         state.reuse_queue = Some(queue.clone());
     }
     loop {
@@ -1465,6 +1473,7 @@ fn run_loop_with_engine(
                     cmd,
                     ControllerCmd::Shutdown
                         | ControllerCmd::LoadPlannedModel { .. }
+                        | ControllerCmd::LoadPlannedModelWithProjector { .. }
                         | ControllerCmd::LoadModel { .. }
                         | ControllerCmd::UnloadModel { .. }
                         | ControllerCmd::ReloadModel { .. }

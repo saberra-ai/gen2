@@ -225,8 +225,9 @@ pub use api::event::AsyncEventStream;
 /// [`GenerationOptions`] and a [`ToolChoice`], blocking or as an
 /// [`EventStream`] of [`Event`]s.
 pub use api::{
-    Error, Event, EventStream, GenerationOptions, Input, MicrophoneTurn, Model, RequestSchema,
-    Response, Result, Runtime, Session, ToolChoice, ToolDefinition, ToolSet, Turn, VoiceInput,
+    Error, Event, EventStream, FailureKind, GenerationOptions, Input, MicrophoneTurn, Model,
+    RequestSchema, Response, Result, Runtime, Session, ToolChoice, ToolDefinition, ToolSet, Turn,
+    VoiceInput,
 };
 #[cfg(feature = "validation")]
 pub use api::{PreparedTurn, Validated, ValidatedStream, ValidationError, ValidationFailure};
@@ -257,7 +258,10 @@ pub fn generate(input: impl Into<Input>) -> Result<Response> {
                 .into(),
         )
     })?;
-    Runtime::new()?.load_with(path).generate(input)
+    Runtime::new()?
+        .load_default(path.as_ref(), None, model::ModelSourceKind::LocalFile)?
+        .generate(input)
+        .run()
 }
 
 /// Deriving a tool's argument schema needs the same `schemars` this crate
@@ -327,3 +331,7 @@ pub mod event {
 pub mod tool_defs {
     pub use crate::api::tool_defs::{ToolDefinition, ToolSet};
 }
+
+#[cfg(all(doctest, feature = "validation", feature = "backend-llamacpp"))]
+#[doc = include_str!("../docs/plans/gen2-1.0-api.md")]
+mod public_api_examples {}

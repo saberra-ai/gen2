@@ -426,7 +426,7 @@ fn check_competing_requests(model: &Model, budget_us: Option<u64>) {
     }
 
     let foreground = copy(1);
-    let preview = foreground.explain_schedule();
+    let preview = foreground.explain_blocking_schedule();
     assert_eq!(preview.prompt_lookup, Some(PromptLookupPolicy::TryLookup));
     let answer = foreground.run().unwrap();
     assert_eq!(answer.text(), PASSAGES[1]);

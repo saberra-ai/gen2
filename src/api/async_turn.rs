@@ -76,6 +76,7 @@ use super::generation::Generation;
 use super::model::Model;
 use super::response::Response;
 use super::turn::Turn;
+use crate::planning::Delivery;
 
 /// How many events the bridge holds between the worker and the consumer.
 ///
@@ -153,7 +154,8 @@ impl Generation<'_> {
     ///
     /// The async counterpart of [`Generation::run`].
     pub async fn run_async(self) -> Result<Response> {
-        self.stream_async().await?.finish().await
+        let (core, session) = self.begin(Delivery::Complete)?;
+        AsyncEventStream::start(core, session).finish().await
     }
 
     /// Run it on a blocking worker and return the reply text.
@@ -178,12 +180,8 @@ impl Generation<'_> {
     /// ephemeral session, so it borrows nothing and can be moved to another
     /// task.
     pub async fn stream_async(self) -> Result<AsyncEventStream<'static>> {
-        let (model, session, staged) = self.prepare();
-        let (core, session) = staged.begin(model, session)?;
-        Ok(AsyncEventStream::start(
-            core,
-            SessionSlot::Owned(Box::new(session)),
-        ))
+        let (core, session) = self.begin(Delivery::Stream)?;
+        Ok(AsyncEventStream::start(core, session))
     }
 }
 
@@ -199,7 +197,7 @@ impl Generation<'_> {
 #[must_use = "streams do nothing unless polled"]
 pub struct AsyncEventStream<'a> {
     pending_input: Option<super::event::PendingInput>,
-    delivery: Option<crate::planning::Delivery>,
+    delivery_recording: Option<Box<crate::planning::Recording>>,
     rx: Receiver<Result<Event>>,
     /// The worker pulling events; `None` once joined, or never spawned.
     worker: Option<JoinHandle<StreamCore>>,
@@ -215,9 +213,9 @@ impl<'a> AsyncEventStream<'a> {
     /// Send the core to a blocking worker and bridge its events back.
     fn start(mut core: StreamCore, session: SessionSlot<'a>) -> Self {
         let pending_input = core.pending_input.take();
-        let delivery = core.recording.as_ref().map(|r| r.delivery.clone());
         let model = core.model().clone();
         let canceller = core.canceller(session.id().to_string());
+        let delivery_recording = core.recording.take();
         let (tx, rx) = mpsc::channel(EVENT_BUFFER);
 
         if core.is_done() {
@@ -226,7 +224,7 @@ impl<'a> AsyncEventStream<'a> {
             return Self {
                 rx,
                 pending_input,
-                delivery,
+                delivery_recording,
                 worker: None,
                 tail: Some(core),
                 session,
@@ -249,7 +247,7 @@ impl<'a> AsyncEventStream<'a> {
         Self {
             rx,
             pending_input,
-            delivery,
+            delivery_recording,
             worker: Some(worker),
             tail: None,
             session,
@@ -291,6 +289,7 @@ impl<'a> AsyncEventStream<'a> {
 
     /// The worker has ended: take its state back and settle the session.
     fn settle(&mut self, mut core: StreamCore) {
+        core.recording = self.delivery_recording.take();
         if core.needs_completion() {
             core.complete(self.session.get());
         }
@@ -311,8 +310,11 @@ impl Stream for AsyncEventStream<'_> {
             }
             match this.rx.poll_recv(cx) {
                 Poll::Ready(Some(event)) => {
-                    if let (Some(delivery), Ok(value)) = (&this.delivery, &event) {
-                        delivery.observe(value);
+                    if let Some(recording) = &mut this.delivery_recording {
+                        match &event {
+                            Ok(value) => recording.delivery.observe(value),
+                            Err(error) => recording.fail(error),
+                        }
                     }
                     return Poll::Ready(Some(event));
                 }
@@ -330,10 +332,14 @@ impl Stream for AsyncEventStream<'_> {
                         }
                         Poll::Ready(Err(_)) => {
                             this.worker = None;
-                            return Poll::Ready(Some(Err(Error::Generation {
+                            let error = Error::Generation {
                                 code: "task_panicked".into(),
                                 message: "the generation task panicked".into(),
-                            })));
+                            };
+                            if let Some(mut recording) = this.delivery_recording.take() {
+                                recording.fail(&error);
+                            }
+                            return Poll::Ready(Some(Err(error)));
                         }
                     }
                 }
@@ -433,6 +439,61 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn receipt_counts_queued_deltas_before_a_terminal_error() {
+        use crate::planning::Outcome;
+        let rt = Runtime::builder().execution_history(1).build().unwrap();
+        let model = rt.scripted_in(
+            Script::new().program([Step::token("first"), Step::Fail("private")]),
+            0,
+        );
+        let mut generation = model.generate("go");
+        let receipt = generation.execution_receipt().unwrap();
+        let mut stream = generation.stream_async().await.unwrap();
+        eventually("the failure to queue", || stream.rx.len() == 2).await;
+        assert!(receipt.report().is_none());
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            Event::TextDelta("first".into())
+        );
+        assert!(stream.finish().await.is_err());
+        let report = receipt.report().unwrap();
+        assert_eq!(report.outcome, Outcome::Failed);
+        assert_eq!(report.text_events, 1);
+        assert!(report.first_visible_us.is_some());
+        assert_eq!(rt.execution_reports().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_generation_future_retains_its_report_through_release() {
+        use crate::planning::Outcome;
+        let gate = Gate::new();
+        let script =
+            Script::new().program([Step::token("first"), Step::Hold(gate.clone()), Step::eos()]);
+        let rt = Runtime::builder().execution_history(1).build().unwrap();
+        let model = rt.scripted_in(script, 1);
+        let mut generation = model.generate("go");
+        let receipt = generation.execution_receipt().unwrap();
+        let mut future = Box::pin(generation.run_async());
+        tokio::select! {
+            value = &mut future => panic!("finished while held: {value:?}"),
+            held = reached(&gate) => assert!(held),
+        }
+        drop(future);
+        gate.open();
+        assert_eq!(receipt.report().unwrap().outcome, Outcome::Dropped);
+        eventually("slot release", || {
+            receipt
+                .explain_analyze()
+                .unwrap()
+                .controller
+                .slot_released_us
+                .is_some()
+        })
+        .await;
+        assert_eq!(rt.execution_reports().len(), 1);
     }
 
     #[tokio::test]

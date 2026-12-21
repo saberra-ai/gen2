@@ -87,7 +87,7 @@ impl LoadStatus {
     fn classify(result: &Result<Model>) -> Self {
         match result {
             Ok(_) => Self::Loaded,
-            Err(Error::ResourceLimit { .. }) => Self::Denied,
+            Err(Error::ResourceLimit { .. } | Error::Admission(_)) => Self::Denied,
             Err(Error::BackendCapacity) => Self::AllocationFailed,
             Err(Error::LoadCancelled) => Self::Cancelled,
             Err(Error::DeadlineExceeded) => Self::Expired,
@@ -123,12 +123,16 @@ pub struct LoadReport {
 
 #[derive(Default)]
 struct LoadLog {
+    unrecorded: bool,
     attempts: Vec<LoadAttempt>,
     commits: Vec<crate::planning::LoadCommit>,
 }
 
 impl LoadLog {
     fn run(&mut self, runtime: &Runtime, plan: &LoadPlan) -> Result<Model> {
+        if self.unrecorded {
+            return runtime.commit_plan(plan, 1, None, &mut super::Releases::default());
+        }
         let attempt = self.attempts.len() as u8 + 1;
         let mut released = super::Releases::default();
         let result = runtime.commit_plan(plan, attempt, Some(&mut self.commits), &mut released);
@@ -155,7 +159,9 @@ impl Runtime {
         let id = self.next_load_id();
         let mut log = LoadLog::default();
         let mut result = run(&mut log);
-        let LoadLog { attempts, commits } = log;
+        let LoadLog {
+            attempts, commits, ..
+        } = log;
         if let Ok(model) = &mut result
             && self.inner.history.is_some()
         {
@@ -185,11 +191,25 @@ impl Request {
             .report_load(|log| self.recover_load(policy, log))
     }
 
+    pub(super) fn load_automatic(&self) -> Result<Model> {
+        let policy = DegradationPolicy::new([Degradation::EvictIdle, Degradation::Cpu]);
+        if self.runtime.inner.history.is_some() {
+            return self.load_with_policy(&policy).result;
+        }
+        self.recover_load(
+            &policy,
+            &mut LoadLog {
+                unrecorded: true,
+                ..Default::default()
+            },
+        )
+    }
+
     fn recover_load(&self, policy: &DegradationPolicy, log: &mut LoadLog) -> Result<Model> {
         policy.check()?;
         let mut primary = match self.plan() {
             Ok(plan) => plan,
-            Err(error) => {
+            Err(error @ Error::Admission(_)) => {
                 log.attempts.push(LoadAttempt {
                     attempt: 1,
                     action: None,
@@ -203,6 +223,7 @@ impl Request {
                 }
                 return Err(error);
             }
+            Err(error) => return Err(error),
         };
         primary.policy = policy.clone();
         let result = log.run(&self.runtime, &primary);
@@ -519,6 +540,11 @@ mod tests {
         assert_eq!(script.count("reload_model"), 1);
         assert_eq!(report.attempts.len(), 1);
         assert_eq!(report.attempts[0].status, LoadStatus::Cancelled);
+        assert_eq!(report.failure_code, Some("load_cancelled"));
+        assert_eq!(
+            report.result.as_ref().unwrap_err().failure_kind(),
+            crate::FailureKind::LoadCancelled
+        );
         assert!(matches!(report.result, Err(Error::LoadCancelled)));
         assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(0));
     }
@@ -564,6 +590,7 @@ mod tests {
                 assert_eq!(report.attempts.len(), 1);
                 assert_eq!(report.attempts[0].status, LoadStatus::Cancelled);
             } else if allocation {
+                assert_eq!(report.failure_code, None);
                 assert_eq!(report.attempts[0].status, LoadStatus::AllocationFailed);
                 assert_eq!(report.attempts.len(), 2);
                 assert_eq!(report.attempts[1].action, Some(Degradation::ReduceContext));
@@ -576,6 +603,7 @@ mod tests {
                     report.result
                 );
                 assert_eq!(report.attempts.len(), 1);
+                assert_eq!(report.failure_code, Some("load_failed"));
                 assert_eq!(report.attempts[0].status, LoadStatus::Failed);
             }
         }

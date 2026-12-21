@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import os
 import tempfile
 import threading
@@ -82,6 +83,55 @@ class TurnOptionsTests(unittest.TestCase):
         with Conversation(native, 7) as chat:
             asyncio.run(run(chat))
             native.gen2_v1_wait.assert_not_called()
+
+    def test_negotiated_flags_override_exported_symbols(self):
+        native = Mock()
+        native.gen2_abi_version.return_value = 1
+        native.gen2_v1_features.return_value = 1 << 60
+        native.gen2_v1_schema_version.return_value = 2
+        with patch("gen2.c.CDLL", return_value=native):
+            with self.assertRaisesRegex(RuntimeError, "schema"):
+                Gen2(__file__)
+            native.gen2_v1_schema_version.return_value = 1
+            native.gen2_v1_open.return_value = Mock(code=0, value=42)
+            native.gen2_v1_close.return_value.code = 0
+            with Gen2(__file__).open("test") as chat:
+                with self.assertRaises(NotImplementedError):
+                    chat.start("test", greedy=True)
+                with self.assertRaises(NotImplementedError):
+                    chat.invocation()
+                with self.assertRaises(NotImplementedError):
+                    chat.cancel(42)
+                native.gen2_v1_cancel.assert_not_called()
+
+    def test_schema_and_terminal_status_checks(self):
+        native = Mock()
+        native.gen2_v1_close.return_value.code = 0
+
+        def output(code, record):
+            raw = json.dumps(record).encode()
+
+            def read(handle, buf, size):
+                if not size:
+                    return Mock(code=4, value=len(raw) + 1)
+                buf.value = raw
+                return Mock(code=code, value=len(raw) + 1)
+
+            return read
+
+        with Conversation(native, 7) as chat:
+            for version in (None, True, 2):
+                native.gen2_v1_explain.side_effect = output(0, {"version": version})
+                with self.assertRaises(Gen2Error):
+                    chat.load()
+                native.gen2_v1_load.assert_not_called()
+            native.gen2_v1_explain.side_effect = output(0, {"version": 1, "future": 42})
+            self.assertEqual(chat.explain()["future"], 42)
+            for code, event in ((2, {"finish": "stop"}), (3, {"text": "unexpected"}),
+                                (3, {"finish": "new"}), (7, {"finish": "stop"})):
+                native.gen2_v1_poll.side_effect = output(code, event)
+                with self.assertRaises(Gen2Error):
+                    chat.poll()
 
     def test_invalid_options(self):
         native = Mock()
@@ -372,6 +422,47 @@ class CatalogTests(unittest.TestCase):
                 candidate = chat.explain()["candidates"][0]
                 self.assertEqual(candidate["quality"], score)
                 self.assertEqual("BelowQualityFloor" in candidate["reasons"], score == 70)
+
+    def test_versioned_failures_preserve_status_and_omit_paths(self):
+        models = [{"id": "local", "path": "/private/model.gguf"}]
+        with self.assertRaises(Gen2Error) as invalid:
+            self.ai.open({"version": 2, "models": models})
+        self.assertEqual(invalid.exception.failure_kind, "invalid_request")
+        with self.ai.open({"version": 1, "models": models}) as chat:
+            with self.assertRaises(Gen2Error) as error:
+                chat.load()
+            self.assertEqual(error.exception.code, -3)
+            self.assertEqual(error.exception.failure_kind, "load_failed")
+            self.assertEqual(error.exception.failure_code, "load_failed")
+            self.assertEqual(error.exception.details["version"], 1)
+            self.assertIn("MissingArtifact", error.exception.details["reasons"])
+            self.assertNotIn("private", repr(error.exception.details))
+            self.assertEqual(chat.load_report()["attempts"][0]["status"], "Denied")
+
+    @unittest.skipUnless(MODEL, "requires a local GGUF")
+    def test_token_only_cancels_its_own_invocation(self):
+        with self.ai.open(MODEL, budget_mb=1) as chat:
+            with self.assertRaises(Gen2Error) as error:
+                chat.load()
+            self.assertEqual(error.exception.failure_kind, "resource_limit")
+            self.assertEqual(error.exception.failure_code, "resource_limit")
+            self.assertIn("MemoryLimit", error.exception.details["reasons"])
+        with self.ai.open(MODEL) as chat:
+            self.assertIsNone(chat.invocation())
+            chat.load()
+            chat.start("Count to one thousand.", 512)
+            token = chat.invocation()
+            self.assertGreater(token, 0)
+            self.assertTrue(chat.cancel(token))
+            self.assertTrue(chat.cancel(token))
+            drain(chat)
+            self.assertEqual(chat.report()["outcome"], "Cancelled")
+            self.assertFalse(chat.cancel(token))
+            chat.start("Name a city.", 8, greedy=True)
+            self.assertNotEqual(chat.invocation(), token)
+            self.assertFalse(chat.cancel(token))
+            self.assertTrue(drain(chat))
+            self.assertIn(chat.report()["outcome"], ("Stop", "Length"))
 
     def test_refusal_is_readable_without_a_turn(self):
         with self.ai.open({"models": [

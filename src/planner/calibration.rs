@@ -3,7 +3,7 @@ mod evidence;
 mod input_size;
 pub use input_size::InputSizeEstimate;
 mod retained;
-use super::{Costs, ExecutionReport, Outcome};
+use super::{Costs, Delivery, ExecutionReport, Outcome, SchedulePlan};
 use crate::{Error, Result};
 pub use evidence::{CalibrationEvidence, CalibrationWindow, CostChange, WindowCosts};
 #[cfg(feature = "backend-llamacpp")]
@@ -111,6 +111,40 @@ pub enum ForecastMiss {
         successes: usize,
         required: usize,
     },
+}
+
+/// A one-shot preview. It holds no model, prompt or runtime handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GenerationPlan {
+    schedule: SchedulePlan,
+    max_tokens: Option<usize>,
+    input_bucket: Option<NonZeroU32>,
+}
+
+impl GenerationPlan {
+    pub(crate) fn new(
+        schedule: SchedulePlan,
+        max_tokens: Option<usize>,
+        input_bucket: Option<NonZeroU32>,
+    ) -> Self {
+        Self {
+            schedule,
+            max_tokens,
+            input_bucket,
+        }
+    }
+
+    /// The scheduling decision at preview time.
+    pub fn schedule(&self) -> &SchedulePlan {
+        &self.schedule
+    }
+
+    /// Forecast a whole reply using only this snapshot and the supplied table.
+    /// Supply the original trial key before any profile derivation.
+    pub fn forecast(&self, table: &Calibration, base: CalibrationKey) -> GenerationForecast {
+        self.schedule
+            .explain_reply_forecast(table, base, self.max_tokens, self.input_bucket)
+    }
 }
 
 /// Frozen decision from a schedule and the caller's calibration table.
@@ -310,7 +344,9 @@ impl super::SchedulePlan {
             return Err(ForecastMiss::ResidencyMismatch);
         }
         self.check_calibration(&base)?;
-        Ok(self.prefill_key(base).for_generation(context))
+        Ok(self
+            .prefill_key(base)
+            .for_generation_delivery(context, self.delivery.ok_or(ForecastMiss::NoContextPlan)?))
     }
 }
 
@@ -327,8 +363,18 @@ impl CalibrationKey {
         self
     }
 
-    /// Derive a distinct one-shot workload from the original planning key.
-    pub fn for_generation(mut self, context: GenerationContext) -> Self {
+    /// Derive the streaming one-shot workload from the original planning key.
+    pub fn for_generation(self, context: GenerationContext) -> Self {
+        self.for_generation_delivery(context, Delivery::Stream)
+    }
+
+    /// Separate one-shot samples even when both delivery modes use identical
+    /// prefill settings. Older profiles lack a reliable delivery label.
+    pub fn for_generation_delivery(
+        mut self,
+        context: GenerationContext,
+        delivery: Delivery,
+    ) -> Self {
         use sha2::{Digest, Sha256};
         let tag = match context {
             GenerationContext::Created => 1,
@@ -336,8 +382,14 @@ impl CalibrationKey {
             GenerationContext::Unobserved => 0,
         };
         self.workload = Sha256::new()
-            .chain_update(b"gen2.generation.v1")
-            .chain_update([tag])
+            .chain_update(b"gen2.generation.v2")
+            .chain_update([
+                tag,
+                match delivery {
+                    Delivery::Stream => 1,
+                    Delivery::Complete => 2,
+                },
+            ])
             .chain_update(self.workload)
             .finalize()
             .into();
@@ -1585,7 +1637,7 @@ fn generation_forecast_requires_exact_context_and_environment() {
         Err(ForecastMiss::NoContextPlan)
     );
     assert_eq!(plan.generation_forecast(&table, base), None);
-    plan = plan.for_generation(true, true, true);
+    plan = plan.for_generation(true, true, true, Some(crate::planning::Delivery::Stream));
     plan.expected_context = Some(Created);
     assert_eq!(
         plan.generation_forecast(&table, base)

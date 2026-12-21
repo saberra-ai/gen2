@@ -43,6 +43,7 @@ use std::sync::mpsc::channel;
 use crate::backend::common::grammar::GrammarSpec;
 use crate::controller::ControllerCmd;
 use crate::generation::{GenSpec, OutputMode, ThinkingMode};
+use crate::planning::Delivery;
 use crate::types::message::Message;
 
 use super::error::{Error, Result};
@@ -94,8 +95,7 @@ pub(super) enum PromptLookupRequest {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Invocation {
     Conversation,
-    OneShot,
-    Blocking,
+    OneShot(Delivery),
     CheckedJson,
 }
 
@@ -217,16 +217,17 @@ impl GenerationOptions {
         let runtime = model.runtime();
         let one_shot = invocation != Invocation::Conversation;
         let checked = invocation == Invocation::CheckedJson;
-        let enabled = one_shot && runtime.reuse_one_shot_contexts();
+        let enabled = one_shot && runtime.reuse_one_shot_contexts(model);
         #[cfg(feature = "llama-prompt-lookup")]
         let lookup = self.prompt_lookup.is_some();
         #[cfg(not(feature = "llama-prompt-lookup"))]
         let lookup = false;
         let request = request.unwrap_or_else(|| {
-            if invocation == Invocation::Blocking
+            if invocation == Invocation::OneShot(Delivery::Complete)
                 && !lookup
                 && !model.loaded().draft_configured
                 && model.loaded().header.is_some()
+                && !model.loaded().cpu_only()
                 && runtime.automatic_prefill()
             {
                 PrefillRequest::blocking()
@@ -259,7 +260,11 @@ impl GenerationOptions {
         }
         let greedy = spec.as_ref().is_some_and(|s| s.temperature == Some(0.0));
         if one_shot {
-            plan = plan.for_generation(enabled, candidate && plain, greedy);
+            let delivery = match invocation {
+                Invocation::OneShot(delivery) => Some(delivery),
+                Invocation::CheckedJson | Invocation::Conversation => None,
+            };
+            plan = plan.for_generation(enabled, candidate && plain, greedy, delivery);
             plan.checked_json = checked;
             #[cfg(feature = "backend-llamacpp")]
             if plan.context_policy == Some(crate::planning::ContextPolicy::TryReuse) {
@@ -301,7 +306,9 @@ impl GenerationOptions {
             PrefillRequest::Trial(_) => measurable,
             PrefillRequest::Calibrated(review, _) => {
                 measurable
-                    && (review.pairs == 0 || review.generation_context == plan.projected_context())
+                    && (review.pairs == 0
+                        || (review.delivery == plan.delivery
+                            && review.generation_context == plan.projected_context()))
             }
         };
         plan = plan.for_request(
@@ -352,7 +359,8 @@ enum DraftPolicy {
 
 #[derive(Default)]
 pub(super) struct InvocationSchedule {
-    pub(super) blocking: bool,
+    pub(super) delivery: Option<Delivery>,
+    receipt: Option<crate::planning::ExecutionReceipt>,
     pub(super) prefill_request: Option<Box<crate::planning::PrefillRequest>>,
     priority: crate::Priority,
     priority_handle: std::sync::OnceLock<crate::planning::PriorityHandle>,
@@ -360,6 +368,18 @@ pub(super) struct InvocationSchedule {
 }
 
 impl InvocationSchedule {
+    pub(super) fn execution_receipt(
+        &mut self,
+        model: &Model,
+    ) -> Option<crate::planning::ExecutionReceipt> {
+        model.history()?;
+        Some(
+            self.receipt
+                .get_or_insert_with(crate::planning::ExecutionReceipt::new)
+                .clone(),
+        )
+    }
+
     pub(super) fn set_priority(&mut self, priority: crate::Priority) {
         self.priority = priority;
         if let Some(handle) = self.priority_handle.get() {
@@ -414,8 +434,6 @@ pub struct Turn<'a> {
     request_schema: bool,
     raw_grammar: bool,
     schema_prepared: bool,
-    one_shot: bool,
-    receipt: Option<crate::planning::ExecutionReceipt>,
     observation: Option<(
         crate::planning::RequestId,
         Arc<crate::planning::ControllerClock>,
@@ -443,10 +461,8 @@ impl<'a> Turn<'a> {
             request_schema: false,
             raw_grammar: false,
             schema_prepared: false,
-            one_shot: false,
             resume_costs: None,
             draft_policy: None,
-            receipt: None,
             observation: model
                 .history()
                 .map(|h| (request_id.unwrap_or_else(|| h.next()), Arc::default())),
@@ -457,7 +473,7 @@ impl<'a> Turn<'a> {
 
     pub(super) fn one_shot(mut self, scheduling: InvocationSchedule) -> Self {
         self.scheduling = scheduling;
-        self.one_shot = true;
+        self.scheduling.delivery.get_or_insert(Delivery::Complete);
         self
     }
 
@@ -663,14 +679,10 @@ impl<'a> Turn<'a> {
         microphone: bool,
         requires_restore: bool,
     ) -> crate::planning::SchedulePlan {
-        let invocation = if !self.one_shot {
-            Invocation::Conversation
-        } else if self.request_schema && self.require_full_context {
-            Invocation::CheckedJson
-        } else if self.scheduling.blocking {
-            Invocation::Blocking
-        } else {
-            Invocation::OneShot
+        let invocation = match self.scheduling.delivery {
+            None => Invocation::Conversation,
+            Some(_) if self.request_schema && self.require_full_context => Invocation::CheckedJson,
+            Some(delivery) => Invocation::OneShot(delivery),
         };
         self.options.schedule(
             self.model,
@@ -739,12 +751,7 @@ impl<'a> Turn<'a> {
     /// Keep this turn's report and analysis even after runtime history eviction.
     /// Request before dispatch. Returns None when execution history is disabled.
     pub fn execution_receipt(&mut self) -> Option<crate::planning::ExecutionReceipt> {
-        self.observation.as_ref()?;
-        Some(
-            self.receipt
-                .get_or_insert_with(crate::planning::ExecutionReceipt::new)
-                .clone(),
-        )
+        self.scheduling.execution_receipt(self.model)
     }
 
     /// Preview scheduling advice without dispatch. The controller can
@@ -849,7 +856,7 @@ impl<'a> Turn<'a> {
             full_context: self.require_full_context,
             grammar: self.grammar.is_some(),
             requires_restore,
-            load: self.model.loaded().load_preview.clone(),
+            load: self.model.load_preview().cloned(),
         }
     }
 
@@ -1177,7 +1184,7 @@ impl<'a> Turn<'a> {
             requires_restore: self.model.loaded().requires_restore(),
         };
         let schedule = self.schedule_at(priority, microphone, residency.requires_restore);
-        let receipt = self.receipt.take();
+        let receipt = self.scheduling.receipt.take();
         let mut recording =
             self.observation
                 .as_ref()
@@ -1476,7 +1483,7 @@ impl<'a> Turn<'a> {
                 #[cfg(feature = "validation")]
                 schema_receipt,
                 max_tokens,
-                close_after: per_turn_prefix || self.one_shot,
+                close_after: per_turn_prefix || self.scheduling.delivery.is_some(),
             },
             staged,
         }))
@@ -2398,7 +2405,7 @@ mod tests {
         publish_host_sample(&rt, HostSignals::at(Instant::now()));
         first.open();
         let foreground = model.generate("urgent");
-        let plan = foreground.explain_schedule();
+        let plan = foreground.explain_blocking_schedule();
         assert!(plan.host.paused && plan.background_deferred);
         assert!(!plan.background_allowed && !plan.prewarm_allowed);
         assert!(plan.adaptive_prefill_limit.is_some());

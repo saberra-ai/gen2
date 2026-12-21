@@ -67,6 +67,10 @@ static void wait_for_context_error(uint64_t model) {
         r = gen2_v1_poll(h, NULL, 0);
     } while (r.code == GEN2_PENDING);
     assert(r.code == GEN2_ERROR);
+    char details[512];
+    assert(gen2_v1_error_details(details, sizeof details).code == GEN2_OK);
+    assert(strstr(details, "\"failure_kind\":\"invalid_request\""));
+    assert(strstr(details, "\"failure_code\":\"context_overflow\""));
     assert(gen2_v1_wait(h, 0).code == GEN2_IDLE);
     assert(gen2_v1_close(h).code == GEN2_OK);
 }
@@ -88,6 +92,8 @@ static void shutdown_race(uint64_t h) {
 
 static void catalog_contract(void) {
     const char *bad[] = {
+        "{\"version\":2,\"models\":[{\"id\":\"a\",\"path\":\"x\"}]}",
+        "{\"version\":null,\"models\":[{\"id\":\"a\",\"path\":\"x\"}]}",
         "{\"models\":[{\"id\":\"a\",\"path\":\"x\",\"cold_costs\":null}]}",
         "{\"models\":[{\"id\":\"a\",\"path\":\"x\",\"cold_costs\":[1,2]}]}",
         "{\"models\":[{\"id\":\"a\",\"path\":\"x\",\"cold_costs\":{}}]}",
@@ -113,7 +119,7 @@ static void catalog_contract(void) {
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
         assert(gen2_v1_open_catalog(bad[i], 2048, 2048).code == GEN2_INVALID);
-    const char *timed = "{\"models\":[{\"id\":\"a\",\"path\":\"/missing/private.gguf\","
+    const char *timed = "{\"version\":1,\"models\":[{\"id\":\"a\",\"path\":\"/missing/private.gguf\","
         "\"cold_costs\":{\"first_visible_us\":20000,\"per_token_us\":5000,\"energy_microjoules\":1500}}],"
         "\"expected_output_tokens\":10,\"first_visible_target_ms\":15,\"completion_target_ms\":100}";
     gen2_result handle = gen2_v1_open_catalog(timed, 2048, 2048);
@@ -156,6 +162,11 @@ static void catalog_contract(void) {
 int main(int argc, char **argv) {
     alarm(180);
     assert(gen2_abi_version() == 1);
+    assert(gen2_v1_schema_version() == 1);
+    const uint64_t extensions = GEN2_FEATURE_NEW_SESSION | GEN2_FEATURE_WAIT |
+        GEN2_FEATURE_GREEDY | GEN2_FEATURE_INVOCATION | GEN2_FEATURE_ERROR_DETAILS;
+    assert((gen2_v1_features() & extensions) == extensions);
+    assert(gen2_v1_error_details(NULL, 0).code == GEN2_IDLE);
     catalog_contract();
     assert(gen2_v1_open(NULL, 1, 1).code == GEN2_INVALID);
     assert(gen2_v1_open("\xff", 1, 1).code == GEN2_INVALID);
@@ -180,6 +191,13 @@ int main(int argc, char **argv) {
     assert(strstr(buf, "\"candidates\"") && strstr(buf, "installed"));
     assert(gen2_v1_load(h).code == GEN2_ERROR);
     assert(gen2_v1_error(buf, sizeof buf).code == GEN2_OK && *buf);
+    r = gen2_v1_error_details(NULL, 0);
+    assert(r.code == GEN2_SHORT && r.value > 1 && r.value <= sizeof buf);
+    buf[0] = '!';
+    assert(gen2_v1_error_details(buf, r.value - 1).code == GEN2_SHORT && buf[0] == '!');
+    assert(gen2_v1_error_details(buf, r.value).code == GEN2_OK);
+    assert(strstr(buf, "\"version\":1") && strstr(buf, "\"status\":-3"));
+    assert(strstr(buf, "\"failure_kind\":\"load_failed\"") && !strstr(buf, "absent.gguf"));
     r = gen2_v1_load_report(h, NULL, 0);
     assert(r.code == GEN2_SHORT && r.value > 1 && r.value <= sizeof buf);
     buf[0] = '!';
@@ -200,9 +218,18 @@ int main(int argc, char **argv) {
     assert(gen2_v1_prepare_opening(h).code == GEN2_STALE);
     assert(gen2_v1_preparation(h, NULL, 0).code == GEN2_STALE);
     assert(gen2_v1_wait(h, 0).code == GEN2_STALE);
+    assert(gen2_v1_invocation(h).code == GEN2_STALE);
+    assert(gen2_v1_cancel_invocation(h, 1).code == GEN2_STALE);
     assert(gen2_v1_withdraw(h).code == GEN2_STALE);
     assert(gen2_v1_load_report(h, NULL, 0).code == GEN2_STALE);
     if (argc == 2) {
+        gen2_result limited = gen2_v1_open(argv[1], 1, 2048);
+        assert(limited.code == GEN2_OK);
+        assert(gen2_v1_load(limited.value).code == GEN2_ERROR);
+        assert(gen2_v1_error_details(buf, sizeof buf).code == GEN2_OK);
+        assert(strstr(buf, "\"failure_kind\":\"resource_limit\"") && strstr(buf, "MemoryLimit"));
+        assert(strstr(buf, "\"failure_code\":\"resource_limit\"") && !strstr(buf, argv[1]));
+        assert(gen2_v1_close(limited.value).code == GEN2_OK);
         uint64_t blocked = open_model(argv[1]);
         host.memory = GEN2_MEMORY_SEVERE;
         assert(gen2_v1_signals(blocked, host).code == GEN2_OK);
@@ -233,6 +260,7 @@ int main(int argc, char **argv) {
         }
         wait_for_context_error(model);
         assert(gen2_v1_wait(model, 0).code == GEN2_IDLE);
+        uint64_t previous = 0;
         char previous_id[64] = {0};
         for (int turn = 0; turn < 2; ++turn) {
             assert(gen2_v1_start(model, "Say hello", 16).code == GEN2_OK);
@@ -244,7 +272,14 @@ int main(int argc, char **argv) {
             assert(gen2_v1_start_greedy(model, "busy", 8, 0).code == GEN2_BUSY);
             assert(gen2_v1_prepare_message(model, "busy").code == GEN2_BUSY);
             assert(gen2_v1_prepare_opening(model).code == GEN2_BUSY);
-            if (turn) assert(gen2_v1_cancel(model).code == GEN2_OK);
+            gen2_result token = gen2_v1_invocation(model);
+            assert(token.code == GEN2_OK && token.value && token.value != previous);
+            assert(gen2_v1_cancel_invocation(model, previous).code == GEN2_IDLE);
+            if (turn) {
+                assert(gen2_v1_cancel_invocation(model, token.value).code == GEN2_OK);
+                assert(gen2_v1_cancel_invocation(model, token.value).code == GEN2_OK);
+            }
+            previous = token.value;
             int events = 0;
             for (;;) {
                 r = gen2_v1_poll(model, NULL, 0);
@@ -301,6 +336,8 @@ int main(int argc, char **argv) {
             }
             assert(turn || events);
             assert(gen2_v1_poll(model, NULL, 0).code == GEN2_IDLE);
+            assert(gen2_v1_invocation(model).code == GEN2_IDLE);
+            assert(gen2_v1_cancel_invocation(model, previous).code == GEN2_IDLE);
         }
         assert(gen2_v1_prepare_message(model, "Count to 100").code == GEN2_OK);
         uint32_t limit = lookup && !strcmp(lookup, "1") ? 16000 : 0;

@@ -59,6 +59,19 @@ pub enum SessionStoreError {
     Io(#[from] io::Error),
 }
 
+impl SessionStoreError {
+    /// Classify a checkout or save failure without discarding the underlying error.
+    pub fn failure_kind(&self) -> crate::FailureKind {
+        use crate::FailureKind;
+        match self {
+            Self::Busy => FailureKind::Busy,
+            Self::Conflict => FailureKind::Conflict,
+            Self::Full | Self::TooLarge => FailureKind::ResourceLimit,
+            Self::Invalid | Self::Io(_) => FailureKind::StorageFailed,
+        }
+    }
+}
+
 type Result<T> = std::result::Result<T, SessionStoreError>;
 
 #[derive(Serialize, Deserialize)]

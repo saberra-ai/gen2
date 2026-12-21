@@ -2073,12 +2073,11 @@ impl Session {
             tracing::info!(target:"pio::gen2::llama::prompt", n_tokens=tokens_list.len(), "tokenized chat prompt");
         }
 
-        // Context overflow: truncate old messages until conversation fits.
-        // Generic driver in session_rt::truncate — Phase 3 refactor.
         let original_message_count = messages.len();
-        if strict_request.is_none()
+        if implicit_truncation(env!("CARGO_PKG_VERSION_MAJOR"))
+            && strict_request.is_none()
             && !has_microphone
-            && (has_media || tokens_list.len() > ctx_limit)
+            && (has_media || (tokens_list.len() > ctx_limit && messages.len() > 2))
         {
             let tokenizer = Arc::new(super::tokenizer_adapter::LlamaSessionTokenizer {
                 bundle: bundle.clone(),
@@ -2097,6 +2096,9 @@ impl Session {
                     .map_err(ExecError::Other)?;
                 tokens_list = tokenize_chat_prompt(&bundle.model, &final_prompt)?;
             }
+        }
+        if !has_media && strict_request.is_none() {
+            check_rendered_context(tokens_list.len(), ctx_limit)?;
         }
         ExecError::check_cancelled(cancel)?;
         // A template rendering zero tokens would skip prefill and leave the
@@ -2397,9 +2399,9 @@ impl Session {
             .ok_or(ExecError::InvalidArg("session already consumed"))?;
 
         if full_tokens.len() > ctx_limit {
-            // Context overflow — reset and re-encode with truncated conversation.
-            // Prefer Tier-1 algorithmic compaction (same as cold-start `maybe_compact`) so we
-            // preserve intent via `<compact-summary>` instead of silently dropping turns.
+            if !implicit_truncation(env!("CARGO_PKG_VERSION_MAJOR")) {
+                check_rendered_context(full_tokens.len(), ctx_limit)?;
+            }
             tracing::warn!(
                 "context overflow: {} tokens > {} limit, compacting or truncating conversation",
                 full_tokens.len(),
@@ -2436,6 +2438,7 @@ impl Session {
                 tokenize_chat_prompt(&self.bundle.model, &p)?
             };
 
+            check_rendered_context(remaining.len(), ctx_limit)?;
             *msgs = working;
             drop(msgs);
 
@@ -2984,6 +2987,19 @@ mod tests {
     }
 }
 
+fn implicit_truncation(major: &str) -> bool {
+    major == "0"
+}
+
+fn check_rendered_context(tokens: usize, limit: usize) -> Result<(), ExecError> {
+    if tokens > limit {
+        return Err(ExecError::ContextOverflow(format!(
+            "rendered prompt has {tokens} tokens, limit {limit}"
+        )));
+    }
+    Ok(())
+}
+
 /// Unlike conversational truncation, the full requested output is reserved.
 fn exact_request_context(
     prompt: usize,
@@ -3008,6 +3024,17 @@ fn exact_request_context(
 #[cfg(test)]
 mod strict_context_tests {
     use super::*;
+    #[test]
+    fn only_legacy_turns_can_shorten_history_before_the_rendered_limit_check() {
+        assert!(implicit_truncation("0"));
+        assert!(!implicit_truncation("1"));
+        assert!(check_rendered_context(128, 128).is_ok());
+        assert!(matches!(
+            check_rendered_context(129, 128),
+            Err(ExecError::ContextOverflow(_))
+        ));
+    }
+
     #[test]
     fn exact_budget_uses_full_output_reserve_and_rejects_overflow() {
         let report = exact_request_context(1, 127, 128).unwrap();

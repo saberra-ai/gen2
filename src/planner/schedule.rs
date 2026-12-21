@@ -242,6 +242,16 @@ fn prompt_lookup_respects_explicit_speculation_modes() {
     }
 }
 
+/// How the caller receives a one-shot generation, independent of the executor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum Delivery {
+    /// Return a response or text once generation finishes.
+    Complete,
+    /// Deliver events as the model produces them.
+    Stream,
+}
+
 /// Scheduling advice for the next safe boundary. The host observation is
 /// frozen in EXPLAIN and sampled again by the controller between steps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -250,6 +260,9 @@ pub struct SchedulePlan {
     pub host: HostState,
     /// Release the session when this invocation finishes.
     pub one_shot: bool,
+    /// Delivery selected for an ordinary one-shot generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
     /// A checked one-shot request rebuilds the prompt and its JSON contract.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub checked_json: bool,
@@ -330,6 +343,7 @@ impl HostState {
         SchedulePlan {
             host: self,
             one_shot: false,
+            delivery: None,
             checked_json: false,
             context_policy: None,
             #[cfg(feature = "llama-prompt-lookup")]
@@ -507,8 +521,15 @@ impl SchedulePlan {
         )
     }
 
-    pub(crate) fn for_generation(mut self, enabled: bool, eligible: bool, greedy: bool) -> Self {
+    pub(crate) fn for_generation(
+        mut self,
+        enabled: bool,
+        eligible: bool,
+        greedy: bool,
+        delivery: Option<Delivery>,
+    ) -> Self {
         self.one_shot = true;
+        self.delivery = delivery;
         self.context_policy = Some(if !enabled {
             ContextPolicy::Disabled
         } else if !eligible {
@@ -996,6 +1017,7 @@ mod measured {
             pairs: 60,
             measured_on_cpu: false,
             generation_context: None,
+            delivery: None,
             residency_generation: 0,
             power_saving: None,
             prompt_tokens,
@@ -1018,7 +1040,8 @@ mod measured {
         review.generation_context = Some(GenerationContext::Reused);
         let request = PrefillRequest::Calibrated(review, budget);
         let host = HostState::default().schedule();
-        let mut dispatch = host.for_generation(true, true, true);
+        let mut dispatch =
+            host.for_generation(true, true, true, Some(crate::planning::Delivery::Stream));
         dispatch.expected_context = review.generation_context;
         for phase in [
             Some(NativePhase::ContextReuse),

@@ -230,3 +230,13 @@ mod inline {
 fn every_inventory_path_resolves() {
     // The proof is that this file compiled.
 }
+
+#[test]
+fn planned_text_load_keeps_the_original_command_shape() {
+    let (resp, _) = std::sync::mpsc::channel();
+    let _ = gen2::advanced::controller::ControllerCmd::LoadPlannedModel {
+        model_path: "local.gguf".into(),
+        settings: gen2::advanced::generation::Settings::default(),
+        resp,
+    };
+}

@@ -6,16 +6,32 @@ const { Worker } = require('node:worker_threads')
 
 const maxPending = 32
 
+const failureKinds = new Set([
+  'invalid_request', 'unsupported', 'resource_limit', 'busy', 'deadline_exceeded',
+  'load_cancelled', 'load_failed', 'backend_capacity', 'generation_failed',
+  'validation_rejected', 'conflict', 'storage_failed', 'other',
+])
+
 class Gen2Error extends Error {
-  constructor(message, code) {
+  constructor(message, code, details = null) {
     super(message)
     this.name = 'Gen2Error'
     this.code = code
+    this.details = details
+    this.failureCode = details?.failure_code ?? null
+    this.failureKind = code === 6 ? 'busy'
+      : failureKinds.has(details?.failure_kind) ? details.failure_kind : 'other'
   }
 }
 
-function restoreError({ code, name, message }) {
-  if (Number.isInteger(code)) return new Gen2Error(message, code)
+function restoreError({ code, name, message, details }) {
+  if (Number.isInteger(code)) {
+    let record
+    if (details) {
+      try { record = JSON.parse(details) } catch {}
+    }
+    return new Gen2Error(message, code, record?.version === 1 && record.status === code ? record : null)
+  }
   if (name === 'TypeError') return new TypeError(message)
   if (name === 'RangeError') return new RangeError(message)
   return new Error(message)
@@ -34,6 +50,10 @@ async function open(source, {
     throw new TypeError('Expected a model path or a plain catalog object')
   }
 
+  return conversation(library, source, catalog, budgetMb, context)
+}
+
+async function conversation(library, source, catalog, budgetMb, context) {
   const worker = new Worker(join(__dirname, 'worker.cjs'))
   const pending = new Map()
   let nextId = 0
@@ -99,13 +119,20 @@ async function open(source, {
     if (signal?.aborted) return
     active = true
     try {
+      let token
+      let aborted = false
+      let started = false
       if (signal !== undefined) {
         listener = addAbortListener(signal, () => {
-          call('cancel').catch(() => {})
+          aborted = true
+          if (started) call('cancel', token).catch(() => {})
         })
       }
-      if (greedy) await call('startGreedy', prompt, tokens, lookupBlockUs ?? 0)
-      else await call('start', prompt, tokens)
+      token = greedy
+        ? await call('startGreedy', prompt, tokens, lookupBlockUs ?? 0)
+        : await call('start', prompt, tokens)
+      started = true
+      if (aborted) await call('cancel', token)
       while (true) {
         const event = await call('poll')
         if ('finish' in event) return
@@ -114,7 +141,7 @@ async function open(source, {
           yield event.text
           resumed = true
         } finally {
-          if (!resumed && !stopped) await call('drain')
+          if (!resumed && !stopped) await call('drain', token)
         }
       }
     } finally {
@@ -124,8 +151,9 @@ async function open(source, {
     }
   }
 
+  let handle
   try {
-    await call('open', library, source, catalog, budgetMb, context)
+    handle = await call('open', library, source, catalog, budgetMb, context)
   } catch (error) {
     await worker.terminate()
     throw error
@@ -144,7 +172,12 @@ async function open(source, {
     },
     preparation: () => call('preparation'),
     withdraw: () => call('withdraw'),
-    cancel: () => call('cancel'),
+    newSession: async () => {
+      if (stopped) throw stopped
+      return conversation(library, handle, false, budgetMb, context)
+    },
+    invocation: () => call('invocation'),
+    cancel: token => token === null ? Promise.resolve(false) : call('cancel', token),
     signals: async ({
       memory = 0, thermal = 0, powerSaving = false, foreground = true, paused = false,
     } = {}) => call('signals', memory, thermal, powerSaving, foreground, paused),

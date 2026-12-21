@@ -234,3 +234,32 @@ This switch belongs to the isolated Pio fixture. It does not change the
 Gen2 library, deployed hosts or Flock's service permissions. Run
 `python3 -B -m unittest discover -s tools/hosts` for the supervisor tests
 and archived results on any platform.
+
+The detached Pio adapter sets `include_meta(true)` after applying its settings,
+uses `failure_kind()` for capacity decisions and aligns its exact `url` pin
+with Gen2's 2.5.9 dependency. The fixture lockfile pairs `bindgen` 0.73.2
+with `prettyplease` 0.3.0 so both use `syn` 3. The old formatter expected
+`syn` 2 syntax trees and failed during compilation.
+Run the resolution check separately from the
+worker smoke test. Resolution alone cannot verify prompt rendering or audio.
+
+## Compare the text contract across languages
+
+Run the same local GGUF through Rust, C11, packaged Node code and Python.
+Use a chat model that fits in 4,096 MiB with a 2,048-token context. The
+fixture uses Qwen3 0.6B Q4_K_M and a four-token greedy response. Use the
+same feature set for the runtime and shared library. On macOS run
+
+```sh
+export PIO_TEST_MODEL=/absolute/path/Qwen3-0.6B-Q4_K_M.gguf
+cargo build --locked --release --manifest-path bindings/gen2-ffi/Cargo.toml
+export GEN2_LIBRARY="$PWD/bindings/gen2-ffi/target/release/libgen2_ffi.dylib"
+(cd bindings/gen2-node && npm run prepack && node build.cjs)
+python3 -B tools/hosts/contract/compare.py
+```
+
+On Linux use `libgen2_ffi.so`. The comparator builds the C consumer in a
+temporary directory. It checks a 1 MiB refusal and compares the selected ID,
+finish reason and input and output token counts at the larger budget.
+The fixture prints those fields only. Run each binding's own tests for
+buffer sizing, optional symbols, cancellation races and old-client coverage.

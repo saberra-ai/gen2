@@ -9,9 +9,9 @@ use super::{
 };
 use crate::model::RequestCapabilities as Caps;
 use crate::planning::{
-    Alternative, Backend, CalibrationEvidence, ContextScore, Costs, Decision, DetailedExplanation,
-    Explanation, KvType, LoadSnapshot, PairMode, Power, Reason, ReplyQualification, Requirements,
-    Speculation, Task, TaskQuality,
+    AdmissionRefusal, Alternative, Backend, CalibrationEvidence, ContextScore, Costs, Decision,
+    DetailedExplanation, Explanation, KvType, LoadSnapshot, PairMode, Power, Reason,
+    ReplyQualification, Requirements, Speculation, Task, TaskQuality,
 };
 use crate::residency_policy::ModelMemoryPlan;
 pub use calibration::{CalibrationScope, CalibrationTrial, TrialOutcome, TrialSkip};
@@ -328,6 +328,7 @@ impl Candidate {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Binding {
     model: Artifact,
+    projector: Option<Artifact>,
     draft: Option<Artifact>,
     draft_width: Option<usize>,
     required: Caps,
@@ -338,8 +339,19 @@ pub(super) struct Binding {
 }
 
 impl Binding {
+    pub(super) fn cpu_only(&self) -> bool {
+        self.gpu == Some(0)
+    }
+
+    pub(super) fn can_reuse_text_context(&self) -> bool {
+        self.projector.is_none() && self.draft.is_none()
+    }
+
     pub(super) fn check_artifacts(&self) -> Result<()> {
-        if !self.model.current() || self.draft.as_ref().is_some_and(|d| !d.current()) {
+        if !self.model.current()
+            || self.projector.as_ref().is_some_and(|p| !p.current())
+            || self.draft.as_ref().is_some_and(|d| !d.current())
+        {
             return Err(Error::InvalidRequest(
                 "selected artifact changed, refresh the local catalog".into(),
             ));
@@ -349,6 +361,7 @@ impl Binding {
 
     fn matches(&self, other: &Self) -> bool {
         self.model == other.model
+            && self.projector == other.projector
             && self.draft == other.draft
             && self.draft_width == other.draft_width
             && self.context == other.context
@@ -358,7 +371,7 @@ impl Binding {
     }
 
     pub(super) fn verify_capabilities(&self, engine: &Engine) -> Result<()> {
-        if self.required.is_empty() {
+        if self.required.is_empty() && self.projector.is_none() {
             return Ok(());
         }
         let (resp, rx) = std::sync::mpsc::channel();
@@ -370,6 +383,11 @@ impl Binding {
             .recv()
             .map_err(|_| Error::ControllerGone)?
             .ok_or(Error::ModelNotLoaded)?;
+        if self.projector.is_some() && !available.intersects(Caps::IMAGES | Caps::AUDIO) {
+            return Err(Error::Load(
+                "projector did not enable image or audio input".into(),
+            ));
+        }
         let missing = self.required - available;
         if !missing.is_empty() {
             return Err(crate::model::CapabilityError::Missing(missing).into());
@@ -409,6 +427,8 @@ impl Binding {
 
 #[derive(Clone)]
 struct Selection {
+    direct_source: Option<ModelSourceKind>,
+    context_reduced: bool,
     #[cfg(feature = "backend-llamacpp")]
     verified_target: Option<[u8; 32]>,
     binding: Binding,
@@ -453,6 +473,10 @@ pub struct LoadPlan {
 }
 
 impl LoadPlan {
+    pub(super) fn context_reduced(&self) -> bool {
+        self.selected.context_reduced
+    }
+
     pub(super) fn binding(&self) -> &Binding {
         &self.selected.binding
     }
@@ -496,7 +520,14 @@ impl fmt::Debug for LoadPlan {
     }
 }
 
+#[derive(Clone)]
+struct DirectLoad {
+    source: ModelSourceKind,
+    projector: Option<Artifact>,
+}
+
 pub struct Request {
+    direct: Option<DirectLoad>,
     runtime: Runtime,
     candidates: Arc<Vec<Candidate>>,
     pinned: bool,
@@ -536,7 +567,31 @@ fn collect_catalog(candidates: impl IntoIterator<Item = Candidate>) -> Arc<Vec<C
     Arc::new(entries)
 }
 
+pub(super) fn validate_catalog(catalog: &[Candidate]) -> Result<()> {
+    if catalog.len() > 256
+        || catalog.windows(2).any(|p| p[0].id == p[1].id)
+        || catalog.iter().any(|c| {
+            c.id.is_empty()
+                || c.id.len() > 96
+                || !c
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                || c.scores
+                    .values()
+                    .any(|s| matches!(s, TaskQuality::All(101..)))
+        })
+    {
+        return Err(Error::InvalidRequest(
+            "expected up to 256 distinct local IDs and quality scores from 0 to 100".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl RuntimeBuilder {
+    /// Register up to 256 variants. Build rejects duplicate or unsafe IDs
+    /// and quality scores outside 0..=100 before allocating runtime resources.
     pub fn catalog(mut self, candidates: impl IntoIterator<Item = Candidate>) -> Self {
         self.catalog = collect_catalog(candidates);
         self
@@ -549,6 +604,7 @@ impl Runtime {
             runtime: self.clone(),
             candidates: self.inner.catalog.clone(),
             pinned: false,
+            direct: None,
             requirements: Requirements::default(),
             completion_target: None,
             frozen: OnceLock::new(),
@@ -563,6 +619,35 @@ impl Runtime {
             pinned: true,
             ..self.auto()
         }
+    }
+
+    pub(crate) fn load_default(
+        &self,
+        path: &Path,
+        projector: Option<&Path>,
+        source: ModelSourceKind,
+    ) -> Result<Model> {
+        self.direct_request(path, projector, source)?
+            .load_automatic()
+    }
+
+    pub(super) fn direct_request(
+        &self,
+        path: &Path,
+        projector: Option<&Path>,
+        source: ModelSourceKind,
+    ) -> Result<Request> {
+        let mut request = self.load_with(path);
+        request.direct = Some(DirectLoad {
+            source,
+            projector: projector
+                .map(|p| {
+                    Artifact::read(p)
+                        .ok_or_else(|| Error::Load("cannot read projector file".into()))
+                })
+                .transpose()?,
+        });
+        Ok(request)
     }
 
     fn matching(&self, key: &Binding) -> Result<Option<(ModelId, Arc<Loaded>)>> {
@@ -621,7 +706,18 @@ impl Runtime {
             .filter(|_| cfg!(feature = "backend-llamacpp"))
             .map(|_| crate::planning::NativeRecorder::default());
         let _scope = native.as_ref().map(crate::planning::NativeRecorder::enter);
-        let result = self.admit_plan(plan, &mut admission, released);
+        let result = self
+            .admit_plan(plan, &mut admission, released)
+            .map(|mut model| {
+                if let Some(preview) = &admission {
+                    model.record_plan(
+                        plan.selected.direct_source.clone(),
+                        plan.explanation.clone(),
+                        preview.clone(),
+                    );
+                }
+                model
+            });
         if let (Some((commits, start)), Some(admission)) = (recording, admission) {
             commits.push(crate::planning::LoadCommit {
                 attempt,
@@ -666,14 +762,17 @@ impl Runtime {
             .requirements
             .memory_budget_mb
             .unwrap_or(u64::MAX);
-        let memory = crate::residency_policy::inspect_gguf_plan(
+        let mut memory = crate::residency_policy::plan_gguf_inner(
             &key.model.path,
+            key.projector.as_ref().map(|p| p.path.as_path()),
             &plan.selected.settings,
             self.inner.config.max_active_chats,
             ledger.available_mb(&governor),
+            true,
         )
         .map_err(Error::Load)?
         .ok_or_else(|| Error::InvalidRequest("invalidated model plan".into()))?;
+        memory.context_reduced = plan.context_reduced();
         if memory.total_mb != key.charge || memory.context_tokens != key.context {
             return Err(Error::InvalidRequest(
                 "model footprint changed, plan again".into(),
@@ -701,7 +800,13 @@ impl Runtime {
         }
         plan.policy.check()?;
         if let Some((id, loaded)) = existing {
-            self.restore_locked(id, &loaded, super::RestoreReason::OnDemand, Some(plan))?;
+            self.restore_locked(
+                id,
+                &loaded,
+                super::RestoreReason::OnDemand,
+                Some(plan),
+                false,
+            )?;
             #[cfg(feature = "backend-llamacpp")]
             plan.bind_calibration(&loaded, self.inner.config.max_active_chats);
             loaded.touch();
@@ -709,8 +814,11 @@ impl Runtime {
         }
         self.admit_local(
             &key.model.path,
-            None,
-            ModelSourceKind::LocalFile,
+            key.projector.as_ref().map(|p| p.path.clone()),
+            plan.selected
+                .direct_source
+                .clone()
+                .unwrap_or(ModelSourceKind::LocalFile),
             plan.selected.settings.clone(),
             Some(plan),
         )
@@ -723,6 +831,7 @@ impl Request {
             runtime: self.runtime.clone(),
             candidates: self.candidates.clone(),
             pinned: self.pinned,
+            direct: self.direct.clone(),
             requirements: self.requirements.clone(),
             completion_target: self.completion_target,
             frozen: OnceLock::new(),
@@ -888,6 +997,17 @@ impl Request {
         self.bind_plan(explanation.clone(), self.evidence_for(explanation), None)
     }
 
+    pub(super) fn direct_preview(&self) -> Result<crate::planning::LoadPreview> {
+        let explanation = &self.observe()?.explanation;
+        explanation
+            .candidates
+            .first()
+            .and_then(|candidate| candidate.admission.clone())
+            .ok_or_else(|| {
+                Error::Admission(Box::new(AdmissionRefusal::from_explanation(explanation)))
+            })
+    }
+
     fn bind_plan(
         &self,
         explanation: Explanation,
@@ -903,11 +1023,7 @@ impl Request {
                 .and_then(|id| observation.challengers.get(id))
         }
         .ok_or_else(|| {
-            Error::InvalidRequest(if explanation.candidates.is_empty() {
-                "install an approved local GGUF with Runtime::builder().catalog(...)".into()
-            } else {
-                "no eligible local model, inspect request.explain() for reasons".into()
-            })
+            Error::Admission(Box::new(AdmissionRefusal::from_explanation(&explanation)))
         })?;
         Ok(LoadPlan {
             calibration_evidence,
@@ -960,23 +1076,8 @@ impl Request {
         backend: &crate::hardware::GpuBackend,
     ) -> Result<Observation> {
         let catalog = self.candidates.as_slice();
-        if catalog.len() > 256
-            || catalog.windows(2).any(|p| p[0].id == p[1].id)
-            || catalog.iter().any(|c| {
-                c.id.is_empty()
-                    || c.id.len() > 96
-                    || !c
-                        .id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                    || c.scores
-                        .values()
-                        .any(|s| matches!(s, TaskQuality::All(101..)))
-            })
-        {
-            return Err(Error::InvalidRequest(
-                "expected up to 256 distinct local IDs and quality scores from 0 to 100".into(),
-            ));
+        if !self.pinned && !Arc::ptr_eq(&self.candidates, &self.runtime.inner.catalog) {
+            validate_catalog(catalog)?;
         }
         let req = &self.requirements;
         if matches!(req.task, Some(Task::Workload(id)) if id.is_nil()) {
@@ -990,6 +1091,19 @@ impl Request {
         {
             return Err(Error::InvalidRequest(
                 "quality floor requires a task and a score from 0 to 100".into(),
+            ));
+        }
+        let invalid_window = req.context == Some(0)
+            || req.context_at_least == Some(0)
+            || matches!((req.context, req.context_at_least), (Some(exact), Some(min)) if exact < min)
+            || req.reservation.is_some_and(|reserve| {
+                reserve
+                    .total()
+                    .is_none_or(|n| req.context.is_none_or(|window| n > window))
+            });
+        if invalid_window && catalog.is_empty() {
+            return Err(Error::InvalidRequest(
+                "invalid context window or token reservation".into(),
             ));
         }
         let inner = &self.runtime.inner;
@@ -1031,6 +1145,11 @@ impl Request {
                 idle_releases: Vec::new(),
                 snapshot_release: None,
             };
+            if invalid_window {
+                a.reasons.extend([Reason::InvalidSettings, Reason::Context]);
+                candidates.push(a);
+                continue;
+            }
             if matches!(req.task, Some(Task::Workload(_))) {
                 #[cfg(feature = "backend-llamacpp")]
                 if candidate.draft.is_some() && evidence.is_some_and(TaskQuality::is_reviewed) {
@@ -1208,7 +1327,12 @@ impl Request {
         if let (Some(layers), Some(blocks)) = (a.gpu_layers, info.metadata.block_count)
             && u64::from(layers) > blocks.saturating_add(1)
         {
-            return Err(Reason::GpuLayers);
+            // Direct loads accept the llama.cpp convention of requesting all
+            // layers with a large upper bound. Catalog variants are exact.
+            if self.direct.is_none() {
+                return Err(Reason::GpuLayers);
+            }
+            a.gpu_layers = Some((blocks + 1) as u32);
         }
         let req = &self.requirements;
         let inner = &self.runtime.inner;
@@ -1219,13 +1343,6 @@ impl Request {
             .or(frozen_context)
             .or(system.ctx_size)
             .or(req.context_at_least);
-        if let Some(reservation) = req.reservation
-            && reservation
-                .total()
-                .is_none_or(|n| system.ctx_size.is_none_or(|size| size < n))
-        {
-            return Err(Reason::Context);
-        }
         if system
             .ctx_size
             .is_some_and(|n| n == 0 || info.train_context.is_some_and(|limit| n > limit))
@@ -1306,6 +1423,7 @@ impl Request {
             return Err(Reason::Q8RequiresFlashAttention);
         }
         settings.validate().map_err(|_| Reason::InvalidSettings)?;
+        let projector = self.direct.as_ref().and_then(|d| d.projector.as_ref());
         if settings.system.ctx_size.is_none() {
             let models = inner.models.lock().map_err(|_| Reason::InvalidArtifact)?;
             let warm = models
@@ -1314,6 +1432,7 @@ impl Request {
                 .filter_map(|entry| entry.binding.as_ref())
                 .filter(|b| {
                     b.model == model
+                        && b.projector.as_ref() == projector
                         && b.draft == draft
                         && b.draft_width == a.draft_width
                         && b.gpu == a.gpu_layers
@@ -1326,15 +1445,28 @@ impl Request {
         }
         let memory = crate::residency_policy::inspect_header(
             &model.path,
+            projector.map(|p| p.path.as_path()),
             info,
             &settings,
             inner.config.max_active_chats,
             available,
+            true,
         )
         .map_err(|_| Reason::InvalidArtifact)?;
+        let context_reduced = memory.context_reduced;
         settings.system.ctx_size = Some(memory.context_tokens);
+        let required = if projector.is_some()
+            && matches!(
+                self.direct.as_ref().map(|d| &d.source),
+                Some(ModelSourceKind::LocalFile)
+            ) {
+            required | Caps::IMAGES
+        } else {
+            required
+        };
         let binding = Binding {
             model,
+            projector: projector.cloned(),
             draft,
             draft_width: a.draft_width,
             required,
@@ -1359,10 +1491,87 @@ impl Request {
         snapshot.quota_mb = cap;
         a.admission = Some(snapshot.into());
         Ok(Selection {
+            direct_source: self.direct.as_ref().map(|d| d.source.clone()),
+            context_reduced,
             #[cfg(feature = "backend-llamacpp")]
             verified_target: c.digest,
             binding,
             settings,
         })
+    }
+}
+
+#[cfg(all(test, feature = "backend-llamacpp"))]
+mod direct_tests {
+    use super::*;
+    use crate::test_support::local_gguf::hybrid_header;
+
+    #[test]
+    fn projector_is_charged_and_bound_even_when_two_files_have_the_same_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = hybrid_header(dir.path());
+        let a = dir.path().join("a.gguf");
+        let b = dir.path().join("b.gguf");
+        std::fs::write(&a, [1]).unwrap();
+        std::fs::write(&b, [2]).unwrap();
+        let rt = Runtime::builder()
+            .max_active_sessions(1)
+            .resident_memory_budget_mb(8192)
+            .build()
+            .unwrap();
+        let plan = |projector| {
+            rt.direct_request(&model, projector, ModelSourceKind::LocalFile)
+                .unwrap()
+                .plan()
+                .unwrap()
+        };
+        let text = plan(None);
+        let first = plan(Some(&a));
+        let second = plan(Some(&b));
+        assert!(first.binding().charge > text.binding().charge);
+        assert_eq!(first.binding().charge, second.binding().charge);
+        assert!(!first.binding().matches(second.binding()));
+        assert!(first.binding().matches(plan(Some(&a)).binding()));
+        std::fs::write(a, [3, 4]).unwrap();
+        assert!(first.binding().check_artifacts().is_err());
+        assert!(second.binding().check_artifacts().is_ok());
+        assert!(rt.models().is_empty());
+    }
+
+    #[test]
+    fn direct_load_only_reduces_an_unspecified_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = hybrid_header(dir.path());
+        let runtime = |ctx, budget| {
+            let mut settings = Settings::default();
+            settings.system.ctx_size = ctx;
+            Runtime::builder()
+                .settings(settings)
+                .max_active_sessions(1)
+                .resident_memory_budget_mb(budget)
+                .build()
+                .unwrap()
+        };
+        let budget = runtime(Some(2048), 8192)
+            .explain_load(&path)
+            .unwrap()
+            .snapshot
+            .memory
+            .total_mb;
+        let auto = runtime(None, budget);
+        let plan = auto
+            .direct_request(&path, None, ModelSourceKind::LocalFile)
+            .unwrap()
+            .plan()
+            .unwrap();
+        assert_eq!(plan.binding().context, 2048);
+        assert!(plan.context_reduced());
+        let fixed = runtime(Some(4096), budget);
+        let preview = fixed.explain_load(&path).unwrap();
+        assert_eq!(preview.snapshot.memory.context_tokens, 4096);
+        assert!(!preview.snapshot.memory.context_reduced);
+        assert_ne!(preview.decision, Decision::Eligible);
+        assert!(fixed.load(&path).is_err());
+        assert!(fixed.models().is_empty());
     }
 }

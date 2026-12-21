@@ -47,6 +47,9 @@ pub struct PrefillReview {
     /// Observed allocation for independent generations. Absent for conversations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_context: Option<GenerationContext>,
+    /// Delivery shared by all measured one-shot pairs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<super::Delivery>,
     pub recommendation: PrefillRecommendation,
     pub power_saving: Option<bool>,
     /// Full context at the start of decode, including retained tokens.
@@ -59,6 +62,7 @@ pub struct PrefillReview {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Workload {
+    delivery: Option<super::Delivery>,
     generation_context: Option<GenerationContext>,
     cpu: bool,
     prompt: u32,
@@ -182,6 +186,7 @@ impl PrefillCalibration {
             .ok_or_else(invalid)?;
         let workload = Workload {
             generation_context: a.generation_context(),
+            delivery: a.schedule.and_then(|s| s.delivery),
             cpu: a.prefill.ok_or_else(invalid)?.measured_on_cpu,
             prompt,
             retained,
@@ -192,6 +197,7 @@ impl PrefillCalibration {
             || cap == 0
             || self.workload.is_some_and(|w| w != workload)
             || b.generation_context() != workload.generation_context
+            || b.schedule.and_then(|s| s.delivery) != workload.delivery
             || (workload.generation_context.is_some() && retained != 0)
             || b.report.prompt_tokens != Some(prompt)
             || b.report.kv_reuse != a.report.kv_reuse
@@ -311,6 +317,7 @@ impl PrefillCalibration {
             objective: self.objective,
             pairs: self.maxima.len(),
             generation_context: self.workload.and_then(|w| w.generation_context),
+            delivery: self.workload.and_then(|w| w.delivery),
             measured_on_cpu: self.workload.is_some_and(|w| w.cpu),
             recommendation: match recommendation {
                 Recommendation::Incompatible => PrefillRecommendation::Incompatible,

@@ -1,5 +1,7 @@
 # Gen2 1.0 implementation plan
 
+[Gen2 1.0 public API contract](gen2-1.0-api.md) covers the application interface, compatibility decisions and release tests.
+
 [Implementation status, measurements and open qualification work](embedded-runtime-status.md)
 
 **Gen2 is a general-purpose runtime for embedding local AI in software.** A developer should be able to add an offline feature to an existing application without learning how to manage models, GPU offload, memory, or inference queues.

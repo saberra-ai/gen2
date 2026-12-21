@@ -7,7 +7,7 @@ use std::time::Instant;
 #[derive(Debug, Clone)]
 pub(crate) struct Scheduling {
     pub(crate) remote: bool,
-    pub(crate) reuse_one_shot_contexts: bool,
+    pub(crate) reuse_one_shot_contexts: Option<bool>,
     max_jobs: usize,
     max_bytes: usize,
     pub(crate) prefill_policy: Option<crate::planning::PrefillPolicy>,
@@ -20,7 +20,7 @@ impl Default for Scheduling {
     fn default() -> Self {
         Self {
             remote: false,
-            reuse_one_shot_contexts: false,
+            reuse_one_shot_contexts: None,
             max_jobs: 512,
             max_bytes: 64 * 1024 * 1024,
             prefill_policy: Default::default(),
@@ -218,6 +218,7 @@ impl Queue {
         };
         let native_load = match cmd {
             ControllerCmd::LoadPlannedModel { .. }
+            | ControllerCmd::LoadPlannedModelWithProjector { .. }
             | ControllerCmd::ReloadPlannedModel { .. }
             | ControllerCmd::LoadModel { .. }
             | ControllerCmd::ReloadModel { .. } => crate::planning::NativeRecorder::current(),

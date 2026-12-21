@@ -9,6 +9,23 @@ For a Rust app next to the Gen2 checkout, add this dependency.
 gen2 = { path = "../gen2", default-features = false, features = ["backend-llamacpp"] }
 ```
 
+Start with the model file and a prompt. The execution planner runs automatically.
+
+```rust,no_run
+fn main() -> gen2::Result<()> {
+    let model = gen2::load("model.gguf")?;
+    let answer = model.generate("Name one river in Egypt.").text()?;
+    println!("{answer}");
+    Ok(())
+}
+```
+
+For built-in llama.cpp loads, Gen2 pins the requested model, derives a memory budget from the host and sizes an unspecified context to fit. It can reclaim idle weights when the managed quota is tight or retry on CPU after a backend allocation failure with automatic placement. It preserves an explicit projector. Gen2 never retries a generation that has already started.
+
+To override a single default, use `Runtime::builder()`. For example, `.resident_memory_budget_mb(2048)` sets a hard managed quota while leaving context and placement automatic. An explicit context that cannot fit fails at load. The estimate in `model.memory_plan()` covers managed allocations and can differ from measured peak RSS.
+
+`runtime.explain_load(path)` previews admission. `model.load_explanation()` records the original choice. `model.load_admission()` records the final check for this handle. Committing the same cold plan twice can give you two handles with one model ID. Only the second admission reports `already_resident`. Both snapshots work with history off. Keep one runtime to share compatible weights across loads. Each call to `gen2::load` makes its own runtime.
+
 For a single call, set `GEN2_DEFAULT_MODEL` to an installed GGUF. Each call creates a private runtime.
 
 ```rust
@@ -55,7 +72,7 @@ Check [`after_first_p95`](#forecast-a-complete-reply) before spending more time 
 
 ## Choose the application's prompt context
 
-For local llama.cpp, use `Runtime::builder().include_meta(false).build()?` if the host supplies its own identity and context. This omits the built-in Pio Chat identity, device and date. Host instructions, personas and the model's own template remain in effect. When using advanced settings, call `include_meta` after `settings`. The default remains enabled for compatibility. The legacy `PIO_DISABLE_META_PROMPT=1` process override still takes precedence.
+For local llama.cpp, use `Runtime::builder().include_meta(false).build()?` if the host supplies its own identity and context. This omits the built-in Pio Chat identity, device and date. Host instructions, personas and the model's own template remain in effect. When using advanced settings, call `include_meta` after `settings`. Gen2 0.x enables this prefix by default. Starting with 1.0, hosts that need the Pio prefix opt in with `include_meta(true)`. The legacy `PIO_DISABLE_META_PROMPT=1` process override still takes precedence.
 
 Test your task with both settings. In a [small digit-copy comparison](../benches/results/embedded/latency/README.md#first-text-and-completion-for-one-token-replies), removing the built-in prompt shortened correct Llama turns but eliminated all correct answers on the unseen Qwen cases.
 
@@ -87,7 +104,7 @@ fn choose(approved: Vec<Candidate>) -> gen2::Result<gen2::Model> {
 }
 ```
 
-The first preview freezes the request's observations. Reusing that request for `plan()` or `load()` keeps the choice, then checks the file, available budget and backend again at admission. A preview reserves no capacity. A serialized explanation cannot authorize a load. `request.generate(input)` starts from a fresh observation each time. `runtime.load_with(path)` pins an explicit local candidate. The original `runtime.load(path)` retains its legacy fallback behavior.
+The first preview freezes the request's observations. Reusing that request for `plan()` or `load()` keeps the choice, then checks the file, available budget and backend again at admission. A preview reserves no capacity. A serialized explanation cannot authorize a load. `request.generate(input)` starts from a fresh observation each time. `runtime.load_with(path)` pins an explicit local candidate. Use `runtime.load(path)` for automatic planning and bounded recovery. Use `load_with` or `auto` for explicit requirements and recovery policies. A plugin that claims the file retains precedence.
 
 Only the built-in llama.cpp text route is eligible for automatic selection. Host plugins and remote endpoints remain explicit. `require` constrains the selected backend. The turn must still supply the schema, tool choice, and output budget. Enable the `validation` feature for `validated_json`, `validated_request` and `validated_tools`. Treat streaming deltas as provisional. Only the application authorizes and executes actions.
 
@@ -402,11 +419,14 @@ In [12 paired launches per model](../benches/results/embedded/grammar/README.md#
 
 ## Preview an independent generation
 
-Call `explain_blocking_schedule()` before `run()` or `text()` and `explain_schedule()` before `stream()`. Both read current host state without loading weights, tokenizing input, reserving a request ID or consuming a spare. They work with execution history off.
+For one-shot generation, use `explain_for(Delivery::Complete)` before `run()` or `text()` and `explain_for(Delivery::Stream)` before `stream()`. The same distinction applies to the async methods. A preview snapshots the host state without loading weights, tokenizing input, reserving a request ID or consuming a spare. It works with history off. Use the plan’s `schedule()` and `forecast(table, base)` to inspect the same observation. The runtime checks host state again at dispatch.
+
+For a schedule alone, `explain_blocking_schedule()` selects complete delivery. `explain_schedule()` and `explain_reply_forecast()` select streaming. With execution history enabled, call `execution_receipt()` on the mutable generation before submitting it. The receipt retains this invocation’s report even after newer reports replace it in the runtime history.
 
 ```rust
 let request = model.generate("Name a river in Egypt.").greedy().max_tokens(8);
-let preview = request.explain_blocking_schedule();
+let plan = request.explain_for(gen2::planning::Delivery::Complete);
+let preview = plan.schedule();
 eprintln!("Policy {:?}   Expected allocation {:?}",
     preview.context_policy, preview.expected_context);
 let answer = request.run()?;
@@ -423,9 +443,9 @@ let answer = request.run()?;
 
 With `TryReuse`, the planner can see whether a cleared context is available now. For ordinary text, the [forecast](#forecast-independent-generations) uses that snapshot to choose a measured cost profile. The planner checks again at dispatch. A thermal warning can change `TryReuse` to `Host`. A later `structured` call supplies its schema at dispatch and gets its own decision. With execution history enabled, compare the preview with `analysis.schedule.context_policy`, then check the [native operations](#explain-a-completed-turn) to see what ran. A late host veto, cache conflict or backend limitation can still prevent reuse.
 
-For repeated independent prompts, opt in with `Runtime::builder().reuse_one_shot_contexts(true)`. Each llama.cpp controller can keep one [cleared native allocation](../benches/results/embedded/decode/README.md#reuse-a-cleared-context) after a successful greedy text request. This uses memory within the resident session allowance even while `active_sessions` is zero. The next compatible call gets a new sampler and prefills the entire input. Ordinary text reports `Cold` for KV reuse. Keep using a `Session` for follow-up questions that can reuse actual conversation history.
+Ordinary text GGUF loads through `gen2::load` and `runtime.load` automatically enable cleared context reuse for eligible greedy requests. Set `Runtime::builder().reuse_one_shot_contexts(false)` to disable it. Explicit `load_with` and `auto` requests opt in with `reuse_one_shot_contexts(true)`. Each llama.cpp controller can keep one [cleared native allocation](../benches/results/embedded/decode/README.md#reuse-a-cleared-context) after a successful greedy text request. This uses memory within the resident session allowance even while `active_sessions` is zero. The next compatible call gets a new sampler and prefills the entire input. Ordinary text reports `Cold` for KV reuse. Keep using a `Session` for follow-up questions that can reuse actual conversation history.
 
-This option defaults to off. The first call pays for construction. The controller synchronizes and clears KV buffers before handing the allocation to another call. This can delay the next request after the caller has received its answer. Clearing KV provides no guarantee of secure erasure of all native working memory. A host veto on prewarming, observed memory pressure, model eviction or an incompatible session can discard the spare. Conversation turns, sampled requests, speculative decoding, tools and legacy structured generation bypass this path. A cancelled or disconnected request cannot donate a spare while the controller sees cancellation or fails terminal delivery.
+The first call pays for construction. The controller synchronizes and clears KV buffers before handing the allocation to another call. This can delay the next request after the caller has received its answer. Clearing KV provides no guarantee of secure erasure of all native working memory. A host veto on prewarming, observed memory pressure, model eviction or an incompatible session can discard the spare. Conversation turns, sampled requests, speculative decoding, tools and legacy structured generation bypass this path. A cancelled or disconnected request cannot donate a spare while the controller sees cancellation or fails terminal delivery.
 
 ### Check an independent JSON answer
 
@@ -562,7 +582,7 @@ let reply = model
     .greedy()
     .max_tokens(32)
     .prompt_lookup();
-let plan = reply.explain_schedule();
+let plan = reply.explain_blocking_schedule();
 let response = reply.run()?;
 ```
 
@@ -661,7 +681,7 @@ fn copy(model: &Model, trials: &LookupCalibration, prompt: &str) -> gen2::Result
         .reasoning(ThinkingMode::Off)
         .max_tokens(16)
         .calibrated_prompt_lookup(trials, limits);
-    let selection = request.explain_schedule().lookup_selection;
+    let selection = request.explain_blocking_schedule().lookup_selection;
     eprintln!("{selection:?}");
     request.text()
 }
@@ -1138,7 +1158,7 @@ Wall-clock latency already includes these waits. Keep contended samples separate
 
 ### Keep shared work scoped
 
-For ordinary llama.cpp text, the current turn’s resolved output cap determines the reserve used for history truncation. The default without a cap is one quarter of the window. Gen2 bounds the reserve between 64 tokens and half the window, lowering the minimum for smaller windows. This is a best-effort fit policy. Use strict context enforcement when shedding any part of the transcript is unacceptable.
+For ordinary llama.cpp text, the current turn’s resolved output cap determines the reserve used for history truncation. Without a cap the default is one quarter of the window with a 64-token minimum. An explicit four-token reply reserves four tokens. Both policies cap the reserve at half the window. In 0.x, inspect `Session::shed()` to see how much history fell outside the model’s view. In 1.0, an oversized text prompt returns `context_overflow` before dropping older rounds. Use `full_context()` with a positive output cap when the entire requested output must fit too.
 
 A retained text turn renders the full new transcript and compares token IDs against the actual prefill and sampled IDs. A template can rewrite the end of the previous turn. `KvReuse::WarmAppend(n)` and `KvReuse::ExactRestore(n)` count only tokens retained. The backend trims an incompatible tail or rebuilds if it cannot confirm the native position. Both paths evaluate at least the last token for logits. A [complete message](#prepare-a-complete-message) can instead use the scores already on that live context. Its report records `KvReuse::PreparedMessage(n)`.
 
@@ -1874,7 +1894,7 @@ let reply = trial.generate("Name the capital of Japan in one word.")?
     .greedy()
     .reasoning(ThinkingMode::Off)
     .max_tokens(8);
-let plan = reply.explain_schedule();
+let plan = reply.explain_blocking_schedule();
 if let Some(forecast) = plan.generation_forecast(&table, base) {
     eprintln!("Expected {:?}   First text {:?}   Complete {:?}",
         plan.expected_context, forecast.first_visible_p50, forecast.completion_p50);
@@ -1885,13 +1905,13 @@ let outcome = trial.record(&mut table, accepted, None, MemoryPeaks::default())?;
 if let TrialOutcome::Recorded(_) = outcome {
     let key = trial.recorded_key().unwrap();
     let observed = table.reply_forecast(key);
-    let fresh = table.reply_forecast(base.for_generation(GenerationContext::Created));
-    let reused = table.reply_forecast(base.for_generation(GenerationContext::Reused));
+    let fresh = table.reply_forecast(base.for_generation_delivery(GenerationContext::Created, gen2::planning::Delivery::Complete));
+    let reused = table.reply_forecast(base.for_generation_delivery(GenerationContext::Reused, gen2::planning::Delivery::Complete));
     eprintln!("Observed {observed:?}   Fresh {fresh:?}   Reused {reused:?}");
 }
 ```
 
-Handle `Pending` and `Skipped` as [above](#record-a-verified-trial). Always derive a generation key from the **base** key. `trial.key()` stays unchanged. `trial.recorded_key()` is available only after a write. It equals the base for an ordinary conversation that uses the runtime prefill default. An override that changes the dispatch policy selects a separate workload. Use the returned key for observations and `plan.generation_forecast(&table, base)` for a preview. Direct `base.for_generation(...)` queries cover the default policy. Give the table room for each distinct profile, including cold and resident model loads. Each forecast needs 30 successful observations for that exact key.
+Handle `Pending` and `Skipped` as [above](#record-a-verified-trial). Always derive a generation key from the **base** key. `trial.key()` stays unchanged. `trial.recorded_key()` is available only after a write. It equals the base for an ordinary conversation that uses the runtime prefill default. An override that changes the dispatch policy selects a separate workload. Use the returned key for observations and `plan.generation_forecast(&table, base)` for a preview. For the default prefill policy, query `base.for_generation_delivery(context, delivery)`. The older `base.for_generation(context)` selects streaming. Collect fresh one-shot samples after upgrading. Older profiles lack a delivery label and cannot safely predict either path. Give the table room for each distinct profile, including cold and resident model loads. Each forecast needs 30 successful observations for that exact key.
 
 For one-shot trials use ordinary visible text. `analysis.generation_context()` reports `Created`, `Reused` or `Unobserved` for an independent request. It returns `None` on a conversation or absent schedule. Use the final analysis after controller release. A successful cost needs an unambiguous native operation and cold KV. Ambiguous failures or cancellations can be counted separately under `Unobserved`. Grammar and validation measurements need the conversation path.
 
@@ -1933,12 +1953,13 @@ fn independent_reply(
         .greedy()
         .reasoning(ThinkingMode::Off)
         .max_tokens(32);
-    let forecast = reply.explain_reply_forecast(table, base);
+    let forecast = reply.explain_for(gen2::planning::Delivery::Complete)
+        .forecast(table, base);
     Ok((forecast, reply.run()?))
 }
 ```
 
-After checking the answer, call `trial.record` and handle `Pending` and `Skipped` as for other verified trials. For normal traffic, use `model.generate(input)` with the same options and call `explain_reply_forecast` with the base key from the matching verified request. A forecast includes the sampled load commit and queue time. For dispatch-only timing, use `table.turn_forecast` with the recorded key.
+After checking the answer, call `trial.record` and handle `Pending` and `Skipped` as for other verified trials. For normal traffic, use `model.generate(input)` with the same options and call `explain_for(Delivery::Complete).forecast(table, base)` with the base key from the matching verified request. A forecast includes the sampled load commit and queue time. For dispatch-only timing, use `table.turn_forecast` with the recorded key.
 
 - `max_tokens` is the explicit cap. Missing or zero limits give `OutputLimit`. Changing the cap requires separate observations. Successful whole replies never supply a token rate.
 - The forecast uses the schedule's expected context. Eligible greedy text with `TryReuse` can predict either creation or reuse. Without that prediction, the default runtime reports `NoContextPlan`. The reply can still run.
@@ -1966,7 +1987,8 @@ fn predict(
         .max_tokens(32)
         .greedy()
         .reasoning(ThinkingMode::Off);
-    let preview = generation.explain_reply_forecast(table, base);
+    let preview = generation.explain_for(gen2::planning::Delivery::Complete)
+        .forecast(table, base);
     if let Some(size) = preview.size_estimate {
         eprintln!("Used size {}   Forward error in basis points {:?}",
                   size.applied, size.forward_error_bps);
@@ -1975,7 +1997,7 @@ fn predict(
 }
 ```
 
-After the reply, record the task verdict through `trial.record` as in [verified trials](#record-a-verified-trial). To make a prediction without collecting a new measurement, call `explain_reply_forecast` on an ordinary `model.generate(input)` with the same options and matching base key.
+After the reply, record the task verdict through `trial.record` as in [verified trials](#record-a-verified-trial). To make a prediction without collecting a new measurement, call `explain_for(Delivery::Complete).forecast(table, base)` on an ordinary `model.generate(input)` with the same options and matching base key.
 
 The opt-in trial records the size of the user text rounded up to the next 16-byte range. It excludes system text and template overhead. Empty inputs or schedules without an expected allocation contribute no size. Use a single text part. Keep other input types and decoding configurations in separate workloads. A size can reveal something about the input. Keep the table local and obtain consent before persisting it. Ordinary trials omit this field.
 

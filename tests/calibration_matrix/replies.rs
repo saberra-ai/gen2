@@ -5,7 +5,8 @@ use super::{
 use gen2::{
     Model, Runtime, Session,
     planning::{
-        CalibrationKey, KvType, NativePhase, PrefillPolicy, Request, RequestId, TrialOutcome,
+        CalibrationKey, Delivery, KvType, NativePhase, PrefillPolicy, Request, RequestId,
+        TrialOutcome,
     },
 };
 use serde_json::json;
@@ -872,7 +873,10 @@ fn run_forecast(workload: ForecastWorkload) {
     };
     assert!(generation().max_tokens(CAP).prepare_context().unwrap());
     assert!(matches!(
-        generation().explain_reply_forecast(&table, base).outcome,
+        generation()
+            .explain_for(Delivery::Complete)
+            .forecast(&table, base)
+            .outcome,
         Err(ForecastMiss::OutputLimit)
     ));
     let mut freeze = None;
@@ -913,7 +917,7 @@ fn run_forecast(workload: ForecastWorkload) {
             .reasoning(ThinkingMode::Off)
             .max_tokens(CAP);
             let clock = Instant::now();
-            let forecast = turn.explain_reply_forecast(&table, base);
+            let forecast = turn.explain_for(Delivery::Complete).forecast(&table, base);
             let prediction = forecast.estimated_completion();
             let forecast_ns = clock.elapsed().as_nanos() as u64;
             let reply = turn.run().unwrap();
@@ -931,7 +935,9 @@ fn run_forecast(workload: ForecastWorkload) {
             assert!(forecast.verified_load);
             assert_eq!(forecast.expected_context, Some(context));
             assert_eq!(forecast.max_tokens, Some(CAP));
-            let key = base.for_generation(context).for_reply(CAP);
+            let key = base
+                .for_generation_delivery(context, Delivery::Complete)
+                .for_reply(CAP);
             assert_eq!(forecast.outcome.ok(), table.reply_forecast(key));
             let mut discard = Calibration::new(1);
             let target = match round {
@@ -987,19 +993,27 @@ fn run_forecast(workload: ForecastWorkload) {
         } else {
             generation().max_tokens(CAP).prepare_context().unwrap();
         }
-        let key = base.for_generation(context).for_reply(CAP);
+        let key = base
+            .for_generation_delivery(context, Delivery::Complete)
+            .for_reply(CAP);
         let preview = || generation().max_tokens(CAP);
-        let distant = preview().explain_reply_forecast(&table, base);
+        let distant = preview()
+            .explain_for(Delivery::Complete)
+            .forecast(&table, base);
         assert!(distant.size_estimate.is_none());
         assert_eq!(
             distant.estimated_completion(),
             distant.outcome.ok().map(|p| p.completion_p50)
         );
-        let schedule = preview().explain_schedule();
+        let schedule = preview().explain_blocking_schedule();
         assert_eq!(schedule.expected_context, Some(context));
         assert!(schedule.generation_forecast(&table, base).is_none());
         assert_eq!(
-            preview().explain_reply_forecast(&table, base).outcome.ok(),
+            preview()
+                .explain_for(Delivery::Complete)
+                .forecast(&table, base)
+                .outcome
+                .ok(),
             table.reply_forecast(key)
         );
         for changed in [
@@ -1007,7 +1021,10 @@ fn run_forecast(workload: ForecastWorkload) {
             preview().prefill_policy(PrefillPolicy::Interruptible),
         ] {
             assert!(matches!(
-                changed.explain_reply_forecast(&table, base).outcome,
+                changed
+                    .explain_for(Delivery::Complete)
+                    .forecast(&table, base)
+                    .outcome,
                 Err(ForecastMiss::InsufficientEvidence { successes: 0, .. })
             ));
         }

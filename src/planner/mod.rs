@@ -29,9 +29,9 @@ pub(crate) use calibration::RetainedWatch;
 pub use calibration::{
     Calibration, CalibrationEvidence, CalibrationKey, CalibrationReview, CalibrationWindow,
     CostChange, CostSample, DeadlineHits, DeadlineReport, Estimate, ForecastMiss,
-    GenerationContext, GenerationForecast, InputSizeEstimate, Measurement, MemoryPeaks,
-    Recommendation, ReplyDeadlineWindow, ReplyForecast, RetainedBoundary, RetainedInput,
-    WindowCosts,
+    GenerationContext, GenerationForecast, GenerationPlan, InputSizeEstimate, Measurement,
+    MemoryPeaks, Recommendation, ReplyDeadlineWindow, ReplyForecast, RetainedBoundary,
+    RetainedInput, WindowCosts,
 };
 pub(crate) use calibration::{CalibrationVariant, Pair, PairMode};
 mod decode;
@@ -73,7 +73,8 @@ pub(crate) use schedule::{
     BACKGROUND_AGE, FIRST_TEXT_BATCH, PREFILL_TARGET_US, PrefillRequest, PrefillWindows,
 };
 pub use schedule::{
-    ContextPolicy, GpuPermitScope, PrefillPolicy, PrefillStats, PriorityHandle, SchedulePlan,
+    ContextPolicy, Delivery, GpuPermitScope, PrefillPolicy, PrefillStats, PriorityHandle,
+    SchedulePlan,
 };
 mod resume;
 pub use resume::{ResumeChoice, ResumeCosts, ResumePlan};
@@ -92,8 +93,6 @@ pub use crate::api::runtime::planning::{
     CalibrationScope, CalibrationTrial, Candidate, Degradation, DegradationPolicy, IdleRelease,
     LoadAttempt, LoadPlan, LoadReport, LoadStatus, Request, TrialOutcome, TrialSkip,
 };
-#[cfg(feature = "tokio")]
-pub(crate) use report::Delivery;
 pub use report::{
     EmergencyAction, ExecutionAnalysis, ExecutionReceipt, ExecutionReport, LoadCommit, LoadId,
     LoadTrace, Outcome, RequestId, TurnPlan,
@@ -142,6 +141,110 @@ pub enum Reason {
     IncompatibleDraft,
     Capability,
     StaleEvidence,
+}
+
+/// Bounded evidence for a refused selection. Use the request's explanation
+/// to inspect the reasons for each individual alternative.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmissionRefusal {
+    reasons: Vec<Reason>,
+    preview: Option<LoadPreview>,
+    missing_draft: bool,
+}
+
+impl AdmissionRefusal {
+    pub(crate) fn from_explanation(explanation: &Explanation) -> Self {
+        let mut reasons = Vec::new();
+        for reason in explanation.candidates.iter().flat_map(|a| &a.reasons) {
+            if !reasons.contains(reason) {
+                reasons.push(*reason);
+            }
+        }
+        let single = match explanation.candidates.as_slice() {
+            [candidate] => Some(candidate),
+            _ => None,
+        };
+        Self {
+            preview: single.and_then(|candidate| candidate.admission.clone()),
+            missing_draft: single.is_some_and(|a| a.speculation == Speculation::DFlash2)
+                && reasons.contains(&Reason::MissingArtifact),
+            reasons,
+        }
+    }
+
+    /// Distinct reasons in observation order. An empty catalog has no candidate reasons.
+    pub fn reasons(&self) -> &[Reason] {
+        &self.reasons
+    }
+
+    /// The memory check, when the planner inspected exactly one candidate and
+    /// reached memory admission. Other requirements can still disqualify it.
+    pub fn preview(&self) -> Option<&LoadPreview> {
+        self.preview.as_ref()
+    }
+
+    pub(crate) fn failure_kind(&self) -> crate::FailureKind {
+        use crate::FailureKind;
+        use Reason::*;
+        let mut kind = FailureKind::ResourceLimit;
+        if self.reasons.is_empty() {
+            return FailureKind::Unsupported;
+        }
+        for reason in &self.reasons {
+            match reason {
+                ArithmeticOverflow | InvalidSettings | Q8RequiresFlashAttention | StaleEvidence => {
+                    return FailureKind::InvalidRequest;
+                }
+                MemoryLimit | MeasuredMemoryLimit | ProcessLimit | MemoryPressure => {}
+                MissingArtifact | InvalidArtifact => {
+                    if kind != FailureKind::Unsupported {
+                        kind = FailureKind::LoadFailed;
+                    }
+                }
+                GpuLayers
+                | KvType
+                | UnsupportedBackend
+                | MissingEvidence
+                | UnverifiedWorkload
+                | BelowQualityFloor
+                | HoldoutBelowQualityFloor
+                | UnqualifiedVariant
+                | UnqualifiedContext
+                | Quantization
+                | Context
+                | IncompatibleDraft
+                | Capability => kind = FailureKind::Unsupported,
+            }
+        }
+        kind
+    }
+}
+
+impl fmt::Display for AdmissionRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.reasons.is_empty() {
+            return f
+                .write_str("install an approved local GGUF with Runtime::builder().catalog(...)");
+        }
+        write!(f, "model admission denied: {:?}", self.reasons)?;
+        if self.missing_draft {
+            f.write_str(", cannot read the configured DFlash2 draft")?;
+        }
+        if let Some(admission) = &self.preview {
+            let m = &admission.snapshot.memory;
+            write!(
+                f,
+                ", weights_mb={}, context_mb={}, working_mb={}, total_mb={}, available_for_model_mb={}, context_tokens={}",
+                m.weights_mb,
+                m.context_mb,
+                m.working_mb,
+                m.total_mb,
+                m.admission_budget_mb,
+                m.context_tokens
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Eligibility for memory admission at preview time. Native compatibility remains pending.

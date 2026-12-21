@@ -1,5 +1,7 @@
 # Gen2 Public Inference API Specification
 
+[Gen2 1.0 public API contract](docs/plans/gen2-1.0-api.md) refines this specification with the planner, delivery, failure and binding contracts.
+
 **Status:** Proposed
 
 Gen2 should own **local model inference superbly**.

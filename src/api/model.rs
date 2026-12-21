@@ -26,7 +26,16 @@ pub struct Model {
     runtime: Arc<RuntimeInner>,
     id: ModelId,
     loaded: Arc<Loaded>,
+    // These belong to the call, even when several handles share the same weights.
+    plan: Option<Arc<HandlePlan>>,
     pub(super) handle_load_trace: Option<Arc<crate::planning::LoadTrace>>,
+}
+
+struct HandlePlan {
+    source: ModelSourceKind,
+    automatic: bool,
+    explanation: crate::planning::Explanation,
+    admission: crate::planning::LoadPreview,
 }
 
 mod request;
@@ -37,11 +46,56 @@ impl Model {
         self.runtime.history.as_ref()
     }
 
+    /// Selection frozen when planning this load. A later admission can find
+    /// different weights resident. See [Self::load_admission] for that check.
+    /// Available without history. Returns None outside the GGUF planner.
+    pub fn load_explanation(&self) -> Option<&crate::planning::Explanation> {
+        self.plan.as_ref().map(|plan| &plan.explanation)
+    }
+
+    /// Admission for this particular handle, even when a previous call using
+    /// the same plan loaded the weights. `snapshot.already_resident` describes
+    /// the admission check and stays fixed across later eviction or restore.
+    /// Available without history. Returns None outside the GGUF planner.
+    pub fn load_admission(&self) -> Option<&crate::planning::LoadPreview> {
+        self.plan.as_ref().map(|plan| &plan.admission)
+    }
+
+    pub(super) fn record_plan(
+        &mut self,
+        direct_source: Option<ModelSourceKind>,
+        explanation: crate::planning::Explanation,
+        admission: crate::planning::LoadPreview,
+    ) {
+        self.plan = Some(Arc::new(HandlePlan {
+            automatic: direct_source.is_some(),
+            source: direct_source.unwrap_or(ModelSourceKind::LocalFile),
+            explanation,
+            admission,
+        }));
+    }
+
+    pub(super) fn automatic(&self) -> bool {
+        self.plan.as_ref().is_some_and(|plan| plan.automatic)
+    }
+
+    pub(super) fn load_preview(&self) -> Option<&crate::planning::LoadPreview> {
+        self.load_admission().or(self.loaded.load_preview.as_ref())
+    }
+
+    fn source(&self) -> &ModelSourceKind {
+        self.plan
+            .as_ref()
+            .map_or(&self.loaded.source, |plan| &plan.source)
+    }
+
     /// Actual GGUF context and estimated host allocation selected at load time.
     /// Other formats/backends may not provide a plan. This is an estimate, not
     /// measured peak RSS. Automatic context reductions are explicit here.
     pub fn memory_plan(&self) -> Option<&crate::advanced::fit::ModelMemoryPlan> {
-        self.loaded.memory_plan.as_ref()
+        self.load_admission()
+            .map(|check| &check.snapshot.memory)
+            .or(self.loaded.memory_plan.as_ref())
     }
 
     pub(crate) fn new(runtime: Arc<RuntimeInner>, id: ModelId, loaded: Arc<Loaded>) -> Self {
@@ -49,6 +103,7 @@ impl Model {
             runtime,
             id,
             loaded,
+            plan: None,
             handle_load_trace: None,
         }
     }
@@ -102,8 +157,8 @@ impl Model {
                 .or_else(|| header.and_then(|h| h.architecture.clone())),
             context_window: snapshot.as_ref().and_then(|s| s.loaded_model_context),
             offload: snapshot.and_then(|s| s.loaded_model_offload),
-            source: self.loaded.source.clone(),
-            local: self.loaded.source.is_local(),
+            source: self.source().clone(),
+            local: self.source().is_local(),
         }
     }
 
@@ -155,7 +210,7 @@ impl Model {
     pub fn capabilities(&self) -> ModelCapabilities {
         let engine = self.engine();
         let caps = engine.capabilities();
-        let local = self.loaded.source.is_local();
+        let local = self.source().is_local();
         let (resp, rx) = std::sync::mpsc::channel();
         let structured_output = engine
             .controller()
@@ -229,7 +284,7 @@ impl Model {
     /// the least recently used other model first if the budget needs it.
     /// Marks the model used either way, for that ordering.
     pub(crate) fn ensure_resident(&self) -> super::error::Result<()> {
-        Runtime::from_inner(Arc::clone(&self.runtime)).restore(self.id, &self.loaded)?;
+        Runtime::from_inner(Arc::clone(&self.runtime)).restore(self)?;
         self.loaded.touch();
         Ok(())
     }
@@ -263,7 +318,7 @@ impl std::fmt::Debug for Model {
         f.debug_struct("Model")
             .field("id", &self.id)
             .field("name", &self.loaded.name)
-            .field("source", &self.loaded.source)
+            .field("source", self.source())
             .finish_non_exhaustive()
     }
 }

@@ -1,3 +1,13 @@
+diff --git a/crates/pio-core/Cargo.toml b/crates/pio-core/Cargo.toml
+--- a/crates/pio-core/Cargo.toml
++++ b/crates/pio-core/Cargo.toml
+@@ -11,5 +11,5 @@
+ zeroize = "1.8"
+ jsonschema = { version = "=0.58.6", default-features = false }
+-url = "=2.5.8"
++url = "=2.5.9"
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 diff --git a/native/pio-peer-probe/Cargo.toml b/native/pio-peer-probe/Cargo.toml
 --- a/native/pio-peer-probe/Cargo.toml
 +++ b/native/pio-peer-probe/Cargo.toml
@@ -256,7 +266,7 @@ index 8115f2f7..bab98882 100644
          let ImportedModel {
              pinned,
              provenance,
-@@ -137,8 +175,14 @@ impl Worker {
+@@ -137,8 +175,15 @@ impl Worker {
                  let _speech_lifetime=speech::SpeechLifetime(speech_runtime_worker.clone());
                  let mut settings = gen2::advanced::generation::Settings::default();
                  settings.system.ctx_size = Some(pio_protocol::session::LOCAL_CONTEXT_TOKENS);
@@ -271,9 +281,24 @@ index 8115f2f7..bab98882 100644
 +                }
 +                let runtime = match builder
                      .settings(settings)
++                    .include_meta(true)
                      .max_active_sessions(1)
                      .desktop_memory_policy(512, 1024)
-@@ -185,11 +229,15 @@ impl Worker {
+@@ -147,5 +192,5 @@ impl Worker {
+                     Ok(r) => r,
+                     Err(e) => {
+-                        let failure = if e.to_string().contains("admission denied") {
++                        let failure = if e.failure_kind() == gen2::FailureKind::ResourceLimit {
+                             error(
+                                 ErrorCode::Engine,
+@@ -168,5 +213,5 @@ impl Worker {
+                     Ok(m) => m,
+                     Err(e) => {
+-                        let failure = if e.to_string().contains("admission denied") {
++                        let failure = if e.failure_kind() == gen2::FailureKind::ResourceLimit {
+                             error(
+                                 ErrorCode::Engine,
+@@ -185,11 +230,15 @@ impl Worker {
                  *worker_capabilities.lock().unwrap() = Some(
                      single_generation::GenerationCapabilities::from_model(&model),
                  );
@@ -290,7 +315,7 @@ index 8115f2f7..bab98882 100644
                              continue;
                          }
                          WorkerJob::Legacy(job) => *job,
-@@ -218,6 +266,8 @@ impl Worker {
+@@ -218,6 +267,8 @@ impl Worker {
              Self {
                  #[cfg(feature = "speech")]
                  speech_runtime,
@@ -299,7 +324,7 @@ index 8115f2f7..bab98882 100644
                  jobs: Some(jobs),
                  thread: Some(thread),
                  active,
-@@ -344,6 +394,7 @@ fn generate(model: &gen2::Model, job: Job) -> Result<(AttemptStatus, String)> {
+@@ -344,6 +395,7 @@ fn generate(model: &gen2::Model, job: Job) -> Result<(AttemptStatus, String)> {
          let system = session.system().unwrap_or_default().to_owned();
          let mut turn = model
              .turn(&mut session)
@@ -718,3 +743,19 @@ index 756f7828..5ac9a34e 100644
  }
 
  #[cfg(test)]
+diff --git a/native/Cargo.lock b/native/Cargo.lock
+--- a/native/Cargo.lock
++++ b/native/Cargo.lock
+@@ -5566,9 +5566,9 @@
+ [[package]]
+ name = "prettyplease"
+-version = "0.2.37"
++version = "0.3.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
++checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
+ dependencies = [
+  "proc-macro2",
+- "syn 2.0.119",
++ "syn 3.0.6",
+ ]

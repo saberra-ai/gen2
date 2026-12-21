@@ -6,9 +6,18 @@ import json
 import os
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from weakref import finalize
 
-_OK, _PENDING, _EVENT, _DONE, _SHORT, _IDLE = range(6)
+_OK, _PENDING, _EVENT, _DONE, _SHORT, _IDLE, _BUSY = range(7)
+_WAIT, _SESSION, _GREEDY, _MESSAGE, _OPENING, _INVOCATION, _DETAILS = (1 << i for i in range(7))
+_CURRENT = object()
+_FINISH = ("stop", "length", "tool_call", "cancelled", "content_filter")
+_FAILURE_KINDS = (
+    "invalid_request", "unsupported", "resource_limit", "busy", "deadline_exceeded",
+    "load_cancelled", "load_failed", "backend_capacity", "generation_failed",
+    "validation_rejected", "conflict", "storage_failed", "other",
+)
 
 
 class _Reply(c.Structure):
@@ -23,14 +32,40 @@ class _Signals(c.Structure):
 class Gen2Error(RuntimeError):
     """A native operation failed or the conversation was in the wrong state."""
 
-    def __init__(self, operation, code):
+    def __init__(self, operation, code, details=None):
         self.code = code
+        self.details = details
+        self.failure_code = details.get("failure_code") if details else None
+        kind = details.get("failure_kind") if details else None
+        if code == _BUSY:
+            kind = "busy"
+        self.failure_kind = kind if kind in _FAILURE_KINDS else "other"
         super().__init__(f"{operation} returned Gen2 status {code}")
 
 
-def _check(reply, operation):
+def _v1(record):
+    return isinstance(record, dict) and type(record.get("version")) is int and record["version"] == 1
+
+
+def _thread_error(native, operation, code):
+    read = vars(native).get("gen2_v1_error_details")
+    if code < 0 and read:
+        size = read(None, 0)
+        if size.code == _SHORT:
+            buf = c.create_string_buffer(size.value)
+            if read(buf, len(buf)).code == _OK:
+                try:
+                    details = json.loads(buf.value)
+                except ValueError:
+                    return Gen2Error(operation, code)
+                if _v1(details) and details.get("status") == code:
+                    return Gen2Error(operation, code, details)
+    return Gen2Error(operation, code)
+
+
+def _check(native, reply, operation):
     if reply.code != _OK:
-        raise Gen2Error(operation, reply.code)
+        raise _thread_error(native, operation, reply.code)
     return reply.value
 
 
@@ -55,34 +90,51 @@ class Gen2:
         native.gen2_abi_version.restype = c.c_uint32
         if native.gen2_abi_version() != 1:
             raise RuntimeError("expected Gen2 ABI v1")
-        handle = c.c_uint64
-        for name in ("open", "open_catalog"):
-            self._bind(native, name, c.c_char_p, c.c_uint64, c.c_uint32)
-        for name in ("load", "close", "cancel"):
-            self._bind(native, name, handle)
-        for name in ("explain", "load_report", "poll", "report", "explain_analyze"):
-            self._bind(native, name, handle, c.POINTER(c.c_char), c.c_size_t)
-        if hasattr(native, "gen2_v1_wait"):
-            self._bind(native, "wait", handle, c.c_uint32)
-        self._bind(native, "start", handle, c.c_char_p, c.c_uint32)
-        if hasattr(native, "gen2_v1_start_greedy"):
-            self._bind(native, "start_greedy", handle, c.c_char_p, c.c_uint32, c.c_uint32)
-        self._bind(native, "signals", handle, _Signals)
-        if hasattr(native, "gen2_v1_new_session"):
-            self._bind(native, "new_session", handle)
-        if hasattr(native, "gen2_v1_prepare_message"):
-            self._bind(native, "prepare_message", handle, c.c_char_p)
-            self._bind(native, "preparation", handle, c.POINTER(c.c_char), c.c_size_t)
-            self._bind(native, "withdraw", handle)
-        if hasattr(native, "gen2_v1_prepare_opening"):
-            self._bind(native, "prepare_opening", handle)
-        self._native = native
+        features = None
+        if hasattr(native, "gen2_v1_features"):
+            native.gen2_v1_features.argtypes = []
+            native.gen2_v1_features.restype = c.c_uint64
+            features = native.gen2_v1_features()
+            native.gen2_v1_schema_version.argtypes = []
+            native.gen2_v1_schema_version.restype = c.c_uint32
+            if native.gen2_v1_schema_version() != 1:
+                raise RuntimeError("expected Gen2 schema v1")
 
-    @staticmethod
-    def _bind(native, name, *args):
-        function = getattr(native, "gen2_v1_" + name)
-        function.argtypes = args
-        function.restype = _Reply
+        self._native = SimpleNamespace()
+
+        def bind(name, *args, feature=None):
+            name = "gen2_v1_" + name
+            if feature is not None:
+                if features is None:
+                    if feature in (_INVOCATION, _DETAILS) or not hasattr(native, name):
+                        return
+                elif not features & feature:
+                    return
+            function = getattr(native, name)
+            function.argtypes = args
+            function.restype = _Reply
+            setattr(self._native, name, function)
+
+        handle = c.c_uint64
+        output = c.POINTER(c.c_char), c.c_size_t
+        for name in ("open", "open_catalog"):
+            bind(name, c.c_char_p, c.c_uint64, c.c_uint32)
+        for name in ("load", "close", "cancel"):
+            bind(name, handle)
+        for name in ("explain", "load_report", "poll", "report", "explain_analyze"):
+            bind(name, handle, *output)
+        bind("start", handle, c.c_char_p, c.c_uint32)
+        bind("signals", handle, _Signals)
+        bind("wait", handle, c.c_uint32, feature=_WAIT)
+        bind("start_greedy", handle, c.c_char_p, c.c_uint32, c.c_uint32, feature=_GREEDY)
+        bind("new_session", handle, feature=_SESSION)
+        bind("prepare_message", handle, c.c_char_p, feature=_MESSAGE)
+        bind("preparation", handle, *output, feature=_MESSAGE)
+        bind("withdraw", handle, feature=_MESSAGE)
+        bind("prepare_opening", handle, feature=_OPENING)
+        bind("invocation", handle, feature=_INVOCATION)
+        bind("cancel_invocation", handle, c.c_uint64, feature=_INVOCATION)
+        bind("error_details", *output, feature=_DETAILS)
 
     def open(self, source, *, budget_mb=4096, context=2048):
         """Open a trusted GGUF path or a local catalog dictionary."""
@@ -93,7 +145,7 @@ class Gen2:
             data = os.fspath(source)
             operation = self._native.gen2_v1_open
         result = operation(_encode(data), _positive(budget_mb, 64), _positive(context, 32))
-        return Conversation(self._native, _check(result, "open"))
+        return Conversation(self._native, _check(self._native, result, "open"))
 
 
 class Conversation:
@@ -114,7 +166,7 @@ class Conversation:
     def close(self):
         result = self._release()
         if result is not None:
-            _check(result, "close")
+            _check(self._native, result, "close")
 
     def _read(self, operation):
         read = getattr(self._native, "gen2_v1_" + operation)
@@ -122,25 +174,41 @@ class Conversation:
         if result.code == _PENDING or (result.code == _IDLE and operation != "poll"):
             return None
         if result.code != _SHORT:
-            raise Gen2Error(operation, result.code)
+            raise _thread_error(self._native, operation, result.code)
         buf = c.create_string_buffer(result.value)
         result = read(self._handle, buf, len(buf))
-        if result.code not in (_OK, _EVENT, _DONE):
-            raise Gen2Error(operation, result.code)
-        return json.loads(buf.value)
+        expected = (_EVENT, _DONE) if operation == "poll" else (_OK,)
+        if result.code not in expected:
+            raise _thread_error(self._native, operation, result.code)
+        record = json.loads(buf.value)
+        if not isinstance(record, dict):
+            raise Gen2Error("invalid record", -3)
+        if operation == "poll":
+            if result.code == _DONE and record.get("finish") in _FINISH and "text" not in record:
+                return record
+            if result.code == _EVENT and isinstance(record.get("text"), str) and "finish" not in record:
+                return record
+            raise Gen2Error("invalid stream event", -3)
+        if operation == "preparation" and "version" not in record:
+            return record
+        if not _v1(record):
+            raise Gen2Error("unsupported report version", -3)
+        return record
 
     def explain(self):
         return self._read("explain")
 
     def load(self):
-        _check(self._native.gen2_v1_load(self._handle), "load")
+        if self.explain() is None:
+            raise Gen2Error("missing plan", -3)
+        _check(self._native, self._native.gen2_v1_load(self._handle), "load")
 
     def new_session(self):
         """Start with empty history on the same loaded model and shared host budget."""
         if not hasattr(self._native, "gen2_v1_new_session"):
             raise NotImplementedError("This library lacks gen2_v1_new_session")
         result = self._native.gen2_v1_new_session(self._handle)
-        return Conversation(self._native, _check(result, "new_session"))
+        return Conversation(self._native, _check(self._native, result, "new_session"))
 
     def load_report(self):
         return self._read("load_report")
@@ -157,7 +225,7 @@ class Conversation:
                 not all(type(v) is bool for v in (power_saving, foreground, paused))):
             raise ValueError("invalid host signals")
         sample = _Signals(memory, thermal, power_saving, foreground, paused)
-        _check(self._native.gen2_v1_signals(self._handle, sample), "signals")
+        _check(self._native, self._native.gen2_v1_signals(self._handle, sample), "signals")
 
     def _require_preparation(self):
         if not hasattr(self._native, "gen2_v1_prepare_message"):
@@ -166,13 +234,13 @@ class Conversation:
     def prepare_message(self, prompt):
         """Queue authorized input on an idle session without submitting it."""
         self._require_preparation()
-        _check(self._native.gen2_v1_prepare_message(self._handle, _encode(prompt)), "prepare_message")
+        _check(self._native, self._native.gen2_v1_prepare_message(self._handle, _encode(prompt)), "prepare_message")
 
     def prepare_opening(self):
         """Prepare the next user turn's template before any text is known."""
         if not hasattr(self._native, "gen2_v1_prepare_opening"):
             raise NotImplementedError("This Gen2 library lacks opening preparation")
-        _check(self._native.gen2_v1_prepare_opening(self._handle), "prepare_opening")
+        _check(self._native, self._native.gen2_v1_prepare_opening(self._handle), "prepare_opening")
 
     def preparation(self):
         """Read the receipt, or None while pending or without a hint."""
@@ -195,24 +263,40 @@ class Conversation:
             raise ValueError("lookup_block_us requires greedy=True")
         args = self._handle, _encode(prompt), _positive(tokens, 32)
         if not greedy:
-            return _check(self._native.gen2_v1_start(*args), "start")
+            return _check(self._native, self._native.gen2_v1_start(*args), "start")
         budget = 0 if lookup_block_us is None else _positive(lookup_block_us, 32)
         if not hasattr(self._native, "gen2_v1_start_greedy"):
             raise NotImplementedError("This Gen2 library lacks greedy turns")
-        return _check(self._native.gen2_v1_start_greedy(*args, budget), "start_greedy")
+        return _check(self._native, self._native.gen2_v1_start_greedy(*args, budget), "start_greedy")
 
     def poll(self):
         """Return a text or finish event, or None while inference is pending."""
         return self._read("poll")
 
-    def cancel(self):
-        return self._stop("cancel")
+    def invocation(self):
+        """Capture the active turn's token, or None when idle."""
+        if not hasattr(self._native, "gen2_v1_invocation"):
+            raise NotImplementedError("This library lacks invocation tokens")
+        result = self._native.gen2_v1_invocation(self._handle)
+        if result.code == _IDLE:
+            return None
+        return _check(self._native, result, "invocation")
 
-    def _stop(self, operation):
-        result = getattr(self._native, "gen2_v1_" + operation)(self._handle)
+    def cancel(self, token=_CURRENT):
+        """Cancel the current turn or only the turn identified by token."""
+        if token is _CURRENT:
+            return self._stop("cancel")
+        if token is None:
+            return False
+        if not hasattr(self._native, "gen2_v1_cancel_invocation"):
+            raise NotImplementedError("This library lacks invocation tokens")
+        return self._stop("cancel_invocation", _positive(token, 64))
+
+    def _stop(self, operation, *args):
+        result = getattr(self._native, "gen2_v1_" + operation)(self._handle, *args)
         if result.code == _IDLE:
             return False
-        _check(result, operation)
+        _check(self._native, result, operation)
         return True
 
     async def _wait_ready(self, interval):
@@ -220,7 +304,9 @@ class Conversation:
 
         def wait():
             started.set()
-            return self._wait(self._handle, 25)
+            result = self._wait(self._handle, 25)
+            if result.code != _PENDING:
+                _check(self._native, result, "wait")
 
         # A cancelled await can leave a native wait running. Only poll consumes events.
         pending = asyncio.get_running_loop().run_in_executor(None, wait)
@@ -228,9 +314,7 @@ class Conversation:
             done, _ = await asyncio.wait([pending], timeout=interval)
             if not done and not started.is_set():
                 return False
-            result = await pending
-            if result.code != _PENDING:
-                _check(result, "wait")
+            await pending
             return True
         finally:
             pending.cancel()
@@ -238,6 +322,7 @@ class Conversation:
     async def stream(self, prompt, tokens=128, *, greedy=False, lookup_block_us=None):
         """Yield text deltas. Use contextlib.aclosing when exiting early."""
         early_checks = 3 if self._start(prompt, tokens, greedy, lookup_block_us) == 1 else 0
+        token = self.invocation() if "gen2_v1_invocation" in vars(self._native) else _CURRENT
         native_wait = self._wait is not None
         finished = False
         try:
@@ -256,7 +341,7 @@ class Conversation:
                     return
                 yield event["text"]
         finally:
-            if not finished and self._release.alive and self.cancel():
+            if not finished and self._release.alive and self.cancel(token):
                 # Cleanup must also work when the application occupies every executor thread.
                 while (event := self.poll()) is None or "finish" not in event:
                     if event is None:

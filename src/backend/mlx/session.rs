@@ -405,7 +405,7 @@ impl Session {
     ) -> Result<(Self, Option<PrefixCacheEntry>), ExecError> {
         let mut messages = messages;
 
-        let include_meta = settings.prompt.include_meta.unwrap_or(true);
+        let include_meta = crate::session_rt::prompt::include_meta(settings.prompt.include_meta);
         let meta_prompt = if include_meta {
             crate::session_rt::prompt::build_meta_prompt()
         } else {

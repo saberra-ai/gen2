@@ -43,6 +43,7 @@ fn required_plain_text_is_rejected_without_losing_the_terminal_response() {
         .tool_choice(ToolChoice::Required)
         .validated_tools()
         .unwrap_err();
+    assert_eq!(err.failure_kind(), gen2::FailureKind::ValidationRejected);
     assert_eq!(err.reason(), Some(ValidationFailure::MissingCall));
     assert_eq!(err.response().unwrap().finish_reason, FinishReason::Stop);
     assert_eq!(err.response().unwrap().text(), "just text");
@@ -60,6 +61,7 @@ fn remote_references_are_rejected_before_staging() {
         .tools_override(tools)
         .validated_tools()
         .unwrap_err();
+    assert_eq!(err.failure_kind(), gen2::FailureKind::InvalidRequest);
     assert!(matches!(err, ValidationError::UnsupportedSchema));
     assert!(session.messages().is_empty());
 }
@@ -74,6 +76,7 @@ fn strict_request_on_unqualified_model_does_not_fall_back_to_a_prompt() {
         .max_tokens(8)
         .validated_json::<String>()
         .unwrap_err();
+    assert_eq!(err.failure_kind(), gen2::FailureKind::Unsupported);
     assert!(matches!(
         err,
         ValidationError::Generation(gen2::Error::Unsupported(_))

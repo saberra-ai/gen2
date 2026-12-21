@@ -380,6 +380,17 @@ impl Engine {
         Self::detect_backend_for_path_with(path, &[])
     }
 
+    pub(crate) fn uses_builtin_llama(
+        path: &std::path::Path,
+        plugins: &[Arc<BackendPlugin>],
+    ) -> bool {
+        let req = LoadRequest {
+            model_path: path.to_path_buf(),
+            ..Default::default()
+        };
+        matches!(detect_backend(&req, plugins), Ok(BackendKind::LlamaCpp))
+    }
+
     /// As [`Self::detect_backend_for_path`], with these plugins asked first.
     /// A plugin's answer is its `name`.
     pub fn detect_backend_for_path_with(

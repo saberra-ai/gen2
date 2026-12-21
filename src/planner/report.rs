@@ -292,6 +292,9 @@ impl fmt::Display for ExecutionAnalysis {
             if plan.one_shot {
                 writeln!(f, "One-shot generation   Release session after turn")?;
             }
+            if let Some(delivery) = plan.delivery {
+                writeln!(f, "Delivery {delivery:?}")?;
+            }
             #[cfg(feature = "llama-prompt-lookup")]
             if let Some(policy) = plan.prompt_lookup {
                 writeln!(f, "Prompt lookup policy {policy:?}")?;
@@ -663,13 +666,12 @@ struct Clocks {
     max_gap: AtomicU64,
 }
 
-#[derive(Clone)]
-pub(crate) struct Delivery {
+pub(crate) struct DeliveryClock {
     start: Instant,
-    clocks: Arc<Clocks>,
+    clocks: Clocks,
 }
 
-impl Delivery {
+impl DeliveryClock {
     pub(crate) fn observe(&self, event: &Event) {
         self.observe_at(event, elapsed(self.start));
     }
@@ -706,7 +708,7 @@ pub(crate) struct Recording {
     load: Option<Arc<LoadTrace>>,
     history: Arc<History>,
     report: Option<ExecutionReport>,
-    pub(crate) delivery: Delivery,
+    pub(crate) delivery: DeliveryClock,
     pub(crate) clock: Arc<super::ControllerClock>,
     pub(crate) reuse: Option<Arc<OnceLock<crate::kv::KvReuse>>>,
 }
@@ -729,9 +731,9 @@ impl Recording {
             load,
             clock,
             reuse: None,
-            delivery: Delivery {
+            delivery: DeliveryClock {
                 start,
-                clocks: Arc::default(),
+                clocks: Clocks::default(),
             },
             report: Some(ExecutionReport {
                 version: 1,
@@ -848,9 +850,9 @@ mod tests {
 
     #[test]
     fn channel_clocks_ignore_empty_events_and_measure_text_gaps_only() {
-        let delivery = Delivery {
+        let delivery = DeliveryClock {
             start: Instant::now(),
-            clocks: Arc::default(),
+            clocks: Clocks::default(),
         };
         delivery.observe_at(&Event::TextDelta(String::new()), 1);
         delivery.observe_at(&Event::ReasoningDelta("thought".into()), 5);

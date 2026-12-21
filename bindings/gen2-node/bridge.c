@@ -8,44 +8,64 @@
 #define V1_FUNCTIONS(F) \
     F(open) F(open_catalog) F(explain) F(load) F(load_report) F(signals) \
     F(report) F(explain_analyze) F(start) F(poll) F(cancel) F(close) F(error)
-#define V1_OPTIONAL(F) F(start_greedy) F(prepare_message) F(prepare_opening) F(preparation) F(withdraw)
+#define V1_OPTIONAL(F) \
+    F(start_greedy, GREEDY) F(prepare_message, PREPARE_MESSAGE) F(prepare_opening, PREPARE_OPENING) \
+    F(preparation, PREPARE_MESSAGE) F(withdraw, PREPARE_MESSAGE) F(new_session, NEW_SESSION)
+#define V1_EXTENSIONS(F) \
+    F(error_details, ERROR_DETAILS) F(invocation, INVOCATION) F(cancel_invocation, INVOCATION)
 
 typedef struct {
     void *library;
     uint64_t handle;
 #define FIELD(name) __typeof__(&gen2_v1_##name) name;
     V1_FUNCTIONS(FIELD)
-    V1_OPTIONAL(FIELD)
+#define OPTIONAL_FIELD(name, feature) FIELD(name)
+    V1_OPTIONAL(OPTIONAL_FIELD)
+    V1_EXTENSIONS(OPTIONAL_FIELD)
+#undef OPTIONAL_FIELD
 #undef FIELD
 } bridge;
 
-static napi_value fail(napi_env env, int32_t code, const char *message) {
+static napi_value exception(napi_env env, int32_t code, const char *message, const char *details) {
     napi_value text, error, number;
     if (napi_create_string_utf8(env, message, NAPI_AUTO_LENGTH, &text) != napi_ok ||
         napi_create_error(env, NULL, text, &error) != napi_ok ||
         napi_create_int32(env, code, &number) != napi_ok ||
         napi_set_named_property(env, error, "code", number) != napi_ok ||
+        (details && (napi_create_string_utf8(env, details, NAPI_AUTO_LENGTH, &text) != napi_ok ||
+                     napi_set_named_property(env, error, "details", text) != napi_ok)) ||
         napi_throw(env, error) != napi_ok)
         napi_throw_error(env, NULL, "Failed to create Gen2 exception");
+    return NULL;
+}
+
+static napi_value fail(napi_env env, int32_t code, const char *message) {
+    return exception(env, code, message, NULL);
+}
+
+static char *error_string(__typeof__(&gen2_v1_error) read) {
+    if (!read) return NULL;
+    gen2_result size = read(NULL, 0);
+    if (size.code != GEN2_SHORT || !size.value || size.value > SIZE_MAX) return NULL;
+    char *text = malloc(size.value);
+    if (text) {
+        gen2_result result = read(text, size.value);
+        if (result.code == GEN2_OK && result.value == size.value && !text[size.value - 1])
+            return text;
+        free(text);
+    }
     return NULL;
 }
 
 static napi_value failure(napi_env env, bridge *b, int32_t code) {
     if (code == GEN2_IDLE) return fail(env, code, "Gen2 is idle");
     if (code == GEN2_BUSY) return fail(env, code, "Gen2 is busy");
-    if (code < 0) {
-        gen2_result size = b->error(NULL, 0);
-        if (size.code == GEN2_SHORT && size.value && size.value <= SIZE_MAX) {
-            char *message = malloc(size.value);
-            if (message && b->error(message, size.value).code == GEN2_OK) {
-                fail(env, code, message);
-                free(message);
-                return NULL;
-            }
-            free(message);
-        }
-    }
-    return fail(env, code, "Gen2 call failed");
+    char *details = code < 0 ? error_string(b->error_details) : NULL;
+    char *message = code < 0 ? error_string(b->error) : NULL;
+    exception(env, code, message ? message : "Gen2 call failed", details);
+    free(message);
+    free(details);
+    return NULL;
 }
 
 static napi_value checked(napi_env env, bridge *b, gen2_result result) {
@@ -109,8 +129,19 @@ static const char *resolve(bridge *b, void *library) {
     if (!b->name) return "Missing gen2_v1_" #name;
     V1_FUNCTIONS(LOAD)
 #undef LOAD
-#define OPTIONAL(name) b->name = dlsym(library, "gen2_v1_" #name);
+    __typeof__(&gen2_v1_features) features = dlsym(library, "gen2_v1_features");
+    uint64_t flags = features ? features() : 0;
+    if (features) {
+        __typeof__(&gen2_v1_schema_version) schema = dlsym(library, "gen2_v1_schema_version");
+        if (!schema || schema() != 1) return "Expected Gen2 schema v1";
+    }
+#define OPTIONAL(name, feature) \
+    if (!features || (flags & GEN2_FEATURE_##feature)) b->name = dlsym(library, "gen2_v1_" #name); \
+    if ((flags & GEN2_FEATURE_##feature) && !b->name) return "Missing gen2_v1_" #name;
     V1_OPTIONAL(OPTIONAL)
+    if (features) {
+        V1_EXTENSIONS(OPTIONAL)
+    }
 #undef OPTIONAL
     return NULL;
 }
@@ -122,6 +153,13 @@ static void release(void *library) {
 #else
     (void)library;
 #endif
+}
+
+static napi_value bigint(napi_env env, uint64_t n) {
+    napi_value value;
+    if (napi_create_bigint_uint64(env, n, &value) != napi_ok)
+        return fail(env, GEN2_ERROR, "Cannot create a Gen2 identifier");
+    return value;
 }
 
 static napi_value open_chat(napi_env env, napi_callback_info info) {
@@ -142,8 +180,11 @@ static napi_value open_chat(napi_env env, napi_callback_info info) {
         free(path);
         return fail(env, GEN2_INVALID, "Expected an absolute library path");
     }
-    char *source = string(env, args[1]);
-    if (!source) {
+    uint64_t parent = 0;
+    bool exact;
+    bool sibling = napi_get_value_bigint_uint64(env, args[1], &parent, &exact) == napi_ok && exact;
+    char *source = sibling ? NULL : string(env, args[1]);
+    if (!sibling && !source) {
         free(path);
         return NULL;
     }
@@ -163,14 +204,20 @@ static napi_value open_chat(napi_env env, napi_callback_info info) {
         dlclose(library);
         return fail(env, GEN2_ERROR, error);
     }
-    gen2_result result = (catalog ? b->open_catalog : b->open)(source, budget, context);
+    if (sibling && !b->new_session) {
+        release(library);
+        return fail(env, GEN2_ERROR, "This Gen2 library lacks sibling sessions");
+    }
+    gen2_result result = sibling ? b->new_session(parent)
+        : (catalog ? b->open_catalog : b->open)(source, budget, context);
     free(source);
     if (result.code == GEN2_OK) {
         b->library = library;
         b->handle = result.value;
+        return bigint(env, b->handle);
     }
-    napi_value value = checked(env, b, result);
-    if (result.code != GEN2_OK) release(library);
+    napi_value value = failure(env, b, result.code);
+    release(library);
     return value;
 }
 
@@ -199,6 +246,25 @@ static napi_value load(napi_env env, napi_callback_info info) {
     return b ? checked(env, b, b->load(b->handle)) : NULL;
 }
 
+static napi_value token(napi_env env, bridge *b) {
+    if (!b->invocation)
+        return fail(env, GEN2_ERROR, "This Gen2 library lacks invocation tokens");
+    gen2_result result = b->invocation(b->handle);
+    if (result.code == GEN2_IDLE) {
+        napi_value value;
+        if (napi_get_null(env, &value) != napi_ok)
+            return fail(env, GEN2_ERROR, "Cannot return null");
+        return value;
+    }
+    if (result.code != GEN2_OK) return failure(env, b, result.code);
+    return bigint(env, result.value);
+}
+
+static napi_value invocation(napi_env env, napi_callback_info info) {
+    bridge *b = arguments(env, info, 0, NULL, true);
+    return b ? token(env, b) : NULL;
+}
+
 typedef enum { PREPARE, START, START_GREEDY } submission;
 
 static napi_value submit(napi_env env, napi_callback_info info, submission mode) {
@@ -224,6 +290,7 @@ static napi_value submit(napi_env env, napi_callback_info info, submission mode)
     else if (mode == START_GREEDY) result = b->start_greedy(b->handle, prompt, tokens, lookup_block_us);
     else result = b->start(b->handle, prompt, tokens);
     free(prompt);
+    if (mode != PREPARE && result.code == GEN2_OK && b->invocation) return token(env, b);
     return checked(env, b, result);
 }
 
@@ -264,11 +331,29 @@ static napi_value signals(napi_env env, napi_callback_info info) {
 }
 
 static napi_value stop(napi_env env, napi_callback_info info, bool hint) {
-    bridge *b = arguments(env, info, 0, NULL, true);
+    napi_value arg;
+    bridge *b = arguments(env, info, hint ? 0 : 1, &arg, true);
     if (!b) return NULL;
     if (hint && !b->withdraw)
         return fail(env, GEN2_ERROR, "This Gen2 library lacks message preparation");
-    gen2_result result = (hint ? b->withdraw : b->cancel)(b->handle);
+    gen2_result result;
+    if (hint) {
+        result = b->withdraw(b->handle);
+    } else {
+        napi_valuetype type;
+        if (napi_typeof(env, arg, &type) != napi_ok) return fail(env, GEN2_INVALID, "Missing token");
+        if (type == napi_undefined) {
+            result = b->cancel(b->handle);
+        } else {
+            if (!b->cancel_invocation)
+                return fail(env, GEN2_ERROR, "This Gen2 library lacks invocation tokens");
+            uint64_t id;
+            bool exact;
+            if (napi_get_value_bigint_uint64(env, arg, &id, &exact) != napi_ok || !exact || !id)
+                return fail(env, GEN2_INVALID, "Expected a nonzero uint64 token");
+            result = b->cancel_invocation(b->handle, id);
+        }
+    }
     if (result.code != GEN2_OK && result.code != GEN2_IDLE) return failure(env, b, result.code);
     napi_value value;
     if (napi_get_boolean(env, result.code == GEN2_OK, &value) != napi_ok)
@@ -309,6 +394,15 @@ static napi_value read_json(napi_env env, bridge *b, __typeof__(&gen2_v1_poll) r
         napi_create_string_utf8(env, buffer, result.value - 1, &value) != napi_ok)
         value = fail(env, GEN2_ERROR, "Invalid Gen2 output");
     free(buffer);
+    if (poll && value) {
+        napi_value event, done;
+        if (napi_create_object(env, &event) != napi_ok ||
+            napi_get_boolean(env, result.code == GEN2_DONE, &done) != napi_ok ||
+            napi_set_named_property(env, event, "done", done) != napi_ok ||
+            napi_set_named_property(env, event, "json", value) != napi_ok)
+            return fail(env, GEN2_ERROR, "Cannot read Gen2 event");
+        return event;
+    }
     return value;
 }
 
@@ -341,7 +435,7 @@ NAPI_MODULE_INIT() {
         METHOD("prepareMessage", prepare_message), METHOD("prepareOpening", prepare_opening),
         METHOD("preparation", preparation),
         METHOD("withdraw", withdraw),
-        METHOD("poll", poll), METHOD("cancel", cancel),
+        METHOD("poll", poll), METHOD("cancel", cancel), METHOD("invocation", invocation),
     };
     if (napi_define_properties(env, exports, sizeof(methods) / sizeof(*methods), methods) != napi_ok)
         return fail(env, GEN2_ERROR, "Cannot export Gen2 functions");

@@ -1,7 +1,7 @@
 # Offline text in Node.js
 
-Open a local model, inspect its plan and stream a conversation. Each conversation
-owns one Node worker, one Rust runtime, one budget and one session. File
+Open a local model, inspect its plan and stream a conversation. Each call to
+`open` creates a Rust runtime and budget. Each session has a Node worker. File
 verification, planning, model loading, polling and shutdown run on the worker.
 The [C ABI v1](../gen2-ffi/README.md) supplies the planner and the reports.
 
@@ -117,6 +117,29 @@ another row in that approval supplies one.
   cancels generation and waits for the worker to exit. An in-progress native
   load can delay shutdown. Closing again is safe. The library stays mapped for
   Rust thread cleanup. Restart the process before replacing it.
+
+## Share a model and cancel one turn
+
+After `await chat.load()`, use `const sibling = await chat.newSession()`
+for an empty conversation on the same model. The sessions share host
+signals, the memory budget and the load report. Close each one independently.
+
+Pass an `AbortSignal` to `stream` to cancel that invocation. For your own
+delayed callbacks, capture `const token = await chat.invocation()` while
+the turn is active. Pass the captured `bigint` to `await chat.cancel(token)`.
+A stale token returns `false` even if another turn is running.
+`invocation()` returns `null` while idle. Calling `cancel()` without a token
+targets the current turn.
+
+The package negotiates [v1 extensions](../gen2-ffi/README.md#negotiate-v1-extensions)
+when opening a library. Older v1 libraries still stream text. Unsupported
+token or sibling operations reject their promises. Catalogs may specify
+`version: 1`. Unknown major report versions and terminal statuses reject
+the operation. Unknown report fields pass through.
+
+Inspect `Gen2Error.failureKind` for the recovery category and `failureCode`
+for a specific code when present. `details` contains the native JSON record
+or `null` when unavailable. Unknown categories map to `other`.
 
 ## Choose a prompt processing policy
 

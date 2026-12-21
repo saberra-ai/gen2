@@ -299,6 +299,18 @@ impl Loaded {
         !self.source.is_local() || self.resident.load(Ordering::SeqCst)
     }
 
+    pub(super) fn cpu_only(&self) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(planning::Binding::cpu_only)
+    }
+
+    pub(super) fn can_reuse_text_context(&self) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(planning::Binding::can_reuse_text_context)
+    }
+
     /// A controller can unload idle weights before the runtime updates its
     /// ledger. Preview reads only atomics, leaving confirmation to restore.
     pub(crate) fn requires_restore(&self) -> bool {
@@ -872,21 +884,9 @@ impl Runtime {
             )
             .into());
         }
-        if self.working_memory_reserved_mb() > 0 {
-            return Err(Error::ResourceLimit {
-                requested_mb: extra_mb,
-            });
-        }
-        let governor = self.inner.governor();
-        Err(Error::Load(format!(
-            "runtime admission denied by residency policy: model_mb={extra_mb}, resident_mb={}, inference_budget_mb={}, process_mb={}, process_soft_limit_mb={}, available_mb={}, pressure={:?}",
-            self.residency().resident_mb(),
-            governor.budgets().inference_resident_mb,
-            governor.snapshot().estimated_process_mb,
-            governor.budgets().process_soft_limit_mb,
-            governor.snapshot().available_memory_mb,
-            governor.pressure(),
-        )))
+        Err(Error::ResourceLimit {
+            requested_mb: extra_mb,
+        })
     }
     /// A runtime with default policy.
     pub fn new() -> Result<Self> {
@@ -901,7 +901,9 @@ impl Runtime {
     /// Load a local model — a GGUF file, or a bundle directory a compiled
     /// backend reads — or one from the Hugging Face Hub by reference
     /// (`hf:owner/repo[:QUANT]`, see [`gen2::hf`](crate::hf)). The backend
-    /// is chosen from what is there.
+    /// is chosen from what is there. Built-in llama.cpp loads pin this file
+    /// and plan around the runtime's settings, budget and resident models.
+    /// Inspect the choice with [`Model::load_explanation`].
     ///
     /// Returns once the weights are resident. A path that does not exist, or
     /// is not a model, fails here rather than at first use; so does a
@@ -1012,8 +1014,11 @@ impl Runtime {
             .copied()
     }
 
-    pub(super) fn reuse_one_shot_contexts(&self) -> bool {
-        self.inner.scheduler.reuse_one_shot_contexts
+    pub(super) fn reuse_one_shot_contexts(&self, model: &Model) -> bool {
+        self.inner
+            .scheduler
+            .reuse_one_shot_contexts
+            .unwrap_or_else(|| model.automatic() && model.loaded().can_reuse_text_context())
     }
 
     pub(crate) fn prefill_policy(&self) -> crate::planning::PrefillPolicy {
@@ -1086,12 +1091,21 @@ impl Runtime {
             .copied()
     }
 
+    fn uses_gguf_planner(&self, path: &Path) -> bool {
+        cfg!(feature = "backend-llamacpp")
+            && path.is_file()
+            && crate::backend::Engine::uses_builtin_llama(path, &self.inner.config.plugins)
+    }
+
     fn load_local(
         &self,
         path: &Path,
         mmproj: Option<PathBuf>,
         source: ModelSourceKind,
     ) -> Result<Model> {
+        if self.uses_gguf_planner(path) {
+            return self.load_default(path, mmproj.as_deref(), source);
+        }
         let _admission = self
             .inner
             .admission
@@ -1132,10 +1146,16 @@ impl Runtime {
         let ledger = self.admission_ledger()?;
         let budget = ledger.available_mb(&governor);
         let concurrent = self.inner.config.max_active_chats;
-        let memory_plan = if binding.is_some() {
-            Some(crate::residency_policy::plan_approved_gguf(
-                path, &settings, concurrent, budget,
-            )?)
+        let memory_plan = if let Some(plan) = plan {
+            let mut memory = crate::residency_policy::plan_approved_gguf(
+                path,
+                mmproj.as_deref(),
+                &settings,
+                concurrent,
+                budget,
+            )?;
+            memory.context_reduced = plan.context_reduced();
+            Some(memory)
         } else {
             crate::residency_policy::plan_gguf(
                 path,
@@ -1323,7 +1343,7 @@ impl Runtime {
     /// room, as a turn would.
     pub fn preload(&self, model: &Model) -> Result<()> {
         let loaded = self.own(model)?;
-        self.restore_for(model.id(), loaded, RestoreReason::Preload)?;
+        self.restore_for(model, RestoreReason::Preload)?;
         loaded.touch();
         Ok(())
     }
@@ -1396,14 +1416,15 @@ impl Runtime {
         }
     }
 
-    /// Restore `loaded`'s weights if they are not resident, evicting the
-    /// least recently used other model first when the budget needs it.
+    /// Restore the model's weights, reclaiming idle models only where allowed.
     /// The lazy half of api_spec.md §4.2; every turn passes through here.
-    pub(crate) fn restore(&self, id: ModelId, loaded: &Arc<Loaded>) -> Result<()> {
-        self.restore_for(id, loaded, RestoreReason::OnDemand)
+    pub(crate) fn restore(&self, model: &Model) -> Result<()> {
+        self.restore_for(model, RestoreReason::OnDemand)
     }
 
-    fn restore_for(&self, id: ModelId, loaded: &Arc<Loaded>, reason: RestoreReason) -> Result<()> {
+    fn restore_for(&self, model: &Model, reason: RestoreReason) -> Result<()> {
+        let id = model.id();
+        let loaded = model.loaded();
         if !loaded.source.is_local() {
             return Ok(());
         }
@@ -1418,7 +1439,7 @@ impl Runtime {
             .admission
             .lock()
             .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        self.restore_locked(id, loaded, reason, None)
+        self.restore_locked(id, loaded, reason, None, model.automatic())
     }
 
     fn restore_locked(
@@ -1427,6 +1448,7 @@ impl Runtime {
         loaded: &Arc<Loaded>,
         reason: RestoreReason,
         plan: Option<&planning::LoadPlan>,
+        allow_eviction: bool,
     ) -> Result<()> {
         let verify_request = || {
             if let Some(plan) = plan {
@@ -1445,7 +1467,8 @@ impl Runtime {
         }
         if let Some(key) = &loaded.binding {
             key.check_artifacts()?;
-        } else {
+        }
+        if loaded.binding.is_none() || allow_eviction {
             self.make_room(loaded.estimated_mb, Some(id));
         }
         self.require_admission(loaded.estimated_mb)?;
@@ -1816,11 +1839,12 @@ impl RuntimeBuilder {
     }
 
     /// Keep one cleared llama.cpp context per model for fresh greedy text
-    /// generations. Off by default. The allocation occupies an existing session
+    /// generations. Automatic for ordinary text GGUF loads through [`Runtime::load`].
+    /// Explicit planner requests default to off. The allocation occupies an existing session
     /// slot until another session needs it or the host revokes prewarming.
     /// Every prompt is tokenized and prefilled again.
     pub fn reuse_one_shot_contexts(mut self, enabled: bool) -> Self {
-        self.scheduler.reuse_one_shot_contexts = enabled;
+        self.scheduler.reuse_one_shot_contexts = Some(enabled);
         self
     }
 
@@ -1866,7 +1890,9 @@ impl RuntimeBuilder {
     /// Include the legacy Pio Chat identity, device and date in the built-in
     /// system prompt. Disable this for a host that supplies its own context.
     /// Does not remove host instructions, personas or model template tokens.
-    /// Call after [`Self::settings`], which replaces all prompt settings.
+    /// Defaults on in 0.x and off from 1.0. Set this explicitly for a stable
+    /// prompt across the migration. Call after [`Self::settings`], which replaces
+    /// all prompt settings. `PIO_DISABLE_META_PROMPT=1` forces it off.
     pub fn include_meta(mut self, enabled: bool) -> Self {
         self.settings
             .get_or_insert_with(Settings::default)
@@ -1913,6 +1939,7 @@ impl RuntimeBuilder {
 
     /// Build it. Starts nothing: backends start when a model is loaded.
     pub fn build(self) -> Result<Runtime> {
+        planning::validate_catalog(&self.catalog)?;
         let kv_cache =
             crate::kv::Cache::for_runtime(self.kv_cache, self.scheduler.signals.clone())?;
         let reserved = kv_cache.reserved_mb();
@@ -3133,14 +3160,14 @@ mod tests {
             mb: 600,
         };
         assert!(matches!(
-            runtime.restore(chat.id(), chat.loaded()),
+            runtime.restore(&chat),
             Err(Error::Decision(
                 crate::decision::DecisionError::ResourceLimit(_)
             ))
         ));
         assert_eq!(runtime.stats().decision_reserved_mb, 600);
         drop(reservation);
-        runtime.restore(chat.id(), chat.loaded()).unwrap();
+        runtime.restore(&chat).unwrap();
         assert_eq!(runtime.decision_reserved_mb(), 0);
     }
 
@@ -3250,12 +3277,12 @@ mod tests {
         assert_eq!(runtime.stats().estimated_resident_mb, 600);
         assert_eq!(runtime.stats().speech_reserved_mb, 400);
         assert!(matches!(
-            runtime.restore(chat.id(), chat.loaded()),
+            runtime.restore(&chat),
             Err(Error::Speech(crate::speech::SpeechError::ResourceLimit(_)))
         ));
         drop(speech);
         drop(decision);
-        runtime.restore(chat.id(), chat.loaded()).unwrap();
+        runtime.restore(&chat).unwrap();
         assert_eq!(runtime.stats().estimated_resident_mb, 800);
         assert_eq!(runtime.speech_reserved_mb(), 0);
     }
@@ -3271,13 +3298,13 @@ mod tests {
         assert_eq!(runtime.stats().working_memory_reserved_mb, 256);
         assert_eq!(runtime.stats().estimated_resident_mb, 256);
         assert!(matches!(
-            runtime.restore(chat.id(), chat.loaded()),
+            runtime.restore(&chat),
             Err(Error::ResourceLimit { requested_mb: 800 })
         ));
         assert!(runtime.reserve_working_memory(800).is_err());
         assert_eq!(runtime.working_memory_reserved_mb(), 256);
         drop(work);
-        runtime.restore(chat.id(), chat.loaded()).unwrap();
+        runtime.restore(&chat).unwrap();
         assert_eq!(runtime.stats().estimated_resident_mb, 800);
         assert_eq!(runtime.working_memory_reserved_mb(), 0);
     }

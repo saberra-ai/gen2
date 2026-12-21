@@ -71,6 +71,14 @@ fn generation_prefill_pairs_require_matching_contexts() {
         assert_eq!(review.pairs, 1);
         assert_eq!(review.generation_context, Some(expected));
         assert!(review.measured_on_cpu);
+        assert_eq!(review.delivery, Some(gen2::planning::Delivery::Complete));
+        assert_eq!(
+            generate()
+                .calibrated_prefill(&profile, Duration::from_millis(20))
+                .explain_schedule()
+                .prefill_fallback,
+            Some(PrefillFallback::Incompatible)
+        );
         assert_eq!(
             review.recommendation,
             PrefillRecommendation::InsufficientEvidence

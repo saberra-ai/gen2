@@ -191,11 +191,12 @@ pub(crate) fn inspect_gguf_plan(
 
 pub(crate) fn plan_approved_gguf(
     path: &std::path::Path,
+    projector: Option<&std::path::Path>,
     settings: &crate::engine::Settings,
     concurrent: usize,
     budget_mb: u64,
 ) -> crate::Result<ModelMemoryPlan> {
-    let plan = inspect_gguf_plan(path, settings, concurrent, budget_mb)
+    let plan = plan_gguf_inner(path, projector, settings, concurrent, budget_mb, true)
         .map_err(crate::Error::Load)?
         .ok_or_else(|| crate::Error::Load("cannot read approved model header".into()))?;
     if plan.total_mb > budget_mb {
@@ -206,7 +207,7 @@ pub(crate) fn plan_approved_gguf(
     Ok(plan)
 }
 
-fn plan_gguf_inner(
+pub(crate) fn plan_gguf_inner(
     path: &std::path::Path,
     projector: Option<&std::path::Path>,
     settings: &crate::engine::Settings,
@@ -223,14 +224,10 @@ fn plan_gguf_inner(
         }
         Err(_) => return Ok(None),
     };
-    let weights = gguf_weights_mb(path, info.file_bytes, settings.system.gpu_layers)
-        .saturating_add(projector.map_or(0, |p| {
-            estimate_resident_mb_for_path_offloaded(p, settings.system.gpu_layers)
-        }));
-    plan_from_header(
+    inspect_header(
+        path,
+        projector,
         &info,
-        weights,
-        projector.is_some(),
         settings,
         concurrent,
         budget_mb,
@@ -254,13 +251,26 @@ fn gguf_weights_mb(path: &std::path::Path, bytes: u64, gpu_layers: Option<u32>) 
 
 pub(crate) fn inspect_header(
     path: &std::path::Path,
+    projector: Option<&std::path::Path>,
     info: &crate::api::fit::ModelInfo,
     settings: &crate::engine::Settings,
     concurrent: usize,
     budget_mb: u64,
+    retain_denied: bool,
 ) -> Result<ModelMemoryPlan, String> {
-    let weights = gguf_weights_mb(path, info.file_bytes, settings.system.gpu_layers);
-    plan_from_header(info, weights, false, settings, concurrent, budget_mb, true)
+    let weights = gguf_weights_mb(path, info.file_bytes, settings.system.gpu_layers)
+        .saturating_add(projector.map_or(0, |p| {
+            estimate_resident_mb_for_path_offloaded(p, settings.system.gpu_layers)
+        }));
+    plan_from_header(
+        info,
+        weights,
+        projector.is_some(),
+        settings,
+        concurrent,
+        budget_mb,
+        retain_denied,
+    )
 }
 
 fn lookup_working_mb(info: &crate::api::fit::ModelInfo, concurrent: usize, paired: bool) -> u64 {
@@ -579,18 +589,18 @@ mod tests {
         let path = crate::test_support::local_gguf::hybrid_header(dir.path());
         let mut settings = crate::engine::Settings::default();
         settings.system.ctx_size = Some(8192);
-        let plan = plan_approved_gguf(&path, &settings, 1, u64::MAX).unwrap();
+        let plan = plan_approved_gguf(&path, None, &settings, 1, u64::MAX).unwrap();
         let budget = plan.total_mb;
-        let exact = plan_approved_gguf(&path, &settings, 1, budget).unwrap();
+        let exact = plan_approved_gguf(&path, None, &settings, 1, budget).unwrap();
         assert_eq!(exact.context_tokens, 8192);
         assert_eq!(exact.total_mb, budget);
         assert!(matches!(
-            plan_approved_gguf(&path, &settings, 1, budget - 1),
+            plan_approved_gguf(&path, None, &settings, 1, budget - 1),
             Err(crate::Error::ResourceLimit { requested_mb }) if requested_mb == budget
         ));
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(
-            plan_approved_gguf(&path, &settings, 1, budget),
+            plan_approved_gguf(&path, None, &settings, 1, budget),
             Err(crate::Error::Load(_))
         ));
     }
@@ -615,7 +625,7 @@ mod tests {
                 .contains("must be positive")
         );
         assert!(matches!(
-            plan_approved_gguf(&path, &Default::default(), 1, 0),
+            plan_approved_gguf(&path, None, &Default::default(), 1, 0),
             Err(crate::Error::Load(_))
         ));
     }

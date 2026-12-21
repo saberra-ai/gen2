@@ -12,7 +12,10 @@ fn a_stale_writer_cannot_overwrite_or_recreate_history() {
     a.session_mut().push_user("first");
     b.session_mut().push_user("second");
     a.save().unwrap();
-    assert!(matches!(b.save(), Err(SessionStoreError::Conflict)));
+    let error = b.save().unwrap_err();
+    assert_eq!(error.failure_kind(), gen2::FailureKind::Conflict);
+    assert!(matches!(error, SessionStoreError::Conflict));
+    assert_eq!(b.session().messages()[0].text(), "second");
     drop(a);
     let mut restored = second.session("thread").unwrap();
     assert_eq!(restored.session().messages()[0].text(), "first");
@@ -101,7 +104,9 @@ fn hitting_either_limit_preserves_the_last_committed_history() {
     entry.session_mut().push_user("small");
     entry.save().unwrap();
     entry.session_mut().push_user("x".repeat(4096));
-    assert!(matches!(entry.save(), Err(SessionStoreError::TooLarge)));
+    let error = entry.save().unwrap_err();
+    assert_eq!(error.failure_kind(), gen2::FailureKind::ResourceLimit);
+    assert!(matches!(error, SessionStoreError::TooLarge));
     drop(entry);
     assert!(matches!(
         store.session("another").unwrap().save(),
@@ -269,10 +274,9 @@ fn displaced_and_corrupt_snapshots_never_return_cached_or_foreign_history() {
     for file in files {
         std::fs::write(file, b"torn").unwrap();
     }
-    assert!(matches!(
-        store.session("a"),
-        Err(SessionStoreError::Invalid)
-    ));
+    let error = store.session("a").err().unwrap();
+    assert_eq!(error.failure_kind(), gen2::FailureKind::StorageFailed);
+    assert!(matches!(error, SessionStoreError::Invalid));
 }
 
 #[test]

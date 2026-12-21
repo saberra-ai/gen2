@@ -516,3 +516,101 @@ test('a flood of host requests leaves capacity for cancellation and close', asyn
   await chat.close()
   assert.ok((await outstanding).every(r => r.status === 'rejected' && [-2, 6].includes(r.reason.code)))
 })
+
+test('versioned failures keep ABI status and omit private paths', async t => {
+  const models = [{ id: 'local', path: '/private/model.gguf' }]
+  await assert.rejects(open({ models, version: 2 }), {
+    code: -1, failureKind: 'invalid_request',
+  })
+  const chat = await conversation(t, { models, version: 1 })
+  await assert.rejects(chat.load(), error => {
+    assert.ok(error instanceof Gen2Error)
+    assert.equal(error.code, -3)
+    assert.equal(error.failureKind, 'load_failed')
+    assert.equal(error.failureCode, 'load_failed')
+    assert.equal(error.details.version, 1)
+    assert.ok(error.details.reasons.includes('MissingArtifact'))
+    assert.doesNotMatch(JSON.stringify(error.details), /private|gguf/)
+    return true
+  })
+  assert.equal((await chat.loadReport()).attempts[0].status, 'Denied')
+})
+
+test('token cancellation and sibling sessions stay independent', { skip: !small }, async t => {
+  const limited = await conversation(t, small, { budgetMb: 1 })
+  await assert.rejects(limited.load(), {
+    code: -3, failureKind: 'resource_limit', failureCode: 'resource_limit',
+  })
+  const root = await conversation(t, small)
+  assert.equal(await root.invocation(), null)
+  await assert.rejects(root.newSession(), status(5))
+  await root.load()
+  const chat = await root.newSession()
+  t.after(() => chat.close())
+  assert.deepEqual(await chat.loadReport(), await root.loadReport())
+  await root.close()
+  const first = chat.stream('Count to one thousand.', { tokens: 512 })
+  const started = first.next()
+  const token = await chat.invocation()
+  assert.equal(typeof token, 'bigint')
+  assert.equal(await chat.cancel(token), true)
+  if (!(await started).done) await collect(first)
+  assert.equal((await chat.report()).outcome, 'Cancelled')
+  assert.equal(await chat.cancel(token), false)
+  const next = chat.stream('Say hello.', { tokens: 8, greedy: true })
+  const answer = collect(next)
+  assert.notEqual(await chat.invocation(), token)
+  assert.equal(await chat.cancel(token), false)
+  assert.ok(await answer)
+  assert.ok(['Stop', 'Length'].includes((await chat.report()).outcome))
+  const controller = new AbortController()
+  const pending = collect(chat.stream('Count to one thousand.', { tokens: 512, signal: controller.signal }))
+  controller.abort()
+  await pending
+  assert.equal((await chat.report()).outcome, 'Cancelled')
+})
+
+test('feature bits override exported symbols and malformed terminal events fail', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gen2-schema-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const library = join(dir, 'future.so')
+  execFileSync(process.env.CC || 'cc', [
+    '-x', 'c', '-fPIC', process.platform === 'darwin' ? '-dynamiclib' : '-shared', '-o', library, '-'
+  ], { input: String.raw`
+    #include <stdint.h>
+    #include <string.h>
+    typedef struct { int32_t code; uint64_t value; } result;
+    unsigned gen2_abi_version(void) { return 1; }
+    unsigned gen2_v1_schema_version(void) { return 1; }
+    uint64_t gen2_v1_features(void) { return 1ULL << 60; }
+    result gen2_v1_open(const char *p, uint64_t b, uint32_t c) { return (result){0, p[0] == 'v' ? 1 : 2}; }
+    result gen2_v1_close(uint64_t h) { return (result){0, 0}; }
+    result gen2_v1_start(uint64_t h, const char *p, uint32_t n) { return (result){0, 0}; }
+    result gen2_v1_start_greedy(uint64_t h, const char *p, uint32_t n, uint32_t us) { return (result){5, 0}; }
+    result gen2_v1_load(uint64_t h) { return (result){0, 0}; }
+    result write_json(char *p, size_t n, const char *s, int code) {
+        size_t size = strlen(s) + 1;
+        if (n < size) return (result){4, size};
+        memcpy(p, s, size);
+        return (result){code, size};
+    }
+    result gen2_v1_explain(uint64_t h, char *p, size_t n) {
+        return write_json(p, n, h == 1 ? "{\"version\":1,\"future\":42}" : "{\"version\":2}", 0);
+    }
+    result gen2_v1_poll(uint64_t h, char *p, size_t n) {
+        return write_json(p, n, "{\"finish\":\"unknown\"}", 3);
+    }
+    #define STUB(name) void gen2_v1_##name(void) {}
+    STUB(open_catalog) STUB(load_report) STUB(signals)
+    STUB(report) STUB(explain_analyze) STUB(cancel) STUB(error)
+  ` })
+  const unsupported = await conversation(t, 'future', { library })
+  await assert.rejects(unsupported.load(), /version/)
+  const chat = await conversation(t, 'v1', { library })
+  assert.equal((await chat.explain()).future, 42)
+  await chat.load()
+  await assert.rejects(collect(chat.stream('test', { greedy: true })), /lacks greedy/)
+  await assert.rejects(collect(chat.stream('test')), /Invalid Gen2 stream event/)
+  await assert.rejects(chat.invocation(), /lacks invocation/)
+  await assert.rejects(chat.cancel(1n), /lacks invocation/)
+})

@@ -7,6 +7,129 @@ use gen2::{
 mod fixtures;
 
 #[test]
+fn planner_denials_keep_the_memory_check_without_claiming_a_reservation() {
+    use gen2::{
+        Error, FailureKind,
+        planning::{Degradation, DegradationPolicy, LoadStatus},
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(directory.path());
+    let runtime = Runtime::builder()
+        .catalog([Candidate::local("small", &path)])
+        .resident_memory_budget_mb(0)
+        .build()
+        .unwrap();
+    let before = runtime.stats();
+    let policy = DegradationPolicy::new([Degradation::EvictIdle, Degradation::Cpu]);
+    for request in [runtime.auto(), runtime.load_with(&path)] {
+        let plan = request.explain().unwrap();
+        let preview = plan.candidates[0].admission.as_ref().unwrap();
+        let report = request.load_with_policy(&policy);
+        assert_eq!(report.failure_code, Some("resource_limit"));
+        assert_eq!(report.attempts.len(), 1);
+        assert_eq!(report.attempts[0].status, LoadStatus::Denied);
+        assert!(report.commits.is_empty());
+        for error in [request.load().unwrap_err(), report.result.unwrap_err()] {
+            assert_eq!(error.failure_kind(), FailureKind::ResourceLimit);
+            assert_eq!(error.code(), Some("resource_limit"));
+            let Error::Admission(refusal) = error else {
+                panic!("{error}")
+            };
+            assert!(refusal.reasons().contains(&Reason::MemoryLimit));
+            assert_eq!(refusal.preview(), Some(preview));
+        }
+    }
+    let error = runtime.load(&path).unwrap_err();
+    assert_eq!(error.failure_kind(), FailureKind::ResourceLimit);
+    let Error::Admission(refusal) = error else {
+        panic!("{error}")
+    };
+    assert!(refusal.reasons().contains(&Reason::MemoryLimit));
+    assert_eq!(refusal.preview().unwrap().snapshot.quota_mb, 0);
+    assert_eq!(runtime.stats(), before);
+    assert!(runtime.models().is_empty());
+}
+
+#[test]
+fn invalid_windows_are_request_errors_even_without_models() {
+    let rt = Runtime::builder().build().unwrap();
+    for request in [
+        rt.auto().context(0),
+        rt.auto().context_at_least(0),
+        rt.auto().context(1024).context_at_least(2048),
+        rt.auto().context_window(2048, u32::MAX, 1),
+    ] {
+        assert_eq!(
+            request.load().unwrap_err().failure_kind(),
+            gen2::FailureKind::InvalidRequest
+        );
+    }
+    assert!(rt.models().is_empty());
+}
+
+#[test]
+fn catalog_refusals_keep_every_reason_and_prioritize_the_actionable_failure() {
+    use gen2::{Error, FailureKind, advanced::generation::Settings, planning::KvType};
+    let directory = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(directory.path());
+    let mut settings = Settings::default();
+    settings.system.flash_attn = Some(false);
+    let runtime = Runtime::builder()
+        .settings(settings)
+        .resident_memory_budget_mb(0)
+        .build()
+        .unwrap();
+    let error = runtime.auto().load().unwrap_err();
+    assert_eq!(error.failure_kind(), FailureKind::Unsupported);
+    let Error::Admission(refusal) = error else {
+        panic!("{error}")
+    };
+    assert!(refusal.reasons().is_empty());
+    assert!(refusal.preview().is_none());
+
+    let request = |invalid| {
+        let mut catalog = vec![
+            Candidate::local("a", &path).quality(Task::Assistant, 95),
+            Candidate::local("b", &path).quality(Task::Assistant, 20),
+        ];
+        if invalid {
+            catalog.push(Candidate::local("c", &path).kv_type(KvType::Q8));
+        }
+        runtime
+            .auto()
+            .candidates(catalog)
+            .task(Task::Assistant)
+            .min_quality(80)
+    };
+    for (invalid, kind) in [
+        (false, FailureKind::Unsupported),
+        (true, FailureKind::InvalidRequest),
+    ] {
+        let report = request(invalid).load_with_policy(&Default::default());
+        assert_eq!(report.failure_code, Some(kind.as_str()));
+        let error = report.result.unwrap_err();
+        assert_eq!(error.failure_kind(), kind);
+        let Error::Admission(refusal) = error else {
+            panic!("{error}")
+        };
+        assert!(refusal.preview().is_none());
+        assert!(refusal.reasons().contains(&Reason::BelowQualityFloor));
+        assert!(refusal.reasons().contains(&Reason::MemoryLimit));
+        assert_eq!(
+            refusal
+                .reasons()
+                .contains(&Reason::Q8RequiresFlashAttention),
+            invalid
+        );
+        assert_eq!(
+            refusal.reasons().contains(&Reason::InvalidSettings),
+            invalid
+        );
+    }
+    assert!(runtime.models().is_empty());
+}
+
+#[test]
 fn scheduling_advice_does_not_satisfy_hard_limits() {
     use gen2::model::RequestCapabilities as Caps;
     let dir = tempfile::tempdir().unwrap();
@@ -40,6 +163,25 @@ fn scheduling_advice_does_not_satisfy_hard_limits() {
         }
     }
     assert!(runtime.models().is_empty());
+}
+
+#[test]
+fn reject_invalid_catalogs_before_runtime_construction() {
+    let d = tempfile::tempdir().unwrap();
+    let path = fixtures::hybrid_header(d.path());
+    let candidate = Candidate::local("known", &path);
+    for invalid in [
+        vec![candidate.clone(), candidate.clone()],
+        vec![Candidate::local("secret/path", &path)],
+        vec![candidate.quality(Task::Assistant, 101)],
+        (0..257)
+            .map(|i| Candidate::local(i.to_string(), &path))
+            .collect(),
+    ] {
+        let err = Runtime::builder().catalog(invalid).build().unwrap_err();
+        assert!(matches!(err, gen2::Error::InvalidRequest(_)));
+        assert!(!err.to_string().contains("secret/path"));
+    }
 }
 
 #[test]
@@ -104,10 +246,9 @@ fn plans_do_not_transfer_or_reserve_capacity() {
         Err(gen2::Error::InvalidRequest(_))
     ));
     let _hold = runtime.reserve_working_memory(1000).unwrap();
-    assert!(matches!(
-        runtime.load_plan(&plan),
-        Err(gen2::Error::ResourceLimit { .. })
-    ));
+    let error = runtime.load_plan(&plan).unwrap_err();
+    assert_eq!(error.failure_kind(), gen2::FailureKind::ResourceLimit);
+    assert!(matches!(error, gen2::Error::ResourceLimit { .. }));
     assert!(runtime.models().is_empty());
 }
 
@@ -285,6 +426,18 @@ fn concurrent_commits_share_one_charge_and_restore_the_same_handle() {
         (plan.load().unwrap(), task.join().unwrap())
     });
     assert_eq!(first.id(), second.id());
+    assert_eq!(first.load_explanation(), Some(plan.explanation()));
+    assert_eq!(second.load_explanation(), Some(plan.explanation()));
+    let first_check = first.load_admission().unwrap();
+    let second_check = second.load_admission().unwrap();
+    assert_ne!(
+        first_check.snapshot.already_resident,
+        second_check.snapshot.already_resident
+    );
+    assert!(!plan.explanation().candidates[0].resident);
+    let hit = plan.load().unwrap();
+    assert!(hit.load_admission().unwrap().snapshot.already_resident);
+    assert_eq!(hit.load_explanation(), Some(plan.explanation()));
     assert_eq!(runtime.models().len(), 1);
     assert_eq!(
         runtime.residency().resident_mb(),
@@ -301,6 +454,14 @@ fn concurrent_commits_share_one_charge_and_restore_the_same_handle() {
     drop(hold);
     let restored = plan.load().unwrap();
     assert_eq!(restored.id(), first.id());
+    assert!(!restored.load_admission().unwrap().snapshot.already_resident);
+    assert!(
+        hit.clone()
+            .load_admission()
+            .unwrap()
+            .snapshot
+            .already_resident
+    );
     assert_eq!(restored.info().context_window, Some(2048));
     assert_eq!(restored.memory_plan().unwrap().context_tokens, 2048);
     assert_eq!(restored.info().offload.unwrap().layers, 0);
@@ -745,10 +906,12 @@ fn context_recovery_requires_a_complete_bounded_reservation() {
         .unwrap();
     let request = || runtime.load_with(&path).gpu_layers(0);
     for (input, output) in [(0, 512), (4096, 0), (3900, 200), (u32::MAX, 1)] {
-        let plan = request()
-            .context_window(4096, input, output)
-            .explain()
-            .unwrap();
+        let req = request().context_window(4096, input, output);
+        let plan = req.explain().unwrap();
+        assert_eq!(
+            req.load().unwrap_err().failure_kind(),
+            gen2::FailureKind::InvalidRequest
+        );
         assert_eq!(plan.selected(), None);
         assert!(plan.candidates[0].reasons.contains(&Reason::Context));
     }
@@ -1506,7 +1669,7 @@ fn failed_load_diagnostics_exclude_paths_and_unknown_filters_without_history() {
     assert_eq!(denied.version, 1);
     assert_eq!(denied.attempts[0].status, LoadStatus::Denied);
     assert!(denied.commits.is_empty());
-    assert!(denied.failure_code.is_some());
+    assert_eq!(denied.failure_code, Some("unsupported"));
     let expired = rt
         .load_with(&path)
         .load_with_policy(&DegradationPolicy::default().start_before(std::time::Instant::now()));

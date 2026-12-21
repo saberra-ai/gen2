@@ -1,4 +1,4 @@
-use super::{Candidate, DegradationPolicy, INVALID, Request, Result, Runtime, Task, failure};
+use super::{Candidate, DegradationPolicy, Request, Result, Runtime, Task, invalid};
 use gen2::planning::{Costs, Degradation, PrefillPolicy};
 use serde::{Deserialize, Deserializer};
 use std::time::Duration;
@@ -6,6 +6,8 @@ use std::time::Duration;
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Catalog {
+    #[serde(default, deserialize_with = "present")]
+    version: Option<u32>,
     models: Vec<Entry>,
     #[serde(default, deserialize_with = "present")]
     workload_id: Option<String>,
@@ -65,10 +67,10 @@ fn prefill_policy<'de, D: Deserializer<'de>>(
 fn workload(value: &str) -> Result<Task> {
     let id = value
         .parse()
-        .map_err(|_| (INVALID, "invalid workload UUID".into()))?;
+        .map_err(|_| invalid("invalid workload UUID"))?;
     let task = Task::Workload(id);
     if id.is_nil() {
-        return Err((INVALID, "nil workload UUID".into()));
+        return Err(invalid("nil workload UUID"));
     }
     Ok(task)
 }
@@ -84,7 +86,7 @@ fn with_scores(
         .map(|ContextScore::Row { context, score, .. }| (*context, *score));
     let model = model
         .quality_by_context(task, scores)
-        .map_err(|_| (INVALID, "invalid quality_by_context".into()))?;
+        .map_err(|_| invalid("invalid quality_by_context"))?;
     let mut costs = Vec::new();
     for ContextScore::Row {
         context,
@@ -100,11 +102,11 @@ fn with_scores(
         return Ok(model);
     }
     if has_task_costs {
-        return Err((INVALID, "conflicting cold_costs fields".into()));
+        return Err(invalid("conflicting cold_costs fields"));
     }
     model
         .task_costs_by_context(task, costs)
-        .map_err(|_| (INVALID, "invalid context cold_costs".into()))
+        .map_err(|_| invalid("invalid context cold_costs"))
 }
 
 #[derive(Deserialize)]
@@ -190,26 +192,27 @@ impl Catalog {
 
     pub fn parse(json: &str) -> Result<Self> {
         if json.len() > 1_048_576 {
-            return Err((INVALID, "catalog exceeds 1 MiB".into()));
+            return Err(invalid("catalog exceeds 1 MiB"));
         }
-        serde_json::from_str(json).map_err(|e| {
-            (
-                INVALID,
-                format!(
-                    "invalid catalog at line {}, column {}",
-                    e.line(),
-                    e.column()
-                ),
-            )
-        })
+        let catalog: Self = serde_json::from_str(json).map_err(|e| {
+            invalid(format!(
+                "invalid catalog at line {}, column {}",
+                e.line(),
+                e.column()
+            ))
+        })?;
+        if catalog.version.is_some_and(|v| v != super::SCHEMA_VERSION) {
+            return Err(invalid("unsupported catalog version"));
+        }
+        Ok(catalog)
     }
 
     pub fn plan(self, budget_mb: u64, context: u32) -> Result<Plan> {
         if budget_mb == 0 || context == 0 {
-            return Err((INVALID, "expected positive budget and context".into()));
+            return Err(invalid("expected positive budget and context"));
         }
         if !(1..=256).contains(&self.models.len()) {
-            return Err((INVALID, "expected 1 to 256 local models".into()));
+            return Err(invalid("expected 1 to 256 local models"));
         }
         let task = self
             .workload_id
@@ -234,10 +237,7 @@ impl Catalog {
                             .checked_add(output_tokens)
                             .is_none_or(|n| n >= context)
                     {
-                        return Err((
-                            INVALID,
-                            "expected one smaller positive context reservation".into(),
-                        ));
+                        return Err(invalid("expected one smaller positive context reservation"));
                     }
                     window = Some((prompt_tokens, output_tokens));
                     Degradation::ReduceContext
@@ -247,18 +247,18 @@ impl Catalog {
         let mut models = Vec::with_capacity(self.models.len());
         for entry in self.models {
             if entry.path.is_empty() || entry.path.contains('\0') {
-                return Err((INVALID, "invalid model path".into()));
+                return Err(invalid("invalid model path"));
             }
             let model = if let Some(digest) = entry.sha256 {
                 let mut bytes = [0; 32];
                 hex::decode_to_slice(digest, &mut bytes)
-                    .map_err(|_| (INVALID, "expected a 64-digit SHA-256 digest".into()))?;
-                Candidate::verified_local(entry.id, entry.path, bytes).map_err(failure)?
+                    .map_err(|_| invalid("expected a 64-digit SHA-256 digest"))?;
+                Candidate::verified_local(entry.id, entry.path, bytes)?
             } else {
                 Candidate::local(entry.id, entry.path)
             };
             let model = match (entry.quality, entry.quality_by_context) {
-                (Some(_), Some(_)) => return Err((INVALID, "conflicting quality fields".into())),
+                (Some(_), Some(_)) => return Err(invalid("conflicting quality fields")),
                 (None, Some(rows)) => {
                     with_scores(model, Task::Assistant, rows, entry.cold_costs.is_some())?
                 }
@@ -271,7 +271,7 @@ impl Catalog {
             };
             if let Some(approvals) = entry.workloads {
                 if !(1..=32).contains(&approvals.len()) {
-                    return Err((INVALID, "expected 1 to 32 workload approvals".into()));
+                    return Err(invalid("expected 1 to 32 workload approvals"));
                 }
                 let mut seen = std::collections::BTreeSet::new();
                 for Workload::Approval {
@@ -282,7 +282,7 @@ impl Catalog {
                 {
                     let approved = workload(&workload_id)?;
                     if !seen.insert(approved) {
-                        return Err((INVALID, "duplicate workload UUID".into()));
+                        return Err(invalid("duplicate workload UUID"));
                     }
                     model = with_scores(model, approved, quality_by_context, cold_costs.is_some())?;
                     if let Some(costs) = cold_costs {
@@ -297,8 +297,7 @@ impl Catalog {
             .execution_history(1)
             .prefill_policy(self.prefill_policy)
             .resident_memory_budget_mb(budget_mb)
-            .build()
-            .map_err(failure)?;
+            .build()?;
         let mut request = runtime.auto().task(task).offline().context(context);
         if let Some(floor) = self.min_quality {
             request = request.min_quality(floor);
