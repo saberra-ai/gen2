@@ -1,0 +1,12 @@
+{"round":0,"policy":"Throughput","tokens":473,"steps":1,"max_batch":473,"first_us":12982860,"backend_us":374407}
+{"round":0,"policy":"Responsive","tokens":473,"steps":34,"max_batch":20,"first_us":666194,"backend_us":656972}
+{"round":1,"policy":"Responsive","tokens":473,"steps":33,"max_batch":20,"first_us":550378,"backend_us":540971}
+{"round":1,"policy":"Throughput","tokens":473,"steps":1,"max_batch":473,"first_us":248723,"backend_us":239169}
+{"round":2,"policy":"Throughput","tokens":473,"steps":1,"max_batch":473,"first_us":246040,"backend_us":236464}
+{"round":2,"policy":"Responsive","tokens":473,"steps":33,"max_batch":20,"first_us":555764,"backend_us":546189}
+{"round":3,"policy":"Responsive","tokens":473,"steps":33,"max_batch":20,"first_us":559060,"backend_us":549438}
+{"round":3,"policy":"Throughput","tokens":473,"steps":1,"max_batch":473,"first_us":248439,"backend_us":238890}
+{"round":4,"policy":"Throughput","tokens":473,"steps":1,"max_batch":473,"first_us":251567,"backend_us":242367}
+{"round":4,"policy":"Responsive","tokens":473,"steps":33,"max_batch":20,"first_us":546816,"backend_us":537537}
+{"round":5,"policy":"Responsive","tokens":473,"steps":33,"max_batch":19,"first_us":562521,"backend_us":553001}
+{"round":5,"policy":"Throughput","tokens":473,"steps":1,"max_batch":473,"first_us":251909,"backend_us":242700}

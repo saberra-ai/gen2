@@ -1,0 +1,163 @@
+{
+  "kind": "Supplementary context depth diagnostic",
+  "machine": "Apple M4 Pro, 64 GB, macOS 26.3 (25D125)",
+  "model": "Qwen3-0.6B-Q4_K_M.gguf",
+  "sha256": "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
+  "gen2_commit": "abeec5a745cc5850bfdaf5c28387b3a1de836bbe",
+  "llama_cpp_commit": "7b923e60af99239b876f33c192b736623ab573cf",
+  "native_command": "llama-bench -m \"$PIO_TEST_MODEL\" -p 0 -n 128 -d \"$depths\" -r 5 -b 512 -ub 512 -t 4 -ngl 99 -fa auto -ctk f16 -ctv f16 --delay 5 -o json",
+  "gen2_command": "GEN2_LLAMA_BENCH=/nonexistent/llama-bench cargo bench --locked --bench backend_parity",
+  "gen2_measurement": "Gen2 arm only, five timed repetitions per launch. Values transcribed from the console summary with sample standard deviations.",
+  "native_controls": [
+    [
+      {
+        "test_time": "2026-12-21T17:19:48Z",
+        "depth": 0,
+        "samples_tps": [
+          288.227,
+          286.319,
+          291.036,
+          277.698,
+          280.682
+        ],
+        "median_tps": 286.319
+      },
+      {
+        "test_time": "2026-12-21T17:19:55Z",
+        "depth": 513,
+        "samples_tps": [
+          263.005,
+          263.212,
+          228.936,
+          238.062,
+          238.947
+        ],
+        "median_tps": 238.947
+      }
+    ],
+    [
+      {
+        "test_time": "2026-12-21T17:20:03Z",
+        "depth": 513,
+        "samples_tps": [
+          242.281,
+          256.193,
+          245.6,
+          256.944,
+          263.168
+        ],
+        "median_tps": 256.193
+      },
+      {
+        "test_time": "2026-12-21T17:20:11Z",
+        "depth": 0,
+        "samples_tps": [
+          281.87,
+          260.887,
+          263.18,
+          279.66,
+          255.776
+        ],
+        "median_tps": 263.18
+      }
+    ]
+  ],
+  "paired_launches": [
+    {
+      "first": "llama-bench",
+      "native": {
+        "test_time": "2026-12-21T17:20:36Z",
+        "depth": 513,
+        "samples_tps": [
+          256.15,
+          258.262,
+          260.59,
+          262.024,
+          257.759
+        ],
+        "median_tps": 258.262
+      },
+      "gen2": {
+        "depth": 513,
+        "median_tps": 259.7,
+        "sd_tps": 3.7,
+        "wall_median_tps": 248.4,
+        "wall_sd_tps": 3.6,
+        "overhead_median_ms": 22.8,
+        "overhead_sd_ms": 0.6
+      }
+    },
+    {
+      "first": "gen2",
+      "native": {
+        "test_time": "2026-12-21T17:21:14Z",
+        "depth": 513,
+        "samples_tps": [
+          254.173,
+          257.97,
+          263.722,
+          264.425,
+          263.7
+        ],
+        "median_tps": 263.7
+      },
+      "gen2": {
+        "depth": 513,
+        "median_tps": 264.8,
+        "sd_tps": 5.8,
+        "wall_median_tps": 252.0,
+        "wall_sd_tps": 5.2,
+        "overhead_median_ms": 24.3,
+        "overhead_sd_ms": 0.7
+      }
+    },
+    {
+      "first": "llama-bench",
+      "native": {
+        "test_time": "2026-12-21T17:21:22Z",
+        "depth": 513,
+        "samples_tps": [
+          264.03,
+          264.613,
+          260.052,
+          255.778,
+          262.24
+        ],
+        "median_tps": 262.24
+      },
+      "gen2": {
+        "depth": 513,
+        "median_tps": 258.7,
+        "sd_tps": 3.6,
+        "wall_median_tps": 247.4,
+        "wall_sd_tps": 3.4,
+        "overhead_median_ms": 22.5,
+        "overhead_sd_ms": 0.6
+      }
+    },
+    {
+      "first": "gen2",
+      "native": {
+        "test_time": "2026-12-21T17:21:59Z",
+        "depth": 513,
+        "samples_tps": [
+          258.786,
+          256.262,
+          263.64,
+          264.026,
+          263.989
+        ],
+        "median_tps": 263.64
+      },
+      "gen2": {
+        "depth": 513,
+        "median_tps": 260.4,
+        "sd_tps": 3.5,
+        "wall_median_tps": 248.9,
+        "wall_sd_tps": 3.5,
+        "overhead_median_ms": 22.4,
+        "overhead_sd_ms": 0.7
+      }
+    }
+  ]
+}

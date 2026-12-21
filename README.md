@@ -563,11 +563,16 @@ gen2 against `llama-bench` built from the same llama.cpp commit the crate links,
 
 The [LFM3 runtime measurements](benches/results/embedded/hosts/lfm3/v1.2.0/README.md) cover first launch, warm requests, cancellation and memory across text, vision, audio and Omni. The table below measures throughput after warmup.
 
+Rows at `abeec5a` use larger batches for blocking prompts on idle Metal devices. The `1c6b0fd` rows predate that change. A separate [Qwen3 comparison](benches/results/README.md#how-starting-context-affects-qwen3-decode) matches the starting context for decode.
+
 <!-- bench:begin -->
 | Model | Machine | tg128 gen2 (tok/s) | tg128 llama-bench (tok/s) | tg128 ratio | pp512 gen2 (tok/s) † | pp512 llama-bench (tok/s) | pp512 ratio † | TTFT (ms) | Gen2 | llama.cpp | Date |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
 | LFM3-1.7B Q4_K_M | Apple M4 Pro, 64 GB, macOS 26.3 (25D125) | 154.9 ± 1.1 | 155.9 ± 2.5 | 0.99 | 885 ± 8 | 2096 ± 4 | 0.42 | 577.5 ± 5.3 | `1c6b0fd` | `7b923e60` | 2026-12-21 |
+| LFM3-1.7B Q4_K_M | Apple M4 Pro, 64 GB, macOS 26.3 (25D125) | 150.3 ± 0.4 | 150.0 ± 6.3 | 1.00 | 2009 ± 17 | 1960 ± 115 | 1.02 | 254.3 ± 2.1 | `abeec5a` | `7b923e60` | 2026-12-21 |
 | Llama-3.2-3B-Instruct Q4_K_M | Apple M4 Pro, 64 GB, macOS 26.3 (25D125) | 92.5 ± 0.9 | 92.8 ± 2.3 | 1.00 | 454 ± 2 | 1042 ± 34 | 0.44 | 1133.3 ± 4.7 | `1c6b0fd` | `7b923e60` | 2026-12-21 |
+| Llama-3.2-3B-Instruct Q4_K_M | Apple M4 Pro, 64 GB, macOS 26.3 (25D125) | 93.3 ± 1.0 | 95.2 ± 1.2 | 0.98 | 1049 ± 18 | 1031 ± 34 | 1.02 | 490.1 ± 8.7 | `abeec5a` | `7b923e60` | 2026-12-21 |
+| Qwen3-0.6B Q4_K_M | Apple M4 Pro, 64 GB, macOS 26.3 (25D125) | 259.8 ± 2.6 | 287.1 ± 6.0 | 0.90 | 5451 ± 95 | 5757 ± 56 | 0.95 | 94.1 ± 1.7 | `abeec5a` | `7b923e60` | 2026-12-21 |
 
 Median ± sample standard deviation over n=5 repetitions after one warmup, greedy, batch 1, both sides on the same GGUF and the same llama.cpp commit. Ratio is gen2 ÷ llama-bench. † pp512 through gen2 includes chat template + session setup, so it is reported, not targeted. TTFT is gen2's prefill-start-to-first-token; llama-bench has no equivalent. Raw samples, machine fingerprint and model hash: `benches/results/`.
 

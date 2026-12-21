@@ -1,8 +1,8 @@
 # Benchmark results
 
 Every number in the README's benchmark table comes from a JSON file in this
-directory, and every file was written by `benches/backend_parity.rs` on a
-machine its author owns. Nothing here is edited by hand. The design and the
+directory. The parity harness writes those files directly into `parity/`.
+Supplementary diagnostics under `embedded/` are separate from the table. The design and the
 sources behind it: `docs/plans/research/04-benchmark-method.md`.
 
 ## What is measured
@@ -64,6 +64,26 @@ Three numbers per row, as llama-bench defines the first two:
   the file is `valid: false` ("noisy…").
 - Concurrent compilers or benchmarks on the machine are recorded in
   `warnings` (`ps` scan), not acted on.
+
+## How starting context affects Qwen3 decode
+
+In the [standard Qwen3-0.6B run](parity/m4pro-14c-64g/2026-12-21-abeec5a-qwen3-0-6b-q4-k-m.json),
+Gen2 decoded after a 513-token prompt and llama-bench started empty. The
+rates were 259.8 and 287.1 tokens/s respectively. This comparison includes
+the cost of reading a longer context.
+
+The [depth check](embedded/decode/qwen-depth.json) started both engines at
+513 tokens. We alternated launch order across four pairs and took the median
+of each side's four five-run medians. Gen2 reached **260 tokens/s** on the
+engine clock and **249 tokens/s** on the caller's clock. The native reference
+reached **263 tokens/s**. In two native-only controls, adding context reduced
+the rate by 47 and 7 tokens/s respectively. The size of that effect varied
+considerably.
+
+The check matches starting depth only. Token IDs, sampling and context
+capacity can still differ. These launches lack the standard thermal bracket
+and the shared host had an Ollama process during the main run. These
+measurements cannot isolate the exact cost of the runtime.
 
 ## Reproducing a row
 

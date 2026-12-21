@@ -1,6 +1,32 @@
 # LFM3 after the Gen2 dependency refresh
 
-**The first Metal launch is the largest remaining latency risk.** On the final build the first text request waited 5.60 s for visible text. The next four fresh processes took 302–322 ms. All five observations count. Reusing a resident model brought the median to 91 ms. The upgrade alone did not eliminate slow starts.
+**The first Metal launch is the largest remaining latency risk.** On the dependency refresh build the first streaming text request waited 5.60 s for visible text. The next four fresh processes took 302–322 ms. All five observations count. Reusing a resident model brought the median to 91 ms. The upgrade alone did not eliminate slow starts.
+
+## Blocking prefill after the planner change
+
+At Gen2 `abeec5a7` the [blocking probe](../../../../../../tests/lfm3_variants.rs) ran one resident LFM3 1.7B Q4_K_M model with 25 layers on Metal, 2,048 context tokens, a native batch capacity of 512 and an eight-token output cap. It used the same 473-token input and greedy decoding in both arms. No response quality was scored.
+
+The [recorded pairs](blocking.jsonl) alternate order. Round zero includes cold setup and remains in the file. Throughput ran first and waited 12.98 s for the first visible text. The remaining five pairs compare resident requests. The blocking default took less time in every pair.
+
+| `Model::generate` policy | Median batches | Median first visible text | Median backend first token |
+| --- | ---: | ---: | ---: |
+| Explicit `Responsive` | 33 | 556 ms | 546 ms |
+| Automatic blocking `Throughput` | 1 | 249 ms | 239 ms |
+
+A single large batch can delay cancellation or other work arriving after submission. The same test checked that ordinary streaming still split the prompt, that a longer blocking request respected the 512-token cap and that a power-saving signal limited batches to eight. See [how to choose a policy](../../../../../../docs/embedded-runtime.md#favor-earlier-text-on-a-quiet-device).
+
+With the fixtures above, run this from the repository root on a Metal Mac.
+
+```sh
+cargo test --release --locked --features resource-audit,validation,llama-prompt-lookup \
+  --test lfm3_variants lfm3_blocking_prefill -- --ignored --nocapture
+```
+
+### Comparison with llama-bench
+
+The [matched run](../../../../parity/m4pro-14c-64g/2026-12-21-abeec5a-lfm3-1-7b-q4-k-m.json) used the same LFM3 file and native commit on both sides. Gen2 processed 511 prompt tokens at **2,009 tokens/s**. llama-bench processed 512 at **1,960 tokens/s**. Median Gen2 time from prefill start to first token fell from 578 ms in the [original run](../../../../parity/m4pro-14c-64g/2026-12-21-1c6b0fd-lfm3-1-7b-q4-k-m.json) to 254 ms. For 128-token decode Gen2 measured **150.3 tokens/s** against **150.0 tokens/s** for llama-bench.
+
+Treat the close rates as parity on this host. The harness reported an Ollama process. Reference prefill varied by 115 tokens/s in the new run, larger than the difference between the two medians. The comparison includes Gen2 template handling and session setup, and uses a different prompt and clock from the blocking probe. Neither measurement establishes cold-start or cancellation latency.
 
 ## Separate runs for each build
 
@@ -30,7 +56,7 @@ An earlier [smoke test](pilot.jsonl) took 12.78 s. We then interleaved [old](bef
 
 The [first standalone upgrade run](standalone.jsonl) measured 292 ms cold (284–12,314), 86 ms warm and 155.7 tokens/s on Metal. These initial runs preceded the correction for resampler startup delay. The fixtures already supply mono PCM at 16 kHz. We rebuilt and repeated the suite after the fix. The spread between runs and fixed order of the final two builds limit conclusions about small differences.
 
-## Matched native reference
+## Original native reference before the planner change
 
 The [parity run](../../../../parity/m4pro-14c-64g/2026-12-21-1c6b0fd-lfm3-1-7b-q4-k-m.json) measured **154.9 tokens/s** in Gen2 and **155.9** in llama-bench for 128 generated tokens after warmup. The ratio was 99.4%. Gen2 processed 511 prompt tokens at 885 tokens/s including chat template and session setup. The reference processed 512 at 2,096 tokens/s. The reference rate dropped 4.0% in the closing run and the harness detected an Ollama process. This [protocol](../../../../README.md) uses the Engine API and different prompts and clocks from the user-visible streaming probes.
 
