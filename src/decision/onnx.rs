@@ -12,18 +12,19 @@ fn native(e: impl std::fmt::Display) -> DecisionError {
 impl OnnxBackend {
     pub(crate) fn load(bundle: LayaBundle, options: LoadOptions) -> Result<Self> {
         let _span = tracing::info_span!("laya_load", manifest = bundle.manifest_sha256(), provider = ?options.execution).entered();
-        crate::onnx_runtime::initialize(options.native_library.as_deref())
+        let env = crate::onnx_runtime::initialize(options.native_library.as_deref())
             .map_err(DecisionError::BackendUnavailable)?;
         let m = bundle.manifest();
         let tokenizer =
             LayaTokenizer::from_file(bundle.path(&m.tokenizer)?, m.special_tokens.clone())?;
-        let mut builder = Session::builder()
+        let mut builder = Session::builder(&env)
             .map_err(native)?
             .with_intra_threads(options.intra_threads)
             .map_err(native)?;
-        use ort::ep::{self, ExecutionProvider as _};
+        use ort::ep;
         let provider = match options.execution.provider {
             ExecutionProvider::Cpu => ep::CPU::default().build(),
+            #[cfg(feature = "laya-directml")]
             ExecutionProvider::DirectMl { device_id } => {
                 if !cfg!(target_os = "windows") {
                     return Err(DecisionError::BackendUnavailable(
@@ -37,12 +38,14 @@ impl OnnxBackend {
                     .map_err(native)?;
                 ep::DirectML::default().with_device_id(device_id).build()
             }
+            #[cfg(feature = "laya-cuda")]
             ExecutionProvider::Cuda { device_id } => ep::CUDA::default()
                 .with_device_id(device_id)
                 .with_tf32(false)
                 .build(),
+            #[cfg(feature = "laya-coreml")]
             ExecutionProvider::CoreMl => {
-                if !ep::CoreML::default().supported_by_platform() {
+                if !cfg!(target_vendor = "apple") {
                     return Err(DecisionError::BackendUnavailable(
                         "CoreML requires an Apple platform".into(),
                     ));
@@ -51,13 +54,25 @@ impl OnnxBackend {
                     .with_low_precision_accumulation_on_gpu(false)
                     .build()
             }
+            #[cfg(feature = "laya-nnapi")]
             ExecutionProvider::Nnapi => {
-                if !ep::NNAPI::default().supported_by_platform() {
+                if !cfg!(target_os = "android") {
                     return Err(DecisionError::BackendUnavailable(
                         "NNAPI requires Android".into(),
                     ));
                 }
                 ep::NNAPI::default().with_fp16(false).build()
+            }
+            #[cfg(not(all(
+                feature = "laya-directml",
+                feature = "laya-cuda",
+                feature = "laya-coreml",
+                feature = "laya-nnapi"
+            )))]
+            provider => {
+                return Err(DecisionError::BackendUnavailable(format!(
+                    "{provider:?} support was not compiled in"
+                )));
             }
         };
         builder = builder

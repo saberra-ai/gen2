@@ -222,8 +222,8 @@ macro(gen2_edit_vocab)
     gen2_replace("std::vector<std::string> cache" "gen2_vocab::table<std::string> cache")
     gen2_replace("\n    std::unordered_map<std::string, llama_token> token_to_id;"
                  "\n    gen2_vocab::index_storage indexes;\n    gen2_vocab::index<std::string, llama_token> token_to_id{indexes};")
-    gen2_replace("std::unordered_map<std::pair<std::string, std::string>, int, pair_hash> bpe_ranks;"
-                 "gen2_vocab::index<std::pair<std::string, std::string>, int, pair_hash> bpe_ranks{indexes};")
+    gen2_replace("std::unordered_map<bpe_rank_key, int, pair_hash> bpe_ranks;"
+                 "gen2_vocab::index<bpe_rank_key, int, pair_hash> bpe_ranks{indexes};")
 endmacro()
 
 # Each caller specifies 4 or 8 bytes. Inline both calls so Clang can

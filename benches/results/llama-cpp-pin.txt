@@ -1,6 +1,6 @@
 # Written by benches/build-llama-bench.sh. The harness refuses to run
 # and the table generator refuses to render when this disagrees with
 # the llama-cpp-sys-2 version in Cargo.toml.
-llama_cpp_sys_2 = 0.1.156-gen2.1
-llama_cpp_commit = 8642541b255bfb5dc39cd351a178be09013a55d6
-build_number = 1
+llama_cpp_sys_2 = 0.1.156-gen2.2
+llama_cpp_commit = 7b923e60af99239b876f33c192b736623ab573cf
+build_number = 1409

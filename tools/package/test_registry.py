@@ -5,10 +5,10 @@ from registry import verify_dependencies, verify_lock
 
 class RegistryTest(unittest.TestCase):
     def setUp(self):
-        self.expected = {"llama-cpp-sys-2": ("gen2-llama-cpp-sys-2", "0.1.156-gen2.1")}
-        self.edge = {"package": "gen2-llama-cpp-sys-2", "version": "=0.1.156-gen2.1"}
+        self.expected = {"llama-cpp-sys-2": ("gen2-llama-cpp-sys-2", "0.1.156-gen2.2")}
+        self.edge = {"package": "gen2-llama-cpp-sys-2", "version": "=0.1.156-gen2.2"}
         self.manifest = {"dependencies": {"llama-cpp-sys-2": self.edge}}
-        self.lock = {"package": [dict(name=self.edge["package"], version="0.1.156-gen2.1",
+        self.lock = {"package": [dict(name=self.edge["package"], version="0.1.156-gen2.2",
                                       source="registry+https://github.com/rust-lang/crates.io-index",
                                       checksum="abc")]}
 
@@ -34,7 +34,7 @@ class RegistryTest(unittest.TestCase):
             verify_dependencies(self.manifest, self.expected)
 
     def test_missing_or_unpinned(self):
-        for edge in [None, {**self.edge, "version": "0.1.156-gen2.1"},
+        for edge in [None, {**self.edge, "version": "0.1.156-gen2.2"},
                      {**self.edge, "path": "./vendor"}]:
             with self.subTest(edge=edge), self.assertRaises(ValueError):
                 verify_dependencies({"dependencies": {"llama-cpp-sys-2": edge}}, self.expected)

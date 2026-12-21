@@ -1281,13 +1281,15 @@ fn main() {
         let mtmd_kind = if build_shared_libs { "dylib" } else { "static" };
         println!("cargo:rustc-link-lib={mtmd_kind}=mtmd");
         if !build_shared_libs {
-            let hash_dir = out_dir.join("build/vendor/hash");
-            println!("cargo:rustc-link-search=native={}", hash_dir.display());
-            println!(
-                "cargo:rustc-link-search=native={}",
-                hash_dir.join(&profile).display()
-            );
-            println!("cargo:rustc-link-lib=static=vendor-hash");
+            for name in ["hash", "wuffs"] {
+                let dir = out_dir.join("build/vendor").join(name);
+                println!("cargo:rustc-link-search=native={}", dir.display());
+                println!(
+                    "cargo:rustc-link-search=native={}",
+                    dir.join(&profile).display()
+                );
+                println!("cargo:rustc-link-lib=static=vendor-{name}");
+            }
         }
     }
 

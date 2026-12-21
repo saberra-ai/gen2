@@ -1,7 +1,7 @@
 //! HuggingFace tokenizer wrapper shared across backends.
 
 use std::path::Path;
-use tokenizers::Tokenizer;
+use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 
 /// Parse `generation_config.json` in `model_dir` and return its `eos_token_id`
 /// values as a `Vec<u32>`. Accepts either an integer (single EOS) or an array
@@ -64,7 +64,7 @@ impl HfTokenizer {
     /// name-based list alone misses model-specific tokens like 50.
     pub fn from_dir(model_dir: &Path) -> anyhow::Result<Self> {
         let tokenizer_path = model_dir.join("tokenizer.json");
-        let inner = Tokenizer::from_file(&tokenizer_path)
+        let inner = tokenizers::from_file(&tokenizer_path)
             .map_err(|e| anyhow::anyhow!("failed to load tokenizer: {}", e))?;
 
         // Try to resolve BOS from added tokens. Gemma 4 uses `<bos>`; missing
@@ -72,16 +72,15 @@ impl HfTokenizer {
         // a prompt whose very first embedding differed from the model's
         // expected input. That cascaded to catastrophically wrong logits
         // at turn 1 (e.g. "--- own neighborhood neighborhood …" on greedy).
-        let bos_id = inner
+        let added: std::collections::HashMap<_, _> = inner
             .get_added_vocabulary()
-            .get_vocab()
-            .get("<|begin_of_text|>")
-            .or_else(|| inner.get_added_vocabulary().get_vocab().get("<s>"))
-            .or_else(|| inner.get_added_vocabulary().get_vocab().get("<bos>"))
-            .copied();
-
-        let added = inner.get_added_vocabulary().get_vocab();
+            .get_added_tokens_decoder()
+            .map(|(id, token)| (token.content, id))
+            .collect();
         let lookup = |name: &str| added.get(name).copied();
+        let bos_id = lookup("<|begin_of_text|>")
+            .or_else(|| lookup("<s>"))
+            .or_else(|| lookup("<bos>"));
 
         // Primary EOS: match Llama, Mistral, Qwen, Gemma. `<eos>` covers Gemma
         // (1/2/3/4); `<|eot_id|>` is Llama-3's chat EOT; the others are older.
@@ -123,14 +122,18 @@ impl HfTokenizer {
     pub fn encode(&self, text: &str, add_special: bool) -> anyhow::Result<Vec<u32>> {
         let encoding = self
             .inner
-            .encode(text, add_special)
+            .encode(
+                text,
+                &EncodeOptions::default().with_add_special_tokens(add_special),
+            )
+            .wait()
             .map_err(|e| anyhow::anyhow!("tokenization failed: {}", e))?;
-        Ok(encoding.get_ids().to_vec())
+        Ok(encoding[0].ids().to_vec())
     }
 
     pub fn decode(&self, ids: &[u32]) -> anyhow::Result<String> {
         self.inner
-            .decode(ids, true)
+            .decode(ids, &DecodeOptions::default())
             .map_err(|e| anyhow::anyhow!("decode failed: {}", e))
     }
 
@@ -139,7 +142,7 @@ impl HfTokenizer {
     /// the literal `<bos>` string, not get silently stripped.
     pub fn decode_keep_specials(&self, ids: &[u32]) -> anyhow::Result<String> {
         self.inner
-            .decode(ids, false)
+            .decode(ids, &DecodeOptions::keep_specials())
             .map_err(|e| anyhow::anyhow!("decode failed: {}", e))
     }
 

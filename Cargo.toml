@@ -32,13 +32,13 @@ members = ["crates/gen2-mlxcel", "examples/laya-mobile", "vendor/llama-cpp-2", "
 [dependencies]
 
 libloading = { version = "0.9", optional = true }
-ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "api-24"], optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-24"], optional = true }
 rustfft = { version = "6", optional = true }
 hound = { version = "3.5", optional = true }
-rubato = { version = "0.16.2", default-features = false }
+rubato = { version = "5.1.1", default-features = false }
 # ── Inference backends (all optional; pick at least one) ────────────────────
-llama-cpp-2 = { version = "=0.1.156-gen2.1", package = "gen2-llama-cpp-2", path = "vendor/llama-cpp-2", features = ["mtmd", "llguidance"], optional = true }
-llama-cpp-sys-2 = { version = "=0.1.156-gen2.1", package = "gen2-llama-cpp-sys-2", path = "vendor/llama-cpp-sys-2", optional = true }
+llama-cpp-2 = { version = "=0.1.156-gen2.2", package = "gen2-llama-cpp-2", path = "vendor/llama-cpp-2", features = ["mtmd", "llguidance"], optional = true }
+llama-cpp-sys-2 = { version = "=0.1.156-gen2.2", package = "gen2-llama-cpp-sys-2", path = "vendor/llama-cpp-sys-2", optional = true }
 
 # mistral.rs. Default features off: pulling its accelerator features in
 # unconditionally would make a plain `cargo build` require a GPU toolchain.
@@ -56,76 +56,78 @@ reqwest = { version = "0.13", features = ["json", "blocking", "query", "form", "
 hf-hub = { version = "1", features = ["blocking"], optional = true }
 
 # ── Tokenization / templating / constrained decoding ────────────────────────
-tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+tokenizers = { version = "1.0", features = ["regex"] }
 # `json` registers the `tojson` filter. Qwen-family chat templates call it to
 # render tool-call arguments, and without it tool use fails at template time
 # with "unknown filter: tojson".
-minijinja = { version = "3.0.0", features = ["json", "serde"] }
-minijinja-contrib = { version = "3.0.0", features = ["rand", "pycompat"] }
+minijinja = { version = "3.1.0", features = ["json", "serde"] }
+minijinja-contrib = { version = "3.1.0", features = ["rand", "pycompat"] }
 # Grammar-constrained decoding, used across ALL backends (MLX / llama)
 # for JSON-schema / Lark / regex / GBNF output shaping. Same crate
 # llama_cpp_2's `llguidance_sampler` uses — keeps backend semantics aligned
 # (a grammar that works in llama mode also works in MLX mode).
-llguidance = "1.9"
-toktrie = "1.9"
+llguidance = "1.11"
+toktrie = "1.11"
 
 # ── Async / concurrency ─────────────────────────────────────────────────────
-tokio = { version = "1.53.2", features = ["full"] }
-parking_lot = "0.12.5"
+tokio = { version = "1.55.0", features = ["full"] }
+parking_lot = "0.13.0"
 once_cell = "1.21.4"
 dashmap = "6.2.1"
-arc-swap = "1.9.2"
+arc-swap = "1.9.5"
 self_cell = "1.3"
 
 # ── Serialization / encoding ────────────────────────────────────────────────
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 byteorder = "1.5"
-bytes = "1.12.1"
-lz4_flex = { version = "=0.13.1", optional = true, default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
-encoding_rs = "0.8.42"
+bytes = "1.12.2"
+lz4_flex = { version = "=0.14.2", optional = true, default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+encoding_rs = "0.8.44"
 sha2 = "0.11"
 hex = "0.4"
 bitflags = "2.13.2"
 half = { version = "2", features = ["num-traits"] }
 
 # ── Misc ────────────────────────────────────────────────────────────────────
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-trait = "0.1.92"
 futures = "0.3.34"
 # Derives a tool's JSON schema from the Rust type its handler deserializes, so
 # the schema the model sees and the struct the code reads cannot drift.
 schemars = { version = "1", features = ["derive"] }
 # Independent post-generation validation. Keep network and file resolution disabled.
-jsonschema = { version = "0.61", default-features = false, optional = true }
+# mistralrs 0.8.1 brings serde-saphyr 0.0.16, which requires regex <1.13.
+# jsonschema 0.62+ requires regex 1.13.2. Upgrade together.
+jsonschema = { version = "0.61.2", default-features = false, optional = true }
 thiserror = "2.0.21"
 tracing = "0.1"
 # `hardware.rs` logs through the `log` facade; tracing captures it via its
 # log-compat layer in a host that installs one.
 log = "0.4"
-chrono = { version = "0.4.45", features = ["serde"] }
-uuid = { version = "1.28.0", features = ["serde", "v4", "v5"] }
+chrono = { version = "0.4.46", features = ["serde"] }
+uuid = { version = "1.29.3", features = ["serde", "v4", "v5"] }
 rand = "0.10"
 regex = "1.12.4"
 dirs = "7"
-url = "2.5.8"
+url = "2.5.9"
 # Hardware and memory collectors use native platform APIs; the unused sysinfo
 # dependency also imports unavailable libc Mach bindings when targeting iOS.
 libc = "0.2"
 tempfile = "3.27.0"
 
 # Type-safe Tauri bindings for host apps that export these types over IPC.
-specta = { version = "=2.0.0-rc.24", features = ["derive", "serde_json", "chrono", "uuid", "url", "indexmap"], optional = true }
+specta = { version = "=2.0.0-rc.29", features = ["derive", "serde_json1", "chrono04", "uuid1", "url2", "indexmap2"], optional = true }
 
 # Image decode. Not backend-gated: the session runtime bounds decode limits for
 # every multimodal path, not just MLX.
 image = "0.25.10"
 
 [target.'cfg(unix)'.dependencies]
-memmap2 = { version = "0.9.11", optional = true }
+memmap2 = { version = "0.9.12", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_System_Console", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 # Forked from oxideai/mlx-rs at f4aa309c (MLX v0.30.6); adds iOS cross-compile
@@ -285,7 +287,7 @@ backend-stable-diffusion = ["dep:libloading"]
 # No binary downloads. Desktop hosts supply an ONNX Runtime 1.24 library.
 backend-laya-onnx = ["dep:ort"]
 onnx-dynamic = ["ort/load-dynamic", "dep:libloading"]
-laya-dynamic = ["backend-laya-onnx", "onnx-dynamic"]
+laya-dynamic = ["onnx-dynamic", "laya-coreml", "laya-nnapi", "laya-directml", "laya-cuda"]
 # Native Bark speech recognition; independent of generation and Laya.
 backend-asr-onnx = ["dep:ort", "dep:rustfft", "dep:hound"]
 # Host-supplied NeMo-Speech.cpp C ABI; no C++ build or binary/model download.

@@ -90,7 +90,8 @@ nothing).
 
 ## Files
 
-The generator reads only `parity/`. New runs store model basenames and
+The generator reads only `parity/`. The [llama.cpp 0.8.0 measurements](history/8642541b/parity/)
+remain available separately after the 1.2.0 upgrade. New runs store model basenames and
 known process names without local paths or other processes’ arguments.
 The Git revision identifies llama.cpp. CMake build numbers in the raw
 output can differ between shallow and full clones. The `ff0b875` recordings

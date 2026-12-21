@@ -18,17 +18,17 @@ gen2 = { path = "../..", default-features = false }
 
 # mlxcel-core — fast MLX inference (Rust + MLX C++ via cxx), Apache-2. Builds
 # MLX from source through cmake; the first build takes minutes.
-mlxcel-core = { git = "https://github.com/saberra-ai/mlxcel", rev = "21306cf116ed3188a156105736cc8ee6073d0e8b", default-features = false }
+mlxcel-core = { git = "https://github.com/saberra-ai/mlxcel", rev = "1326ab802ac106ca6206b2d59eb8febca3f5757f", default-features = false }
 # mlxcel (top-level crate) — the model loader + tokenizer live HERE, not in
 # mlxcel-core: `mlxcel::load_model` → `(LoadedModel, MlxcelTokenizer)`, and
 # `LoadedModel` is the concrete `LanguageModel` impl the FAST-path
 # `MlxInferenceSession::generate_streaming` drives. Same rev-pin as
 # mlxcel-core so both resolve to a single MLX C++ build.
-mlxcel = { git = "https://github.com/saberra-ai/mlxcel", rev = "21306cf116ed3188a156105736cc8ee6073d0e8b", default-features = false }
+mlxcel = { git = "https://github.com/saberra-ai/mlxcel", rev = "1326ab802ac106ca6206b2d59eb8febca3f5757f", default-features = false }
 
 anyhow = "1"
 arc-swap = "1.9"
-parking_lot = "0.12"
+parking_lot = "0.13"
 serde_json = "1"
 tracing = "0.1"
 

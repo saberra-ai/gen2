@@ -9,8 +9,8 @@ and long-state scans. It does not generate text or execute actions.
 Use `laya-dynamic` for host-supplied desktop libraries, or
 `backend-laya-onnx` for an application-linked runtime. Default gen2 features are
 unchanged. No Python or network access is used during native inference.
-The optional binding is pinned to `ort = 2.0.0-rc.12`, API 24; use ONNX Runtime
-1.24.4 on desktop (mobile framework versions are pinned in the host harness README). It requires Rust 1.88 or newer; local verification used Rust 1.95.0.
+The optional binding is pinned to `ort = 2.0.0-rc.15`, API 24; use ONNX Runtime
+1.24.4 on desktop (mobile framework versions are pinned in the host harness README). The binding requires Rust 1.92 or newer. Local verification used Rust 1.100.1.
 
 ```toml
 gen2 = { path = "../gen2", default-features = false, features = ["laya-dynamic", "tokio"] }

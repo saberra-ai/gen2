@@ -45,7 +45,7 @@ vendor/llama-cpp-{2,sys-2} are derived from utilityai/llama-cpp-rs,
 crates.io version 0.1.156, licensed MIT OR Apache-2.0. Used under MIT;
 copyright and permission notice: vendor/LICENSE-MIT.llama-cpp-rs.
 Modifications: DFlash2 initializer, dependency paths, context drop ordering,
-and compatibility with the pinned native APIs and hash library.
+and compatibility with the pinned native APIs, hash library and Wuffs.
 Native llama.cpp is an unmodified submodule at
-8642541b255bfb5dc39cd351a178be09013a55d6. Its license and bundled dependency
+7b923e60af99239b876f33c192b736623ab573cf. Its license and bundled dependency
 notices are retained inside vendor/llama-cpp-sys-2/llama.cpp.

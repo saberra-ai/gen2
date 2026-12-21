@@ -1,5 +1,6 @@
 use rubato::{
-    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+    Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType,
+    WindowFunction, audioadapter_buffers::direct::SequentialSlice,
 };
 
 use crate::{Error, Result};
@@ -123,7 +124,8 @@ struct SincStream {
     input_rate: u32,
     input_frames: u128,
     emitted_frames: u128,
-    resampler: SincFixedIn<f32>,
+    resampler: Async<f32>,
+    delay: usize,
     output: Vec<f32>,
 }
 
@@ -136,19 +138,21 @@ impl SincStream {
         let window = WindowFunction::BlackmanHarris2;
         let parameters = SincInterpolationParameters {
             sinc_len,
-            f_cutoff: rubato::calculate_cutoff(TAPS, window),
+            f_cutoff: Some(rubato::calculate_cutoff(TAPS, window)),
             oversampling_factor: 64,
             interpolation: SincInterpolationType::Linear,
             window,
         };
         let block_frames = (2 * sinc_len).max(256);
         let resampler =
-            SincFixedIn::new(ratio, 1.0, parameters, block_frames, 1).map_err(resample_error)?;
+            Async::new_sinc(ratio, 1.0, &parameters, block_frames, 1, FixedAsync::Input)
+                .map_err(resample_error)?;
         Ok(Self {
             input_rate,
             input_frames: 0,
             emitted_frames: 0,
             output: vec![0.0; resampler.output_frames_max()],
+            delay: resampler.output_delay(),
             resampler,
         })
     }
@@ -159,9 +163,13 @@ impl SincStream {
     }
 
     fn process(&mut self, mono: &[f32], emit: &mut impl FnMut(&[f32]) -> Result<()>) -> Result<()> {
+        let input = SequentialSlice::new(mono, 1, mono.len()).map_err(resample_error)?;
+        let capacity = self.output.len();
+        let mut output =
+            SequentialSlice::new_mut(&mut self.output, 1, capacity).map_err(resample_error)?;
         let (_, written) = self
             .resampler
-            .process_into_buffer(&[mono], &mut [self.output.as_mut_slice()], None)
+            .process_into_buffer(&input, &mut output, None)
             .map_err(resample_error)?;
         if written == 0 {
             return Err(resample_error(
@@ -169,10 +177,11 @@ impl SincStream {
             ));
         }
 
-        // SincFixedIn begins at one output period (62.5 µs here). Its filter
-        // lookahead holds back output until it has the next input frames.
-        let count = self.remaining().min(written as u128) as usize;
-        let output = &mut self.output[..count];
+        // Discard the sinc filter's startup delay once, across block boundaries.
+        let skip = self.delay.min(written);
+        self.delay -= skip;
+        let count = self.remaining().min((written - skip) as u128) as usize;
+        let output = &mut self.output[skip..skip + count];
         for sample in output.iter_mut() {
             if !sample.is_finite() {
                 return Err(resample_error(

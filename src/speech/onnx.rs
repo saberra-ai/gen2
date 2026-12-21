@@ -17,10 +17,10 @@ fn invalid(message: &str) -> SpeechError {
 
 impl OnnxBackend {
     pub(crate) fn load(bundle: &SpeechBundle, options: &LoadOptions) -> Result<Self> {
-        crate::onnx_runtime::initialize(options.native_library.as_deref())
+        let env = crate::onnx_runtime::initialize(options.native_library.as_deref())
             .map_err(SpeechError::BackendUnavailable)?;
         let load = |name: &str| -> Result<Session> {
-            Session::builder()
+            Session::builder(&env)
                 .map_err(native)?
                 .with_intra_threads(options.intra_threads)
                 .map_err(native)?

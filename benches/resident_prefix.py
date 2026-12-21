@@ -4,11 +4,11 @@ import json
 from pathlib import Path
 from statistics import median
 
+from native_revision import ARCHIVED as NATIVE
 from responsiveness import adaptive_steps, p95, positive, require
 
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE / "results/embedded/latency/resident"
-NATIVE = (HERE.parent / "vendor/llama-cpp-sys-2/native-revision").read_text().strip()
 PINS = json.loads((HERE / "fixtures/embedded/models.json").read_text())
 MODELS = {"qwen": "qwen3-0.6b", "llama": "llama-3.2-3b-instruct"}
 PREFIXES = {"qwen3-0.6b": (2043, 2078, 2061), "llama-3.2-3b-instruct": (2048, 2082, 2065)}

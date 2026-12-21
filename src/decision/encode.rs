@@ -72,21 +72,27 @@ impl std::fmt::Debug for LayaTokenizer {
 }
 
 impl LayaTokenizer {
+    fn raw_ids(&self, text: &str) -> Result<Vec<u32>> {
+        // Laya applies its own length, padding and special-token rules.
+        let options = tokenizers::EncodeOptions::no_specials()
+            .without_padding()
+            .without_truncation();
+        let mut ids = Vec::new();
+        self.tokenizer
+            .encode_into(text, &options, &mut ids)
+            .map_err(|e| DecisionError::InvalidRequest(e.to_string()))?;
+        Ok(ids.into_iter().map(u32::from).collect())
+    }
+
     #[cfg(feature = "backend-laya-onnx")]
     pub(crate) fn state_ids(&self, state: &super::DecisionState) -> Result<Vec<u32>> {
-        self.tokenizer
-            .encode(
-                state.serialize()?.replace(&self.special.mask_text, " "),
-                false,
-            )
-            .map(|v| v.get_ids().to_vec())
-            .map_err(|e| DecisionError::InvalidRequest(e.to_string()))
+        self.raw_ids(&state.serialize()?.replace(&self.special.mask_text, " "))
     }
     #[cfg(feature = "backend-laya-onnx")]
     pub(crate) fn decode_state(&self, ids: &[u32]) -> Result<String> {
         let mut text = self
             .tokenizer
-            .decode(ids, false)
+            .decode(ids, &tokenizers::DecodeOptions::keep_specials())
             .map_err(|e| DecisionError::InvalidRequest(e.to_string()))?;
         if self.cleanup_spaces {
             // Transformers 4.57.6's fast-tokenizer cleanup, used when the
@@ -110,8 +116,8 @@ impl LayaTokenizer {
     }
     pub fn from_file(path: impl AsRef<Path>, special: SpecialTokens) -> Result<Self> {
         let path = path.as_ref();
-        let mut tokenizer =
-            Tokenizer::from_file(path).map_err(|e| DecisionError::InvalidBundle(e.to_string()))?;
+        let tokenizer =
+            tokenizers::from_file(path).map_err(|e| DecisionError::InvalidBundle(e.to_string()))?;
         let config_path = path.with_file_name("tokenizer_config.json");
         let config: serde_json::Value = match std::fs::read(&config_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -160,10 +166,6 @@ impl LayaTokenizer {
                 )));
             }
         }
-        tokenizer
-            .with_truncation(None)
-            .map_err(|e| DecisionError::InvalidBundle(e.to_string()))?;
-        tokenizer.with_padding(None);
         Ok(Self {
             tokenizer,
             special,
@@ -182,10 +184,7 @@ impl LayaTokenizer {
         options: &EncodeOptions,
     ) -> Result<Vec<EncodedQuestion>> {
         encode(request, options, &self.special, &|text| {
-            self.tokenizer
-                .encode(text, false)
-                .map(|v| v.get_ids().iter().map(|&id| i64::from(id)).collect())
-                .map_err(|e| DecisionError::InvalidRequest(e.to_string()))
+            Ok(self.raw_ids(text)?.into_iter().map(i64::from).collect())
         })
     }
 }

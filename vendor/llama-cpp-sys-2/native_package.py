@@ -12,14 +12,14 @@ SYS = Path(__file__).resolve().parent
 NATIVE = SYS / "llama.cpp"
 COMMIT = (SYS / "native-revision").read_text().strip()
 LIBRARIES = (
-    "llama_cpp_sys_2_common_wrapper", "mtmd", "vendor-hash", "llama-common",
+    "llama_cpp_sys_2_common_wrapper", "mtmd", "vendor-hash", "vendor-wuffs", "llama-common",
     "llama-common-base", "llama", "ggml", "ggml-base",
     "ggml-cpu", "ggml-metal",
 )
 NOTICES = (
     "LICENSE", "licenses/LICENSE-jsonhpp", "vendor/hash/rotate-bits/LICENSE.md",
     "vendor/hash/sha256/LICENSE", "vendor/hash/xxhash/LICENSE", "vendor/cpp-httplib/LICENSE",
-    "vendor/miniaudio/miniaudio.h", "vendor/stb/stb_image.h", "vendor/sheredom/subprocess.h",
+    "vendor/miniaudio/miniaudio.h", "vendor/wuffs/LICENSE", "vendor/sheredom/subprocess.h",
 )
 
 

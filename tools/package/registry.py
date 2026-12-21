@@ -107,6 +107,8 @@ def verify(root, directory):
             files = ["build.rs", "src/lib.rs", "LICENSE" if alias == "gen2" else "LICENSE-MIT"]
             if alias == SYS:
                 files.extend(["native-revision", "native_package.py", "llama.cpp/LICENSE",
+                              "llama.cpp/vendor/wuffs/LICENSE", "llama.cpp/vendor/wuffs/CMakeLists.txt",
+                              "llama.cpp/vendor/wuffs/wuffs-image.c", "llama.cpp/vendor/wuffs/wuffs-image.h",
                               "llama.cpp/common/parsers/sources.cmake",
                               "llama.cpp/ggml/src/ggml-version.h.in",
                               "llama.cpp/src/llama-version.h.in"])

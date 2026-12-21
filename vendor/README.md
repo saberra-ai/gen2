@@ -2,12 +2,13 @@
 
 The two binding packages fork llama-cpp-rs 0.1.156. See
 `../THIRD_PARTY_NOTICES` and `LICENSE-MIT.llama-cpp-rs` for attribution.
-The native source is an unmodified Git submodule at
-`8642541b255bfb5dc39cd351a178be09013a55d6`.
+The native source is an unmodified Git submodule at v1.2.0, commit
+`7b923e60af99239b876f33c192b736623ab573cf`.
 
 Local binding changes: dependency paths; DFlash2 initialization; target/draft
 destruction order; common_batch, common_json and MTMD helper API adaptation;
-linking the native vendor-hash archive required by MTMD.
+state, vocabulary and model entry points for llama.cpp 1.2.0. MTMD links
+the vendor-hash and vendor-wuffs archives.
 
 Initialize with `git submodule update --init --recursive`. See
 `../docs/plans/dflash2-inprocess.md` for configuration and qualification.

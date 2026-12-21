@@ -1,0 +1,355 @@
+{
+  "schema_version": 1,
+  "valid": false,
+  "reason": "throttled: reference tg128 fell 6.2% between the first and last pass",
+  "warnings": [
+    "concurrent load present: ollama"
+  ],
+  "notes": "Gen2 dependency refresh on working tree based on 1c6b0fd5, llama.cpp v1.2.0.",
+  "date": "2026-12-21",
+  "started_at": "2026-12-21T17:00:46Z",
+  "finished_at": "2026-12-21T17:01:45Z",
+  "protocol": {
+    "n_prompt": 512,
+    "n_gen": 128,
+    "warmup": 1,
+    "repetitions": 5,
+    "sampling": "greedy",
+    "batch": 1,
+    "statistic": "median ± sample stddev (n-1) over the raw per-repetition samples, both sides",
+    "delay_s": 5,
+    "settle_s": 5,
+    "thermal_drop_limit": 0.05,
+    "spread_limit": 0.1
+  },
+  "gen2": {
+    "commit": "1c6b0fd58d9fbe4b3ee967ea700c9088dc6badbe",
+    "short": "1c6b0fd",
+    "dirty": true,
+    "version": "0.1.0",
+    "features": [
+      "backend-llamacpp"
+    ],
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "profile": "release"
+  },
+  "llama_cpp": {
+    "commit": "7b923e60af99239b876f33c192b736623ab573cf",
+    "build_commit": "7b923e60af99239b876f33c192b736623ab573cf",
+    "build_number": 1409,
+    "llama_cpp_sys_2": "0.1.156-gen2.2",
+    "backends": "MTL",
+    "reference_binary": "target/llama-bench/llama-bench"
+  },
+  "machine": {
+    "slug": "m4pro-14c-64g",
+    "label": "Apple M4 Pro, 64 GB, macOS 26.3 (25D125)",
+    "chip": "Apple M4 Pro",
+    "cpu_cores": 14,
+    "perf_cores": 10,
+    "eff_cores": 4,
+    "ram_bytes": 68719476736,
+    "os": "macOS 26.3 (25D125)",
+    "cpu_info": "Apple M4 Pro",
+    "gpu_info": "Apple M4 Pro",
+    "power_source": "AC Power",
+    "battery": false,
+    "therm_before": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded",
+    "therm_after": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded"
+  },
+  "model": {
+    "path": "Qwen3-0.6B-Q4_K_M.gguf",
+    "file": "Qwen3-0.6B-Q4_K_M.gguf",
+    "name": "Qwen3-0.6B",
+    "quant": "Q4_K_M",
+    "bytes": 396705472,
+    "sha256": "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
+    "type": "qwen3 0.6B Q4_K - Medium",
+    "n_params": 596049920,
+    "size_reported": 390753280,
+    "hf_repo": null
+  },
+  "settings": {
+    "n_ctx_gen2": 2048,
+    "n_batch": 512,
+    "n_ubatch": 512,
+    "n_threads": 4,
+    "n_gpu_layers": 99,
+    "n_gpu_layers_gen2": "default (all layers on a GPU build)",
+    "flash_attn": "auto",
+    "type_k": "f16",
+    "type_v": "f16",
+    "use_mmap": true,
+    "use_mlock_gen2": true,
+    "gen2_prompt_tokens": 513,
+    "gen2_decode_tokens": [
+      128,
+      128,
+      128,
+      128,
+      128
+    ],
+    "gen2_finish": [
+      "Eos",
+      "Eos",
+      "Eos",
+      "Eos",
+      "Eos"
+    ],
+    "gen2_prompt_note": "text through the chat template; token count is the engine's own, so pp is the rate over what was actually prefilled"
+  },
+  "runs": {
+    "gen2": {
+      "pp": {
+        "samples_ts": [
+          2597.6261848821196,
+          2535.8378645575876,
+          2656.296925323364,
+          2236.171047469596,
+          2417.9864253393666
+        ],
+        "median": 2535.8378645575876,
+        "stddev": 166.5434386981234,
+        "n": 5
+      },
+      "tg": {
+        "samples_ts": [
+          260.5491506509016,
+          261.21367122406207,
+          263.3248745703041,
+          234.82251550173328,
+          250.8002893001181
+        ],
+        "median": 260.5491506509016,
+        "stddev": 11.829991656471458,
+        "n": 5
+      },
+      "tg_note": "engine clock: (decode_tokens - 1) / (decode_tokens / avg_tps - first_token); the span llama-bench times",
+      "tg_wall": {
+        "samples_ts": [
+          249.9135589340025,
+          250.15164606420996,
+          252.4199977226946,
+          225.74420068569856,
+          237.92945158327407
+        ],
+        "median": 249.9135589340025,
+        "stddev": 11.301373565871554,
+        "n": 5
+      },
+      "tg_wall_note": "caller clock: the same tokens over run() wall time after the first token; context creation and teardown included",
+      "overhead_ms": {
+        "samples_ts": [
+          20.74368443676611,
+          21.500031433053792,
+          20.835735795836307,
+          21.749667485651436,
+          27.39266578590449
+        ],
+        "median": 21.500031433053792,
+        "stddev": 2.7991093889045886,
+        "n": 5
+      },
+      "overhead_note": "run() wall time minus the engine's prefill+decode span: what the wrapper adds per turn",
+      "ttft_ms": {
+        "samples_ts": [
+          197.488,
+          202.3,
+          193.126,
+          229.41,
+          212.16
+        ],
+        "median": 202.3,
+        "stddev": 14.438113353205116,
+        "n": 5
+      },
+      "wall_s": [
+        0.705663709,
+        0.709992042,
+        0.696255709,
+        0.791993666,
+        0.745931667
+      ]
+    },
+    "reference": {
+      "pp": {
+        "samples_ts": [
+          5550.36,
+          5552.92,
+          5610.87,
+          5728.97,
+          5738.03
+        ],
+        "median": 5610.87,
+        "stddev": 92.08866678370369,
+        "n": 5
+      },
+      "tg": {
+        "samples_ts": [
+          285.934,
+          288.101,
+          287.969,
+          286.929,
+          287.388
+        ],
+        "median": 287.388,
+        "stddev": 0.8795019613394749,
+        "n": 5
+      },
+      "command": "llama-bench -m Qwen3-0.6B-Q4_K_M.gguf -p 512 -n 128 -r 5 -b 512 -ub 512 -t 4 -ngl 99 -fa auto -ctk f16 -ctv f16 --delay 5 -o json",
+      "raw": [
+        {
+          "build_commit": "7b923e60af99239b876f33c192b736623ab573cf",
+          "build_number": 1409,
+          "cpu_info": "Apple M4 Pro",
+          "gpu_info": "Apple M4 Pro",
+          "backends": "MTL",
+          "model_filename": "Qwen3-0.6B-Q4_K_M.gguf",
+          "model_type": "qwen3 0.6B Q4_K - Medium",
+          "model_size": 390753280,
+          "model_n_params": 596049920,
+          "n_batch": 512,
+          "n_ubatch": 512,
+          "n_threads": 4,
+          "cpu_mask": "0x0",
+          "cpu_strict": false,
+          "poll": 50,
+          "type_k": "f16",
+          "type_v": "f16",
+          "n_gpu_layers": 99,
+          "n_cpu_moe": 0,
+          "split_mode": "layer",
+          "main_gpu": 0,
+          "no_kv_offload": false,
+          "flash_attn": -1,
+          "devices": "auto",
+          "tensor_split": "0.00",
+          "tensor_buft_overrides": "none",
+          "load_mode": "auto",
+          "lazy_mode": "auto",
+          "embeddings": false,
+          "no_op_offload": 0,
+          "no_host": false,
+          "repack": true,
+          "fit_target": 0,
+          "fit_min_ctx": 0,
+          "n_prompt": 512,
+          "n_gen": 0,
+          "n_depth": 0,
+          "test_time": "2026-12-21T17:00:58Z",
+          "avg_ns": 90860175,
+          "stddev_ns": 1479801,
+          "avg_ts": 5636.231903,
+          "stddev_ts": 92.08945,
+          "samples_ns": [
+            92246208,
+            92203792,
+            91251375,
+            89370333,
+            89229167
+          ],
+          "samples_ts": [
+            5550.36,
+            5552.92,
+            5610.87,
+            5728.97,
+            5738.03
+          ]
+        },
+        {
+          "build_commit": "7b923e60af99239b876f33c192b736623ab573cf",
+          "build_number": 1409,
+          "cpu_info": "Apple M4 Pro",
+          "gpu_info": "Apple M4 Pro",
+          "backends": "MTL",
+          "model_filename": "Qwen3-0.6B-Q4_K_M.gguf",
+          "model_type": "qwen3 0.6B Q4_K - Medium",
+          "model_size": 390753280,
+          "model_n_params": 596049920,
+          "n_batch": 512,
+          "n_ubatch": 512,
+          "n_threads": 4,
+          "cpu_mask": "0x0",
+          "cpu_strict": false,
+          "poll": 50,
+          "type_k": "f16",
+          "type_v": "f16",
+          "n_gpu_layers": 99,
+          "n_cpu_moe": 0,
+          "split_mode": "layer",
+          "main_gpu": 0,
+          "no_kv_offload": false,
+          "flash_attn": -1,
+          "devices": "auto",
+          "tensor_split": "0.00",
+          "tensor_buft_overrides": "none",
+          "load_mode": "auto",
+          "lazy_mode": "auto",
+          "embeddings": false,
+          "no_op_offload": 0,
+          "no_host": false,
+          "repack": true,
+          "fit_target": 0,
+          "fit_min_ctx": 0,
+          "n_prompt": 0,
+          "n_gen": 128,
+          "n_depth": 0,
+          "test_time": "2026-12-21T17:01:04Z",
+          "avg_ns": 445586033,
+          "stddev_ns": 1366691,
+          "avg_ts": 287.264304,
+          "stddev_ts": 0.879593,
+          "samples_ns": [
+            447655292,
+            444287958,
+            444491916,
+            446104167,
+            445390833
+          ],
+          "samples_ts": [
+            285.934,
+            288.101,
+            287.969,
+            286.929,
+            287.388
+          ]
+        }
+      ]
+    }
+  },
+  "ratio": {
+    "tg": 0.9066110994575334,
+    "pp": 0.4519509210795452,
+    "pp_note": "includes chat template + session setup"
+  },
+  "thermal": {
+    "ref_tg_first": {
+      "samples_ts": [
+        285.934,
+        288.101,
+        287.969,
+        286.929,
+        287.388
+      ],
+      "median": 287.388,
+      "stddev": 0.8795019613394749,
+      "n": 5
+    },
+    "ref_tg_last": {
+      "samples_ts": [
+        259.41,
+        261.211,
+        269.693,
+        278.173,
+        285.009
+      ],
+      "median": 269.693,
+      "stddev": 10.944319037747388,
+      "n": 5
+    },
+    "ref_tg_last_command": "llama-bench -m Qwen3-0.6B-Q4_K_M.gguf -p 0 -n 128 -r 5 -b 512 -ub 512 -t 4 -ngl 99 -fa auto -ctk f16 -ctv f16 --delay 5 -o json",
+    "drop": 0.06157181232340947,
+    "therm_before": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded",
+    "therm_after": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded"
+  }
+}

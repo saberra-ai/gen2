@@ -9,13 +9,13 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from decode import digest, require
+from native_revision import ARCHIVED, CURRENT as NATIVE
 from one_shot import CAPS, PAIRS, check_release
 from responsiveness import positive, p95
 
 ARMS = ("control", "reuse")
 CLOCKS = ("first_us", "caller_us", "released_us", "barrier_us")
 WORDS = ("apple", "blue", "green")
-NATIVE = (Path(__file__).resolve().parents[1] / "vendor/llama-cpp-sys-2/native-revision").read_text().strip()
 
 
 def order(pair):
@@ -46,10 +46,10 @@ def run(path, binary):
             print(json.dumps(row, separators=(",", ":")), file=output, flush=True)
 
 
-def check_launch(rows, reuse, reference, prompts):
+def check_launch(rows, reuse, reference, prompts, native):
     require(len(rows) == 23, "expected two warmups and five scored trials per cap")
     head, *samples, end = rows
-    require(head["reuse"] is reuse and head["debug"] is False and head["native"] == NATIVE
+    require(head["reuse"] is reuse and head["debug"] is False and head["native"] == native
             and all(head[k] == reference[k] for k in ("model", "sha256", "offload")),
             "mixed arm, model, release or backend")
     for i, row in enumerate(samples):
@@ -99,7 +99,7 @@ def metric(pairs, key):
                 faster_launches=sum(t < 0 for t in medians))
 
 
-def summarize(rows):
+def summarize(rows, native=NATIVE):
     require(len(rows) == PAIRS, "expected six process pairs")
     prompts = {}
     try:
@@ -109,7 +109,7 @@ def summarize(rows):
             require(type(row["pair"]) is int and row["pair"] == pair and row["binary"] == build
                     and tuple(row["order"]) == order(pair), "mixed launch order or binary")
             for arm in ARMS:
-                check_launch(row[arm], arm == "reuse", reference, prompts)
+                check_launch(row[arm], arm == "reuse", reference, prompts, native)
     except (KeyError, IndexError, TypeError) as error:
         raise ValueError(f"invalid context record: {error}") from error
     result = {}
@@ -121,7 +121,9 @@ def summarize(rows):
 
 
 def replay(path):
-    return summarize(read_rows(path))
+    archive = Path(__file__).resolve().parent / "results/embedded/decode"
+    archived = path.resolve() in {archive / f"{model}-reuse.jsonl" for model in ("qwen", "llama")}
+    return summarize(read_rows(path), ARCHIVED if archived else NATIVE)
 
 
 if __name__ == "__main__":

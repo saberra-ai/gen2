@@ -171,7 +171,7 @@ impl LlamaContext<'_> {
         let cstr = CString::new(path)?;
 
         if unsafe {
-            llama_cpp_sys_2::llama_save_session_file(
+            llama_cpp_sys_2::llama_state_save_file(
                 self.context.as_ptr(),
                 cstr.as_ptr(),
                 tokens.as_ptr().cast::<llama_cpp_sys_2::llama_token>(),
@@ -214,7 +214,7 @@ impl LlamaContext<'_> {
         let tokens_out = tokens.as_mut_ptr().cast::<llama_cpp_sys_2::llama_token>();
 
         let load_session_success = unsafe {
-            llama_cpp_sys_2::llama_load_session_file(
+            llama_cpp_sys_2::llama_state_load_file(
                 self.context.as_ptr(),
                 cstr.as_ptr(),
                 tokens_out,
@@ -447,11 +447,10 @@ impl LlamaContext<'_> {
         Ok((tokens, bytes_read))
     }
 
-    /// Returns the maximum size in bytes of the state (rng, logits, embedding
-    /// and `kv_cache`) - will often be smaller after compacting tokens
+    /// Current state size in bytes for saving. Restoring uses the serialized input length.
     #[must_use]
     pub fn get_state_size(&self) -> usize {
-        unsafe { llama_cpp_sys_2::llama_get_state_size(self.context.as_ptr()) }
+        unsafe { llama_cpp_sys_2::llama_state_get_size(self.context.as_ptr()) }
     }
 
     /// Write into a bounded destination. The native writer returns zero on failure.
@@ -478,7 +477,13 @@ impl LlamaContext<'_> {
     ///
     /// Destination needs to have allocated enough memory.
     pub unsafe fn copy_state_data(&self, dest: *mut u8) -> usize {
-        unsafe { llama_cpp_sys_2::llama_copy_state_data(self.context.as_ptr(), dest) }
+        unsafe {
+            llama_cpp_sys_2::llama_state_get_data(
+                self.context.as_ptr(),
+                dest,
+                self.get_state_size(),
+            )
+        }
     }
 
     /// Set the state reading from the specified address

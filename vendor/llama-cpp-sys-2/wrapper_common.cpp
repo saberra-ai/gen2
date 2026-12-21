@@ -158,7 +158,7 @@ extern "C" int llama_rs_fit_params(
     uint32_t n_ctx_min,
     enum ggml_log_level log_level) {
     return static_cast<int>(common_fit_params(
-        path_model,
+        {path_model},
         mparams,
         cparams,
         tensor_split,

@@ -1,33 +1,50 @@
 //! One process-global native library policy shared by speech and Laya.
 
-pub(crate) fn initialize(path: Option<&std::path::Path>) -> Result<(), String> {
+use ort::environment::Environment;
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+pub(crate) fn initialize(path: Option<&Path>) -> Result<Environment, String> {
+    // ORT allows one environment per process. Keep it alive across sessions
+    // and serialize the first initialization across the two backends.
+    static ENV: Mutex<Option<(Option<PathBuf>, Environment)>> = Mutex::new(None);
     #[cfg(feature = "onnx-dynamic")]
-    {
-        static LIBRARY: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
-        let path = path
-            .ok_or("set native_library to the packaged ONNX Runtime 1.24 library")?
+    let library = Some(
+        path.ok_or("set native_library to the packaged ONNX Runtime 1.24 library")?
             .canonicalize()
-            .map_err(|e| e.to_string())?;
-        let mut loaded = LIBRARY
-            .lock()
-            .map_err(|_| "ONNX initialization lock poisoned")?;
-        if loaded.as_ref().is_some_and(|p| p != &path) {
+            .map_err(|e| e.to_string())?,
+    );
+    #[cfg(not(feature = "onnx-dynamic"))]
+    let library = {
+        let _ = path;
+        None
+    };
+    let mut loaded = ENV
+        .lock()
+        .map_err(|_| "ONNX initialization lock poisoned")?;
+    if let Some((previous, env)) = loaded.as_ref() {
+        if previous != &library {
             return Err("another ONNX library is already initialized in this process".into());
         }
-        if loaded.is_none() {
-            // `ort` constructs a native error while its library OnceLock is
-            // initializing on a load/version failure, which can recurse into
-            // that same lock. Preflight through the stable C API before any
-            // binding calls. Keep this handle alive until ort owns its handle.
-            let native = preflight(&path)?;
-            ort::init_from(&path).map_err(|e| e.to_string())?.commit();
-            *loaded = Some(path);
-            drop(native);
-        }
+        return Ok(env.clone());
     }
+    #[cfg(feature = "onnx-dynamic")]
+    let builder = {
+        let path = library
+            .as_deref()
+            .expect("dynamic library path checked above");
+        // Preflight the stable C API before initializing the binding. Keep
+        // this handle alive until the binding owns its library handle.
+        let _native = preflight(path)?;
+        ort::init_from(path).map_err(|e| e.to_string())?
+    };
     #[cfg(not(feature = "onnx-dynamic"))]
-    let _ = path;
-    Ok(())
+    let builder = ort::init();
+    let env = builder.build().map_err(|e| e.to_string())?;
+    *loaded = Some((library, env.clone()));
+    Ok(env)
 }
 
 #[cfg(feature = "onnx-dynamic")]

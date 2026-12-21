@@ -10,6 +10,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from decode import require
+from native_revision import ARCHIVED, CURRENT
 
 
 ROOT = Path(__file__).resolve().parent
@@ -39,9 +40,8 @@ def measure(binary):
             yield dict(round=index, mode=mode, **row)
 
 
-def summarize(rows):
+def summarize(rows, native=ARCHIVED):
     pins = json.loads((ROOT / "fixtures/embedded/models.json").read_text())
-    native = (ROOT.parent / "vendor/llama-cpp-sys-2/native-revision").read_text().strip()
     for row, condition in zip(rows, schedule(), strict=True):
         model = row["model"]
         require((row["round"], model, row["mode"]) == condition, "launch order")
@@ -83,4 +83,6 @@ if __name__ == "__main__":
             target.write("[\n" + ",\n".join(map(json.dumps, rows)) + "\n]\n")
     else:
         rows = json.loads(args.capture.read_text())
-    summarize(rows)
+    archive = ROOT / "results/embedded/generation/warm"
+    archived = args.capture.resolve() in {archive / "runs.json", archive / "repeat.json"}
+    summarize(rows, ARCHIVED if archived else CURRENT)
