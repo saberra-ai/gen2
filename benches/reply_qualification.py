@@ -1,5 +1,6 @@
 """Check the recorded copy and extraction decisions against both launches."""
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 from statistics import median
@@ -9,9 +10,24 @@ from reply_selection import (CATALOG, COMPLETION_US, FIRST_US, check_measurement
                              compare_training, deadline_regressed, deadline_windows, lateness)
 from responsiveness import p95, positive, prefill_choice, prefill_evidence, require
 
+METAL_POLICIES = ("Responsive", "FirstText")
+METAL_OFFLOAD = dict(backend="MTL", device="Apple M4 Pro", layers=29, total=29)
+
 
 def read(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def check_placement(rows, metal):
+    for row in rows:
+        if metal is None:
+            require(row.keys().isdisjoint(("offload", "policy", "prefill_calls", "prompt_tokens")),
+                    "Metal fields in CPU capture")
+            continue
+        require(row.get("offload") == METAL_OFFLOAD, "Metal placement")
+        require(row.get("policy") == metal, "Metal prefill policy")
+        calls, tokens = row.get("prefill_calls"), row.get("prompt_tokens")
+        require(positive(calls) and positive(tokens) and calls <= tokens <= 2048, "prefill counters")
 
 
 def training_windows(windows, candidates):
@@ -93,7 +109,7 @@ def check_holdout(gate, rows, suggestion, *, joint=False):
     return suggestion if promoted else "llama", successes
 
 
-def dispatch(rows, suggestion, selected, *, joint=False):
+def dispatch(rows, suggestion, selected, *, joint=False, metal=None):
     choices = dict(static="llama", suggested=suggestion, qualified=selected)
     require(len(rows) == 57, "expected one warmup and 18 three-way rounds")
     result = {}
@@ -126,13 +142,25 @@ def dispatch(rows, suggestion, selected, *, joint=False):
             timely = [r for r in turns if r["correct"] and r["setup_us"] + r["first_us"] <= FIRST_US]
             result[arm]["first_visible"] = len(timely)
             result[arm]["both"] = sum(r["setup_us"] + r["completion_us"] <= COMPLETION_US for r in timely)
+        if metal is not None:
+            result[arm].update(
+                first_p95_us=p95([r["setup_us"] + r["first_us"] for r in turns]),
+                completion_p95_us=p95([r["setup_us"] + r["completion_us"] for r in turns]),
+                completion=sum(r["correct"] and r["setup_us"] + r["completion_us"] <= COMPLETION_US
+                               for r in turns),
+                prefill_calls=Counter(r["prefill_calls"] for r in turns))
     return result
 
 
-def check(windows, extraction, library, copies, *, joint=False):
+def check(windows, extraction, library, copies, *, joint=False, metal=None):
+    if metal is not None:
+        require(joint and metal in METAL_POLICIES, "Metal requires joint deadlines and a known policy")
+    layers = METAL_OFFLOAD["layers"] if metal is not None else 0
     info = extraction[0]
     baseline = info["decision"]
-    candidates = check_policy(info, baseline, CATALOG, joint=joint)
+    candidates = check_policy(info, baseline, CATALOG, joint=joint, gpu_layers=layers)
+    for rows in (*windows, *library, extraction[1:], copies[1:]):
+        check_placement(rows, metal)
     require([c["kv_type"] for c in candidates.values()] == ["F16", "F16", "Q8"], "KV type")
     require([c["outranked_by"] for c in candidates.values()] == [None, "Quality", "Quality"],
             "static quality ranking")
@@ -142,6 +170,8 @@ def check(windows, extraction, library, copies, *, joint=False):
     require(suggestion is not None, "expected a training suggestion")
     books = library_windows(library, candidates, suggestion)
     result = dict(training=pooled, suggestion=suggestion)
+    if metal is not None:
+        result.update(policy=metal, offload=METAL_OFFLOAD.copy())
     if joint:
         result["training_deadline_windows"] = {
             row["review"]["challenger_id"]: row["deadline_windows"] for row in gate["comparisons"]
@@ -161,6 +191,8 @@ def check(windows, extraction, library, copies, *, joint=False):
         winner, successes = check_holdout(decision, holdout, suggestion, joint=joint)
         require(plan["selected"] == winner, "qualified winner")
         if winner == "llama":
+            if plan is not baseline:
+                check_policy(meta, plan, CATALOG, joint=joint, gpu_layers=layers)
             require(plan["calibration"] is None and "calibration_evidence" not in plan
                     and plan["completion"]["estimates"] == dict.fromkeys(CATALOG, "Unknown"),
                     "static fallback")
@@ -168,14 +200,14 @@ def check(windows, extraction, library, copies, *, joint=False):
             pair = next(r for r in gate["comparisons"] if r["selected"] == winner)
             require(plan["calibration"] == pair["review"] and plan["calibration_evidence"] ==
                     pair["evidence"], "wrong promoted evidence")
-            pair_models = check_policy(meta, plan, ["llama", winner], joint=joint)
+            pair_models = check_policy(meta, plan, ["llama", winner], joint=joint, gpu_layers=layers)
             for model, config in pair_models.items():
                 require(config["kv_type"] == candidates[model]["kv_type"], "promoted KV type")
                 secs, us = divmod(pooled[model]["completion_p95_us"], 1_000_000)
                 require(plan["completion"]["estimates"][model] ==
                         {"MeasuredP95": dict(secs=secs, nanos=us*1000)}, "promoted forecast")
         result[name] = dict(accepted=successes, winner=winner, plan_p95_ns=p95(times),
-                            dispatch=dispatch(data[1:], suggestion, winner, joint=joint))
+                            dispatch=dispatch(data[1:], suggestion, winner, joint=joint, metal=metal))
         if joint:
             result[name]["deadline_windows"] = decision["holdout"].get("deadline_windows")
     return result
@@ -195,6 +227,9 @@ if __name__ == "__main__":
     parser.add_argument("--decisions", type=Path, help="recheck another dispatch using the same profiles")
     parser.add_argument("--training", type=Path, help="reuse saved training and extraction windows")
     parser.add_argument("--joint", action="store_true", help="require 80 ms first text and 100 ms completion targets")
+    parser.add_argument("--metal", choices=METAL_POLICIES, help="require full Metal offload and this prefill policy")
     args = parser.parse_args()
+    if args.metal and not args.joint:
+        parser.error("--metal requires --joint")
     captures = load(args.directory, args.decisions, training=args.training)
-    print(json.dumps(check(*captures, joint=args.joint), indent=2))
+    print(json.dumps(check(*captures, joint=args.joint, metal=args.metal), indent=2))

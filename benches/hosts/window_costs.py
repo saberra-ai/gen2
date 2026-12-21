@@ -32,7 +32,7 @@ def extraction_prompt(code):
             f"Expired: R E D A\nActive: {code}")
 
 
-async def run(ai, catalog, context, code, budget=8192):
+async def run(ai, catalog, context, code, budget=8192, *, launch_us=None):
     prompt = extraction_prompt(code)
     start = now()
     with ai.open(catalog, budget_mb=budget, context=context) as chat:
@@ -47,6 +47,10 @@ async def run(ai, catalog, context, code, budget=8192):
             if first is None and piece.strip():
                 first = now()
         done = now()
+        if launch_us is not None:
+            outcome = chat.report()["outcome"]
+            correct = passed(dict(outcome=outcome, reply=reply, code=code))
+            checked = now()
         analysis = chat.explain_analyze()
         report, trace = analysis["report"], analysis["load"]
         attempt, = trace["attempts"]
@@ -59,12 +63,20 @@ async def run(ai, catalog, context, code, budget=8192):
             raise ValueError("plan changed during load")
         name = plan["selected"]
         selected, = [c for c in plan["candidates"] if c["id"] == name]
-        if selected["resident"] or selected["verified_sha256"] != MODELS[name]["sha256"]:
+        if launch_us is None:
+            approved = MODELS[name]
+        else:
+            approved, = [m for m in catalog["models"] if m["id"] == name]
+        if selected["resident"] or selected["verified_sha256"] != approved["sha256"]:
             raise ValueError("unexpected loaded file or state")
         result = dict(budget=budget, model=name, sha256=selected["verified_sha256"], window=context,
                       code=code, reply=reply, outcome=report["outcome"], tokens=report["completion_tokens"],
                       open_us=opened - start, plan_us=ready - opened, load_us=loaded - ready,
                       first_us=None if first is None else first - ready, finish_us=done - ready)
+        if launch_us is not None:
+            if outcome != report["outcome"] or correct != passed(result):
+                raise ValueError("terminal result changed during analysis")
+            result.update(before_open_us=start - launch_us, checked_us=checked - launch_us)
         return result, trace
 
 

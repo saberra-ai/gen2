@@ -147,6 +147,15 @@ fn runtime_for_matrix(
     files: [(&str, &str); 2],
     reuse: bool,
 ) -> (Runtime, [Candidate; 2]) {
+    matrix_with_policy(ids, files, reuse, None)
+}
+
+fn matrix_with_policy(
+    ids: [&str; 2],
+    files: [(&str, &str); 2],
+    reuse: bool,
+    policy: Option<gen2::planning::PrefillPolicy>,
+) -> (Runtime, [Candidate; 2]) {
     let candidates = [0, 1].map(|i| {
         let (var, digest) = files[i];
         Candidate::verified_local(
@@ -160,7 +169,11 @@ fn runtime_for_matrix(
     settings.system.threads = Some(4);
     settings.system.threads_batch = Some(4);
     settings.prompt.include_meta = Some(false);
-    let rt = Runtime::builder()
+    let mut builder = Runtime::builder();
+    if let Some(policy) = policy {
+        builder = builder.prefill_policy(policy);
+    }
+    let rt = builder
         .settings(settings)
         .reuse_one_shot_contexts(reuse)
         .execution_history(4)

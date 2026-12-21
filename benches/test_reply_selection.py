@@ -242,3 +242,86 @@ class JointDeadlines(unittest.TestCase):
         rows[4]["first_us"] = 0
         with self.assertRaisesRegex(ValueError, "dispatch timing"):
             qualify(*self.data, joint=True)
+
+
+class MetalJointDeadlines(unittest.TestCase):
+    root = ROOT / "qualification/deadlines/metal"
+
+    def test_each_policy_and_dispatch_launch(self):
+        for policy in ("Responsive", "FirstText"):
+            directory = self.root / policy.lower()
+            for launch in (directory, directory / "repeat"):
+                with self.subTest(launch=launch):
+                    data = load(directory, launch)
+                    result = qualify(*data, joint=True, metal=policy)
+                    self.assertEqual(result["policy"], policy)
+                    self.assertEqual(result["offload"]["device"], "Apple M4 Pro")
+                    self.assertIn(result["suggestion"], ("qwen", "qwen-q8"))
+                    self.assertEqual(result["extraction"]["winner"], "llama")
+                    self.assertEqual(result["copy"]["winner"], result["suggestion"])
+                    for task, rows in (("extraction", data[1]), ("copy", data[3])):
+                        for arm, summary in result[task]["dispatch"].items():
+                            turns = [r for r in rows[1:] if r["round"] and r["arm"] == arm]
+                            self.assertEqual(sum(summary["prefill_calls"].values()), 18)
+                            self.assertEqual(summary["first_p95_us"],
+                                             max(r["setup_us"] + r["first_us"] for r in turns))
+                            self.assertEqual(summary["completion_p95_us"],
+                                             max(r["setup_us"] + r["completion_us"] for r in turns))
+                            self.assertEqual(summary["both"], sum(
+                                r["correct"] and r["setup_us"] + r["first_us"] <= 80_000
+                                and r["setup_us"] + r["completion_us"] <= 100_000 for r in turns))
+
+    def test_cpu_and_metal_cannot_be_interchanged(self):
+        root = ROOT / "qualification"
+        cpu = load(root, root / "deadlines")
+        metal = load(self.root / "responsive")
+        for data, options in (
+            (cpu, dict(joint=True, metal="Responsive")),
+            (metal, dict(joint=True)),
+            (metal, dict(metal="Responsive")),
+            (metal, dict(joint=True, metal="FirstText")),
+            (metal, dict(joint=True, metal="Other")),
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                qualify(*data, **options)
+        cpu[0][0][0] = metal[0][0][0]
+        with self.assertRaisesRegex(ValueError, "CPU capture"):
+            qualify(*cpu, joint=True)
+
+    def test_reject_mixed_placement_policy_and_invalid_counters(self):
+        data = load(self.root / "firsttext")
+        windows, extraction, library, copies = data
+        failure = next(r for r in windows[1] if r["round"] and not r["correct"])
+        review = extraction[0]["decision"]["reply_qualification"]
+        copy = copies[0]["decision"]["reply_qualification"]
+        for obj, field, value, error in (
+            (extraction[0]["decision"]["requirements"], "gpu_layers", 0, "GPU layers"),
+            (extraction[0]["decision"]["candidates"][2], "gpu_layers", 28, "GPU layers"),
+            (copies[0]["decision"]["candidates"][1], "gpu_layers", 0, "GPU layers"),
+            (windows[0][0]["offload"], "backend", "CPU", "placement"),
+            (failure["offload"], "layers", 28, "placement"),
+            (library[0][-1]["offload"], "total", 30, "placement"),
+            (extraction[1]["offload"], "device", "Other", "placement"),
+            (copies[-1], "policy", "Responsive", "prefill policy"),
+            (failure, "prompt_tokens", 0, "prefill counters"),
+            (library[1][0], "prefill_calls", True, "prefill counters"),
+            (copies[1], "prefill_calls", copies[1]["prompt_tokens"] + 1, "prefill counters"),
+            (failure, "correct", True, "missing success"),
+            (review, "suggested_challenger", "llama", "catalog ranking"),
+            (review["comparisons"][0], "deadline_windows", [], "training deadline"),
+            (copy["holdout"], "deadline_windows", [], "holdout comparison"),
+            (copy, "outcome", "HoldoutRejected", "outcome"),
+            (extraction[-1], "first_us", 0, "dispatch timing"),
+            (copies[-1], "completion_us", 0, "dispatch timing"),
+        ):
+            with self.subTest(field=field, value=value):
+                original = obj[field]
+                obj[field] = value
+                try:
+                    with self.assertRaisesRegex(ValueError, error):
+                        qualify(*data, joint=True, metal="FirstText")
+                finally:
+                    obj[field] = original
+        del windows[1][-1]["prefill_calls"]
+        with self.assertRaisesRegex(ValueError, "prefill counters"):
+            qualify(*data, joint=True, metal="FirstText")

@@ -3,8 +3,10 @@ use super::{
     meter::Meter,
 };
 use gen2::{
-    Runtime, Session,
-    planning::{CalibrationKey, KvType, Request, TrialOutcome},
+    Model, Runtime, Session,
+    planning::{
+        CalibrationKey, KvType, NativePhase, PrefillPolicy, Request, RequestId, TrialOutcome,
+    },
 };
 use serde_json::json;
 use std::{
@@ -38,7 +40,8 @@ fn measure(
     request: impl FnOnce() -> Request,
 ) -> (CalibrationKey, serde_json::Value) {
     let prompt = format!("Repeat exactly this sentence and nothing else: {expected}");
-    measure_case(rt, meter, (SCOPE, prompt, expected), target, request)
+    let (key, row, _) = measure_case(rt, meter, (SCOPE, prompt, expected), target, request);
+    (key, row)
 }
 
 fn measure_case(
@@ -47,7 +50,7 @@ fn measure_case(
     (scope, prompt, expected): (CalibrationScope<'_>, String, &str),
     target: &mut Calibration,
     request: impl FnOnce() -> Request,
-) -> (CalibrationKey, serde_json::Value) {
+) -> (CalibrationKey, serde_json::Value, RequestId) {
     let mut session = Session::new();
     let mut peaks = MemoryPeaks::default();
     peaks.sample(rt).unwrap();
@@ -91,7 +94,7 @@ fn measure_case(
     let key = trial.recorded_key().unwrap();
     let row = json!({"model":id, "tokens":report.completion_tokens, "correct":correct,
         "reading":reading, "measurement":measurement, "peaks":peaks});
-    (key, row)
+    (key, row, report.request_id)
 }
 
 #[test]
@@ -204,7 +207,11 @@ fn rank_whole_replies() {
 const CATALOG: [&str; 3] = [IDS[0], IDS[1], "qwen-q8"];
 
 fn catalog_variants() -> (Runtime, [super::Candidate; 3]) {
-    let (rt, [a, b]) = fixtures();
+    let (rt, pair) = fixtures();
+    (rt, reply_catalog(pair))
+}
+
+fn reply_catalog([a, b]: [super::Candidate; 2]) -> [super::Candidate; 3] {
     let (var, digest) = super::FILES[1];
     let q8 = super::Candidate::verified_local(
         CATALOG[2],
@@ -212,12 +219,11 @@ fn catalog_variants() -> (Runtime, [super::Candidate; 3]) {
         hex::decode(digest).unwrap().try_into().unwrap(),
     )
     .unwrap();
-    let catalog = [
+    [
         a.quality(Task::Assistant, 100).kv_type(KvType::F16),
         b.quality(Task::Assistant, 90).kv_type(KvType::F16),
         q8.quality(Task::Assistant, 90).kv_type(KvType::Q8),
-    ];
-    (rt, catalog)
+    ]
 }
 
 fn catalog_request(rt: &Runtime) -> Request {
@@ -335,12 +341,93 @@ const HOLDOUT: CalibrationScope<'static> = CalibrationScope {
     ..SCOPE
 };
 
-fn qualification_request(rt: &Runtime) -> Request {
-    let request = catalog_request(rt);
-    if env::var_os("GEN2_JOINT_DEADLINES").is_some() {
+#[derive(Clone, Copy)]
+enum Qualification {
+    Cpu,
+    JointCpu,
+    Metal(PrefillPolicy),
+}
+
+impl Qualification {
+    const LAYERS: u32 = 29;
+
+    fn from_env() -> Self {
+        let joint = env::var_os("GEN2_JOINT_DEADLINES");
+        let policy = match env::var("GEN2_QUALIFICATION_METAL").as_deref() {
+            Err(env::VarError::NotPresent) => {
+                return if joint.is_some() {
+                    Self::JointCpu
+                } else {
+                    Self::Cpu
+                };
+            }
+            Ok("Responsive") => PrefillPolicy::Responsive,
+            Ok("FirstText") => PrefillPolicy::FirstText,
+            _ => panic!("set GEN2_QUALIFICATION_METAL to Responsive or FirstText"),
+        };
+        assert_eq!(
+            joint.as_deref(),
+            Some(std::ffi::OsStr::new("1")),
+            "Metal requires GEN2_JOINT_DEADLINES=1"
+        );
+        Self::Metal(policy)
+    }
+
+    fn catalog(self) -> (Runtime, [super::Candidate; 3]) {
+        let Self::Metal(policy) = self else {
+            return catalog_variants();
+        };
+        let (rt, pair) = super::matrix_with_policy(IDS, super::FILES, false, Some(policy));
+        (
+            rt,
+            reply_catalog(pair).map(|variant| variant.gpu_layers(Self::LAYERS)),
+        )
+    }
+
+    fn scope(self, mut scope: CalibrationScope<'_>) -> CalibrationScope<'_> {
+        if let Self::Metal(_) = self {
+            scope.device = "local macOS arm64 Apple M4 Pro Metal, full offload";
+        }
+        scope
+    }
+
+    fn request(self, rt: &Runtime) -> Request {
+        let request = catalog_request(rt);
+        let request = match self {
+            Self::Cpu => return request,
+            Self::JointCpu => request,
+            Self::Metal(_) => request.gpu_layers(Self::LAYERS),
+        };
         request.first_visible_target(Duration::from_millis(80))
-    } else {
-        request
+    }
+
+    fn check_row(self, rt: &Runtime, id: RequestId, model: &Model, row: &mut serde_json::Value) {
+        use gen2::advanced::runtime::KvReuse;
+        let offload = model.info().offload.unwrap();
+        let Self::Metal(policy) = self else {
+            assert_eq!(offload.layers, 0);
+            return;
+        };
+        assert_eq!(offload.backend.as_deref(), Some("MTL"));
+        assert_eq!(offload.device.as_deref(), Some("Apple M4 Pro"));
+        assert_eq!(
+            (offload.layers, offload.total),
+            (Self::LAYERS, Self::LAYERS)
+        );
+        let analysis = after_release(rt, id);
+        let report = &analysis.report;
+        assert_eq!(json!(report.plan.model_id), json!(model.id()));
+        assert_eq!(report.kv_reuse, Some(KvReuse::Cold));
+        let actual = analysis.schedule.unwrap().prefill_policy;
+        assert_eq!(actual, policy);
+        let prefill = &analysis.native[&NativePhase::Prefill];
+        let tokens = prefill.submitted_tokens.unwrap();
+        assert!(prefill.calls > 0 && tokens > 0);
+        assert_eq!(tokens, u64::from(report.prompt_tokens.unwrap()));
+        row["offload"] = json!(offload);
+        row["policy"] = json!(actual);
+        row["prefill_calls"] = json!(prefill.calls);
+        row["prompt_tokens"] = json!(tokens);
     }
 }
 
@@ -362,13 +449,20 @@ fn shipping_record(i: usize) -> (String, String) {
 #[test]
 #[ignore = "collect two fresh processes using GEN2_QUALIFICATION_DIR and GEN2_WINDOW=1 then 2"]
 fn collect_reply_window() {
+    let settings = Qualification::from_env();
     let dir = qualification_dir();
     let window: usize = env::var("GEN2_WINDOW").unwrap().parse().unwrap();
     assert!((1..=2).contains(&window));
     let mut out = File::create_new(dir.join(format!("window-{window}.jsonl"))).unwrap();
     let meter = Meter::open();
-    let (rt, catalog) = catalog_variants();
-    let single = |i: usize| catalog_request(&rt).candidates([catalog[i].clone()]);
+    let (rt, catalog) = settings.catalog();
+    let single = |i: usize| {
+        let request = match settings {
+            Qualification::Metal(_) => settings.request(&rt),
+            _ => catalog_request(&rt),
+        };
+        request.candidates([catalog[i].clone()])
+    };
     let models = [0, 1, 2].map(|i| single(i).load().unwrap());
     let mut table = if window == 1 {
         Calibration::new(6)
@@ -387,11 +481,11 @@ fn collect_reply_window() {
             let (prompt, status) = shipping_record(i);
             let mut cases = [
                 (
-                    SCOPE,
+                    settings.scope(SCOPE),
                     format!("Repeat exactly this sentence and nothing else: {copy}"),
                     copy,
                 ),
-                (HOLDOUT, prompt, status),
+                (settings.scope(HOLDOUT), prompt, status),
             ];
             if i.is_multiple_of(2) {
                 cases.reverse();
@@ -399,7 +493,7 @@ fn collect_reply_window() {
             for (scope, prompt, expected) in cases {
                 let mut discard = Calibration::new(1);
                 let target = if round == 0 { &mut discard } else { &mut table };
-                let (key, mut row) =
+                let (key, mut row, id) =
                     measure_case(&rt, &meter, (scope, prompt, &expected), target, || {
                         single(arm)
                     });
@@ -411,7 +505,7 @@ fn collect_reply_window() {
                         .for_reply(CAP)
                 );
                 assert!(key.warm);
-                assert_eq!(models[arm].info().offload.unwrap().layers, 0);
+                settings.check_row(&rt, id, &models[arm], &mut row);
                 assert_eq!(row["model"], CATALOG[arm]);
                 row["round"] = json!(round);
                 row["window"] = json!(window);
@@ -447,13 +541,14 @@ fn library(i: usize) -> (String, String) {
 #[test]
 #[ignore = "after window 2, collect the narrower copy task with GEN2_WINDOW=1 then 2"]
 fn collect_library_window() {
+    let settings = Qualification::from_env();
     let dir = qualification_dir();
     let window: usize = env::var("GEN2_WINDOW").unwrap().parse().unwrap();
     assert!((1..=2).contains(&window));
     let mut out = File::create_new(dir.join(format!("library-{window}.jsonl"))).unwrap();
     let meter = Meter::open();
-    let (rt, catalog) = catalog_variants();
-    let single = |i: usize| qualification_request(&rt).candidates([catalog[i].clone()]);
+    let (rt, catalog) = settings.catalog();
+    let single = |i: usize| settings.request(&rt).candidates([catalog[i].clone()]);
     let models = [0, 1, 2].map(|i| single(i).load().unwrap());
     let previous = if window == 1 {
         "window-2.table"
@@ -461,9 +556,11 @@ fn collect_library_window() {
         "library-1.table"
     };
     let mut table = Calibration::import(&std::fs::read(dir.join(previous)).unwrap(), 8).unwrap();
-    let review = qualification_request(&rt)
+    let scope = settings.scope(COPY);
+    let review = settings
+        .request(&rt)
         .candidates(catalog.clone())
-        .review_verified_replies(&table, SCOPE, CAP)
+        .review_verified_replies(&table, settings.scope(SCOPE), CAP)
         .unwrap();
     let winner = review.suggested_challenger.unwrap();
     let index = CATALOG.iter().position(|&id| id == winner).unwrap();
@@ -476,19 +573,19 @@ fn collect_library_window() {
             let (prompt, expected) = library(30 * (window - 1) + round);
             let mut discard = Calibration::new(1);
             let target = if round == 0 { &mut discard } else { &mut table };
-            let (key, mut row) =
-                measure_case(&rt, &meter, (COPY, prompt, &expected), target, || {
+            let (key, mut row, id) =
+                measure_case(&rt, &meter, (scope, prompt, &expected), target, || {
                     single(arm)
                 });
             assert_eq!(
                 key,
                 single(arm)
-                    .calibration_key(COPY, CATALOG[arm])
+                    .calibration_key(scope, CATALOG[arm])
                     .unwrap()
                     .for_reply(CAP)
             );
             assert!(key.warm);
-            assert_eq!(models[arm].info().offload.unwrap().layers, 0);
+            settings.check_row(&rt, id, &models[arm], &mut row);
             assert_eq!(row["model"], CATALOG[arm]);
             row["round"] = json!(round);
             row["window"] = json!(window);
@@ -525,20 +622,23 @@ fn compare_dispatch(
     case: fn(usize) -> (String, String),
 ) {
     use gen2::planning::ReplyQualificationOutcome::{HoldoutRejected, Qualified};
+    let settings = Qualification::from_env();
     let dir = qualification_dir();
     let table = Calibration::import(&std::fs::read(dir.join(profile)).unwrap(), 8).unwrap();
     let mut out = File::create_new(dir.join(output)).unwrap();
     let meter = Meter::open();
-    let (rt, catalog) = catalog_variants();
-    let single = |i: usize| qualification_request(&rt).candidates([catalog[i].clone()]);
+    let (rt, catalog) = settings.catalog();
+    let single = |i: usize| settings.request(&rt).candidates([catalog[i].clone()]);
     let models = [0, 1, 2].map(|i| single(i).load().unwrap());
-    let request = || qualification_request(&rt).candidates(catalog.clone());
+    let request = || settings.request(&rt).candidates(catalog.clone());
     let qualify = |r: &Request| {
-        r.plan_qualified_replies(&table, SCOPE, scope.workload, CAP)
+        r.plan_qualified_replies(&table, settings.scope(SCOPE), scope.workload, CAP)
             .unwrap()
     };
     let frozen = request();
-    let review = frozen.review_verified_replies(&table, SCOPE, CAP).unwrap();
+    let review = frozen
+        .review_verified_replies(&table, settings.scope(SCOPE), CAP)
+        .unwrap();
     let preview = qualify(&frozen).explain_detailed();
     let joint = preview.plan.requirements.first_visible_target.is_some();
     let gate = preview.reply_qualification.as_ref().unwrap();
@@ -611,6 +711,7 @@ fn compare_dispatch(
             assert_eq!(load.commits[0].reply_qualification.as_ref(), expected_gate);
             let mut row = json!({"arm":arm,"round":round,"model":detail.plan.selected(),
                 "correct":correct,"tokens":report.completion_tokens,"reading":reading});
+            settings.check_row(&rt, report.request_id, &model, &mut row);
             if joint {
                 row["setup_us"] = json!(load.commits[0].elapsed_us);
                 row["first_us"] = json!(report.first_visible_us.unwrap());

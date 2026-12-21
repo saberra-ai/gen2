@@ -8,7 +8,7 @@ The goal behind "SQLite for local AI" is a familiar integration experience. Add 
 
 **Build the execution planner first.** Start with a single installed model and capture the plan that describes what Gen2 already does. Use the same contract to choose among models, allocate resources, schedule work, reuse state, recover from failures, and learn from results.
 
-[Architecture](#architecture) · [1.0 targets](#gen2-10-targets) · [Delivery order](#delivery-order) · [First three pull requests](#first-three-pull-requests) · [Rollout](#verification-and-rollout)
+[Architecture](#architecture) · [Cold starts](#cold-starts-and-planner-architecture) · [Model matrix](#model-qualification-matrix) · [1.0 targets](#gen2-10-targets) · [Delivery order](#delivery-order) · [First three pull requests](#first-three-pull-requests) · [Rollout](#verification-and-rollout)
 
 Use [Gen2 at eddff569](https://github.com/saberra-ai/gen2/tree/eddff569028967fd9ea69c483751c99feb3b592c) as the implementation baseline. The inspected checkout was at `1bc9f5bb` with uncommitted decision and MLXcel work. Verify the difference with `git log --oneline 1bc9f5bb..eddff569`. Start implementation from a clean branch containing the baseline. Keep the local work separate.
 
@@ -72,6 +72,7 @@ These are aspirational acceptance criteria. Publish results by device, model, qu
 
 | Target | Qualification method |
 |---|---|
+| Cold completion within the host deadline | Use [the cold protocol](#cold-qualification-protocol). Count correct answers from launch under the approved resource budget. Report first useful output and completion together. |
 | Raw decode overhead below 3% | Compute `100 × (1 − Gen2 tokens per second ÷ native tokens per second)` using paired median rates. Match native revision, model, sampling, context, output length, threads, and offload. Keep the existing llama-bench comparison alongside a native control with equivalent sampling. |
 | Warm first visible token below 100 ms at p95 | Start at submission before planning. End at the first nonempty text delta. Use a resident model, a retained 2K-token history, and a 32-token user addition with reasoning off. Report rebuilt and contended sessions separately. |
 | Cancellation below 20 ms at p95 | Time the cancel signal to compute release. Sample ordinary prefill and decode separately at randomized offsets. Also report time to terminal delivery and the longest native call. |
@@ -84,7 +85,70 @@ These are aspirational acceptance criteria. Publish results by device, model, qu
 | Automatic recovery for eligible failures | Inject every supported failure in M5. Require one valid result when an approved alternative succeeds. Otherwise require a typed terminal outcome and no duplicated output. |
 | Offline integration in under ten minutes | Time a new developer adding a working feature to an existing app, including setup, build, and an offline reply. Use the M7 protocol. |
 
-Start with local llama.cpp text on Apple silicon and Linux CPU. Use the M4 Pro and Llama-3.2-3B-Instruct Q4_K_M as the proposed desktop reference. Keep Qwen3-0.6B for smoke tests and the 27B pair for speculation. Add a 16 GB laptop and an 8 GB phone for constrained tests. Qualify Windows, iOS, Android, and other backends separately. A build check alone earns no performance claim.
+Start with local llama.cpp text on Apple silicon and Linux CPU. Use the M4 Pro as the first desktop host for the [qualification matrix](#model-qualification-matrix). Keep both historical controls for regression tests. Add a 16 GB laptop and an 8 GB phone for constrained tests. Qualify Windows, iOS, Android, and other backends separately. A build check alone earns no performance claim.
+
+## Cold starts and planner architecture
+
+Optimize for the fraction of submitted requests that return a correct result within the host's deadline and resource limits. Keep errors, timeouts, refusals, and failed validation in the denominator. Show cancellation and deliberate abstention separately. Require a correct abstention when the fixture calls for one.
+
+The execution planner owns configuration selection, ranking, fallback order, and the frozen explanation. The runtime reserves resources and rechecks the selected configuration before commit. Backend adapters supply facts. The scheduler runs the approved work. Keep planner decisions off the token loop. Preserve explicit pins, offline operation, and host control of acquisition and tool effects.
+
+### Implementation sequence
+
+These changes extend M0 through M7 on the implementation branch. Keep the existing milestone gates. The original estimates cover the baseline scope only. Check each item after its live comparison and regression tests pass.
+
+- [ ] **1. Measure the whole request (M0, M6, M7).** Join the host clock to catalog registration, planning, queueing, admission, backend initialization, weight loading, context allocation, prefill, first useful output, decode, validation, and terminal delivery. Extend `src/planner/report.rs` and the host probes. Keep overlapping and nested spans separate. Count shared startup once per launch. Preserve load-relative calibration for existing profiles. Inject a delay before planning and verify that only the host deadline shifts. Compare enabled and disabled tracing against the existing overhead gate.
+- [ ] **2. Index verified installations (M2, M4).** After step 1, move discovery and artifact identity into the catalog. Persist metadata for immutable installations. Rank from metadata, bind the exact selected content before execution, and invalidate affected profiles on replacement. Preserve strict full verification for mutable or untrusted files. A timestamp alone cannot authorize reuse. Reject stale or corrupt artifacts before output. Test interrupted installation, rollback, and replacement between preview and commit. Compare strict and indexed registration with 1, 4, 8, and 16 entries and the same winner. Add a 100-entry stress case. Require zero reads of unselected weight payloads on the indexed path.
+- [ ] **3. Reserve memory before expensive work (M2, M5).** After steps 1 and 2, consolidate working memory, speech, diarization, and decision reservations in the runtime admission ledger. Keep typed errors and zero-growth checks. Inspect immutable metadata outside the lock. Reserve atomically, coalesce identical loads, then perform safe native work outside the global lock. Retain necessary per-backend serialization. Recheck policy, identity, and footprint before publication. Release once on cancellation, denial, or failure. Race two requests for the last MiB and block one native load during an unrelated preview. Require progress, exact ledger recovery, and zero overspend or duplicate publication.
+- [ ] **4. Share a model profile (M1, M2).** Use the index from step 2 to give the GGUF parser, request checks, and planner one interpretation of model identity, quantization, tokenizer, template, reasoning, and tools. Separate declarations, loaded capabilities, and measured task success. Preserve unknown values. Round-trip Bonsai Q1_0, check visible reasoning behavior, and use LFM2.5 1.2B as a negative tool control. Require actual handler dispatch, correct arguments, and correct abstention. Change the template and verify that affected qualifications expire.
+- [ ] **5. Compare backends in one plan (M2, M7).** After steps 3 and 4, extract llama.cpp inspection and binding checks from `src/api/runtime/planning.rs`. Add MLX text on Apple silicon as the second adapter. Let adapters describe supported settings, memory, and observed load facts. Keep scoring and rejection reasons shared across automatic and explicit paths. Replay GGUF choices unchanged, reverse catalog order, disable MLX, and inject a context mismatch. Compare separately qualified GGUF and MLX variants under the same budget. Qualify ONNX and LiteRT-LM separately before enabling automatic selection.
+- [ ] **6. Select one eligible session per tick (M3, M4).** After step 1, compare the current scheduler with a single pass over borrowed session state. Keep eligibility, tie-breaking, promotion, and accounting for actual starts together in `src/controller/scheduler.rs`. Preserve device arbitration. Replay 63 ms and 64 ms fairness cases with cancellation and host deferral. Sweep 1, 100, and 500 logical sessions with a fixed runnable subset. Record allocation count, p95 scheduling time, foreground latency, and maximum background wait. Require equivalent choices and no starvation before adopting a faster path.
+- [ ] **7. Calibrate and qualify (M6, M7).** After steps 1 through 6, compare static and calibrated decisions on independent workloads. Learn separate costs for cold load, reload, resident execution, prefix reuse, and speculative execution. Include switching cost, expected response length, current residency, pressure, power, and thermal state. Preserve hard constraints and the static winner on insufficient evidence. Require reproducible improvement on held-out requests without a quality, memory, or deadline regression. Publish the selected and rejected alternatives with the actual execution report.
+
+### Cold qualification protocol
+
+Start the launch clock in the parent before process creation with installed weights. Report first useful text and time to a correct completed response separately. For structured work, time through validation or verified tool dispatch. Record hidden reasoning separately. Keep downloads and installation in a separate first-use measurement. Never discard the first launch.
+
+| State | Required evidence |
+|---|---|
+| Fresh process | Empty runtime and new process ID. Record filesystem and driver cache states as observed or unknown. |
+| Storage cold | Fresh process plus independent evidence of uncached weight reads. Leave this cell unqualified without that evidence. |
+| Reload | Confirm eviction, then measure restoration in the existing runtime. |
+| Resident | Separate fresh sessions, retained history, and prepared prompts. Charge preparation time to the full request when applicable. |
+
+Use release builds for comparisons. Alternate order and follow M0 sample requirements. Report per-state counts, median, range, and p95 with adequate samples. Record bytes read, peak process and device memory without double counting shared pages, energy per correct result, decode throughput, and session concurrency. Keep wall time distinct from the sum of stage medians. Measure 2,048 and 8,192 token windows separately. Start with the existing 1,500 ms extraction deadline and 4,096 MiB and 8,192 MiB budgets. These are test conditions. A host can specify different limits.
+
+## Model qualification matrix
+
+Use the pinned inventory in `benches/fixtures/embedded/gamut.json` on the implementation branch. Keep the two historical controls in `benches/fixtures/embedded/models.json`. Start with the eight primary candidates. Use Q4_K_M GGUF for the text comparison where available. Pin the exact source revision, file, size, digest, template, reasoning mode, backend revision, and execution settings before collecting evidence. Evaluate direct answers first. Check whether each model actually suppresses reasoning. Score reasoning-enabled runs separately. Catalog membership alone grants no task qualification or distribution rights.
+
+| Primary candidate | First comparison |
+|---|---|
+| Granite 4.0 350M Instruct | Minimum cold latency and classification accuracy |
+| Qwen3.5 0.8B | Lightweight hybrid inference |
+| MiniCPM5 1B | Dense alternative to Qwen3.5 0.8B |
+| LFM3 1.7B | Edge latency, structured output, and reasoning control |
+| Qwen3.5 2B | Short direct answers under tight budgets |
+| Granite 4.2 3B | Extraction, tool dispatch, and abstention |
+| Qwen3.5 4B | General assistant and code generation |
+| Gemma 4 E2B IT | General assistant under a shared memory budget |
+
+Keep LFM3 in the primary suite. Record the [LFM license](https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/LICENSE) and its commercial revenue threshold in deployment review. Keep runtime licensing separate from model redistribution.
+
+| Extended configuration | Qualification purpose |
+|---|---|
+| Bonsai 8B Q1_0 | One-bit backend compatibility and API semantics |
+| Phi-4 Mini Instruct | Dense efficiency reference |
+| MiniCPM5 2B | Compact generalist comparison |
+| Ministral 3 3B Instruct | Multilingual instruction following |
+| Qwen3.5 9B | Desktop quality reference |
+| Gemma 4 E4B IT | Larger edge configuration |
+| Gemma 4 26B-A4B IT UD-Q4_K_M | Mixture of experts, residency, and pressure |
+| Underdog-Saluki 27B IQ2-mix-MTP with Qwen3.8 27B DFlash2 Q8_0 | Compare the exact target with and without its draft. Measure crossover and switching cost. |
+
+Retain Qwen3 0.6B and Llama 3.2 3B Instruct Q4_K_M as historical controls. Preserve their existing hashes and archived results. Keep the DFlash2 target and draft together as one configuration. Count unavailable artifacts and unsupported combinations explicitly.
+
+Run classification and routing, validated JSON extraction, native tool dispatch, short conversation, long-context summarization, and code generation. Score each workload on held-out inputs. Check output content, stop conditions, and side effects. Only the host may approve tool actions. Publish per-device results and keep thresholds specific to the workload. Choose defaults from evidence after qualification.
 
 ## What applications should be able to do
 

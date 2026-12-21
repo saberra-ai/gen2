@@ -1,0 +1,182 @@
+{
+  "schema_version": 1,
+  "historical_controls": {
+    "file": "models.json",
+    "ids": [
+      "qwen3-0.6b",
+      "llama-3.2-3b-instruct"
+    ]
+  },
+  "primary": {
+    "granite-4.0-350m-instruct": {
+      "target": {
+        "source": "ibm-granite/granite-4.0-350m-GGUF",
+        "file": "granite-4.0-350m-Q4_K_M.gguf",
+        "revision": "e9eb7109c8415b16669bb0a2207c151babc4d18a",
+        "bytes": 236985760,
+        "sha256": "771c588a49607f274a2bba3185733607ebe6f74b996ab90e2d6bee0d98bcec52",
+        "quantization": "Q4_K_M"
+      }
+    },
+    "qwen3.5-0.8b": {
+      "target": {
+        "source": "unsloth/Qwen3.5-0.8B-GGUF",
+        "file": "Qwen3.5-0.8B-Q4_K_M.gguf",
+        "revision": "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+        "bytes": 532517120,
+        "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+        "quantization": "Q4_K_M"
+      }
+    },
+    "minicpm5-1b": {
+      "target": {
+        "source": "openbmb/MiniCPM5-1B-GGUF",
+        "file": "MiniCPM5-1B-Q4_K_M.gguf",
+        "revision": "5385560dd3e232bcc3577fd9442c332cad2facbd",
+        "bytes": 688065920,
+        "sha256": "81b64d05a23b17b34c475f42b3e72fbde62d4b92cc34541f7a8031d0752deafa",
+        "quantization": "Q4_K_M"
+      }
+    },
+    "lfm3-1.7b": {
+      "target": {
+        "source": "LiquidAI/LFM3-1.7B-GGUF",
+        "file": "LFM3-1.7B-Q4_K_M.gguf",
+        "revision": "cd0c74c575b5c416f3011b5b4c298077f26ca8c2",
+        "bytes": 1099627808,
+        "sha256": "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4",
+        "quantization": "Q4_K_M"
+      }
+    },
+    "qwen3.5-2b": {
+      "target": {
+        "source": "bartowski/Qwen_Qwen3.5-2B-GGUF",
+        "file": "Qwen_Qwen3.5-2B-Q4_K_M.gguf",
+        "revision": "7d26695454df6de5fbcce2e58681e62dae06ce43",
+        "bytes": 1396198496,
+        "sha256": "57a1085840f497d764a7fc5d346922dbde961efb54cc792ea81d694fd846a1d8",
+        "quantization": "Q4_K_M"
+      }
+    },
+    "granite-4.2-3b": {
+      "target": {
+        "source": "ibm-granite/granite-4.2-3b-GGUF",
+        "file": "granite-4.2-3b-Q4_K_M.gguf",
+        "revision": "c40945d71cd90f249a56985e8155551a9188dc30",
+        "bytes": 2244011552,
+        "sha256": "e0406663965846ae22a403456eb826ccce5f450840491f71952f18a7cb78e7d5",
+        "quantization": "Q4_K_M"
+      }
+    },
+    "qwen3.5-4b": {
+      "target": {
+        "source": "unsloth/Qwen3.5-4B-GGUF",
+        "file": "Qwen3.5-4B-Q4_K_M.gguf",
+        "revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+        "bytes": 2740937888,
+        "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+        "quantization": "Q4_K_M"
+      }
+    },
+    "gemma-4-e2b-it": {
+      "target": {
+        "source": "unsloth/gemma-4-E2B-it-GGUF",
+        "file": "gemma-4-E2B-it-Q4_K_M.gguf",
+        "revision": "0314792d7f1f7e229411f620751375812bb9faf2",
+        "bytes": 3106738272,
+        "sha256": "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8",
+        "quantization": "Q4_K_M"
+      }
+    }
+  },
+  "extended": {
+    "bonsai-8b": {
+      "target": {
+        "source": "prism-ml/Bonsai-8B-gguf",
+        "file": "Bonsai-8B-Q1_0.gguf",
+        "revision": "48516770dd04643643e9f9019a2a349cf26c5dbd",
+        "bytes": 1158654496,
+        "sha256": "284a335aa3fb2ced3b1b01fcb40b08aa783e3b70832767f0dd2e3fdfa134bd54",
+        "quantization": "Q1_0"
+      }
+    },
+    "phi-4-mini-instruct": {
+      "target": {
+        "source": "unsloth/Phi-4-mini-instruct-GGUF",
+        "file": "Phi-4-mini-instruct-Q4_K_M.gguf",
+        "revision": "78eb92a46fc37e6b524df991ed9aca9bc6aa7b80",
+        "bytes": 2491874272,
+        "sha256": "88c00229914083cd112853aab84ed51b87bdf6b9ce42f532d8c85c7c63b1730a",
+        "quantization": "Q4_K_M"
+      }
+    },
+    "minicpm5-2b": {
+      "target": {
+        "source": "openbmb/MiniCPM5-2B-GGUF",
+        "file": "MiniCPM5-2B-Q4_K_M.gguf",
+        "revision": "8ad02b786ab81e33d465e1c80562640c55ab2877",
+        "bytes": 1561318368,
+        "sha256": "ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd",
+        "quantization": "Q4_K_M"
+      }
+    },
+    "ministral-3-3b-instruct": {
+      "target": {
+        "source": "unsloth/Ministral-3-3B-Instruct-2512-GGUF",
+        "file": "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+        "revision": "7564922f37fa5bbb62b87f09a55c12f1f91d7a6a",
+        "bytes": 2146497824,
+        "sha256": "fd46fc371ff0509bfa8657ac956b7de8534d7d9baaa4947975c0648c3aa397f4",
+        "quantization": "Q4_K_M"
+      }
+    },
+    "qwen3.5-9b": {
+      "target": {
+        "source": "unsloth/Qwen3.5-9B-GGUF",
+        "file": "Qwen3.5-9B-Q4_K_M.gguf",
+        "revision": "3885219b6810b007914f3a7950a8d1b469d598a5",
+        "bytes": 5680522464,
+        "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
+        "quantization": "Q4_K_M"
+      }
+    },
+    "gemma-4-e4b-it": {
+      "target": {
+        "source": "unsloth/gemma-4-E4B-it-GGUF",
+        "file": "gemma-4-E4B-it-Q4_K_M.gguf",
+        "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+        "bytes": 4977171584,
+        "sha256": "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
+        "quantization": "Q4_K_M"
+      }
+    },
+    "gemma-4-26b-a4b-it": {
+      "target": {
+        "source": "unsloth/gemma-4-26B-A4B-it-GGUF",
+        "file": "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+        "revision": "c099eb48e663fd284577b04978a94ffccb261841",
+        "bytes": 16947541728,
+        "sha256": "f2c28b3dc4776931ac6f879e11f203dec637ea0f14267a86ec8f6165f63f293f",
+        "quantization": "UD-Q4_K_M"
+      }
+    },
+    "underdog-saluki-27b-dflash2": {
+      "target": {
+        "source": "Kujirachan/Underdog-Saluki-27B-1.0-MTP-GGUF",
+        "file": "Underdog-Saluki-27B-1.0-IQ2-mix-MTP.gguf",
+        "revision": "5d92db9b7aa466a7c8f55e26dac2e366c36e8e5b",
+        "bytes": 8349689920,
+        "sha256": "98f6ebb527917a2541df8e667d51c3ec8a8bb135b44c606d40cc6ed924e89e52",
+        "quantization": "IQ2-mix-MTP"
+      },
+      "draft": {
+        "source": "z-lab/Qwen3.8-27B-DFlash2-GGUF",
+        "file": "Qwen3.8-27B-DFlash2-Q8_0.gguf",
+        "revision": "2d9571f8ce46e151f61c6499c99dee6079e1d610",
+        "bytes": 2056414816,
+        "sha256": "c18e800daedc59ca68fd13b6a856d795746af6d399a9279ac6a277d1d422f87e",
+        "quantization": "Q8_0"
+      }
+    }
+  }
+}

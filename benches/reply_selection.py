@@ -18,7 +18,7 @@ def replay(path):
     return check_catalog(rows) if "comparisons" in rows[-1]["decision"] else check(rows)
 
 
-def check_policy(info, plan, models, *, joint=False):
+def check_policy(info, plan, models, *, joint=False, gpu_layers=0):
     require(info["native"] == "8642541b255bfb5dc39cd351a178be09013a55d6", "native revision")
     require(info["files"] == [PINS[name]["sha256"] for name in ("llama-3.2-3b-instruct", "qwen3-0.6b")],
             "model pins")
@@ -32,7 +32,8 @@ def check_policy(info, plan, models, *, joint=False):
     first = {"secs": 0, "nanos": FIRST_US * 1000} if joint else None
     require(requirements["power"] == "Balanced" and requirements["first_visible_target"] == first,
             "ranking policy")
-    require(requirements["context"] == 2048 and requirements["gpu_layers"] == 0, "CPU context")
+    require(requirements["context"] == 2048 and requirements["gpu_layers"] == gpu_layers,
+            "context or requested GPU layers")
     candidates = {c["id"]: c for c in plan["candidates"]}
     require(list(candidates) == models and len(plan["candidates"]) == len(models), "catalog")
     for i, name in enumerate(models):
@@ -44,8 +45,8 @@ def check_policy(info, plan, models, *, joint=False):
         require(snapshot["already_resident"] and memory["context_tokens"] == requirements["context"]
                 and memory["concurrent_sessions"] == 1, "resident context")
         require(candidate["verified_sha256"] == info["files"][min(i, 1)] and not candidate["reasons"]
-                and candidate["quality"] == (100 if i == 0 else 90) and candidate["gpu_layers"] == 0
-                and candidate["resident"] and candidate["costs"] is None, "eligible CPU models")
+                and candidate["quality"] == (100 if i == 0 else 90) and candidate["gpu_layers"] == gpu_layers
+                and candidate["resident"] and candidate["costs"] is None, "eligible models or GPU layers")
     return candidates
 
 
