@@ -2,7 +2,7 @@
 
 An optional macOS build can load Metal kernels from the binary on first GPU use. On a shared Apple M4 Pro, loading that library took a median **6.5 ms** in an isolated test. Compiling 36 fresh shader sources took **10.78 s**. With identical inputs on a second call the source compiler took **10.6 ms**. A warm driver cache can already make startup fast.
 
-The option stays off by default. The debug C library grew by 17.1 MiB, from 47,258,032 to 65,239,968 bytes. Precompilation covers the kernel library. The driver can still spend time preparing individual pipelines during the first prompt.
+The original experiment used opt-in builds. [Current release builds](../../../../../docs/metal-startup.md) can enable precompilation automatically. The debug C library grew by 17.1 MiB, from 47,258,032 to 65,239,968 bytes. Precompilation covers the kernel library. The driver can still spend time preparing individual pipelines during the first prompt.
 
 ## What the experiment measured
 

@@ -442,6 +442,21 @@ function(gen2_apple)
         gen2_derive(ggml-metal ggml-metal-device.cpp gen2-metal-device.cpp gen2_edit_short_prefill)
     endif()
     # Non-embedded metallibs can change tensor capabilities during discovery.
+    # Probe the actual compiler. Xcode can install xcrun shims without
+    # installing the Metal toolchain. Keep explicit requests strict.
+    if(GEN2_METAL_AUTO AND TARGET ggml-metal AND GGML_METAL_EMBED_LIBRARY
+       AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        execute_process(COMMAND xcrun -sdk macosx metal -std=metal3.1 -mtargetos=macosx14.0
+                        -fsyntax-only -x metal /dev/null
+                        RESULT_VARIABLE compiler OUTPUT_QUIET ERROR_QUIET TIMEOUT 15)
+        execute_process(COMMAND xcrun -sdk macosx --find metallib
+                        RESULT_VARIABLE linker OUTPUT_QUIET ERROR_QUIET TIMEOUT 15)
+        if(compiler STREQUAL "0" AND linker STREQUAL "0")
+            set(GEN2_PRECOMPILE_METAL ON CACHE BOOL "Embed precompiled Metal shaders" FORCE)
+        else()
+            message(STATUS "Metal tools unavailable, embedding Metal source only")
+        endif()
+    endif()
     if(GEN2_PRECOMPILE_METAL)
         if(NOT TARGET ggml-metal OR NOT GGML_METAL_EMBED_LIBRARY OR NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
             message(FATAL_ERROR "Precompiled Metal requires an embedded macOS Metal build")

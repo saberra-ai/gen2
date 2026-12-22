@@ -16,14 +16,14 @@ Embedded Metal builds register devices at startup and compile the shared
 kernel library on first use. External metallibs keep the upstream discovery
 path because their contents can change device capabilities.
 
-For an optional macOS build set `GEN2_PRECOMPILE_METAL=1` before invoking
-Cargo. Install the Xcode Metal tools first. The build needs CMake 3.19+
-and an SDK and compiler that support Metal 3.1 targeting macOS 14. The
-library adds about 17 MiB to the tested host. Gen2 loads it on macOS 14+
-when BF16 is enabled and Metal tensor kernels are disabled. Other devices
-and failed binary loads use the embedded sources. Leave the variable unset
-or set it to `0` for the default build. Use the same setting when exporting
-and consuming a native package.
+On Apple silicon macOS, release builds automatically embed precompiled
+Metal shaders when CMake 3.19+ and compatible Xcode Metal tools are
+available. This adds about 20 MiB in the measured release build. Gen2
+loads the library on macOS 14+ when BF16 is enabled and Metal tensor
+kernels are disabled. Other devices and failed binary loads use the
+embedded sources. Set `GEN2_PRECOMPILE_METAL=0` to save space or
+`GEN2_PRECOMPILE_METAL=1` to require a Metal 3.1 compiler and linker.
+Unpinned native package consumers use the variant in the archive.
 
 On macOS, [macos-vocab.h](macos-vocab.h) uses private anonymous mappings
 for allocations of at least 2 MiB in GGUF string arrays and llama.cpp token

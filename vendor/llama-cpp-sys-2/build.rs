@@ -466,6 +466,10 @@ fn main() {
         println!("cargo:gen2_revision={revision}");
     }
     println!("cargo:rerun-if-env-changed=GEN2_PRECOMPILE_METAL");
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    let auto_metal = env::var_os("GEN2_PRECOMPILE_METAL").is_none()
+        && env::var("PROFILE").as_deref() == Ok("release")
+        && env::var("TARGET").as_deref() == Ok("aarch64-apple-darwin");
     let precompile_metal = match env::var("GEN2_PRECOMPILE_METAL").as_deref() {
         Ok("1") => true,
         Ok("0") | Err(env::VarError::NotPresent) => false,
@@ -910,6 +914,7 @@ fn main() {
     }
     if matches!(target_os, TargetOs::Apple(_)) {
         config.define("GGML_BLAS", "OFF");
+        config.define("GEN2_METAL_AUTO", if auto_metal { "ON" } else { "OFF" });
         config.define(
             "GEN2_PRECOMPILE_METAL",
             if precompile_metal { "ON" } else { "OFF" },

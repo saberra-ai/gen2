@@ -2,7 +2,7 @@
 
 This tracks the 188 qualifying items in the 207-item matrix based on `1a15f11a`. The original IDs, impact, difficulty and priority are preserved. The 19 items rated 9 or 10 are outside this pass. Existing runtime behavior counts toward coverage.
 
-**174 working** · **5 partial** · **0 open** · **8 external** · **1 held**
+**175 working** · **4 partial** · **0 open** · **8 external** · **1 held**
 
 Working means the described path is available within the stated scope. Partial rows identify remaining implementation or measurement. Open rows need a new capability. External rows need another target or production environment. Publication is on hold. Each status describes feature coverage. Release qualification has separate gates.
 
@@ -10,7 +10,7 @@ Working means the described path is available within the stated scope. Partial r
 
 See [device and integration evidence](matrix-verification.md) and [native decoding and scheduling results](native-draft-and-scheduling.md) for the follow-up to the 58 partial and two open items.
 
-- Treat cold start and warm turns separately. The CLI matrix uses fresh processes with a potentially warm filesystem. Strict Metal archive hits prove reuse. Cold spikes remain unresolved.
+- Treat cold start and warm turns separately. The CLI matrix uses fresh processes with a potentially warm filesystem. Strict Metal archive hits prove reuse. Source-only builds can still encounter first-use shader compilation.
 - The local Apple silicon checks include installed clients, LFM3 Omni media, a standalone desktop app and 100 sequential village turns. They do not establish simultaneous capacity, sustained performance or results on small-memory machines.
 - The three-day soak is a workflow with a dedicated runner requirement. A short smoke test cannot establish leak-free operation for 72 hours.
 - The execution planner owns eligibility and choice. A saved explanation cannot authorize a load. A fresh admission must still check identity, resources and host restrictions.
@@ -21,7 +21,7 @@ See [device and integration evidence](matrix-verification.md) and [native decodi
 
 | ID | Improvement | Impact | Difficulty | Priority | State | Evidence or remaining work |
 | ---: | --- | ---: | ---: | --- | --- | --- |
-| 1 | Diagnose and eliminate Metal cold-start spikes | 10 | 8 | P0 | Partial | Traced 60 alternating launches. Prepared Metal archives hit on all 30 attempts. A separate 14 s first turn remains unexplained. |
+| 1 | Diagnose and eliminate Metal cold-start spikes | 10 | 8 | P0 | Working | Traced an 11.32 s source compile. Eligible Apple silicon release builds now avoid that path automatically. All 30 automatic launches used compiled shaders. Source fallback retains the risk. |
 | 2 | End-to-end startup tracing | 10 | 4 | P0 | Working | Startup spans separate process, load, native setup and delivery. |
 | 3 | Persistent verified model catalog | 10 | 5 | P0 | Working | CatalogIndex rechecks the winning artifact before loading. |
 | 4 | Persistent GGUF metadata cache | 9 | 3 | P0 | Working | Index persists GGUF header data with the artifact identity. |

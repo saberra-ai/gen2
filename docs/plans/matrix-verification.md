@@ -2,8 +2,8 @@
 
 This is the follow-up to the [engineering matrix](engineering-matrix.md)
 at `8b1a7be2`. It includes the Android admission change at `4477b898`.
-Of the original 58 partial and two open rows, 55 now have a working
-path within the scope shown in the matrix. Five still have gaps. The
+Of the original 58 partial and two open rows, 56 now have a working
+path within the scope shown in the matrix. Four still have gaps. The
 physical Android run also supplied the evidence for external row 135.
 The [draft and scheduling report](native-draft-and-scheduling.md)
 covers decoding, cancellation, fairness, fault injection and leak checks.
@@ -12,7 +12,7 @@ covers decoding, cancellation, fairness, fault injection and leak checks.
 
 | Decision | Evidence | Limit |
 |---|---|---|
-| Keep cold and resident forecasts separate | A 14.30 s first reply after a 186 ms load caused a needless switch. A regression test now checks that cold samples leave the initial warm estimate intact. | The long tail remains unresolved. |
+| Keep cold and resident forecasts separate | A 14.30 s first reply after a 186 ms load caused a needless switch. A regression test now checks that cold samples leave the initial warm estimate intact. | The untraced stall has no proven cause. The traced source compile below is avoidable. |
 | Keep timing calibration local to a router | Qwen3 GGUF and MLX each won a cold choice. A scripted failed load released its reservation, fell back and recorded the next transition. | In-process native crashes still terminate the process. |
 | Do not lower admission merely because the first turn fits a smaller context | Smaller native contexts reduced device allocation in both tested families. | The configured ceiling stays reserved for subsequent turns. |
 | Keep shared multimodal scheduling opt-in | Retrieval and foreground text both progressed. Foreground latency increased. | A scripted image driver exercises the image permit. |
@@ -38,6 +38,42 @@ addresses Rust source compatibility. Binary callers use the C ABI.
 Store subprocesses exited after staging and after rename. The restarted
 reader saw the expected old or new generation and could save again.
 This simulates process exit and does not simulate power loss.
+
+## Metal library selection
+
+A fresh-process replay of the [Qwen3 router test](../../tests/cold_router.rs)
+captured a first reply of 11.735 s. Loading took 208 ms. The native trace
+put **11.323 s in Metal source compilation**. Disabling BF16 to exercise
+source fallback on a precompiled build reproduced the delay at 11.390 s
+of source compilation in an 11.785 s reply. This explains both traced
+stalls. The earlier untraced 14.30 s turn cannot be attributed with certainty.
+
+| Release build, 30 fresh launches each | Median library ms | Max library ms | Median reply ms | Max reply ms |
+|---|---:|---:|---:|---:|
+| Source | 16.35 | 11,322.90 | 311 | 11,735 |
+| Explicit precompilation | 9.13 | 19.00 | 330 | 679 |
+| Automatic selection | 8.95 | 20.62 | 407 | 604 |
+
+The router requested 24 tokens on the M4 Pro. Reply time includes load.
+These groups ran in sequence under changing host load. They establish
+which operation was removed. They do not establish a median speedup.
+All 60 compiled launches loaded the binary. The driver can still
+compile individual pipelines. No system caches were cleared.
+
+Run the following in fresh processes with `PIO_TEST_MODEL` set to Qwen3
+0.6B Q4_K_M. Repeat with `GEN2_PRECOMPILE_METAL=0` for a source build,
+or `GGML_METAL_BF16_DISABLE=1` for runtime fallback.
+
+```sh
+GEN2_METAL_TRACE=1 cargo test --locked --release --test cold_router -- \
+  --ignored --exact explain_load_generate_and_learn_without_explicit_recording --nocapture
+```
+
+The [build policy](../metal-startup.md) chose compiled shaders with the
+tools installed and source when the compiler probe failed or the build
+opted out. Native import accepted the auto-selected archive and a matching
+explicit setting. It rejected a mismatched setting. The arm64 release
+library grew from 27,365,648 to 48,782,064 bytes.
 
 ## Cold placement sweep
 
@@ -203,6 +239,12 @@ The last row excludes Python startup. The difference shows why this
 optimization is opt-in. It increases cold latency. A separate pass
 during compilation also favored prepared requests in all 20 pairs
 with identical output, at 93.75 versus 69.51 ms to first audio.
+
+After enabling automatic Metal precompilation, a further 20 pairs
+during compilation again matched every output digest. All 20 prepared
+requests delivered first audio sooner. Median first audio went from
+85.00 to 70.30 ms. Load to first audio went from 388.72 to 467.43 ms.
+Median preparation took 84.67 ms.
 
 ```sh
 python3 -B tools/qualification/media.py "$GEN2_LFM3_FIXTURES" \

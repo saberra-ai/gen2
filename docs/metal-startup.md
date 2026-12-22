@@ -2,9 +2,13 @@
 
 Gen2 can reuse a Metal binary archive across processes. The archive holds
 specialized compute pipelines. Metal still needs the shader library first.
-If the library dominates launch time, build with
-[`GEN2_PRECOMPILE_METAL=1`](../tools/package/README.md#optional-metal-precompilation)
-on a Mac with the Metal toolchain. Unsupported devices fall back to source.
+On Apple silicon macOS release builds, Gen2 probes for the Xcode Metal
+compiler and linker. If available, the build embeds the compiled library
+alongside source for fallback. This avoids runtime source compilation
+on supported devices. The measured release library grew by 20.4 MiB.
+[Pin the build mode](../tools/package/README.md#optional-metal-precompilation)
+to require precompilation or save binary size. A binary archive and a
+precompiled library cover different work. See the [router measurements](plans/matrix-verification.md#metal-library-selection).
 
 ## Capture a workload
 

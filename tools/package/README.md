@@ -132,13 +132,15 @@ PY
 
 ### Optional Metal precompilation
 
-To ship a [precompiled Metal library](../../benches/results/embedded/hosts/metal/README.md),
-set `GEN2_PRECOMPILE_METAL=1` for both the source build and package
-consumers. Keep the setting consistent even when a consumer uses the
-prebuilt archive. The archive records the choice. With the default build
-you can omit the variable. The optional build needs Xcode's Metal
-compiler and linker on the build host. Check them with
-`xcrun -sdk macosx metal --version` and `xcrun -sdk macosx --find metallib`.
+Gen2 automatically includes a [precompiled Metal library](../../docs/metal-startup.md)
+in Apple silicon macOS release builds with CMake 3.19+ and compatible
+Metal tools. Debug builds default to source. Set `GEN2_PRECOMPILE_METAL=1`
+to require precompilation or `GEN2_PRECOMPILE_METAL=0` for source only.
+The native archive records the resolved choice. A consumer with an
+explicit setting requires a matching package. Other consumers accept
+either variant without installing the Metal compiler. Check the tools
+on the build host with `xcrun -sdk macosx metal --version` and
+`xcrun -sdk macosx --find metallib`.
 
 The optional [short prompt kernel](../../docs/embedded-runtime.md#measure-short-metal-prompts)
 also requires identical settings at export and import. Use

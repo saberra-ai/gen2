@@ -76,6 +76,8 @@ def export(out, dest, metadata):
     check(revision and COMMIT.startswith(revision[1]), "stale CMake output")
     lines = (out / "build/CMakeCache.txt").read_text().splitlines()
     cache = {re.sub(r"^([A-Z0-9_]+):[A-Z]+=", r"\1=", line) for line in lines}
+    if "GEN2_PRECOMPILE_METAL" not in os.environ:
+        metadata["precompiled_metal"] = "GEN2_PRECOMPILE_METAL=ON" in cache
     precompile = "ON" if metadata["precompiled_metal"] else "OFF"
     short_prefill = "ON" if metadata["short_prefill"] else "OFF"
     for flag in [f"GEN2_PRECOMPILE_METAL={precompile}", f"GEN2_METAL_SHORT_PREFILL={short_prefill}",
@@ -112,6 +114,11 @@ def consume(out, root, expected):
     print(f"cargo:rerun-if-changed={root}")
     actual = json.loads((root / "manifest.json").read_text())
     check(isinstance(actual, dict), "expected manifest object")
+    # Consumers need no Metal compiler. Honor an explicit pin, otherwise
+    # accept either build variant, with the same manifest and digest checks.
+    check(type(actual.get("precompiled_metal")) is bool, "native package precompiled_metal mismatch")
+    if "GEN2_PRECOMPILE_METAL" not in os.environ:
+        expected["precompiled_metal"] = actual["precompiled_metal"]
     for key, value in expected.items():
         check(actual.get(key) == value, f"native package {key} mismatch, expected {value}")
     check(actual.get("sha256") == checksums(root), "native package checksum mismatch")
