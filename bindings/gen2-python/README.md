@@ -406,3 +406,11 @@ For transcription use `start_media(mode="transcribe", pcm=samples)` with
 use `start_media("Hello.", mode="speak")` and consume `speech` arrays at
 the reported `sample_rate`. Keep media and the resulting events private.
 These calls require a library with the media extension.
+
+For a speech model with idle time before a request, call
+`model.prepare_speech()` on a worker once after `model.load()`. It runs
+one synthetic speech step in a disposable session. It returns true if
+audio was emitted and discards the samples. Call it only on a loaded
+speech model. It uses the same normal scheduling and budget as a speech
+turn. Skip it when the user is already waiting. It adds work to a cold
+start. See the [paired measurements](../../docs/plans/matrix-verification.md#speech-preparation).

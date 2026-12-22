@@ -339,3 +339,35 @@ fn lfm3_blocking_prefill() -> gen2::Result<()> {
     assert!(runtime.prefill_stats(id).unwrap().max_adaptive_tokens <= 8);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires LFM3 Omni and projector"]
+fn speech_preparation_discards_the_temporary_turn() -> gen2::Result<()> {
+    let root = PathBuf::from(std::env::var_os("GEN2_LFM3_FIXTURES").expect("fixture directory"));
+    let model = Runtime::builder().build()?.load_with_projector(
+        root.join("LFM3-Omni-2B-Q4_K_M.gguf"),
+        root.join("mmproj-LFM3-Omni-2B-Q4_K_M.gguf"),
+    )?;
+    let synthesize = || -> gen2::Result<Vec<f32>> {
+        let mut samples = Vec::new();
+        for event in model
+            .generate("Good morning.")
+            .system("Perform TTS in American English using a female voice.")
+            .reasoning(ThinkingMode::Off)
+            .output_mode(OutputMode::Speech)
+            .greedy()
+            .max_tokens(32)
+            .stream()?
+        {
+            if let Event::SpeechDelta(chunk) = event? {
+                samples.extend(chunk.samples);
+            }
+        }
+        Ok(samples)
+    };
+    let before = synthesize()?;
+    assert!(!before.is_empty());
+    assert!(model.prepare_speech()?);
+    assert_eq!(before, synthesize()?);
+    Ok(())
+}

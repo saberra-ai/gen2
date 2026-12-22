@@ -2,7 +2,7 @@
 
 This tracks the 188 qualifying items in the 207-item matrix based on `1a15f11a`. The original IDs, impact, difficulty and priority are preserved. The 19 items rated 9 or 10 are outside this pass. Existing runtime behavior counts toward coverage.
 
-**173 working** · **6 partial** · **0 open** · **8 external** · **1 held**
+**174 working** · **5 partial** · **0 open** · **8 external** · **1 held**
 
 Working means the described path is available within the stated scope. Partial rows identify remaining implementation or measurement. Open rows need a new capability. External rows need another target or production environment. Publication is on hold. Each status describes feature coverage. Release qualification has separate gates.
 
@@ -280,7 +280,7 @@ See [device and integration evidence](matrix-verification.md) and [native decodi
 | ID | Improvement | Impact | Difficulty | Priority | State | Evidence or remaining work |
 | ---: | --- | ---: | ---: | --- | --- | --- |
 | 185 | Unified multimodal resource planning | 10 | 7 | P1 | Working | Projector charges, worker reservations and concurrent utility plans use shared headroom and limits. |
-| 186 | Streaming speech synthesis latency reduction | 9 | 7 | P1 | Partial | First speech event reduced to 256 samples. A repeatable first-audio latency gain remains unproven. |
+| 186 | Streaming speech synthesis latency reduction | 9 | 7 | P1 | Working | Optional idle preparation reduced first audio from 85 to 65 ms in 20 LFM3 pairs with identical PCM. Cold latency increased when preparation was included. |
 | 187 | Streaming transcription optimization | 9 | 6 | P1 | Working | Python directly snapshots contiguous float32 audio. Matched LFM3 first and final transcript timings recorded. |
 | 188 | Incremental audio processing | 9 | 7 | P1 | Working | Audio pipeline supports incremental processing. Python accepts a recorded turn. |
 | 189 | Audio and vision projector caching | 8 | 5 | P1 | Working | Loaded model and projector shared by child sessions. |

@@ -29,6 +29,39 @@ impl<I> VoiceInput<I> {
     }
 }
 
+impl super::model::Model {
+    /// Exercise the speech decoder with one synthetic step in an isolated session.
+    ///
+    /// Call once from an idle worker after loading a speech model. This blocks
+    /// and incurs real inference work. Skip it when a request is already waiting.
+    /// No user input is read and generated audio is discarded. Returns true if
+    /// the decoder emitted samples. A text-only model returns false without
+    /// running inference. Subsequent calls repeat the work.
+    pub fn prepare_speech(&self) -> Result<bool> {
+        if !self.capabilities().speech {
+            return Ok(false);
+        }
+        let mut stream = self
+            .generate("Hello.")
+            .system("Perform TTS in American English using a female voice.")
+            .reasoning(crate::generation::ThinkingMode::Off)
+            .output_mode(OutputMode::Speech)
+            .priority(crate::Priority::Background)
+            .greedy()
+            .max_tokens(1)
+            .stream()?
+            .without_collected_speech();
+        let mut emitted = false;
+        for event in &mut stream {
+            if let Event::SpeechDelta(chunk) = event? {
+                emitted |= !chunk.samples.is_empty();
+            }
+        }
+        stream.finish()?;
+        Ok(emitted)
+    }
+}
+
 impl Turn<'_> {
     /// Read one spoken turn, then stream speech to `on_speech` and return
     /// the complete reply. This convenience method requests both text and
@@ -87,6 +120,16 @@ mod tests {
     use crate::engine::Capabilities;
     use crate::test_support::Script;
     use crate::{Error, Runtime, Session};
+
+    #[test]
+    fn text_only_preparation_skips_the_speech_turn() {
+        let script = Script::new().say(["untouched"]);
+        let model = Runtime::scripted(script.clone());
+        let before = script.calls();
+        assert!(!model.prepare_speech().unwrap());
+        assert_eq!(script.calls(), before);
+        assert_eq!(model.generate("hi").text().unwrap(), "untouched");
+    }
 
     #[test]
     fn voice_feeds_before_eof_and_discards_a_failed_source() {

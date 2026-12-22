@@ -2,8 +2,8 @@
 
 This is the follow-up to the [engineering matrix](engineering-matrix.md)
 at `8b1a7be2`. It includes the Android admission change at `4477b898`.
-Of the original 58 partial and two open rows, 54 now have a working
-path within the scope shown in the matrix. Six still have gaps. The
+Of the original 58 partial and two open rows, 55 now have a working
+path within the scope shown in the matrix. Five still have gaps. The
 physical Android run also supplied the evidence for external row 135.
 The [draft and scheduling report](native-draft-and-scheduling.md)
 covers decoding, cancellation, fairness, fault injection and leak checks.
@@ -136,8 +136,7 @@ It cannot qualify real sustained throttling, recovery or a 72-hour soak.
 The [paired probe](../../tools/qualification/media.py) starts fresh
 processes in alternating order. Each opens LFM3 Omni 2B Q4_K_M with
 its matching projector and uses separate sessions for speech, ASR and
-a 384×384 PNG. Each pair compared full output digests. The final
-macOS arm64 library had SHA-256
+a 384×384 PNG. Each pair compared full output digests. The macOS arm64 library for this comparison had SHA-256
 `bc91ebde21649de65b7225790bbdf7064b4d87143562c92d3d0f0b159e2c2952`.
 The baseline used the previous release library staged before rebuilding
 and the Python package from `8b1a7be2`.
@@ -173,6 +172,43 @@ python3 -B tools/qualification/media.py "$GEN2_LFM3_FIXTURES" --rounds 10 \
 cargo test --locked --release --lib compare_bitmap_inputs -- --ignored --nocapture
 cargo test --locked --release --manifest-path bindings/gen2-ffi/Cargo.toml \
   --lib compare_first_audio_encoding -- --ignored --nocapture
+```
+
+### Speech preparation
+
+Run `model.prepare_speech()?` in Rust or `model.prepare_speech()` in
+Python once on an idle worker after loading a speech model. A disposable
+session generates one step from “Hello.” and discards the audio. The
+call repeats the work each time. Rust requests background priority and
+skips text-only models. The Python helper uses an ordinary speech request.
+Neither submits text from the application's session. Skip the call when a
+request is already waiting.
+
+On the same M4 Pro and LFM3 Omni model, 20 pairs alternated launch order
+using the Python client and library
+`1a106e73143a2f157685a2552782cc2c96c05b67b5d162ae4e2d0571e2b73077`.
+Each process loaded the model and synthesized “Good morning.” in a new
+session with a 128-token limit. Prepared requests delivered the first
+samples sooner in all 20 pairs. All output digests matched. The Rust
+fixture also compared the samples before and after preparation.
+
+| Median in ms | Ordinary | Prepared |
+|---|---:|---:|
+| Idle preparation | 0 | 85.37 |
+| Request to first audio | 85.32 | 65.10 |
+| Request to completion | 344.03 | 323.62 |
+| Start of model load to first audio, including preparation | 368.59 | 436.14 |
+
+The last row excludes Python startup. The difference shows why this
+optimization is opt-in. It increases cold latency. A separate pass
+during compilation also favored prepared requests in all 20 pairs
+with identical output, at 93.75 versus 69.51 ms to first audio.
+
+```sh
+python3 -B tools/qualification/media.py "$GEN2_LFM3_FIXTURES" \
+  --compare-speech-preparation --rounds 20 --output speech-preparation.json
+cargo test --locked --release --test lfm3_variants -- \
+  --ignored --exact speech_preparation_discards_the_temporary_turn
 ```
 
 ## Distribution

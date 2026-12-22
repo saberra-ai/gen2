@@ -37,6 +37,8 @@ class MediaTurns(unittest.TestCase):
         with Gen2().open_projector(root / weights, root / ("mmproj-" + weights),
                                   budget_mb=6144) as model:
             model.load()
+            self.assertTrue(model.prepare_speech())
+            self.assertIsNone(model.report())
             with model.new_session() as child:
                 with self.assertRaises(ValueError):
                     child.start_media(pcm=[0.] * 319, mode="transcribe")

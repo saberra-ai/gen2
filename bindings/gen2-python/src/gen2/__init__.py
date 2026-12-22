@@ -5,6 +5,7 @@ import ctypes as c
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -323,8 +324,31 @@ class Conversation:
             ("answer", "transcribe", "speak").index(mode), _positive(tokens, 32))
         _check(self._native, result, "start_media")
 
+    def prepare_speech(self):
+        """Run one synthetic speech step in a disposable session on an idle worker.
+
+        Call once after loading a speech model, before any request is waiting.
+        Returns whether audio was emitted. Each call performs real inference.
+        """
+        with self.new_session() as probe:
+            probe.start_media("Hello.", mode="speak", tokens=1)
+            emitted = False
+            while True:
+                event = probe.poll()
+                if event is None:
+                    if probe._wait is None:
+                        time.sleep(.001)
+                    else:
+                        result = probe._wait(probe._handle, 25)
+                        if result.code != _PENDING:
+                            _check(probe._native, result, "wait")
+                elif "finish" in event:
+                    return emitted and event["finish"] in ("length", "stop")
+                elif event.get("speech"):
+                    emitted = True
+
     def poll(self):
-        """Return a text or finish event, or None while inference is pending."""
+        """Return a text, speech or finish event, or None while inference is pending."""
         return self._read("poll")
 
     def invocation(self):

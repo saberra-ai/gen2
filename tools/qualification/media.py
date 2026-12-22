@@ -79,26 +79,32 @@ def concurrent(model, pcm):
         return stats
 
 
-def run(root, directory, overlap=0):
+def run(root, directory, overlap=0, speech_only=False, prepare=False):
     sys.path.insert(0, str(root / "bindings/gen2-python/src"))
     from gen2 import Gen2
     weights = "LFM3-Omni-2B-Q4_K_M.gguf"
-    pcm = array("f", (directory / "pineapple.f32le").read_bytes())
-    if sys.byteorder != "little":
-        pcm.byteswap()
-    jobs = [
-        ("speech", dict(mode="speak", prompt="Good morning.", tokens=128)),
-        ("asr", dict(mode="transcribe", pcm=pcm, tokens=32)),
-        ("image", dict(image=directory / "red.png", prompt="Name this color.", tokens=16)),
-    ]
+    jobs = [("speech", dict(mode="speak", prompt="Good morning.", tokens=128))]
+    if not speech_only:
+        pcm = array("f", (directory / "pineapple.f32le").read_bytes())
+        if sys.byteorder != "little":
+            pcm.byteswap()
+        jobs.extend([
+            ("asr", dict(mode="transcribe", pcm=pcm, tokens=32)),
+            ("image", dict(image=directory / "red.png", prompt="Name this color.", tokens=16)),
+        ])
     results = {}
     with Gen2().open_projector(directory / weights, directory / ("mmproj-" + weights),
                                budget_mb=6144) as model:
-        start = time.monotonic_ns()
+        loading_started = time.monotonic_ns()
         model.load()
-        results["load_us"] = (time.monotonic_ns() - start) // 1000
+        results["load_us"] = (time.monotonic_ns() - loading_started) // 1000
         if overlap:
             return [concurrent(model, pcm) for _ in range(overlap)]
+        if prepare:
+            started = time.monotonic_ns()
+            if not model.prepare_speech():
+                raise RuntimeError("no audio from speech preparation")
+            results["prepare_us"] = (time.monotonic_ns() - started) // 1000
         for label, request in jobs:
             with model.new_session() as child:
                 first, count = None, 0
@@ -128,6 +134,8 @@ def run(root, directory, overlap=0):
                 else:
                     child.cancel()
                     raise TimeoutError(label)
+                if speech_only:
+                    results["cold_first_us"] = (first - loading_started) // 1000
                 results[label] = dict(first_us=(first-start)//1000,
                                       total_us=(time.monotonic_ns()-start)//1000,
                                       bytes=count, digest=digest.hexdigest())
@@ -140,11 +148,24 @@ def main():
     p.add_argument("--python-root", type=Path, default=Path(__file__).resolve().parents[2])
     p.add_argument("--pcm-cost", action="store_true")
     p.add_argument("--overlap", type=int, default=0)
+    p.add_argument("--compare-speech-preparation", action="store_true",
+                   help="pair fresh launches with and without a disposable speech step")
+    p.add_argument("--speech-probe", choices=["ordinary", "prepared"], help=argparse.SUPPRESS)
     p.add_argument("--base-root", type=Path)
     p.add_argument("--base-library", type=Path)
     p.add_argument("--rounds", type=int, default=5)
     p.add_argument("--output", type=Path)
     args = p.parse_args()
+    if args.speech_probe:
+        print(json.dumps(run(args.python_root, args.directory, speech_only=True,
+                             prepare=args.speech_probe == "prepared")))
+        return
+    if args.compare_speech_preparation:
+        if (args.base_library or args.base_root or args.pcm_cost or args.overlap
+                or args.rounds < 1 or not args.output):
+            p.error("use --compare-speech-preparation with --rounds and --output only")
+        args.base_library = Path(os.environ["GEN2_LIBRARY"])
+        args.base_root = args.python_root
     if args.pcm_cost:
         print(json.dumps(pcm_cost(args.python_root, args.directory)))
         return
@@ -161,13 +182,21 @@ def main():
     for i in range(args.rounds):
         for name in list(arms)[::(-1 if i%2 else 1)]:
             root, lib = arms[name]
-            result = subprocess.check_output([sys.executable, "-B", __file__, args.directory,
-                                              "--python-root", root],
+            command = [sys.executable, "-B", __file__, args.directory, "--python-root", root]
+            if args.compare_speech_preparation:
+                command.extend(["--speech-probe", "ordinary" if name == "base" else "prepared"])
+            result = subprocess.check_output(command,
                                              env=dict(os.environ, GEN2_LIBRARY=str(lib)), timeout=600)
             report[name].append(json.loads(result))
     args.output.write_text(json.dumps(report, indent=2))
     mismatched = []
-    for kind in ("speech", "asr", "image"):
+    if args.compare_speech_preparation:
+        print("prepare_us", statistics.median(r["prepare_us"] for r in report["candidate"]))
+        print("cold_first_us", *(statistics.median(r["cold_first_us"] for r in arm)
+                                 for arm in report.values()))
+        print("prepared first audio wins", sum(b["speech"]["first_us"] < a["speech"]["first_us"]
+                                              for a, b in zip(report["base"], report["candidate"])))
+    for kind in (("speech",) if args.compare_speech_preparation else ("speech", "asr", "image")):
         equal = all(a[kind]["digest"] == b[kind]["digest"]
                     for a,b in zip(report["base"], report["candidate"]))
         if not equal:
