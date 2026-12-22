@@ -52,6 +52,7 @@ const PREPARE_OPENING: u64 = 1 << 4;
 const INVOCATION: u64 = 1 << 5;
 const ERROR_DETAILS: u64 = 1 << 6;
 const PROMPT_LOOKUP: u64 = 1 << 7;
+const MEDIA: u64 = 1 << 8;
 
 #[derive(Debug, serde::Serialize)]
 struct Failure {
@@ -180,6 +181,8 @@ struct Conversation {
     active: Option<Worker>,
 }
 enum Decoding {
+    Speech,
+    Transcribe,
     Sample,
     Greedy,
     #[cfg(feature = "llama-prompt-lookup")]
@@ -230,6 +233,16 @@ impl EventQueue {
     }
 }
 
+#[derive(serde::Serialize)]
+struct TextEvent<'a> {
+    text: &'a str,
+}
+#[derive(serde::Serialize)]
+struct AudioEvent<'a> {
+    speech: &'a [f32],
+    sample_rate: u32,
+}
+
 struct Producer(Arc<EventQueue>);
 impl Producer {
     fn send(&self, event: (i32, String)) -> bool {
@@ -273,7 +286,7 @@ impl Worker {
     fn start(
         model: Model,
         conversation: &mut Conversation,
-        prompt: String,
+        prompt: gen2::Input,
         tokens: u32,
         decoding: Decoding,
     ) -> Result<(Self, Option<ExecutionReceipt>)> {
@@ -288,10 +301,17 @@ impl Worker {
                 let mut session = session.lock().map_err(|_| panic_error())?;
                 let turn = model
                     .turn(&mut session)
-                    .user(prompt)
+                    .input(prompt)
                     .reasoning(ThinkingMode::Off)
                     .max_tokens(tokens as usize);
                 let mut turn = match decoding {
+                    Decoding::Speech => turn
+                        .greedy()
+                        .system_override("Perform TTS in American English using a female voice.")
+                        .output_mode(gen2::output::OutputMode::Speech),
+                    Decoding::Transcribe => {
+                        turn.greedy().system_override("Perform ASR in English.")
+                    }
                     Decoding::Sample => turn,
                     Decoding::Greedy => turn.greedy(),
                     #[cfg(feature = "llama-prompt-lookup")]
@@ -305,10 +325,25 @@ impl Worker {
                 }
                 let mut stream = turn.stream()?;
                 for e in stream.by_ref() {
-                    if let Event::TextDelta(text) = e?
-                        && !tx.send((EVENT, serde_json::json!({"text":text}).to_string()))
-                    {
-                        return Ok(());
+                    match e? {
+                        Event::TextDelta(text) => {
+                            if !tx.send((EVENT, serde_json::to_string(&TextEvent { text: &text })?))
+                            {
+                                return Ok(());
+                            }
+                        }
+                        Event::SpeechDelta(chunk) => {
+                            for speech in chunk.samples.chunks(4096) {
+                                let part = AudioEvent {
+                                    speech,
+                                    sample_rate: chunk.sample_rate,
+                                };
+                                if !tx.send((EVENT, serde_json::to_string(&part)?)) {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 let response = stream.finish()?;
@@ -415,7 +450,7 @@ pub extern "C" fn gen2_abi_version() -> u32 {
 pub extern "C" fn gen2_v1_features() -> u64 {
     let mut flags = WAIT | NEW_SESSION | GREEDY | INVOCATION | ERROR_DETAILS;
     if cfg!(feature = "llama") {
-        flags |= PREPARE_MESSAGE | PREPARE_OPENING;
+        flags |= PREPARE_MESSAGE | PREPARE_OPENING | MEDIA;
     }
     if cfg!(feature = "llama-prompt-lookup") {
         flags |= PROMPT_LOOKUP;
@@ -444,6 +479,42 @@ pub unsafe extern "C" fn gen2_v1_open_catalog(
     context: u32,
 ) -> Reply {
     boundary(|| open(Catalog::parse(&unsafe { text(json) }?)?, budget_mb, context))
+}
+
+/// # Safety
+/// Both paths must be readable NUL-terminated local file names.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_open_projector(
+    model: *const c_char,
+    projector: *const c_char,
+    budget_mb: u64,
+    context: u32,
+) -> Reply {
+    boundary(|| {
+        if !cfg!(feature = "llama") || budget_mb == 0 || context == 0 {
+            return Err(invalid(
+                "expected llama backend, positive budget and context",
+            ));
+        }
+        let runtime = Runtime::builder()
+            .execution_history(1)
+            .include_meta(false)
+            .resident_memory_budget_mb(budget_mb)
+            .build()?;
+        let request = runtime
+            .plan_with_projector(unsafe { text(model) }?, unsafe { text(projector) }?)?
+            .context(context);
+        register(
+            Arc::new(Plan {
+                runtime,
+                request,
+                policy: DegradationPolicy::new([]),
+                output_limit: None,
+            }),
+            None,
+            None,
+        )
+    })
 }
 
 fn open(catalog: Catalog, budget_mb: u64, context: u32) -> Result<Reply> {
@@ -706,7 +777,9 @@ pub extern "C" fn gen2_v1_withdraw(id: u64) -> Reply {
 /// prompt must be null or a readable NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gen2_v1_start(id: u64, prompt: *const c_char, tokens: u32) -> Reply {
-    unsafe { start(id, prompt, tokens, Decoding::Sample) }
+    start(id, tokens, Decoding::Sample, || {
+        Ok(unsafe { text(prompt) }?.into())
+    })
 }
 
 /// # Safety
@@ -725,10 +798,68 @@ pub unsafe extern "C" fn gen2_v1_start_greedy(
         #[cfg(not(feature = "llama-prompt-lookup"))]
         _ => return boundary(|| Err(invalid("prompt lookup unavailable in this build"))),
     };
-    unsafe { start(id, prompt, tokens, decoding) }
+    start(id, tokens, decoding, || Ok(unsafe { text(prompt) }?.into()))
 }
 
-unsafe fn start(id: u64, prompt: *const c_char, tokens: u32, decoding: Decoding) -> Reply {
+/// # Safety
+/// Non-null strings must be NUL terminated. A non-null pcm must point to
+/// samples readable, aligned f32 values. Data is copied before returning.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gen2_v1_start_media(
+    id: u64,
+    prompt: *const c_char,
+    image: *const c_char,
+    pcm: *const f32,
+    samples: usize,
+    mode: u32,
+    tokens: u32,
+) -> Reply {
+    let decoding = match mode {
+        0 => Decoding::Greedy,
+        1 => Decoding::Transcribe,
+        2 => Decoding::Speech,
+        _ => return boundary(|| Err(invalid("unknown media mode"))),
+    };
+    start(id, tokens, decoding, || {
+        if !cfg!(feature = "llama")
+            || pcm.is_null() != (samples == 0)
+            || (mode == 1 && (!prompt.is_null() || !image.is_null() || samples == 0))
+            || (mode == 2 && (!image.is_null() || samples != 0))
+            || (mode != 1 && prompt.is_null())
+        {
+            return Err(invalid("media fields do not match requested mode"));
+        }
+        let mut input = gen2::Input::new();
+        if !image.is_null() {
+            let path = std::path::PathBuf::from(unsafe { text(image) }?);
+            if !path.is_absolute() || !path.is_file() {
+                return Err(invalid("expected absolute path to a local image"));
+            }
+            input = input.image(path);
+        }
+        if samples != 0 {
+            if !(320..=192 * 16000).contains(&samples) || !pcm.is_aligned() {
+                return Err(invalid("expected 20 ms to 192 s of aligned 16 kHz audio"));
+            }
+            let audio = unsafe { std::slice::from_raw_parts(pcm, samples) };
+            if audio.iter().any(|x| !(-1.0..=1.0).contains(x)) {
+                return Err(invalid("invalid PCM sample"));
+            }
+            input = input.audio_pcm(audio.to_vec());
+        }
+        if !prompt.is_null() {
+            input = input.text(unsafe { text(prompt) }?);
+        }
+        Ok(input)
+    })
+}
+
+fn start(
+    id: u64,
+    tokens: u32,
+    decoding: Decoding,
+    input: impl FnOnce() -> Result<gen2::Input> + std::panic::UnwindSafe,
+) -> Reply {
     boundary(|| {
         access(id, |c| {
             if c.active.is_some() {
@@ -740,8 +871,7 @@ unsafe fn start(id: u64, prompt: *const c_char, tokens: u32, decoding: Decoding)
             if tokens == 0 || c.plan.output_limit.is_some_and(|limit| tokens > limit) {
                 return Err(invalid("token limit outside the declared output range"));
             }
-            let (worker, receipt) =
-                Worker::start(model.clone(), c, unsafe { text(prompt) }?, tokens, decoding)?;
+            let (worker, receipt) = Worker::start(model.clone(), c, input()?, tokens, decoding)?;
             #[cfg(feature = "llama")]
             let value = u64::from(worker.preparation.is_some());
             #[cfg(not(feature = "llama"))]

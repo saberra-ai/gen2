@@ -52,6 +52,8 @@
 
 use std::collections::HashMap;
 mod admission;
+mod loading;
+use loading::{Admission, LoadKey};
 pub(crate) mod host;
 pub(crate) mod planning;
 pub use admission::{AdmissionChecks, AdmissionLedger, LocalAdmissionReport};
@@ -80,7 +82,7 @@ use super::model::{Model, ModelId, ModelSourceKind};
 /// holds N engines. Weights are a cache the runtime manages (api_spec.md
 /// §4.2): a [`Model`] handle stays valid after its weights are evicted —
 /// by [`Runtime::evict`], or automatically when loading or restoring
-/// another model would exceed the memory budget, least recently used first
+/// another model would exceed the memory budget, least recently used first by default
 /// — and its next turn restores them. The controls are on this type and
 /// documented as advanced (§4.5); the types they return are under
 /// [`gen2::advanced::runtime`](crate::advanced::runtime).
@@ -104,10 +106,10 @@ pub(crate) struct RuntimeInner {
     image_models: Mutex<HashMap<ModelId, Arc<crate::image::Entry>>>,
     next_id: AtomicU64,
     next_load: AtomicU64,
-    /// Serialises admission: one load, restore, or eviction decides at a
-    /// time, so two turns racing to restore two models cannot both pass a
-    /// check the other's weights then break.
+    /// Serializes budget checks and publication. Loads run with a reservation.
     admission: Mutex<()>,
+    pending: Mutex<Vec<Arc<loading::Pending>>>,
+    cost_based_eviction: bool,
     /// Models evicted to make room, over the runtime's life.
     evictions: AtomicU64,
     /// Reservations remain live until the decision worker drops its session.
@@ -224,6 +226,7 @@ pub(crate) struct Loaded {
     /// — what the runtime's ledger counts against the budget. Zero for a
     /// remote model, which holds nothing here.
     pub(crate) estimated_mb: u64,
+    load_ns: AtomicU64,
     /// Whether the weights are resident, as this layer last left them. The
     /// engine is asked before a restore, so a controller-side unload is
     /// noticed too.
@@ -248,6 +251,12 @@ impl Loaded {
     pub(crate) fn pin(self: &Arc<Self>) -> Result<ResidencyPin> {
         self.engine.controller().model.pin()?;
         Ok(ResidencyPin(self.clone()))
+    }
+
+    fn load_key(&self, id: ModelId) -> LoadKey {
+        self.binding
+            .clone()
+            .map_or(LoadKey::Restore(id), |b| LoadKey::Planned(Box::new(b)))
     }
 
     fn idle(&self) -> bool {
@@ -276,6 +285,7 @@ impl Loaded {
             source,
             header,
             estimated_mb,
+            load_ns: AtomicU64::default(),
             resident: AtomicBool::new(true),
             residency_generation: AtomicU64::new(0),
             last_used: Mutex::new(None),
@@ -618,39 +628,46 @@ impl Runtime {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let _admission = self
-            .inner
-            .admission
-            .lock()
-            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        self.make_room(plan.total_mb, None);
-        self.require_image_admission(plan.total_mb)?;
+        let reservation = self.reserve_image(plan.total_mb)?;
         let factory = crate::image::factory(bundle, options, files, plan.clone())?;
-        self.register_image(name, plan, factory)
+        self.register_image(reservation, name, plan, factory)
+    }
+
+    fn reserve_image(&self, mb: u64) -> Result<loading::Reservation<'_>> {
+        let admission = self.start_load(LoadKey::NewImage, || Ok(()))?;
+        self.make_room(mb, None);
+        self.require_image_admission(mb)?;
+        Ok(admission.reserve(mb))
     }
 
     fn register_image(
         &self,
+        reservation: loading::Reservation<'_>,
         name: String,
         plan: crate::image::ImageMemoryPlan,
         factory: crate::image::Factory,
     ) -> Result<crate::image::ImageModel> {
+        let start = Instant::now();
         let driver = factory()?;
         let entry = Arc::new(crate::image::Entry {
             name,
             plan,
             factory,
             state: Mutex::new(Some(driver)),
+            load_ns: AtomicU64::new(load_elapsed_ns(start)),
             resident: AtomicBool::new(true),
             busy: AtomicBool::new(false),
             last_used: Mutex::new(Some(Instant::now())),
         });
         let id = ModelId(self.inner.next_id.fetch_add(1, Ordering::SeqCst));
-        self.inner
-            .image_models
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, Arc::clone(&entry));
+        reservation.publish(|| {
+            self.inner
+                .image_models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, Arc::clone(&entry));
+            (id, ())
+        });
         Ok(crate::image::ImageModel {
             runtime: self.clone(),
             id,
@@ -662,57 +679,58 @@ impl Runtime {
     /// request must be cancelled and finished first; its memory stays charged.
     pub fn evict_image_model(&self, model: &crate::image::ImageModel) -> Result<()> {
         self.own_image(model)?;
-        let _admission = self
-            .inner
-            .admission
-            .lock()
-            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
+        let _admission = self.start_load(LoadKey::Restore(model.id), || Ok(()))?;
         model.entry.unload()?;
         Ok(())
     }
 
     /// Restore an evicted image model. Its handle and request defaults survive.
     pub fn preload_image_model(&self, model: &crate::image::ImageModel) -> Result<()> {
-        self.own_image(model)?;
-        let _admission = self
-            .inner
-            .admission
-            .lock()
-            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        if !model.is_resident() {
-            if !self.host_schedule().prewarm_allowed {
-                return Err(Error::Busy);
-            }
-            self.make_room(model.entry.plan.total_mb, Some(model.id));
-            self.require_image_admission(model.entry.plan.total_mb)?;
-            model.entry.restore()?;
-        }
-        model.entry.touch();
-        Ok(())
+        self.prepare_image(model, RestoreReason::Preload)
     }
 
     pub(crate) fn begin_image_job(&self, model: &crate::image::ImageModel) -> Result<()> {
+        self.prepare_image(model, RestoreReason::OnDemand)
+    }
+
+    fn prepare_image(&self, model: &crate::image::ImageModel, reason: RestoreReason) -> Result<()> {
         self.own_image(model)?;
-        let _admission = self
-            .inner
-            .admission
-            .lock()
-            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        if model.is_busy() {
+        let admission = self.start_load(LoadKey::Restore(model.id), || Ok(()))?;
+        let start = matches!(reason, RestoreReason::OnDemand);
+        if start && model.is_busy() {
             return Err(crate::image::ImageError::Busy.into());
         }
-        if !model.is_resident() {
-            self.make_room(model.entry.plan.total_mb, Some(model.id));
-            self.require_image_admission(model.entry.plan.total_mb)?;
-            model.entry.restore()?;
-        } else {
-            // No additional ledger reservation: the peak envelope is already
-            // charged, including any native working buffers retained while idle.
-            self.make_room(0, Some(model.id));
-            self.require_image_admission(0)?;
+        let ready = || {
+            if start {
+                model.entry.busy.store(true, Ordering::SeqCst);
+            }
+            model.entry.touch();
+        };
+        if model.is_resident() {
+            if start {
+                self.make_room(0, Some(model.id));
+                self.require_image_admission(0)?;
+            }
+            ready();
+            return Ok(());
         }
-        model.entry.busy.store(true, Ordering::SeqCst);
-        model.entry.touch();
+        if !start && !self.host_schedule().prewarm_allowed {
+            return Err(Error::Busy);
+        }
+        let mb = model.entry.plan.total_mb;
+        self.make_room(mb, Some(model.id));
+        self.require_image_admission(mb)?;
+        let reservation = admission.reserve(mb);
+        let started = Instant::now();
+        let driver = (model.entry.factory)()?;
+        model
+            .entry
+            .load_ns
+            .store(load_elapsed_ns(started), Ordering::Relaxed);
+        reservation.publish(|| {
+            let result = model.entry.restore(driver).map(|()| ready());
+            (model.id, result)
+        })?;
         Ok(())
     }
 
@@ -1106,16 +1124,37 @@ impl Runtime {
         if self.uses_gguf_planner(path) {
             return self.load_default(path, mmproj.as_deref(), source);
         }
-        let _admission = self
-            .inner
-            .admission
-            .lock()
-            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        self.admit_local(path, mmproj, source, self.inner.settings.clone(), None)
+        let admission = self.start_load(
+            LoadKey::Local(path.into(), mmproj.clone(), source.clone()),
+            || Ok(()),
+        )?;
+        if let Some(id) = admission.joined {
+            let loaded = self
+                .inner
+                .models
+                .lock()
+                .map_err(|_| Error::Load("model registry poisoned".into()))?
+                .get(&id)
+                .cloned()
+                .ok_or(Error::ModelNotLoaded)?;
+            drop(admission);
+            let model = Model::new(self.inner.clone(), id, loaded);
+            self.restore(&model)?;
+            return Ok(model);
+        }
+        self.admit_local(
+            admission,
+            path,
+            mmproj,
+            source,
+            self.inner.settings.clone(),
+            None,
+        )
     }
 
     fn admit_local(
         &self,
+        admission: Admission<'_>,
         path: &Path,
         mmproj: Option<PathBuf>,
         source: ModelSourceKind,
@@ -1172,8 +1211,10 @@ impl Runtime {
         }
         let draft_configured = settings.system.dflash2.is_some() && memory_plan.is_some();
         let session_cache = self.inner.kv_cache.for_model();
+        self.require_admission(estimated_mb)?;
+        let reservation = admission.reserve(estimated_mb);
+        let start = Instant::now();
         let engine = {
-            self.require_admission(estimated_mb)?;
             let mut config = self.inner.config.clone();
             if binding.is_some() {
                 config.plugins.clear();
@@ -1194,6 +1235,7 @@ impl Runtime {
             plan.check_cancelled()?;
         }
         let engine = engine?;
+        let elapsed_ns = load_elapsed_ns(start);
         if let Some(plan) = plan {
             let verified = plan.binding().verify(&engine, memory_plan.as_ref());
             plan.check_cancelled()?;
@@ -1205,6 +1247,7 @@ impl Runtime {
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty());
         let mut loaded = Loaded::new(engine, name, source, header, estimated_mb);
+        loaded.load_ns.store(elapsed_ns, Ordering::Relaxed);
         loaded.session_cache = Some(session_cache);
         loaded.load_preview = memory_plan.as_ref().map(|plan| {
             crate::planning::LoadSnapshot::capture(plan.clone(), &ledger, &governor).into()
@@ -1219,9 +1262,11 @@ impl Runtime {
         if let Some(plan) = plan {
             plan.check_cancelled()?;
         }
-        let model = self.register(loaded);
-        model.loaded().touch();
-        Ok(model)
+        Ok(reservation.publish(|| {
+            let model = self.register(loaded);
+            model.loaded().touch();
+            (model.id(), model)
+        }))
     }
 
     /// An engine builder carrying this runtime's settings and controller
@@ -1339,8 +1384,7 @@ impl Runtime {
     /// Make `model`'s weights resident now rather than on its next turn.
     ///
     /// Advanced (api_spec.md §4.5). A no-op when they already are, or for a
-    /// remote model. May evict the least recently used other model to make
-    /// room, as a turn would.
+    /// remote model. May evict idle models to make room, as a turn would.
     pub fn preload(&self, model: &Model) -> Result<()> {
         let loaded = self.own(model)?;
         self.restore_for(model, RestoreReason::Preload)?;
@@ -1356,7 +1400,7 @@ impl Runtime {
     /// their sessions on that next turn, at the cost of one prefill each.
     pub fn evict(&self, model: &Model) -> Result<()> {
         let loaded = self.own(model)?;
-        let _admission = self.inner.admission.lock();
+        let _admission = self.start_load(loaded.load_key(model.id()), || Ok(()))?;
         Self::unload(loaded)
     }
 
@@ -1365,23 +1409,25 @@ impl Runtime {
     /// Advanced (api_spec.md §4.5).
     pub fn stats(&self) -> RuntimeStats {
         let residency = self.residency();
-        let active_sessions = self
+        // Controller replies can wait for native work. Release the registry
+        // before requesting them so ledger reads can continue.
+        let models = self
             .inner
             .models
             .lock()
-            .map(|m| {
-                m.values()
-                    .filter_map(|loaded| {
-                        loaded
-                            .engine
-                            .controller()
-                            .get_controller_runtime_snapshot()
-                            .ok()
-                    })
-                    .map(|snapshot| snapshot.chats.len())
-                    .sum()
+            .map(|models| models.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let active_sessions = models
+            .iter()
+            .filter_map(|loaded| {
+                loaded
+                    .engine
+                    .controller()
+                    .get_controller_runtime_snapshot()
+                    .ok()
             })
-            .unwrap_or(0);
+            .map(|snapshot| snapshot.chats.len())
+            .sum();
         let (image_reserved_mb, active_image_jobs) = {
             let entries = self
                 .inner
@@ -1434,16 +1480,14 @@ impl Runtime {
         {
             return Ok(());
         }
-        let _admission = self
-            .inner
-            .admission
-            .lock()
-            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        self.restore_locked(id, loaded, reason, None, model.automatic())
+        let key = loaded.load_key(id);
+        let admission = self.start_load(key, || Ok(()))?;
+        self.restore_locked(admission, id, loaded, reason, None, model.automatic())
     }
 
     fn restore_locked(
         &self,
+        admission: Admission<'_>,
         id: ModelId,
         loaded: &Arc<Loaded>,
         reason: RestoreReason,
@@ -1458,7 +1502,11 @@ impl Runtime {
             }
             Ok(())
         };
-        if loaded.is_resident() && loaded.engine.is_model_loaded() {
+        if loaded.is_resident()
+            && (loaded.engine.controller().model_ready() || loaded.engine.is_model_loaded())
+        {
+            let _pin = loaded.pin()?;
+            drop(admission);
             return verify_request();
         }
         loaded.set_resident(false);
@@ -1472,6 +1520,8 @@ impl Runtime {
             self.make_room(loaded.estimated_mb, Some(id));
         }
         self.require_admission(loaded.estimated_mb)?;
+        let reservation = admission.reserve(loaded.estimated_mb);
+        let start = Instant::now();
         let reload = if loaded.binding.is_some() {
             loaded.engine.reload_planned_model()
         } else {
@@ -1481,6 +1531,7 @@ impl Runtime {
         if reload.is_err() {
             return cancelled.and(reload);
         }
+        let elapsed_ns = load_elapsed_ns(start);
         let verified = cancelled
             .and_then(|()| {
                 if let Some(key) = &loaded.binding {
@@ -1496,11 +1547,15 @@ impl Runtime {
             }
             return Err(err);
         }
-        loaded.set_resident(true);
+        reservation.publish(|| {
+            loaded.load_ns.store(elapsed_ns, Ordering::Relaxed);
+            loaded.set_resident(true);
+            (id, ())
+        });
         Ok(())
     }
 
-    /// Evict least-recently-used resident models, other than `keep`, until
+    /// Evict idle resident models, other than `keep`, until
     /// `extra_mb` more fits the budget or nothing evictable is left.
     ///
     /// Called with the admission lock held. Best effort: when nothing can
@@ -1527,7 +1582,7 @@ impl Runtime {
         {
             return;
         }
-        candidates.sort_by_key(EvictionCandidate::order);
+        self.order_victims(&mut candidates);
         for victim in candidates {
             if self.can_admit(extra_mb) || victim.unload().is_err() {
                 break;
@@ -1542,6 +1597,22 @@ impl Runtime {
         let governor = self.inner.governor();
         self.admission_ledger()
             .is_ok_and(|ledger| Self::check_admission(&ledger, extra_mb, &governor).allows())
+    }
+
+    fn order_victims(&self, candidates: &mut [EvictionCandidate]) {
+        candidates.sort_by_cached_key(|victim| {
+            let cost = if self.inner.cost_based_eviction {
+                let ns = match victim {
+                    EvictionCandidate::Text(_, entry) => &entry.load_ns,
+                    EvictionCandidate::Image(_, entry) => &entry.load_ns,
+                }
+                .load(Ordering::Relaxed);
+                ns.checked_div(victim.charge()).unwrap_or(u64::MAX)
+            } else {
+                0
+            };
+            (cost, victim.order())
+        });
     }
 
     /// The resident local model used longest ago, other than `keep`.
@@ -1683,11 +1754,13 @@ impl Runtime {
         plan: crate::image::ImageMemoryPlan,
         factory: crate::image::Factory,
     ) -> Result<crate::image::ImageModel> {
-        let _admission = self.inner.admission.lock().unwrap();
-        self.make_room(plan.total_mb, None);
-        self.require_image_admission(plan.total_mb)?;
-        self.register_image("scripted image".into(), plan, factory)
+        let reservation = self.reserve_image(plan.total_mb)?;
+        self.register_image(reservation, "scripted image".into(), plan, factory)
     }
+}
+
+fn load_elapsed_ns(start: Instant) -> u64 {
+    start.elapsed().as_nanos().try_into().unwrap_or(u64::MAX)
 }
 
 enum EvictionCandidate {
@@ -1816,11 +1889,20 @@ pub struct RuntimeBuilder {
     kv_cache: Option<crate::kv::KvCachePolicy>,
     catalog: Arc<Vec<planning::Candidate>>,
     history_capacity: usize,
+    cost_based_eviction: bool,
     config: ControllerConfig,
     settings: Option<Settings>,
 }
 
 impl RuntimeBuilder {
+    /// Prefer evicting idle models with the lowest last successful load time
+    /// per MiB released. Ties use least recent use, the default policy.
+    /// Applies to automatic admission and planned idle reclamation.
+    pub fn cost_based_eviction(mut self, enabled: bool) -> Self {
+        self.cost_based_eviction = enabled;
+        self
+    }
+
     /// Bound pending jobs and their payload bytes on each model controller.
     /// Embedding and reranking requests share this limit until the utility
     /// worker takes them. A full queue returns [crate::Error::Busy].
@@ -1958,6 +2040,8 @@ impl RuntimeBuilder {
                 next_id: AtomicU64::new(0),
                 next_load: AtomicU64::new(1),
                 admission: Mutex::new(()),
+                pending: Mutex::default(),
+                cost_based_eviction: self.cost_based_eviction,
                 evictions: AtomicU64::new(0),
                 decision_reserved_mb: AtomicU64::new(0),
                 decision_models: Mutex::new(Vec::new()),

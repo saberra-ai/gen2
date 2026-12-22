@@ -172,6 +172,24 @@ impl State {
             return Err(Budget);
         }
         let start = Instant::now();
+        #[cfg(all(unix, feature = "backend-llamacpp"))]
+        let bytes = if policy.mapped_disk && size > 0 {
+            let file = std::fs::File::open(&path).map_err(|_| Storage)?;
+            let metadata = file.metadata().map_err(|_| Storage)?;
+            if !metadata.is_file() || metadata.len() != size {
+                return Err(Storage);
+            }
+            let len = usize::try_from(size).map_err(|_| Budget)?;
+            // SAFETY: with_mapped_disk requires immutable published files.
+            // The namespace lock protects lookup, and Gen2 only replaces
+            // whole files. The Bytes owner keeps the mapping alive.
+            let map =
+                unsafe { memmap2::MmapOptions::new().len(len).map(&file) }.map_err(|_| Storage)?;
+            Bytes::from_owner(map)
+        } else {
+            codec::read_limited(&path, size).map_err(|_| Storage)?
+        };
+        #[cfg(not(all(unix, feature = "backend-llamacpp")))]
         let bytes = codec::read_limited(&path, size).map_err(|_| Storage)?;
         let validate = || {
             #[cfg(feature = "snapshot-compression")]
@@ -741,6 +759,27 @@ mod tests {
             &vec![7; size],
         )
         .unwrap()
+    }
+
+    #[cfg(all(unix, feature = "backend-llamacpp"))]
+    #[test]
+    fn mapped_disk_restore_validates_data_and_survives_atomic_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        // SAFETY: only this test writes to the private directory via atomic rename.
+        let policy = unsafe {
+            KvCachePolicy::memory("scope", 128 << 10).with_mapped_disk(root.path(), 128 << 10)
+        };
+        let key = [4; 32];
+        let path = Directory::snapshot(root.path(), "scope", &key);
+        let cache = Cache::new(Some(policy.clone())).unwrap();
+        let original = snapshot();
+        codec::write_to_path(&path, &original).unwrap();
+        let mut state = cache.state.lock();
+        let bytes = state.load_disk(&policy, &key).unwrap().unwrap();
+        codec::write_to_path(&path, b"invalid").unwrap();
+        assert_eq!(bytes, original);
+        assert_eq!(state.load_disk(&policy, &key), Err(KvMiss::Corrupt));
+        assert!(!path.exists());
     }
 
     #[test]

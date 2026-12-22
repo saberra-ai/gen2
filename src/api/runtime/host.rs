@@ -1,6 +1,8 @@
+mod device;
 use super::{Error, Result, Runtime};
 use crate::memory::MemoryGovernor;
 pub use crate::memory::MemoryPressureLevel as Pressure;
+pub use device::{DeviceMonitor, DeviceStatus};
 use serde::Serialize;
 use std::{
     sync::Mutex,
@@ -78,6 +80,7 @@ pub(crate) struct Signals(Mutex<Inputs>);
 
 #[derive(Default, Debug)]
 struct Inputs {
+    device: Option<Observation>,
     latest: Option<Observation>,
     deferrals: Deferrals,
 }
@@ -171,13 +174,29 @@ impl Observation {
     }
 }
 
+impl Inputs {
+    fn observed(&self, now: Instant) -> HostState {
+        let mut state = self.latest.map(|o| o.state(now)).unwrap_or_default();
+        if let Some(device) = self.device {
+            let observed = device.state(now);
+            state.pressure = state.pressure.max(observed.pressure);
+            state.thermal = state.thermal.max(observed.thermal);
+            state.power_saving = state.power_saving.max(observed.power_saving);
+            state.cooling_down |= observed.cooling_down;
+        }
+        state
+    }
+}
+
 impl Signals {
     #[cfg(feature = "backend-llamacpp")]
     pub(crate) fn allows_resident_reuse(&self) -> bool {
-        let inputs = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        inputs
-            .latest
-            .is_none_or(|sample| sample.state(Instant::now()).schedule().prewarm_allowed)
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .observed(Instant::now())
+            .schedule()
+            .prewarm_allowed
     }
 
     pub(crate) fn allows_local_start(&self) -> bool {
@@ -249,7 +268,10 @@ impl Signals {
         let Ok(mut inputs) = self.0.try_lock() else {
             return false;
         };
-        let latest = &mut inputs.latest;
+        Self::record(&mut inputs.latest, sample, now)
+    }
+
+    fn record(latest: &mut Option<Observation>, sample: HostSignals, now: Instant) -> bool {
         if !sample.recent(now)
             || latest.is_some_and(|prev| prev.sample.observed_at >= sample.observed_at)
         {
@@ -274,7 +296,7 @@ impl Signals {
     fn snapshot(&self, now: Instant) -> (HostState, Deferrals, Instant) {
         let inputs = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let now = now.max(Instant::now());
-        let mut state = inputs.latest.map(|o| o.state(now)).unwrap_or_default();
+        let mut state = inputs.observed(now);
         let mut deferrals = inputs.deferrals;
         deferrals.advance(now);
         state.paused |= deferrals.active.is_some();

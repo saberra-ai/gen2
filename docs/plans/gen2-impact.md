@@ -1,5 +1,7 @@
 # Gen2 priorities after the 1.0 API
 
+For the current scope and ratings, use the [engineering matrix](engineering-matrix.md). This page records the earlier pass.
+
 The [implementation plan](embedded-inference-roadmap.md) puts the execution
 planner in charge of model selection, admission and scheduling. This pass
 covers the work estimated at **difficulty 5/10 or below** against

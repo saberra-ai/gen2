@@ -1,0 +1,12 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "0.1.0",
+  "FriendlyName": "Gen2",
+  "Description": "Local GGUF generation for Blueprints.",
+  "Category": "AI",
+  "Modules": [
+    { "Name": "Gen2Runtime", "Type": "Runtime", "LoadingPhase": "Default",
+      "PlatformAllowList": ["Mac", "Linux"] }
+  ]
+}

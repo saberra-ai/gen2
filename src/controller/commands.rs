@@ -1111,6 +1111,14 @@ fn attach_user_turn(
         if chat.one_shot() {
             puller.0.discard_after_turn();
         }
+        #[cfg(feature = "llama-dflash2")]
+        if let Some(per_token) = chat
+            .slot
+            .as_ref()
+            .and_then(crate::planning::Slot::draft_baseline)
+        {
+            puller.0.set_draft_baseline(per_token);
+        }
         #[cfg(feature = "llama-prompt-lookup")]
         if let Some(plan) = lookup {
             if !chat.one_shot() {

@@ -183,6 +183,38 @@ macro(gen2_edit_metal)
 
 ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     return ggml_metal_device_get_library(dev);]=])
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        file(READ "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/native-revision" native_revision)
+        string(SHA256 archive_revision "${native_revision}-${GEN2_PRECOMPILE_METAL}-${GEN2_METAL_SHORT_PREFILL}")
+        string(SUBSTRING "${archive_revision}" 0 16 archive_revision)
+        configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/metal-archive.h" metal-archive.h @ONLY)
+        gen2_replace([=[    NSLock * lock;
+};]=] [=[    NSLock * lock;
+    id<MTLBinaryArchive> archive;
+    NSURL * archive_url;
+    bool archive_dirty;
+    bool trace;
+};
+
+#include "metal-archive.h"]=])
+        gen2_replace([=[                lib = ggml_metal_library_init_uncached(dev);]=]
+                     [=[                bool trace = gen2_metal_flag("GEN2_METAL_TRACE");
+                int64_t start = trace ? ggml_time_us() : 0;
+                lib = ggml_metal_library_init_uncached(dev);
+                if (lib) {
+                    lib->trace = trace;
+                    if (trace) fprintf(stderr, "GEN2_METAL library %s %lld us\n",
+                            lib->single_library ? "precompiled" : "source", ggml_time_us() - start);
+                    gen2_archive_open(lib);
+                }]=])
+        gen2_replace("    ggml_metal_pipelines_free(lib->pipelines);"
+                     [=[    gen2_metal_archive_save(lib);
+    [lib->archive release];
+    [lib->archive_url release];
+    ggml_metal_pipelines_free(lib->pipelines);]=])
+        gen2_replace("[device newComputePipelineStateWithFunction:mtl_function error:&error]"
+                     "gen2_metal_pipeline(lib, device, mtl_function, &error)")
+    endif()
     if(GEN2_PRECOMPILE_METAL)
         gen2_replace([=[    // shared MTLCompileOptions preprocessor macros (matches the build-time defines)]=] [=[
     if (@available(macOS 14.0, *)) {
@@ -215,6 +247,53 @@ macro(gen2_edit_gguf)
     gen2_replace("std::vector<T> value;" "gen2_vocab::input<T> value;")
     gen2_replace("kv.emplace_back(key, value);\n    } else {" "kv.emplace_back(key, std::move(value));\n    } else {")
     gen2_replace("ctx->kv.emplace_back(key, tmp);" "ctx->kv.emplace_back(key, std::move(tmp));")
+endmacro()
+
+macro(gen2_edit_prefetch)
+    gen2_replace([=[#include "llama-model-loader.h"]=] [=[#include "llama-model-loader.h"
+#include <charconv>
+#include <cstdlib>]=])
+    gen2_replace("        mappings.reserve(files.size());" [=[        int layers = -1;
+        if (prefetch && use_mmap) {
+            if (const char * value = std::getenv("GEN2_PREFETCH_LAYERS")) {
+                const char * end = value + std::strlen(value);
+                auto count = std::from_chars(value, end, layers);
+                if (count.ec != std::errc{} || count.ptr != end || layers < 0) {
+                    layers = -1;
+                }
+            }
+        }
+        mappings.reserve(files.size());]=])
+    gen2_replace("const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;"
+                 "const size_t prefetch_size = layers < 0 && prefetch && use_mmap ? -1 : 0;")
+    gen2_replace("            mmaps_used.emplace_back(mapping->size(), 0);" [=[            if (layers >= 0 && !is_numa) {
+                llama_memory_ranges ranges;
+                if (layers > 0) {
+                    for (const auto & [name, w] : weights_map) {
+                        if (w.idx != idx || name.compare(0, 4, "blk.") != 0) continue;
+                        int layer = -1;
+                        const char * end = name.data() + name.size();
+                        auto part = std::from_chars(name.data() + 4, end, layer);
+                        if (part.ec != std::errc{} || part.ptr == end || *part.ptr != '.' ||
+                                layer < 0 || layer >= layers || lazy.has(w.tensor)) continue;
+                        ranges.push_back({static_cast<const char *>(mapping->addr()) + w.offs, ggml_nbytes(w.tensor)});
+                    }
+                }
+                if (const char * trace = std::getenv("GEN2_METAL_TRACE"); trace && strcmp(trace, "1") == 0) {
+                    fprintf(stderr, "GEN2_METAL prefetch file=%u layers=%d tensors=%zu\n", idx, layers, ranges.size());
+                }
+                llama_prefetch(std::move(ranges));
+            }
+            mmaps_used.emplace_back(mapping->size(), 0);]=])
+endmacro()
+
+macro(gen2_edit_graph_reuse)
+    # A rejected graph is reset before use. Only the diagnostic pass needs
+    # to enumerate the remaining incompatible inputs.
+    gen2_replace("        const bool cur = input->can_reuse(params);" [=[        const bool cur = input->can_reuse(params);
+        if (!cur && debug == 0) {
+            return false;
+        }]=])
 endmacro()
 
 macro(gen2_edit_vocab)
@@ -292,6 +371,11 @@ macro(gen2_edit_metal_registry)
 endmacro()
 
 macro(gen2_edit_metal_graph)
+    gen2_replace("void ggml_metal_free(ggml_metal_t ctx) {"
+                 [=[extern void gen2_metal_archive_save(ggml_metal_library_t lib);
+
+void ggml_metal_free(ggml_metal_t ctx) {
+    gen2_metal_archive_save(ctx->lib);]=])
     gen2_replace("enum ggml_status ggml_metal_graph_compute("
                  "static enum ggml_status gen2_metal_submit(")
     string(APPEND content [=[
@@ -339,6 +423,8 @@ function(gen2_apple)
         configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/macos-vocab.h" macos-vocab.h COPYONLY)
         gen2_derive(ggml-base gguf.cpp gen2-gguf.cpp gen2_edit_gguf)
         gen2_derive(llama llama-vocab.cpp gen2-vocab.cpp gen2_edit_vocab)
+        gen2_derive(llama llama-model-loader.cpp gen2-model-loader.cpp gen2_edit_prefetch)
+        gen2_derive(llama llama-graph.cpp gen2-graph.cpp gen2_edit_graph_reuse)
         set(GEN2_MAPPED_VOCAB ON CACHE INTERNAL "Map large vocabulary tables")
     endif()
     if(GEN2_METAL_SHORT_PREFILL)

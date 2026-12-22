@@ -10,6 +10,7 @@ include = [
     "apple.cmake",
     "short-prefill.metal",
     "macos-vocab.h",
+    "metal-archive.h",
     "native-revision",
     "LICENSE-MIT",
     "/llama.cpp/common/parsers/sources.cmake",

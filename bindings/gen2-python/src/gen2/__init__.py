@@ -12,6 +12,7 @@ from weakref import finalize
 
 _OK, _PENDING, _EVENT, _DONE, _SHORT, _IDLE, _BUSY = range(7)
 _WAIT, _SESSION, _GREEDY, _MESSAGE, _OPENING, _INVOCATION, _DETAILS = (1 << i for i in range(7))
+_MEDIA = 1 << 8
 _CURRENT = object()
 _FINISH = ("stop", "length", "tool_call", "cancelled", "content_filter")
 _FAILURE_KINDS = (
@@ -114,7 +115,7 @@ class Gen2:
             name = "gen2_v1_" + name
             if feature is not None:
                 if features is None:
-                    if feature in (_INVOCATION, _DETAILS) or not hasattr(native, name):
+                    if feature in (_INVOCATION, _DETAILS, _MEDIA) or not hasattr(native, name):
                         return
                 elif not features & feature:
                     return
@@ -143,6 +144,18 @@ class Gen2:
         bind("invocation", handle, feature=_INVOCATION)
         bind("cancel_invocation", handle, c.c_uint64, feature=_INVOCATION)
         bind("error_details", *output, feature=_DETAILS)
+        bind("open_projector", c.c_char_p, c.c_char_p, c.c_uint64, c.c_uint32, feature=_MEDIA)
+        bind("start_media", handle, c.c_char_p, c.c_char_p, c.POINTER(c.c_float), c.c_size_t,
+             c.c_uint32, c.c_uint32, feature=_MEDIA)
+
+    def open_projector(self, model, projector, *, budget_mb=4096, context=4096):
+        """Plan one trusted local model and projector together."""
+        if not hasattr(self._native, "gen2_v1_open_projector"):
+            raise NotImplementedError("This library lacks media support")
+        result = self._native.gen2_v1_open_projector(
+            _encode(os.fspath(model)), _encode(os.fspath(projector)),
+            _positive(budget_mb, 64), _positive(context, 32))
+        return Conversation(self._native, _check(self._native, result, "open_projector"))
 
     def open(self, source, *, budget_mb=4096, context=2048):
         """Open a trusted GGUF path or a local catalog dictionary."""
@@ -195,6 +208,11 @@ class Conversation:
             if result.code == _DONE and record.get("finish") in _FINISH and "text" not in record:
                 return record
             if result.code == _EVENT and isinstance(record.get("text"), str) and "finish" not in record:
+                return record
+            if (result.code == _EVENT and "finish" not in record and "text" not in record
+                    and isinstance(record.get("speech"), list) and 0 < len(record["speech"]) <= 4096
+                    and type(record.get("sample_rate")) is int and record["sample_rate"] > 0
+                    and all(type(x) in (float, int) for x in record["speech"])):
                 return record
             raise Gen2Error("invalid stream event", -3)
         if operation == "preparation" and "version" not in record:
@@ -276,6 +294,22 @@ class Conversation:
         if not hasattr(self._native, "gen2_v1_start_greedy"):
             raise NotImplementedError("This Gen2 library lacks greedy turns")
         return _check(self._native, self._native.gen2_v1_start_greedy(*args, budget), "start_greedy")
+
+    def start_media(self, prompt=None, tokens=128, *, image=None, pcm=None, mode="answer"):
+        """Start a greedy media turn. Poll for text or speech events and a terminal record."""
+        if not hasattr(self._native, "gen2_v1_start_media"):
+            raise NotImplementedError("This library lacks media support")
+        if mode not in ("answer", "transcribe", "speak"):
+            raise ValueError("Expected answer, transcribe or speak")
+        count = 0 if pcm is None else len(pcm)
+        if pcm is not None and not 320 <= count <= 192 * 16000:
+            raise ValueError("Expected 20 ms to 192 s of mono 16 kHz PCM")
+        buf = None if pcm is None else (c.c_float * count)(*pcm)
+        result = self._native.gen2_v1_start_media(
+            self._handle, None if prompt is None else _encode(prompt),
+            None if image is None else _encode(os.path.abspath(image)), buf, count,
+            ("answer", "transcribe", "speak").index(mode), _positive(tokens, 32))
+        _check(self._native, result, "start_media")
 
     def poll(self):
         """Return a text or finish event, or None while inference is pending."""

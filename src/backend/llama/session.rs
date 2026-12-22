@@ -164,7 +164,7 @@ impl<'a> DepCtx<'a> {
         cancel: &AtomicBool,
         phase: NativePhase,
     ) -> Result<(), ExecError> {
-        self.submit(batch, cancel, phase, false)
+        self.submit(batch, cancel, phase, false, None)
     }
 
     fn submit(
@@ -173,6 +173,7 @@ impl<'a> DepCtx<'a> {
         cancel: &AtomicBool,
         phase: NativePhase,
         checkpoints: bool,
+        thread_limit: Option<NonZeroUsize>,
     ) -> Result<(), ExecError> {
         ExecError::check_cancelled(cancel)?;
         let result = super::timed_submission(phase, |timing| {
@@ -182,11 +183,14 @@ impl<'a> DepCtx<'a> {
             } else {
                 None
             };
-            let result = match self {
-                Self::Plain { ctx, cpu, .. } if *cpu || checkpoints => {
+            let result = match (&mut *self, thread_limit) {
+                (Self::Plain { ctx, cpu: true, .. }, Some(limit)) => {
+                    ctx.decode_limited(batch, cancel, limit)
+                }
+                (Self::Plain { ctx, cpu, .. }, _) if *cpu || checkpoints => {
                     ctx.decode_cancellable(batch, cancel)
                 }
-                _ => self.deref_mut().decode(batch),
+                (ctx, _) => ctx.deref_mut().decode(batch),
             };
             (result, submitted)
         });
@@ -584,10 +588,15 @@ impl TextPrefill {
                 cancel,
                 NativePhase::Prefill,
                 metal && batch == Batch::GraphCheckpoints,
+                match batch {
+                    Batch::Thermal(limit) => Some(limit),
+                    _ => None,
+                },
             )?;
             // Bound speculative work between yields. Ordinary aligned capture
             // needs one synchronization to measure the complete prefix.
             if metal
+                && batch != Batch::GraphCheckpoints
                 && (end < self.tokens.len() || measure)
                 && self
                     .capture
@@ -1939,28 +1948,33 @@ impl Session {
         // as `syntax error: System role not supported`. The probe lets
         // us route around that by folding system into the first user
         // message instead.
-        let mut bos_decoder = encoding_rs::UTF_8.new_decoder();
-        let mut eos_decoder = encoding_rs::UTF_8.new_decoder();
-        let chat_template = ChatTemplate::new(
-            bundle
-                .model
-                .chat_template(None)
-                .map_err(|e| ExecError::Other(e.into()))?
-                .to_string()
-                .map_err(|e| ExecError::Other(e.into()))?,
-            Some(TokenizerConfigToken::String(
-                bundle
-                    .model
-                    .token_to_piece(bundle.model.token_bos(), &mut bos_decoder, true, None)
-                    .map_err(|e| ExecError::Other(e.into()))?,
-            )),
-            Some(TokenizerConfigToken::String(
-                bundle
-                    .model
-                    .token_to_piece(bundle.model.token_eos(), &mut eos_decoder, true, None)
-                    .map_err(|e| ExecError::Other(e.into()))?,
-            )),
-        );
+        let chat_template = bundle
+            .chat_template
+            .get_or_try_init(|| -> Result<ChatTemplate, ExecError> {
+                let mut bos_decoder = encoding_rs::UTF_8.new_decoder();
+                let mut eos_decoder = encoding_rs::UTF_8.new_decoder();
+                Ok(ChatTemplate::new(
+                    bundle
+                        .model
+                        .chat_template(None)
+                        .map_err(|e| ExecError::Other(e.into()))?
+                        .to_string()
+                        .map_err(|e| ExecError::Other(e.into()))?,
+                    Some(TokenizerConfigToken::String(
+                        bundle
+                            .model
+                            .token_to_piece(bundle.model.token_bos(), &mut bos_decoder, true, None)
+                            .map_err(|e| ExecError::Other(e.into()))?,
+                    )),
+                    Some(TokenizerConfigToken::String(
+                        bundle
+                            .model
+                            .token_to_piece(bundle.model.token_eos(), &mut eos_decoder, true, None)
+                            .map_err(|e| ExecError::Other(e.into()))?,
+                    )),
+                ))
+            })?
+            .clone();
 
         let has_system = messages.iter().any(|m| m.role == "system");
         if !has_system && !merged_prompt.trim().is_empty() {

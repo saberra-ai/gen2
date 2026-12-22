@@ -1,10 +1,7 @@
 //! `SessionTokenizer` adapter for llama-cpp.
 //!
-//! Built per-session because `ChatTemplate` is session-scoped (persona +
-//! settings influence template selection). Wraps the bundle's model and the
-//! session's chat template so the generic truncation driver in
-//! [`crate::session_rt::truncate`] can count tokens identically to the
-//! pre-refactor inline code.
+//! Sessions share the model's compiled template. Rendering and token counting
+//! still use each session's messages, tools and thinking policy.
 
 use std::sync::Arc;
 

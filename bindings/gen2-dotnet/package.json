@@ -1,0 +1,7 @@
+{
+  "name": "ai.saberra.gen2",
+  "version": "0.1.0",
+  "displayName": "Gen2 local inference",
+  "unity": "2021.3",
+  "description": "Streaming Gen2 sessions. Supply the matching gen2_ffi native plug-in for each target."
+}

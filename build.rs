@@ -1,5 +1,17 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if let Ok(os) = std::env::var("CARGO_CFG_TARGET_OS")
+        && matches!(os.as_str(), "macos" | "ios")
+    {
+        println!("cargo:rerun-if-changed=src/api/runtime/host/device.m");
+        cc::Build::new()
+            .file("src/api/runtime/host/device.m")
+            .compile("gen2_device");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+        if os == "macos" {
+            println!("cargo:rustc-link-lib=framework=IOKit");
+        }
+    }
     if cfg!(feature = "backend-llamacpp")
         && let Ok(revision) = std::env::var("DEP_LLAMA_GEN2_REVISION")
         && revision.len() == 40

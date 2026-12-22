@@ -54,6 +54,17 @@ fn host_veto(host: HostState) -> bool {
 }
 
 impl DraftPlan {
+    #[cfg(feature = "llama-dflash2")]
+    pub(crate) fn ordinary_baseline(&self) -> Option<Duration> {
+        // Whole-reply profiles don't isolate a token cost. Keep comparison
+        // trials and decisions driven by other objectives at their fixed width.
+        (self.choice == Speculation::DFlash2
+            && self.reason == DraftReason::Completion
+            && self.review.is_none_or(|review| review.reply_cap.is_none())
+            && !self.costs.ordinary.per_token.is_zero())
+        .then_some(self.costs.ordinary.per_token)
+    }
+
     pub(crate) fn trial(
         choice: Speculation,
         host: HostState,
@@ -151,6 +162,23 @@ impl DraftRequest {
 }
 
 impl DraftCosts {
+    /// First output length where the drafted linear forecast is strictly faster.
+    /// Excludes power, latency targets and calibration eligibility.
+    pub fn break_even_tokens(&self) -> Option<u32> {
+        let (a, b) = (self.ordinary, self.drafted);
+        if b.first_visible < a.first_visible {
+            return Some(1);
+        }
+        let saving = a.per_token.checked_sub(b.per_token)?.as_nanos();
+        let setup = (b.first_visible - a.first_visible).as_nanos();
+        let tokens = u32::try_from(setup.checked_div(saving)?)
+            .ok()?
+            .checked_add(2)?;
+        a.completion(tokens, Duration::ZERO)?;
+        b.completion(tokens, Duration::ZERO)?;
+        Some(tokens)
+    }
+
     pub(crate) fn plan(
         self,
         host: HostState,
@@ -253,7 +281,36 @@ mod tests {
             expected_output_tokens: 20,
             first_visible_target: None,
         };
+        assert_eq!(costs.break_even_tokens(), Some(6));
+        let mut flat = costs;
+        flat.ordinary.per_token = flat.drafted.per_token;
+        assert_eq!(flat.break_even_tokens(), None);
+        flat.drafted.first_visible = Duration::ZERO;
+        assert_eq!(flat.break_even_tokens(), Some(1));
+        flat.drafted.first_visible = Duration::MAX;
+        flat.drafted.per_token = Duration::ZERO;
+        assert_eq!(flat.break_even_tokens(), None);
         let normal = HostState::default();
+        #[cfg(feature = "llama-dflash2")]
+        {
+            let clock = std::sync::Arc::new(crate::planning::ControllerClock::default());
+            let decision = costs.plan(normal, Some(6), None, None);
+            clock
+                .draft
+                .set(Box::new(DraftRequest::new(decision)))
+                .unwrap();
+            let mut slot = clock.acquire().unwrap();
+            assert_eq!(slot.draft_baseline(), Some(costs.ordinary.per_token));
+            assert!(slot.decode().is_none());
+            assert_eq!(
+                costs.plan(normal, Some(5), None, None).ordinary_baseline(),
+                None
+            );
+            assert_eq!(
+                DraftPlan::trial(Speculation::DFlash2, normal, Some(6), None).ordinary_baseline(),
+                None
+            );
+        }
         let plan = costs.plan(normal, Some(5), None, None);
         assert_eq!(plan.ordinary_time, plan.drafted_time);
         assert_eq!(plan.choice, Speculation::Off);

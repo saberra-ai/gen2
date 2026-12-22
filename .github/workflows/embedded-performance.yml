@@ -1,0 +1,73 @@
+name: Embedded performance
+on:
+  workflow_dispatch:
+    inputs:
+      soak:
+        description: Run the full three-day soak on a dedicated runner
+        type: boolean
+        default: false
+  schedule:
+    - cron: '15 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gen2-device-benchmarks
+  cancel-in-progress: false
+
+jobs:
+  comparison:
+    if: github.ref == 'refs/heads/main' && vars.GEN2_DEVICE_LAB == 'enabled'
+    runs-on: [self-hosted, gen2-bench]
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Exercise the exact local backend and approved models
+        shell: bash
+        run: |
+          set -eu
+          : "${PIO_TEST_MODEL:?set a pinned local GGUF on the runner}"
+          : "${GEN2_LFM3_MODEL:?set a pinned local LFM3 text GGUF on the runner}"
+          : "${GEN2_BASELINE:?set a path to the reviewed baseline outside the checkout}"
+          cargo build --offline --locked --release --manifest-path bindings/gen2-ffi/Cargo.toml
+          export GEN2_HOME="$RUNNER_TEMP/gen2"
+          case "$(uname -s)" in
+            Darwin) suffix=dylib ;;
+            Linux) suffix=so ;;
+            *) exit 1 ;;
+          esac
+          export GEN2_LIBRARY="$PWD/bindings/gen2-ffi/target/release/libgen2_ffi.$suffix"
+          ./gen2 doctor
+          mkdir -p target/evidence
+          ./gen2 matrix --model "$PIO_TEST_MODEL" --model "$GEN2_LFM3_MODEL" \
+            --rounds 10 --output target/evidence/current.json
+          ./gen2 bench --suite parity --model "$GEN2_LFM3_MODEL" --output target/parity
+          ./gen2 bench --suite memory --output target/memory
+          ./gen2 bench --suite cancellation --output target/cancel
+          ./gen2 compare "$GEN2_BASELINE" target/evidence/current.json --limit 10
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: measured-device-profile
+          path: target/evidence/current.json
+  soak:
+    needs: comparison
+    if: inputs.soak || (github.event_name == 'schedule' && vars.GEN2_WEEKLY_SOAK == 'enabled')
+    runs-on: [self-hosted, gen2-bench]
+    timeout-minutes: 4450
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Audit owners and memory through 72 continuous hours
+        run: ./gen2 bench --suite soak --duration 72h --output target/soak
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sustained-memory-audit
+          path: target/soak/records.jsonl

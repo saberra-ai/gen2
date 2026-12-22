@@ -424,3 +424,14 @@ The C and C++ tests use POSIX threads. Physical mobile operation is
 unverified. Each handle uses one model. Version 1 omits persistent
 sessions, callbacks, multimodal inputs, tools and separate draft models.
 It disables reasoning for text turns.
+
+## Local audio and images
+
+Check the media feature bit before resolving `gen2_v1_open_projector` and
+`gen2_v1_start_media`. Supply trusted local model and projector paths, then
+explain, load and create sessions as usual. The [header](include/gen2.h)
+defines input bounds and supported combinations. The caller owns the input
+buffers through the call. Keep referenced image files available for the
+turn. Poll through the finish event and size the output buffer for speech
+events, which carry a float array and sample rate. Cancel and close use the
+same handles as text. See the [Python example](../../examples/local_voice.py).

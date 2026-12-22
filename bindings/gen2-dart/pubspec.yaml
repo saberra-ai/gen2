@@ -1,0 +1,7 @@
+name: gen2
+description: Local Gen2 inference over the native v1 ABI for Dart and Flutter.
+version: 0.1.0
+environment:
+  sdk: '>=3.2.0 <4.0.0'
+dependencies:
+  ffi: ^2.1.0

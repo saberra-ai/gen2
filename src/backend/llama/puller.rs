@@ -27,6 +27,8 @@ use std::sync::{Arc, Weak};
 struct DraftDecode {
     #[cfg(feature = "llama-dflash2")]
     enabled: bool,
+    #[cfg(feature = "llama-dflash2")]
+    feedback: Option<super::dflash2::DraftFeedback>,
     queued: VecDeque<LlamaToken>,
     // Already sampled, but outside the verified KV prefix.
     correction: Option<LlamaToken>,
@@ -97,18 +99,20 @@ impl ReplyDecoder {
     fn from_spec(spec: &GenSpec, bundle: &ModelBundle) -> Self {
         match spec.output_mode {
             OutputMode::Text => {
-                let extra_end = if bundle.meta.architecture.as_deref() == Some("lfm3") {
-                    bundle
-                        .model
-                        .str_to_token("<|text_end|>", AddBos::Never)
-                        .ok()
-                        .and_then(|tokens| match tokens.as_slice() {
-                            [token] => Some(*token),
-                            _ => None,
-                        })
-                } else {
-                    None
-                };
+                let extra_end = *bundle.text_end.get_or_init(|| {
+                    if bundle.meta.architecture.as_deref() == Some("lfm3") {
+                        bundle
+                            .model
+                            .str_to_token("<|text_end|>", AddBos::Never)
+                            .ok()
+                            .and_then(|tokens| match tokens.as_slice() {
+                                [token] => Some(*token),
+                                _ => None,
+                            })
+                    } else {
+                        None
+                    }
+                });
                 Self::Text { extra_end }
             }
             mode => Self::StartSpeech {
@@ -553,6 +557,14 @@ impl TokenPuller {
     ) -> Result<(), ExecError> {
         use super::session::DepCtx;
         use std::time::Instant;
+        let limit = self.block.feedback.as_ref().map_or(usize::MAX, |f| f.limit);
+        if limit == 0 {
+            // Keep the anchor protocol and target feature injection intact.
+            // Verified tokens and any correction still drain in order.
+            return self.decode_single(anchor);
+        }
+        let mut scratch = None;
+        let draft = draft.or_else(|| self.block.feedback.as_ref().map(|_| &mut scratch));
         let draft_model = self
             .bundle
             .draft
@@ -595,6 +607,7 @@ impl TokenPuller {
                     }
                 })?;
         let drafted = proposed.len();
+        proposed.truncate(limit);
         if let Some(limit) = self.max_tokens {
             proposed.truncate(limit.saturating_sub(self.produced));
         }
@@ -613,10 +626,6 @@ impl TokenPuller {
         self.block.drafted = self.block.drafted.saturating_add(drafted as u32);
         // Verification covers batch construction, target decode, sampling and rollback.
         let verification = timing.map(|(stats, us)| (stats, us, std::time::Instant::now()));
-        #[cfg(feature = "llama-dflash2")]
-        if self.block.enabled {
-            self.batch = LlamaBatch::new(proposed.len() + 1, 1);
-        }
         self.batch.clear();
         self.batch
             .add(anchor, self.cur_pos, &[0], true)
@@ -685,6 +694,10 @@ impl TokenPuller {
                 proposal_us,
                 verification_us,
             );
+            #[cfg(feature = "llama-dflash2")]
+            if let Some(feedback) = &mut self.block.feedback {
+                feedback.observe(accepted, proposal_us.saturating_add(verification_us));
+            }
             #[cfg(feature = "llama-prompt-lookup")]
             if let Some(lookup) = &mut self.lookup {
                 lookup.record_block(
@@ -967,6 +980,9 @@ impl TokenPuller {
     #[cfg(feature = "llama-dflash2")]
     pub(crate) fn enable_dflash2(&mut self, enabled: bool) {
         self.block.enabled = enabled;
+        if enabled && let Some(draft) = &self.bundle.draft {
+            self.batch = LlamaBatch::new(draft.config.max_tokens + 1, 1);
+        }
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_from_session(
@@ -1178,20 +1194,23 @@ impl TokenPuller {
                 continue;
             }
 
-            let bytes = match self
-                .bundle
-                .model
-                .token_to_piece_bytes(token, 32, true, None)
-            {
-                Ok(b) => b,
-                Err(e) => {
-                    self.emit_final_stats();
-                    self.filter.push_err(ExecError::Other(e.into()));
-                    continue;
-                }
-            };
-            let mut out = String::with_capacity(32);
-            let _ = self.utf8_decoder.decode_to_string(&bytes, &mut out, false);
+            if self.cancel.load(Ordering::Acquire) {
+                self.finish_reply(TokenEvent::Stopped);
+                continue;
+            }
+            let out =
+                match self
+                    .bundle
+                    .model
+                    .token_to_piece(token, &mut self.utf8_decoder, true, None)
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.emit_final_stats();
+                        self.filter.push_err(ExecError::Other(e.into()));
+                        continue;
+                    }
+                };
 
             if self.first_token_us.is_none() {
                 self.first_token_us = Some((ggml_time_us() as u64).saturating_sub(self.start_us));
@@ -1235,6 +1254,18 @@ impl crate::backend::traits::TokenPullerDyn for TokenPuller {
             return None;
         }
         super::SpareContext::reset(self.ctx_cell.take()?)
+    }
+
+    #[cfg(feature = "llama-dflash2")]
+    fn set_draft_baseline(&mut self, per_token: std::time::Duration) {
+        if self.block.enabled
+            && let Some(draft) = &self.bundle.draft
+        {
+            self.block.feedback = Some(super::dflash2::DraftFeedback::new(
+                per_token,
+                draft.config.max_tokens,
+            ));
+        }
     }
 
     fn discard_after_turn(&mut self) {
@@ -1344,4 +1375,24 @@ fn dflash_full_match_samples_after_verified_prefix() {
     assert!(block.verify_token(token, token, false));
     assert_eq!(block.next_action(), DraftNext::Verified(token));
     assert_eq!(block.next_action(), DraftNext::Sample);
+}
+
+#[test]
+#[ignore = "requires PIO_TEST_MODEL pointing to Qwen3 0.6B"]
+fn long_native_token_pieces_reach_the_decoder_intact() {
+    use llama_cpp_2::model::{LlamaModel, params::LlamaModelParams};
+    let backend = super::engine::get_backend().unwrap();
+    let params = LlamaModelParams::default().with_vocab_only(true);
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let model = LlamaModel::load_from_file(&backend, path, &params).unwrap();
+    let text = " ".repeat(64);
+    let tokens = model.str_to_token(&text, AddBos::Never).unwrap();
+    assert_eq!(tokens.len(), 1);
+    let mut decoder = UTF_8.new_decoder();
+    assert_eq!(
+        model
+            .token_to_piece(tokens[0], &mut decoder, true, None)
+            .unwrap(),
+        text
+    );
 }

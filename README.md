@@ -6,6 +6,8 @@ cheap handle you can clone, a `Session` is conversation state you own, and a
 generation options in; structured, streamable output out. Backends today are
 llama.cpp, mistral.rs, MLX, LiteRT-LM, or an OpenAI-compatible endpoint.
 
+[Install and inspect Gen2](docs/operations.md) · [Bindings](bindings/README.md) · [Examples](examples/README.md) · [Handbook](docs/site/index.md) · [Engineering matrix](docs/plans/engineering-matrix.md)
+
 [Embed offline text generation](docs/embedded-runtime.md) with a local catalog,
 inspectable plans, bounded scheduling and persistent conversations.
 For strict JSON and tool proposals, [stream a checked result](docs/embedded-runtime.md#stream-a-checked-result).

@@ -324,6 +324,10 @@ pub trait TokenPullerDyn {
     /// omit work needed only for a subsequent turn.
     fn discard_after_turn(&mut self) {}
 
+    #[cfg(feature = "llama-dflash2")]
+    #[doc(hidden)]
+    fn set_draft_baseline(&mut self, _per_token: std::time::Duration) {}
+
     /// Preserve committed tokens and roll back any undelivered proposal suffix.
     #[cfg(feature = "llama-prompt-lookup")]
     #[doc(hidden)]

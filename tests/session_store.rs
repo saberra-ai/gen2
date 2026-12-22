@@ -335,3 +335,37 @@ fn cleanup_failure_after_clear_never_reauthorizes_old_writers() {
     assert_eq!(store.hot_len(), 0);
     assert!(snapshot_paths(root.path()).is_empty());
 }
+
+#[test]
+fn priority_preparation_preserves_saved_history_and_limits_hot_slots() {
+    let root = tempfile::tempdir().unwrap();
+    let limits = SessionStoreLimits {
+        max_hot_sessions: 1,
+        ..Default::default()
+    };
+    let store = SessionStore::open(root.path(), "threads", limits).unwrap();
+    for key in ["high", "low"] {
+        let mut chat = store.session(key).unwrap();
+        chat.session_mut().push_user(key);
+        chat.save().unwrap();
+    }
+    store.trim_hot(0);
+    assert!(!store.prewarm("unknown", 10).unwrap());
+    assert_eq!(store.hot_len(), 0);
+    assert!(store.prewarm("high", 10).unwrap());
+    assert!(!store.prewarm("low", 1).unwrap());
+    let mut active = store.session_with_priority("high", 10).unwrap();
+    active.session_mut().push_user("not saved");
+    assert_eq!(store.hot_len(), 1);
+    assert!(!store.prewarm("low", 1).unwrap());
+    drop(active);
+    let saved = store.session_with_priority("high", 10).unwrap();
+    assert_eq!(saved.session().messages().len(), 1);
+    assert!(store.prewarm("low", 10).unwrap());
+    store.trim_hot(0);
+    assert_eq!(saved.session().messages()[0].text(), "high");
+    assert_eq!(
+        store.session("low").unwrap().session().messages()[0].text(),
+        "low"
+    );
+}

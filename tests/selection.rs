@@ -1349,7 +1349,8 @@ mod measured_memory {
         assert_eq!(rechecked.selected(), None);
         assert!(matches!(
             blocked.generate("Say hello."),
-            Err(gen2::Error::InvalidRequest(_))
+            Err(gen2::Error::Admission(refusal))
+                if refusal.reasons().contains(&Reason::MeasuredMemoryLimit)
         ));
         assert_eq!(
             rechecked.candidates[1].reasons,

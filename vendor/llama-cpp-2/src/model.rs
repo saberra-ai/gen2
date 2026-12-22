@@ -408,18 +408,20 @@ impl LlamaModel {
         special: bool,
         lstrip: Option<NonZeroU16>,
     ) -> Result<String, TokenToStringError> {
-        let bytes = match self.token_to_piece_bytes(token, 8, special, lstrip) {
-            // when there is insufficient space `token_to_piece` will return a negative number with the size that would have been returned
-            // https://github.com/abetlen/llama-cpp-python/blob/c37132bac860fcc333255c36313f89c4f49d4c8d/llama_cpp/llama_cpp.py#L3461
-            Err(TokenToStringError::InsufficientBufferSpace(i)) => self.token_to_piece_bytes(
-                token,
-                (-i).try_into().expect("Error buffer size is positive"),
-                special,
-                lstrip,
-            ),
-            x => x,
-        }?;
-        Ok(decode_piece(decoder, &bytes))
+        let mut scratch = [0; 32];
+        match self.write_token_piece(token, &mut scratch, special, lstrip) {
+            Ok(len) => Ok(decode_piece(decoder, &scratch[..len])),
+            Err(TokenToStringError::InsufficientBufferSpace(size)) => {
+                let bytes = self.token_to_piece_bytes(
+                    token,
+                    size.unsigned_abs() as usize,
+                    special,
+                    lstrip,
+                )?;
+                Ok(decode_piece(decoder, &bytes))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Raw token decoding to bytes, use if you want to handle the decoding model output yourself
@@ -444,8 +446,24 @@ impl LlamaModel {
         special: bool,
         lstrip: Option<NonZeroU16>,
     ) -> Result<Vec<u8>, TokenToStringError> {
-        let len = c_int::try_from(buffer_size).expect("length fits into c_int");
+        assert!(
+            c_int::try_from(buffer_size).is_ok(),
+            "length fits into c_int"
+        );
         let mut bytes = vec![0u8; buffer_size];
+        let len = self.write_token_piece(token, &mut bytes, special, lstrip)?;
+        bytes.truncate(len);
+        Ok(bytes)
+    }
+
+    fn write_token_piece(
+        &self,
+        token: LlamaToken,
+        bytes: &mut [u8],
+        special: bool,
+        lstrip: Option<NonZeroU16>,
+    ) -> Result<usize, TokenToStringError> {
+        let len = c_int::try_from(bytes.len()).expect("length fits into c_int");
         let lstrip = lstrip.map_or(0, |it| i32::from(it.get()));
         let size = unsafe {
             llama_cpp_sys_2::llama_token_to_piece(
@@ -461,11 +479,7 @@ impl LlamaModel {
         match size {
             0 => Err(TokenToStringError::UnknownTokenType),
             i if i.is_negative() => Err(TokenToStringError::InsufficientBufferSpace(i)),
-            size => {
-                let len = usize::try_from(size).expect("size is positive and fits into usize");
-                bytes.truncate(len);
-                Ok(bytes)
-            }
+            size => Ok(usize::try_from(size).expect("size is positive and fits into usize")),
         }
     }
 

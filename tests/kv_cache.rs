@@ -728,3 +728,57 @@ fn restore_large_snapshot_without_room_for_a_second_payload() {
     let (_, restored) = run(budget, true);
     assert_eq!(restored, reference);
 }
+
+#[cfg(all(unix, feature = "backend-llamacpp"))]
+#[test]
+#[ignore = "requires PIO_TEST_MODEL"]
+fn mapped_continuation_survives_runtime_restart() {
+    use gen2::{Session, advanced::runtime::KvReuse, model::ThinkingMode};
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::env::var_os("PIO_TEST_MODEL").unwrap();
+    let open = || {
+        // SAFETY: only Gen2 writes to this private directory, using atomic replacement.
+        let policy = unsafe {
+            KvCachePolicy::memory("mapped", 128 * MIB).with_mapped_disk(dir.path(), 128 * MIB)
+        };
+        Runtime::builder()
+            .max_active_sessions(1)
+            .execution_history(2)
+            .kv_cache(policy)
+            .build()
+            .unwrap()
+            .load_with(&path)
+            .context(2048)
+            .gpu_layers(0)
+            .load()
+            .unwrap()
+    };
+    let history = {
+        let model = open();
+        let mut chat = Session::new();
+        model
+            .turn(&mut chat)
+            .user("The code word is river. Say OK.")
+            .reasoning(ThinkingMode::Off)
+            .greedy()
+            .max_tokens(12)
+            .run()
+            .unwrap();
+        assert_eq!(model.runtime().kv_cache_stats().saves, 1);
+        serde_json::to_vec(&chat).unwrap()
+    };
+    let mut chat: Session = serde_json::from_slice(&history).unwrap();
+    let model = open();
+    let reply = model
+        .turn(&mut chat)
+        .user("What is the code word?")
+        .reasoning(ThinkingMode::Off)
+        .greedy()
+        .max_tokens(16)
+        .run()
+        .unwrap();
+    assert!(
+        matches!(reply.execution_report().unwrap().kv_reuse, Some(KvReuse::ExactRestore(n)) if n > 0)
+    );
+    assert!(!reply.text().is_empty());
+}

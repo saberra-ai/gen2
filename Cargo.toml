@@ -202,6 +202,7 @@ proptest = "1"
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLBuffer", "MTLAllocation"] }
 
 [build-dependencies]
+cc = "1"
 # Optional, pinned-source libsoxr/PFFFT build; never enabled by core ASR.
 cmake = { version = "0.1", optional = true }
 
@@ -243,6 +244,7 @@ snapshot-compression = ["dep:lz4_flex"]
 #
 #     gen2 = { version = "0.1", default-features = false, features = ["backend-external-api"] }
 default = ["backend-llamacpp", "hf", "agent"]
+inference-only = ["backend-llamacpp"]
 
 # `hf:owner/repo[:QUANT|:file.gguf]` model references (see `gen2::hf`). On by
 # default because the first line a new consumer writes names a model by

@@ -461,3 +461,54 @@ fn idle_recovery_skips_active_image_work_and_allows_an_idle_context_to_restore()
     assert_eq!(state.loads.load(Ordering::SeqCst), 2);
     assert_eq!(rt.stats().image_reserved_mb, 600);
 }
+
+#[test]
+fn image_restore_holds_its_charge_without_blocking_other_admissions() {
+    let rt = Runtime::builder()
+        .resident_memory_budget_mb(800)
+        .build()
+        .unwrap();
+    let state = Arc::new(State::default());
+    let calls = state.clone();
+    let (started, ready) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    let image = rt
+        .scripted_image_in(
+            plan(600),
+            Arc::new(move || {
+                if calls.loads.fetch_add(1, Ordering::SeqCst) == 1 {
+                    started.send(()).unwrap();
+                    gate.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                }
+                Ok(Box::new(FakeDriver(calls.clone())))
+            }),
+        )
+        .unwrap();
+    rt.evict_image_model(&image).unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| rt.preload_image_model(&image));
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = scope.spawn(|| rt.preload_image_model(&image));
+        let hold = rt.reserve_working_memory(200).unwrap();
+        let ledger = rt.admission_ledger().unwrap();
+        assert_eq!(ledger.loading_mb, 600);
+        assert_eq!(ledger.total_mb, Some(800));
+        assert!(matches!(
+            rt.reserve_working_memory(1),
+            Err(crate::Error::ResourceLimit { .. })
+        ));
+        release.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+        drop(hold);
+    });
+    assert_eq!(state.loads.load(Ordering::SeqCst), 2);
+    assert!(image.is_resident());
+    let ledger = rt.admission_ledger().unwrap();
+    assert_eq!(ledger.loading_mb, 0);
+    assert_eq!(ledger.total_mb, Some(600));
+}

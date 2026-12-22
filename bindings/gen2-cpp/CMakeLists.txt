@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.18)
+project(Gen2 LANGUAGES CXX)
+find_library(GEN2_FFI gen2_ffi HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../gen2-ffi/target/release" REQUIRED)
+add_library(gen2 INTERFACE)
+target_compile_features(gen2 INTERFACE cxx_std_17)
+target_include_directories(gen2 INTERFACE include ../gen2-ffi/include)
+target_link_libraries(gen2 INTERFACE "${GEN2_FFI}")
+add_library(Gen2::Gen2 ALIAS gen2)

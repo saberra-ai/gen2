@@ -87,6 +87,7 @@ fn micros(start: Instant, end: Instant) -> Option<u64> {
 impl ControllerClock {
     pub(crate) fn acquire(self: Arc<Self>) -> Option<Slot> {
         if self.dispatch.get().is_none()
+            && self.draft.get().is_none()
             && self.resume.get().is_none()
             && self.priority.get().is_none()
             && self.prefill_policy.get().is_none()
@@ -272,6 +273,11 @@ impl Slot {
             *total = total.saturating_add(micros(since, now).unwrap_or(0));
         }
         self.waiting = reason.map(|why| (why, now));
+    }
+
+    #[cfg(feature = "llama-dflash2")]
+    pub(crate) fn draft_baseline(&self) -> Option<std::time::Duration> {
+        self.clock.draft.get()?.decision().ordinary_baseline()
     }
 
     pub(crate) fn native_scope(&self) -> Option<super::NativeScope> {

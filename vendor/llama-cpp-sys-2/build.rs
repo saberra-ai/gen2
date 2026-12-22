@@ -920,6 +920,7 @@ fn main() {
         );
         println!("cargo:rerun-if-changed=apple.cmake");
         println!("cargo:rerun-if-changed=macos-vocab.h");
+        println!("cargo:rerun-if-changed=metal-archive.h");
         config.define(
             "GEN2_MACOS_VOCAB",
             if matches!(target_os, TargetOs::Apple(AppleVariant::MacOS)) {

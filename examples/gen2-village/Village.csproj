@@ -1,0 +1,10 @@
+<Project Sdk="Godot.NET.Sdk/4.4.1">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../bindings/gen2-dotnet/Gen2.csproj" />
+    <Compile Include="../../bindings/gen2-godot/Gen2Chat.cs" Link="Gen2Chat.cs" />
+  </ItemGroup>
+</Project>

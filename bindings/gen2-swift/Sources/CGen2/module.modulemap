@@ -1,0 +1,5 @@
+module CGen2 [system] {
+    header "../../../gen2-ffi/include/gen2.h"
+    link "gen2_ffi"
+    export *
+}

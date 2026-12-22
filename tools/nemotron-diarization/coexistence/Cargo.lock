@@ -2262,6 +2262,7 @@ dependencies = [
  "bitflags 2.13.2",
  "byteorder",
  "bytes",
+ "cc",
  "chrono",
  "dashmap",
  "dirs 7.0.0",

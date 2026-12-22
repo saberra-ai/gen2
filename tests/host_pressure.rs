@@ -164,6 +164,18 @@ fn native_utilities_share_one_charge_per_engine_until_the_last_handle_drops() {
 #[test]
 #[ignore = "requires a local PIO_TEST_MODEL GGUF"]
 fn native_pressure_limits_adaptive_prefill_on_cold_and_warm_inputs() {
+    check_thermal_prefill(false);
+}
+
+#[cfg(feature = "backend-llamacpp")]
+#[test]
+#[ignore = "requires a local PIO_TEST_MODEL GGUF"]
+fn native_cpu_thermal_limits_preserve_replies_and_recover() {
+    check_thermal_prefill(true);
+}
+
+#[cfg(feature = "backend-llamacpp")]
+fn check_thermal_prefill(cpu: bool) {
     use gen2::model::{CapabilityError, RequestCapabilities as Caps, RequestSupport};
     use gen2::{Session, advanced::runtime::KvReuse, model::ThinkingMode};
     let rt = Runtime::builder()
@@ -171,8 +183,8 @@ fn native_pressure_limits_adaptive_prefill_on_cold_and_warm_inputs() {
         .max_active_sessions(1)
         .build()
         .unwrap();
-    let model = rt
-        .load_with(std::env::var_os("PIO_TEST_MODEL").unwrap())
+    let load = rt.load_with(std::env::var_os("PIO_TEST_MODEL").unwrap());
+    let model = if cpu { load.gpu_layers(0) } else { load }
         .context(2048)
         .require(Caps::ADAPTIVE_PREFILL)
         .load()
@@ -239,6 +251,7 @@ fn native_pressure_limits_adaptive_prefill_on_cold_and_warm_inputs() {
             if limited {
                 assert_eq!(stats.limited_requests, stats.steps);
                 assert_eq!(stats.limited_steps, stats.steps);
+                assert!(stats.max_limited_tokens <= 4);
                 assert!(
                     (1..=plan.adaptive_prefill_limit.unwrap().get())
                         .contains(&stats.max_limited_tokens)

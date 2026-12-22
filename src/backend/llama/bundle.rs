@@ -4,6 +4,9 @@ use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::mtmd::MtmdContext;
 
 pub struct ModelBundle {
+    pub(super) chat_template:
+        once_cell::sync::OnceCell<crate::backend::common::chat_template::ChatTemplate>,
+    pub(super) text_end: std::sync::OnceLock<Option<llama_cpp_2::token::LlamaToken>>,
     pub(crate) grammar: crate::backend::common::grammar::GrammarOwner,
     #[cfg(feature = "llama-dflash2")]
     pub(crate) draft: Option<super::dflash2::DraftModel>,

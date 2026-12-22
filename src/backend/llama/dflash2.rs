@@ -2,6 +2,52 @@ use crate::engine::{DFlash2Config, ExecError};
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::model::{LlamaModel, params::LlamaModelParams};
 
+/// Compare each completed block to ordinary work for its anchor and
+/// accepted prefix. One slow block can be startup or scheduling noise.
+pub(super) struct DraftFeedback {
+    per_token: std::time::Duration,
+    pub(super) limit: usize,
+    last_lost: bool,
+}
+
+impl DraftFeedback {
+    pub(super) fn new(per_token: std::time::Duration, limit: usize) -> Self {
+        Self {
+            per_token,
+            limit,
+            last_lost: false,
+        }
+    }
+
+    pub(super) fn observe(&mut self, accepted: usize, elapsed_us: u64) {
+        let ordinary = self.per_token.saturating_mul(accepted as u32 + 1);
+        let lost = std::time::Duration::from_micros(elapsed_us) >= ordinary;
+        if lost && self.last_lost {
+            self.limit /= 2;
+            self.last_lost = false;
+            tracing::debug!(target: "gen2::llama::draft", accepted, elapsed_us,
+                proposal_limit = self.limit, "reduced DFlash2 verification width");
+        } else {
+            self.last_lost = lost;
+        }
+    }
+}
+
+#[test]
+fn a_win_resets_the_streak_and_sustained_losses_stop_proposals() {
+    let mut feedback = DraftFeedback::new(std::time::Duration::from_micros(10), 5);
+    feedback.observe(0, 40);
+    feedback.observe(4, 40);
+    feedback.observe(0, 10);
+    assert_eq!(feedback.limit, 5);
+    for expected in [2, 2, 1, 1, 0] {
+        feedback.observe(0, 11);
+        assert_eq!(feedback.limit, expected);
+    }
+    feedback.observe(0, 1);
+    assert_eq!(feedback.limit, 0);
+}
+
 pub(crate) struct DraftModel {
     pub model: LlamaModel,
     pub config: DFlash2Config,

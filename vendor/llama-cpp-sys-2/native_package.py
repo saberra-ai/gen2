@@ -56,7 +56,7 @@ def identity():
         paths = [crate / "Cargo.toml", *crate.glob("wrapper*"), *crate.glob("build.rs"),
                  *crate.glob("src/**/*.rs"), *crate.glob("native_package.py"),
                  *crate.glob("apple.cmake"), *crate.glob("macos-vocab.h"),
-                 *crate.glob("short-prefill.metal")]
+                 *crate.glob("metal-archive.h"), *crate.glob("short-prefill.metal")]
         for path in sorted(paths):
             print(f"cargo:rerun-if-changed={path}")
             wrappers[str(path.relative_to(SYS.parent))] = digest(path)

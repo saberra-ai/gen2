@@ -44,6 +44,7 @@
 //! written so that swap is a type change, not a behaviour change.
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -419,6 +420,45 @@ pub enum SessionError {
 /// The crate's [`Result`](super::Result), for the operations below.
 type Result<T> = std::result::Result<T, super::Error>;
 
+// A fork has one extra provenance event. Delay flattening it until the
+// caller actually requests the contiguous event slice or edits the fork.
+#[derive(Debug, Default)]
+struct History {
+    events: Arc<Vec<SessionEvent>>,
+    fork: Option<Box<Fork>>,
+}
+
+#[derive(Debug)]
+struct Fork {
+    parent: SessionId,
+    at: Option<MessageId>,
+    flattened: OnceLock<Arc<Vec<SessionEvent>>>,
+}
+
+impl History {
+    fn shared(&self) -> &Arc<Vec<SessionEvent>> {
+        match &self.fork {
+            None => &self.events,
+            Some(fork) => fork.flattened.get_or_init(|| {
+                let mut events = self.events.as_ref().clone();
+                events.push(SessionEvent::Forked {
+                    parent: fork.parent.clone(),
+                    at: fork.at,
+                });
+                Arc::new(events)
+            }),
+        }
+    }
+
+    fn edit(&mut self) -> &mut Vec<SessionEvent> {
+        if self.fork.is_some() {
+            self.events = self.shared().clone();
+            self.fork = None;
+        }
+        Arc::make_mut(&mut self.events)
+    }
+}
+
 /// A stored message version.
 #[derive(Debug, Clone)]
 struct StoredRecord {
@@ -485,17 +525,17 @@ struct StoredRecord {
 pub struct Session {
     id: SessionId,
     pub(crate) lifetime: Option<std::sync::Arc<()>>,
-    events: Vec<SessionEvent>,
+    events: History,
     // ── Derived from `events` ───────────────────────────────────────────
     /// Context-affecting events so far — every event but `MessageRecorded`.
     revision: u64,
     system: Option<String>,
     tools: ToolSet,
-    records: Vec<StoredRecord>,
-    index: HashMap<MessageId, usize>,
+    records: Arc<Vec<StoredRecord>>,
+    index: Arc<HashMap<MessageId, usize>>,
     active: Vec<MessageId>,
     /// The projection, rebuilt on every mutation so reads are borrows.
-    projection: Vec<Message>,
+    projection: Arc<Vec<Message>>,
     next_id: u64,
     // ── Engine bookkeeping, process-local ───────────────────────────────
     /// Whether the engine has opened this conversation yet. Lives here rather
@@ -544,14 +584,14 @@ impl Session {
     fn blank(id: SessionId) -> Self {
         Self {
             id,
-            events: Vec::new(),
+            events: Default::default(),
             revision: 0,
             system: None,
             tools: ToolSet::new(),
-            records: Vec::new(),
-            index: HashMap::new(),
+            records: Default::default(),
+            index: Default::default(),
             active: Vec::new(),
-            projection: Vec::new(),
+            projection: Default::default(),
             next_id: 0,
             lifetime: None,
             opened: false,
@@ -622,9 +662,8 @@ impl Session {
     /// A digest of everything the model can see: system prompt, tools and
     /// their order, active messages by id and content (api_spec.md §17.1).
     ///
-    /// Changes exactly when [`Session::revision`] does. Cached, so reading it
-    /// is free; recomputing it costs one pass over the active projection
-    /// per mutation.
+    /// Reads are constant time. An append hashes only the new message.
+    /// Reordering or editing prior messages recomputes the digest.
     pub fn fingerprint(&self) -> ContextFingerprint {
         ContextFingerprint(self.fingerprint)
     }
@@ -673,7 +712,7 @@ impl Session {
 
     /// Everything that has happened to this session, oldest first.
     pub fn events(&self) -> &[SessionEvent] {
-        &self.events
+        self.events.shared()
     }
 
     /// The most recent active message — after a turn, the assistant's reply.
@@ -777,8 +816,20 @@ impl Session {
     pub fn push(&mut self, message: Message) -> MessageId {
         let id = self.mint(message.clone());
         self.active.push(id);
-        self.projection.push(message.clone());
-        self.log(SessionEvent::MessageAdded { id, message });
+        Arc::make_mut(&mut self.projection).push(message.clone());
+        // Appending extends the same digest without re-encoding the entire prefix.
+        let mut digest = Fnv(self.fingerprint);
+        if self.revision == 0 {
+            digest = Fnv::new();
+            digest.feed_u64(0);
+            digest.feed_u64(self.tools.fingerprint());
+        }
+        digest.message(id, &message);
+        self.fingerprint = digest.0;
+        self.revision += 1;
+        self.events
+            .edit()
+            .push(SessionEvent::MessageAdded { id, message });
         id
     }
 
@@ -843,7 +894,7 @@ impl Session {
         self.check_rounds(&next, Some((new, &message)))?;
 
         let new = self.mint(message.clone());
-        self.records[self.index[&old]].replaced_by = Some(new);
+        Arc::make_mut(&mut self.records)[self.index[&old]].replaced_by = Some(new);
         self.active = next;
         self.log(SessionEvent::MessageReplaced { old, new, message });
         self.after_projection_change();
@@ -927,7 +978,7 @@ impl Session {
     /// Marks the conversation unopened either way: the engine's cached prefill
     /// describes the old history.
     pub fn edit(&mut self, f: impl FnOnce(&mut Vec<Message>)) {
-        let mut messages = self.projection.clone();
+        let mut messages = self.projection.as_ref().clone();
         f(&mut messages);
         let ids = self.ids_for_edited(messages);
         let ids = self.trim_to_round_boundary(ids);
@@ -967,6 +1018,8 @@ impl Session {
     /// provenance — followed by a [`SessionEvent::Forked`]. From there the
     /// two diverge: independent future events, independent engine state.
     ///
+    /// Full forks share message bodies, records and history until mutation.
+    /// Reading the contiguous event log materializes the fork event.
     /// The fork starts unopened: the engine has nothing cached for it, so its
     /// first turn resends the history once and is warm from then on.
     pub fn fork(&self) -> Self {
@@ -985,36 +1038,55 @@ impl Session {
     }
 
     fn fork_with(&self, active: Vec<MessageId>, at: Option<MessageId>) -> Self {
-        let mut fork = Self {
-            id: SessionId::random(),
-            events: self.events.clone(),
+        let mut fork = self.detached(SessionId::random(), active);
+        fork.events.fork = Some(Box::new(Fork {
+            parent: self.id.clone(),
+            at,
+            flattened: OnceLock::new(),
+        }));
+        fork.revision += 1;
+        if at.is_some() {
+            fork.rebuild_projection();
+        } else if self.revision == 0 {
+            fork.fingerprint = fork.compute_fingerprint();
+        }
+        fork
+    }
+
+    fn detached(&self, id: SessionId, active: Vec<MessageId>) -> Self {
+        Self {
+            events: History {
+                events: self.events.shared().clone(),
+                fork: None,
+            },
             system: self.system.clone(),
             tools: self.tools.clone(),
             records: self.records.clone(),
             index: self.index.clone(),
             active,
-            projection: Vec::new(),
+            projection: self.projection.clone(),
             next_id: self.next_id,
             revision: self.revision,
-            lifetime: None,
-            opened: false,
-            shed: 0,
-            tools_fingerprint: None,
-            model_generation: None,
-            thinking: None,
-            prefix_fingerprint: None,
-            own_reply_follows: false,
-            offered_fingerprint: 0,
-            bound_engine: None,
-            parked: HashMap::new(),
-            fingerprint: 0,
-        };
-        fork.log(SessionEvent::Forked {
-            parent: self.id.clone(),
-            at,
-        });
-        fork.rebuild_projection();
-        fork
+            fingerprint: self.fingerprint,
+            ..Self::blank(id)
+        }
+    }
+
+    /// For the store's replay cache only. The store enforces exclusive checkout.
+    pub(super) fn cached_copy(&self) -> Self {
+        self.detached(self.id.clone(), self.active.clone())
+    }
+
+    /// Retain at most the latest `limit` active messages. If the boundary
+    /// splits a tool round, omit the partial round. The system prompt, tools
+    /// and full event history survive. Returns the number removed from context.
+    pub fn compact_recent(&mut self, limit: usize) -> usize {
+        let old = self.len();
+        if old > limit {
+            let ids = self.trim_to_round_boundary(self.active[old - limit..].to_vec());
+            self.set_active(ids, "compact_recent", true);
+        }
+        old - self.len()
     }
 
     // ── Engine-facing ───────────────────────────────────────────────────────
@@ -1056,11 +1128,11 @@ impl Session {
     /// one it doesn't needs the lot. Counts are over [`Session::transcript`],
     /// system prompt included, because that is what the engine was handed.
     pub(crate) fn pending(&self, sent_through: usize) -> Vec<Message> {
-        let mut transcript = self.transcript();
-        if self.opened {
-            transcript.drain(..sent_through.min(transcript.len()));
+        if !self.opened || sent_through == 0 {
+            return self.transcript();
         }
-        transcript
+        let sent = sent_through.saturating_sub(usize::from(self.system.is_some()));
+        self.projection[sent.min(self.projection.len())..].to_vec()
     }
 
     /// Undo messages appended since the projection had `len` of them.
@@ -1086,11 +1158,13 @@ impl Session {
             return;
         }
         for id in self.active.drain(mark..) {
-            self.index.remove(&id);
+            Arc::make_mut(&mut self.index).remove(&id);
         }
-        self.records.truncate(self.records.len() - count);
-        self.events.truncate(self.events.len() - count);
-        self.projection.truncate(mark);
+        let records = Arc::make_mut(&mut self.records);
+        records.truncate(records.len() - count);
+        let events = self.events.edit();
+        events.truncate(events.len() - count);
+        Arc::make_mut(&mut self.projection).truncate(mark);
         self.next_id -= count as u64;
         self.revision -= count as u64;
         self.fingerprint = self.compute_fingerprint();
@@ -1277,7 +1351,7 @@ impl Session {
             self.revision += 1;
             self.fingerprint = self.compute_fingerprint();
         }
-        self.events.push(event);
+        self.events.edit().push(event);
     }
 
     /// [`Session::fingerprint`] from scratch: O(active messages).
@@ -1288,7 +1362,7 @@ impl Session {
             None => h.feed_u64(0),
         }
         h.feed_u64(self.tools.fingerprint());
-        for (id, message) in self.active.iter().zip(&self.projection) {
+        for (id, message) in self.active.iter().zip(self.projection.iter()) {
             h.message(*id, message);
         }
         h.0
@@ -1327,8 +1401,8 @@ impl Session {
     fn mint(&mut self, message: Message) -> MessageId {
         let id = MessageId(self.next_id);
         self.next_id += 1;
-        self.index.insert(id, self.records.len());
-        self.records.push(StoredRecord {
+        Arc::make_mut(&mut self.index).insert(id, self.records.len());
+        Arc::make_mut(&mut self.records).push(StoredRecord {
             id,
             message,
             replaced_by: None,
@@ -1376,7 +1450,8 @@ impl Session {
             .active
             .iter()
             .map(|id| self.records[self.index[id]].message.clone())
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         self.fingerprint = self.compute_fingerprint();
     }
 
@@ -1621,7 +1696,7 @@ impl Serialize for Session {
     ) -> std::result::Result<S::Ok, S::Error> {
         SessionWireRef {
             id: &self.id,
-            events: &self.events,
+            events: self.events(),
         }
         .serialize(serializer)
     }
@@ -1656,7 +1731,7 @@ impl Session {
                 SessionEvent::MessageReplaced { old, new, message } => {
                     s.store(*new, message.clone());
                     if let Some(&i) = s.index.get(old) {
-                        s.records[i].replaced_by = Some(*new);
+                        Arc::make_mut(&mut s.records)[i].replaced_by = Some(*new);
                     }
                     match s.active.iter().position(|a| a == old) {
                         Some(slot) => s.active[slot] = *new,
@@ -1684,7 +1759,7 @@ impl Session {
             .iter()
             .filter(|e| !matches!(e, SessionEvent::MessageRecorded { .. }))
             .count() as u64;
-        s.events = events;
+        s.events.events = Arc::new(events);
         s.rebuild_projection();
         s
     }
@@ -1692,8 +1767,8 @@ impl Session {
     /// Store a record under a given id (replay only).
     fn store(&mut self, id: MessageId, message: Message) {
         self.next_id = self.next_id.max(id.0 + 1);
-        self.index.insert(id, self.records.len());
-        self.records.push(StoredRecord {
+        Arc::make_mut(&mut self.index).insert(id, self.records.len());
+        Arc::make_mut(&mut self.records).push(StoredRecord {
             id,
             message,
             replaced_by: None,
@@ -1726,6 +1801,32 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn forks_share_the_prefix_until_edited_and_compaction_preserves_rounds() {
+        let mut parent = Session::new().with_system("shared");
+        parent.push_user("before");
+        parent.push(call_msg(&["c"]));
+        parent.push_tool_result("c", "result");
+        parent.push_user("after");
+        let mut fork = parent.fork();
+        assert!(std::ptr::eq(parent.messages(), fork.messages()));
+        let original = fork.active_ids().to_vec();
+        assert_eq!(fork.compact_recent(2), 3);
+        assert_eq!(texts(&fork), ["after"]);
+        assert_eq!(parent.len(), 4);
+        fork.restore_context(original).unwrap();
+        let mut branch = fork.fork();
+        parent.push_user("parent only");
+        branch.push_user("branch only");
+        assert_eq!(fork.len(), 4);
+        for session in [parent, fork, branch] {
+            let restored: Session =
+                serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+            assert_eq!(restored.events(), session.events());
+            assert_eq!(restored.fingerprint(), session.fingerprint());
+        }
     }
 
     fn texts(s: &Session) -> Vec<String> {

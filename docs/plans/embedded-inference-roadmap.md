@@ -4,7 +4,7 @@
 
 [Implementation status, measurements and open qualification work](embedded-runtime-status.md)
 
-[Impact, difficulty and verification after the 1.0 API](gen2-impact.md)
+[Current engineering matrix through difficulty 8](engineering-matrix.md) tracks implementation and remaining qualification. See the [earlier difficulty 5 pass](gen2-impact.md) for historical measurements.
 
 **Gen2 is a general-purpose runtime for embedding local AI in software.** A developer should be able to add an offline feature to an existing application without learning how to manage models, GPU offload, memory, or inference queues.
 

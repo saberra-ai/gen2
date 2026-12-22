@@ -11,6 +11,8 @@ use std::{path::Path, sync::atomic::Ordering};
 #[non_exhaustive]
 pub struct AdmissionLedger {
     pub resident_models_mb: u64,
+    /// Native loads and restores which have reserved capacity but have not published.
+    pub loading_mb: u64,
     pub speech_reserved_mb: u64,
     pub decision_reserved_mb: u64,
     pub diarization_reserved_mb: u64,
@@ -22,12 +24,14 @@ pub struct AdmissionLedger {
 impl AdmissionLedger {
     pub(super) fn available_mb(&self, governor: &MemoryGovernor) -> u64 {
         self.total_mb.map_or(0, |total| {
-            crate::residency_policy::available_for_model_mb(governor).min(
-                governor
-                    .budgets()
-                    .inference_resident_mb
-                    .saturating_sub(total),
-            )
+            crate::residency_policy::available_for_model_mb(governor)
+                .saturating_sub(self.loading_mb)
+                .min(
+                    governor
+                        .budgets()
+                        .inference_resident_mb
+                        .saturating_sub(total),
+                )
         })
     }
 }
@@ -99,6 +103,7 @@ impl Runtime {
             .budgets()
             .process_soft_limit_mb
             .saturating_sub(governor.snapshot().estimated_process_mb)
+            .saturating_sub(ledger.loading_mb)
             .saturating_sub(1);
         let plan = crate::residency_policy::inspect_gguf_plan(
             path,
@@ -122,6 +127,14 @@ impl Runtime {
 
     /// Current managed charges in MiB. Concurrent releases can change this observation.
     pub fn admission_ledger(&self) -> Result<AdmissionLedger> {
+        let pending = self
+            .inner
+            .pending
+            .lock()
+            .map_err(|_| Error::Load("pending load lock poisoned".into()))?;
+        let loading_mb = pending
+            .iter()
+            .try_fold(0u64, |sum, load| sum.checked_add(load.mb));
         let resident = self
             .inner
             .models
@@ -146,12 +159,14 @@ impl Runtime {
         let diarization = self.diarization_reserved_mb();
         let working = self.working_memory_reserved_mb();
         let total_mb = resident.and_then(|resident| {
+            let resident = resident.checked_add(loading_mb?)?;
             [speech, decision, diarization, working]
                 .into_iter()
                 .try_fold(resident, |sum, value| sum.checked_add(value))
         });
         Ok(AdmissionLedger {
             resident_models_mb: resident.unwrap_or(u64::MAX),
+            loading_mb: loading_mb.unwrap_or(u64::MAX),
             speech_reserved_mb: speech,
             decision_reserved_mb: decision,
             diarization_reserved_mb: diarization,
@@ -169,7 +184,10 @@ impl Runtime {
             ledger.total_mb,
             extra_mb,
             governor.budgets().inference_resident_mb,
-            governor.snapshot().estimated_process_mb,
+            governor
+                .snapshot()
+                .estimated_process_mb
+                .saturating_add(ledger.loading_mb),
             governor.budgets().process_soft_limit_mb,
             governor.model_load_conditions(0).pressure_allows,
         )

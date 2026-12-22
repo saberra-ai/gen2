@@ -387,3 +387,22 @@ The live tests use `PIO_TEST_MODEL` for Qwen3 0.6B Q4_K_M and
 requires the second model to be larger and both to fit individually.
 Set `GEN2_TEST_LOOKUP=1` with `PIO_TEST_MODEL` and a lookup-enabled library
 to test the schedule for eligible and short turns.
+
+## Local audio and images
+
+Use a matching model and projector from a trusted local source. See the
+[recorded voice example](../../examples/local_voice.py) for the full poll loop.
+
+```python
+with Gen2().open_projector(weights, projector, budget_mb=6144) as model:
+    model.load()
+    with model.new_session() as chat:
+        chat.start_media("Describe the scene.", image="frame.png", tokens=64)
+        # Consume poll() events until finish, as for text.
+```
+
+For transcription use `start_media(mode="transcribe", pcm=samples)` with
+20 ms to 192 seconds of normalized mono 16 kHz float samples. For synthesis
+use `start_media("Hello.", mode="speak")` and consume `speech` arrays at
+the reported `sample_rate`. Keep media and the resulting events private.
+These calls require a library with the media extension.

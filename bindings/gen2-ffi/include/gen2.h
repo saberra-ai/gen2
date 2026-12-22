@@ -33,7 +33,8 @@ enum {
     GEN2_FEATURE_WAIT = 1 << 0, GEN2_FEATURE_NEW_SESSION = 1 << 1,
     GEN2_FEATURE_GREEDY = 1 << 2, GEN2_FEATURE_PREPARE_MESSAGE = 1 << 3,
     GEN2_FEATURE_PREPARE_OPENING = 1 << 4, GEN2_FEATURE_INVOCATION = 1 << 5,
-    GEN2_FEATURE_ERROR_DETAILS = 1 << 6, GEN2_FEATURE_PROMPT_LOOKUP = 1 << 7
+    GEN2_FEATURE_ERROR_DETAILS = 1 << 6, GEN2_FEATURE_PROMPT_LOOKUP = 1 << 7,
+    GEN2_FEATURE_MEDIA = 1 << 8
 };
 uint64_t gen2_v1_features(void);
 uint32_t gen2_v1_schema_version(void);
@@ -42,6 +43,16 @@ uint32_t gen2_v1_schema_version(void);
 gen2_result gen2_v1_open(const char *gguf, uint64_t budget_mb, uint32_t context);
 /* Trusted local catalog JSON, borrowed for this call. See README.md for
  * the schema and opt-in retry rules. Opening can hash approved files. */
+/* GEN2_FEATURE_MEDIA. Both files are local and charged to the same budget. */
+gen2_result gen2_v1_open_projector(const char *gguf, const char *projector, uint64_t budget_mb, uint32_t context);
+/* Mode 0 answers a prompt with optional local image and/or mono 16 kHz PCM.
+ * Mode 1 transcribes PCM alone. Mode 2 synthesizes prompt text alone.
+ * Pass NULL for unused fields and 0 for absent PCM. Supply 320 to 3072000
+ * aligned finite float samples in [-1,1]. All input is copied during the call.
+ * Poll as usual. Speech events carry speech (float array) and sample_rate. */
+enum { GEN2_MEDIA_ANSWER = 0, GEN2_MEDIA_TRANSCRIBE = 1, GEN2_MEDIA_SPEAK = 2 };
+gen2_result gen2_v1_start_media(uint64_t handle, const char *prompt, const char *image,
+                                const float *pcm, size_t samples, uint32_t mode, uint32_t tokens);
 gen2_result gen2_v1_open_catalog(const char *json, uint64_t budget_mb, uint32_t context);
 gen2_result gen2_v1_explain(uint64_t handle, char *out, size_t cap);
 gen2_result gen2_v1_load(uint64_t handle);

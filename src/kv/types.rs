@@ -78,6 +78,8 @@ pub struct KvCachePolicy {
     pub(crate) namespace: String,
     pub(crate) memory: u64,
     pub(crate) disk: Option<(std::path::PathBuf, u64)>,
+    #[cfg(all(unix, feature = "backend-llamacpp"))]
+    pub(super) mapped_disk: bool,
     pub(crate) retention: std::time::Duration,
     pub(super) mode: CacheMode,
     pub(super) snapshots: Snapshots,
@@ -102,6 +104,8 @@ impl KvCachePolicy {
             namespace: namespace.into(),
             memory: max_bytes,
             disk: None,
+            #[cfg(all(unix, feature = "backend-llamacpp"))]
+            mapped_disk: false,
             retention: Self::DEFAULT_RETENTION,
             mode: CacheMode::Enabled,
             snapshots: Snapshots::Continuations,
@@ -135,7 +139,32 @@ impl KvCachePolicy {
     /// encryption. One namespace should have one active runtime owner.
     pub fn with_disk(mut self, directory: impl Into<std::path::PathBuf>, max_bytes: u64) -> Self {
         self.disk = Some((directory.into(), max_bytes));
+        #[cfg(all(unix, feature = "backend-llamacpp"))]
+        {
+            self.mapped_disk = false;
+        }
         self
+    }
+
+    /// Map persistent snapshots read-only for on-demand restores. The full
+    /// mapped length counts against the memory limit. Background preparation
+    /// keeps its interruptible, chunked reads.
+    ///
+    /// # Safety
+    ///
+    /// The directory must be private. For the lifetime of all runtimes
+    /// using this policy and its clones, no process may modify or truncate a
+    /// published file in place. Gen2 replaces snapshots by atomic rename.
+    /// Use [Self::with_disk] unless the host can enforce this invariant.
+    #[cfg(all(unix, feature = "backend-llamacpp"))]
+    pub unsafe fn with_mapped_disk(
+        self,
+        directory: impl Into<std::path::PathBuf>,
+        max_bytes: u64,
+    ) -> Self {
+        let mut policy = self.with_disk(directory, max_bytes);
+        policy.mapped_disk = true;
+        policy
     }
 
     /// Attempt lossless compression of cold disk copies when measured

@@ -1,2 +1,6 @@
 #!/bin/sh
-exec python3 -B "$(dirname "$0")/benches/suites.py" "$@"
+set -eu
+case "${1:-}" in
+    bench) exec python3 -B "$(dirname "$0")/benches/suites.py" "$@" ;;
+    *) exec python3 -B "$(dirname "$0")/tools/gen2_cli/main.py" "$@" ;;
+esac

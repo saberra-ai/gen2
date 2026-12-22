@@ -6,6 +6,7 @@ pub(super) enum Batch {
     Fixed,
     Responsive(Option<NonZeroUsize>),
     Interruptible(NonZeroUsize),
+    Thermal(NonZeroUsize),
     Bounded(usize),
     GraphCheckpoints,
 }
@@ -17,6 +18,14 @@ impl Batch {
             (PrefillPolicy::FirstText, None) => Self::Bounded(plan.first_text_batch),
             (PrefillPolicy::Throughput, None) => Self::Bounded(512),
             (PrefillPolicy::Interruptible, Some(n)) => Self::Interruptible(n),
+            (_, Some(limit)) if plan.host.thermal >= Some(crate::planning::Thermal::Serious) => {
+                let cap = if plan.host.thermal == Some(crate::planning::Thermal::Critical) {
+                    NonZeroUsize::MIN
+                } else {
+                    NonZeroUsize::new(PROBE_TOKENS / 2).unwrap()
+                };
+                Self::Thermal(limit.min(cap))
+            }
             (_, limit) => Self::Responsive(limit),
         }
     }
@@ -33,7 +42,7 @@ impl Batch {
         match self {
             Self::Fixed | Self::GraphCheckpoints => responsive,
             Self::Bounded(limit) => capacity.min(limit),
-            Self::Interruptible(n) => responsive.min(n.get()),
+            Self::Interruptible(n) | Self::Thermal(n) => responsive.min(n.get()),
             Self::Responsive(limit) => limit.map_or(responsive, |n| responsive.min(n.get())),
         }
     }
@@ -48,7 +57,10 @@ impl Batch {
         match self {
             Self::Fixed => capacity,
             Self::Bounded(_) => PROBE_TOKENS.min(capacity),
-            Self::Responsive(_) | Self::Interruptible(_) | Self::GraphCheckpoints => {
+            Self::Responsive(_)
+            | Self::Thermal(_)
+            | Self::Interruptible(_)
+            | Self::GraphCheckpoints => {
                 let next = next_limit(count, elapsed, capacity);
                 if metal {
                     next.max(PROBE_TOKENS.min(capacity))
@@ -76,6 +88,27 @@ pub(super) fn next_limit(count: usize, elapsed_us: u128, capacity: usize) -> usi
 mod tests {
     use super::{Batch, next_limit};
     use crate::planning::{HostState, PROBE_TOKENS, PrefillPolicy};
+
+    #[test]
+    fn thermal_limits_follow_host_samples_without_changing_aligned_capture() {
+        use crate::planning::Thermal;
+        for (thermal, limit) in [
+            (Thermal::Fair, 8),
+            (Thermal::Serious, 4),
+            (Thermal::Critical, 1),
+            (Thermal::Nominal, 32),
+        ] {
+            let batch = Batch::scheduled(
+                HostState {
+                    thermal: Some(thermal),
+                    ..Default::default()
+                }
+                .schedule(),
+            );
+            assert_eq!(batch.limit(512, 32), limit);
+            assert_eq!(batch.resolve(true, true), Batch::Fixed);
+        }
+    }
 
     #[test]
     fn interruptible_limits_warm_batches_even_when_other_work_arrives() {

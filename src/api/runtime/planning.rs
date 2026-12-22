@@ -1,3 +1,5 @@
+mod background;
+pub use background::ModelPrewarm;
 mod calibration;
 mod eviction;
 mod index;
@@ -363,7 +365,7 @@ impl Binding {
         Ok(())
     }
 
-    fn matches(&self, other: &Self) -> bool {
+    pub(super) fn matches(&self, other: &Self) -> bool {
         self.model == other.model
             && self.projector == other.projector
             && self.draft == other.draft
@@ -638,6 +640,19 @@ impl Runtime {
             .load_automatic()
     }
 
+    /// Plan one local multimodal model and charge its paired projector at admission.
+    pub fn plan_with_projector(
+        &self,
+        path: impl AsRef<Path>,
+        projector: impl AsRef<Path>,
+    ) -> Result<Request> {
+        self.direct_request(
+            path.as_ref(),
+            Some(projector.as_ref()),
+            ModelSourceKind::LocalFile,
+        )
+    }
+
     pub(super) fn direct_request(
         &self,
         path: &Path,
@@ -758,13 +773,11 @@ impl Runtime {
             plan.selected.binding.check_artifacts()?;
             indexed.check(&plan.selected.binding.model)?;
         }
-        let _lock = self
-            .inner
-            .admission
-            .lock()
-            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        plan.policy.check()?;
         let key = &plan.selected.binding;
+        let guard = self.start_load(super::LoadKey::Planned(Box::new(key.clone())), || {
+            plan.policy.check()
+        })?;
+        plan.policy.check()?;
         key.check_artifacts()?;
         let existing = self.matching(key)?;
         let governor = self.inner.governor();
@@ -813,6 +826,7 @@ impl Runtime {
         plan.policy.check()?;
         if let Some((id, loaded)) = existing {
             self.restore_locked(
+                guard,
                 id,
                 &loaded,
                 super::RestoreReason::OnDemand,
@@ -825,6 +839,7 @@ impl Runtime {
             return Ok(Model::new(self.inner.clone(), id, loaded));
         }
         self.admit_local(
+            guard,
             &key.model.path,
             key.projector.as_ref().map(|p| p.path.clone()),
             plan.selected
@@ -869,6 +884,23 @@ impl Request {
     pub fn require(self, required: Caps) -> Self {
         self.change(|r| r.required_capability_bits |= required.bits())
     }
+    /// Infer a task from declared request mechanisms. An explicit task or workload
+    /// takes precedence. No prompt text is inspected or retained.
+    pub fn classify(self) -> Self {
+        if self.requirements.task.is_some() {
+            return self;
+        }
+        let caps = Caps::from_bits_retain(self.requirements.required_capability_bits);
+        let task = if caps.intersects(Caps::NATIVE_TOOLS | Caps::REQUIRED_TOOL | Caps::NAMED_TOOL) {
+            Task::Tools
+        } else if caps.intersects(Caps::GRAMMAR | Caps::REQUEST_SCHEMA) {
+            Task::Extraction
+        } else {
+            Task::Assistant
+        };
+        self.task(task)
+    }
+
     pub fn task(self, task: Task) -> Self {
         self.change(|r| r.task = Some(task))
     }
@@ -1446,12 +1478,14 @@ impl Request {
         }
         settings.validate().map_err(|_| Reason::InvalidSettings)?;
         let projector = self.direct.as_ref().and_then(|d| d.projector.as_ref());
+        let pending = inner.pending.lock().map_err(|_| Reason::InvalidArtifact)?;
         if settings.system.ctx_size.is_none() {
             let models = inner.models.lock().map_err(|_| Reason::InvalidArtifact)?;
             let warm = models
                 .values()
                 .filter(|entry| entry.is_resident())
                 .filter_map(|entry| entry.binding.as_ref())
+                .chain(pending.iter().filter_map(|load| load.binding()))
                 .filter(|b| {
                     b.model == model
                         && b.projector.as_ref() == projector
@@ -1497,7 +1531,20 @@ impl Request {
             kv: a.kv_type,
             charge: memory.total_mb,
         };
-        let mut snapshot = LoadSnapshot::capture(memory, ledger, governor);
+        // A matching load will wait and recheck. Preview its one charge
+        // without treating unverified weights as resident.
+        let mut projected = ledger.clone();
+        if pending
+            .iter()
+            .any(|load| load.binding().is_some_and(|b| b.matches(&binding)))
+        {
+            projected.total_mb = projected
+                .total_mb
+                .and_then(|n| n.checked_sub(binding.charge));
+            projected.loading_mb = projected.loading_mb.saturating_sub(binding.charge);
+        }
+        drop(pending);
+        let mut snapshot = LoadSnapshot::capture(memory, &projected, governor);
         a.resident = self
             .runtime
             .matching(&binding)

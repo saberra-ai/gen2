@@ -125,6 +125,32 @@ impl<'model> LlamaContext<'model> {
         self.finish_decode(batch, result)
     }
 
+    /// Bound CPU worker counts for this call and restore both settings on return.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::decode_cancellable`].
+    pub fn decode_limited(
+        &mut self,
+        batch: &mut LlamaBatch,
+        cancel: &AtomicBool,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<(), DecodeError> {
+        let ctx = self.context.as_ptr();
+        let limit = i32::try_from(limit.get()).unwrap_or(i32::MAX);
+        // SAFETY: The context is exclusively borrowed for this synchronous call.
+        let (threads, batch_threads) = unsafe {
+            let threads = llama_cpp_sys_2::llama_n_threads(ctx);
+            let batch_threads = llama_cpp_sys_2::llama_n_threads_batch(ctx);
+            llama_cpp_sys_2::llama_set_n_threads(ctx, threads.min(limit), batch_threads.min(limit));
+            (threads, batch_threads)
+        };
+        let result = self.decode_cancellable(batch, cancel);
+        // SAFETY: decode_cancellable synchronizes work before returning.
+        unsafe { llama_cpp_sys_2::llama_set_n_threads(ctx, threads, batch_threads) };
+        result
+    }
+
     /// Decodes while supported backends poll `cancel` between operations or graph sections.
     /// Waits for native work to finish and clears the callback before returning.
     ///

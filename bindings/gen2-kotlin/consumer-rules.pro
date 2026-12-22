@@ -1,0 +1,4 @@
+-keep interface ai.gen2.NativeApi { *; }
+-keep class ai.gen2.Result { *; }
+-keep class ai.gen2.Signals { *; }
+-keep class com.sun.jna.** { *; }

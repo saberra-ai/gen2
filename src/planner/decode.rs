@@ -42,7 +42,7 @@ pub struct DraftStats {
     pub blocks: u64,
     /// Draft tokens before applying the remaining output budget.
     pub proposed: u64,
-    /// Proposed tokens retained for target verification after the output cap.
+    /// Proposed tokens retained after the output cap and adaptive width limit.
     pub verified: u64,
     /// Verified draft tokens accepted by the target, excluding bonus tokens.
     pub accepted: u64,

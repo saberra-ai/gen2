@@ -339,6 +339,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with:
@@ -362,6 +363,9 @@ jobs:
           cargo build --locked --release --manifest-path bindings/gen2-ffi/Cargo.toml
           library="$PWD/bindings/gen2-ffi/target/release/libgen2_ffi.$suffix"
           python -B tools/package/test_bindings.py --library "$library"
+          python -B tools/qualification/abi.py "$library"
+          python -B -m unittest discover -s tools/gen2_cli
+          ./gen2 doctor
           python -B tools/package/bindings.py --library "$library" --target all "${native[@]}" --out target/distribution
           cd target/distribution
           shasum -a 256 -c SHA256SUMS

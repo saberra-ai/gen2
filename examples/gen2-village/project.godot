@@ -1,0 +1,19 @@
+config_version=5
+
+[application]
+config/name="Brookbell"
+run/main_scene="res://Village.tscn"
+config/features=PackedStringArray("4.4", "C#")
+run/max_fps=60
+
+[display]
+window/size/viewport_width=1280
+window/size/viewport_height=800
+window/stretch/mode="canvas_items"
+window/stretch/aspect="keep"
+
+[dotnet]
+project/assembly_name="Village"
+
+[rendering]
+renderer/rendering_method="gl_compatibility"

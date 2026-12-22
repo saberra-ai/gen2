@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -304,6 +304,7 @@ pub(crate) struct Entry {
     pub factory: Factory,
     pub state: Mutex<Option<Box<dyn Driver>>>,
     pub resident: AtomicBool,
+    pub load_ns: AtomicU64,
     pub busy: AtomicBool,
     pub last_used: Mutex<Option<Instant>>,
 }
@@ -327,17 +328,13 @@ impl Entry {
         self.resident.store(false, Ordering::SeqCst);
         Ok(())
     }
-    pub fn restore(&self) -> NativeResult<()> {
-        if !self.resident.load(Ordering::SeqCst) {
-            let driver = (self.factory)()?;
-            *self
-                .state
-                .lock()
-                .map_err(|_| ImageError::Execution("image context lock poisoned".into()))? =
-                Some(driver);
-            self.resident.store(true, Ordering::SeqCst);
-        }
-        self.touch();
+    pub fn restore(&self, driver: Box<dyn Driver>) -> NativeResult<()> {
+        *self
+            .state
+            .lock()
+            .map_err(|_| ImageError::Execution("image context lock poisoned".into()))? =
+            Some(driver);
+        self.resident.store(true, Ordering::SeqCst);
         Ok(())
     }
 }

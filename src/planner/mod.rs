@@ -23,6 +23,9 @@ pub use prompt_cost::PromptPlan;
 pub(crate) use prompt_cost::{PromptDeadline, PromptExecution, PromptHistory};
 mod calibration;
 #[cfg(feature = "backend-llamacpp")]
+mod llama_profile;
+mod profile;
+#[cfg(feature = "backend-llamacpp")]
 pub use calibration::RetainedForecast;
 #[cfg(feature = "backend-llamacpp")]
 pub(crate) use calibration::RetainedWatch;
@@ -34,6 +37,9 @@ pub use calibration::{
     RetainedInput, WindowCosts,
 };
 pub(crate) use calibration::{CalibrationVariant, Pair, PairMode};
+#[cfg(feature = "backend-llamacpp")]
+pub use llama_profile::llama_settings;
+pub use profile::DeviceProfile;
 mod decode;
 #[cfg(feature = "llama-prompt-lookup")]
 pub use decode::LookupFeedback;
@@ -88,10 +94,13 @@ pub(crate) use timing::ContextLease;
 pub use timing::{ControllerClock, ControllerTiming, GpuPermitStats, YieldStats};
 pub(crate) use timing::{Slot, YieldReason};
 mod selection;
-pub use crate::api::runtime::host::{HostSignals, HostState, Pressure, Thermal};
+pub use crate::api::runtime::host::{
+    DeviceMonitor, DeviceStatus, HostSignals, HostState, Pressure, Thermal,
+};
 pub use crate::api::runtime::planning::{
     CalibrationScope, CalibrationTrial, Candidate, CatalogIndex, Degradation, DegradationPolicy,
-    IdleRelease, LoadAttempt, LoadPlan, LoadReport, LoadStatus, Request, TrialOutcome, TrialSkip,
+    IdleRelease, LoadAttempt, LoadPlan, LoadReport, LoadStatus, ModelPrewarm, Request,
+    TrialOutcome, TrialSkip,
 };
 pub use report::{
     EmergencyAction, ExecutionAnalysis, ExecutionReceipt, ExecutionReport, LoadCommit, LoadId,
@@ -279,7 +288,10 @@ impl LoadSnapshot {
             already_resident: false,
             committed_mb: ledger.total_mb,
             quota_mb: governor.budgets().inference_resident_mb,
-            process_mb: governor.snapshot().estimated_process_mb,
+            process_mb: governor
+                .snapshot()
+                .estimated_process_mb
+                .saturating_add(ledger.loading_mb),
             process_limit_mb: governor.budgets().process_soft_limit_mb,
             pressure_allows: governor.model_load_conditions(0).pressure_allows,
         }

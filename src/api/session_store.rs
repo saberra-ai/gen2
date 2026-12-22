@@ -107,7 +107,13 @@ pub struct SessionStore {
     dir: PathBuf,
     namespace: String,
     limits: SessionStoreLimits,
-    hot: Mutex<VecDeque<(Checksum, Snapshot<Session>)>>,
+    hot: Mutex<VecDeque<HotSession>>,
+}
+
+struct HotSession {
+    checksum: Checksum,
+    priority: i32,
+    snapshot: Snapshot<Session>,
 }
 
 // The controller keys its state by SessionId. Independent store handles and
@@ -121,6 +127,7 @@ pub struct NamedSession<'a> {
     epoch: Uuid,
     id: SessionId,
     base: Option<Checksum>,
+    priority: i32,
     session: Session,
 }
 
@@ -206,6 +213,12 @@ impl SessionStore {
     /// Restore a conversation, or begin an empty one. A new key has no
     /// durable effect until its first successful [save](NamedSession::save).
     pub fn session(&self, key: &str) -> Result<NamedSession<'_>> {
+        self.session_with_priority(key, 0)
+    }
+
+    /// Higher priority histories stay in this store's RAM cache longer.
+    /// Ties favor recent checkouts and saves. No priority affects durability.
+    pub fn session_with_priority(&self, key: &str, priority: i32) -> Result<NamedSession<'_>> {
         let _lock = self.lock()?;
         let epoch = self.epoch()?;
         let (base, session) = match self.read(key, epoch)? {
@@ -216,8 +229,23 @@ impl SessionStore {
         if !ACTIVE.lock().insert(id.clone()) {
             return Err(SessionStoreError::Busy);
         }
+        if let Some(sum) = base
+            && self.limits.max_hot_sessions > 0
+        {
+            self.cache(
+                sum,
+                priority,
+                Snapshot {
+                    key: key.into(),
+                    epoch,
+                    revision: session.revision(),
+                    session: session.cached_copy(),
+                },
+            );
+        }
         Ok(NamedSession {
             store: self,
+            priority,
             key: key.to_owned(),
             epoch,
             id,
@@ -240,16 +268,13 @@ impl SessionStore {
         if sum != stored {
             return Err(SessionStoreError::Invalid);
         }
-        let cached = {
-            let mut hot = self.hot.lock();
-            hot.iter()
-                .position(|(s, _)| *s == sum)
-                .and_then(|i| hot.remove(i))
-        };
-        let snapshot: Snapshot<Session> = match cached {
-            Some((_, snapshot)) => snapshot,
-            None => serde_json::from_slice(body).map_err(|_| SessionStoreError::Invalid)?,
-        };
+        if let Some(hit) = self.hot.lock().iter().find(|hit| {
+            hit.checksum == sum && hit.snapshot.key == key && hit.snapshot.epoch == epoch
+        }) {
+            return Ok(Some((sum, hit.snapshot.session.cached_copy())));
+        }
+        let snapshot: Snapshot<Session> =
+            serde_json::from_slice(body).map_err(|_| SessionStoreError::Invalid)?;
         if snapshot.epoch != epoch
             || snapshot.key != key
             || snapshot.revision != snapshot.session.revision()
@@ -259,7 +284,60 @@ impl SessionStore {
         Ok(Some((sum, snapshot.session)))
     }
 
-    /// Number of cached histories. Active checkouts belong to the caller.
+    /// Replay an existing history ahead of checkout. Returns false for a
+    /// missing key, a disabled cache or a lower priority than all retained
+    /// histories. Does not check out a session or allocate a model context.
+    pub fn prewarm(&self, key: &str, priority: i32) -> Result<bool> {
+        if self.limits.max_hot_sessions == 0 {
+            return Ok(false);
+        }
+        let _lock = self.lock()?;
+        let epoch = self.epoch()?;
+        let Some((sum, session)) = self.read(key, epoch)? else {
+            return Ok(false);
+        };
+        Ok(self.cache(
+            sum,
+            priority,
+            Snapshot {
+                key: key.into(),
+                epoch,
+                revision: session.revision(),
+                session,
+            },
+        ))
+    }
+
+    fn cache(&self, checksum: Checksum, priority: i32, snapshot: Snapshot<Session>) -> bool {
+        let limit = self.limits.max_hot_sessions;
+        if limit == 0 {
+            return false;
+        }
+        let mut hot = self.hot.lock();
+        hot.retain(|old| old.snapshot.epoch == snapshot.epoch && old.snapshot.key != snapshot.key);
+        let index = hot.partition_point(|entry| entry.priority > priority);
+        if index >= limit {
+            return false;
+        }
+        hot.insert(
+            index,
+            HotSession {
+                checksum,
+                priority,
+                snapshot,
+            },
+        );
+        hot.truncate(limit);
+        true
+    }
+
+    /// Drop the lowest priority cached histories, keeping at most `keep`.
+    /// Active checkouts and durable snapshots stay intact.
+    pub fn trim_hot(&self, keep: usize) {
+        self.hot.lock().truncate(keep);
+    }
+
+    /// Number of replayed snapshots cached in memory.
     pub fn hot_len(&self) -> usize {
         self.hot.lock().len()
     }
@@ -359,9 +437,7 @@ impl NamedSession<'_> {
 
         publish(&store.dir, &store.path(&self.key, self.epoch), &bytes)?;
         self.base = Some(sum);
-        let mut hot = store.hot.lock();
-        hot.push_front((sum, replay));
-        hot.truncate(store.limits.max_hot_sessions);
+        store.cache(sum, self.priority, replay);
         Ok(())
     }
 }

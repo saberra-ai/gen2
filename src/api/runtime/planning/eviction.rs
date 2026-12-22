@@ -46,7 +46,7 @@ impl Runtime {
         }
         let mut candidates = self.eviction_candidates(keep)?;
         candidates.retain(|c| c.charge() > 0);
-        candidates.sort_by_cached_key(EvictionCandidate::order);
+        self.order_victims(&mut candidates);
         let mut projected = preview.snapshot.clone();
         for (index, candidate) in candidates.iter().enumerate() {
             projected.committed_mb = Some(projected.committed_mb?.checked_sub(candidate.charge())?);
