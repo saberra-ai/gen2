@@ -129,6 +129,20 @@ impl ModelMemoryPlan {
         let plan = Self::candidate(
             info, weights_mb, requested, concurrent, budget_mb, vision, cache_type,
         );
+        plan.check_budget(budget_mb)
+    }
+
+    fn apply_android_text_budget(&mut self, bytes: u64) {
+        // SmolLM2-135M Q4_0 on arm64 Android, 1K context, batch 128.
+        // 207 MiB measured incremental high water including weights and KV.
+        self.weights_mb = bytes.div_ceil(1 << 20);
+        self.working_mb = 256;
+        self.total_mb = self.weights_mb + self.working_mb + self.context_mb;
+    }
+
+    fn check_budget(self, budget_mb: u64) -> Result<Self, String> {
+        let plan = self;
+        let concurrent = plan.concurrent_sessions;
         if plan.total_mb <= budget_mb {
             Ok(plan)
         } else {
@@ -286,6 +300,42 @@ fn lookup_working_mb(info: &crate::api::fit::ModelInfo, concurrent: usize, paire
     0
 }
 
+// The generic fallback floors (256 MiB weights plus 500 MiB scratch) are
+// for uncharacterized models. Narrow the estimate only for measured dense
+// CPU geometry with a bounded single text session. Never change the live
+// governor's quota, pressure or process checks.
+fn compact_android_text(
+    info: &crate::api::fit::ModelInfo,
+    settings: &crate::engine::Settings,
+    concurrent: usize,
+    paired: bool,
+) -> bool {
+    let m = &info.metadata;
+    !paired
+        && concurrent == 1
+        && matches!(settings.system.ctx_size, Some(1..=1024))
+        && matches!(settings.system.batch_size, Some(1..=128))
+        && matches!(settings.system.threads, Some(1..=4))
+        && settings
+            .system
+            .threads_batch
+            .is_none_or(|n| (1..=4).contains(&n))
+        && matches!(settings.system.gpu_layers, None | Some(0))
+        && (80 << 20..=96 << 20).contains(&info.file_bytes)
+        && m.architecture.as_deref() == Some("llama")
+        && m.file_type == Some(2)
+        && m.embedding_length == Some(576)
+        && m.feed_forward_length == Some(1536)
+        && m.vocab_size == Some(49152)
+        && m.block_count == Some(30)
+        && m.head_count == Some(9)
+        && m.head_count_kv == Some(3)
+        && m.key_length.is_none_or(|k| k == 64)
+        && m.value_length.is_none_or(|k| k == 64)
+        && m.expert_count.is_none()
+        && m.head_count_kv_per_layer.is_none()
+}
+
 fn plan_from_header(
     info: &crate::api::fit::ModelInfo,
     weights: u64,
@@ -332,7 +382,16 @@ fn plan_from_header(
         .transpose()?;
     let lookup_mb = lookup_working_mb(info, concurrent, has_projector || draft_plan.is_some());
     let extra_mb = lookup_mb.saturating_add(draft_plan.as_ref().map_or(0, |p| p.total_mb));
-    let mut plan = if retain_denied {
+    let compact = cfg!(all(target_os = "android", target_arch = "aarch64"))
+        && compact_android_text(
+            info,
+            settings,
+            concurrent,
+            has_projector || draft_plan.is_some(),
+        )
+        && crate::hardware::HardwareProfile::cached().gpu_backend == GpuBackend::Cpu
+        && weights == 256;
+    let mut plan = if retain_denied || compact {
         ModelMemoryPlan::candidate(
             info,
             weights,
@@ -353,6 +412,12 @@ fn plan_from_header(
             settings.system.kv_cache_type.as_deref(),
         )?
     };
+    if compact {
+        plan.apply_android_text_budget(info.file_bytes);
+        if !retain_denied {
+            plan = plan.check_budget(budget_mb.saturating_sub(extra_mb))?;
+        }
+    }
     plan.working_mb = plan.working_mb.saturating_add(lookup_mb);
     plan.total_mb = plan.total_mb.saturating_add(lookup_mb);
     if let Some(draft) = draft_plan {
@@ -500,6 +565,38 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn measured_arm64_text_envelope_still_obeys_budget() {
+        let mut info = planning_model();
+        info.file_bytes = 91_893_088;
+        let m = &mut info.metadata;
+        m.file_type = Some(2);
+        m.embedding_length = Some(576);
+        m.feed_forward_length = Some(1536);
+        m.vocab_size = Some(49152);
+        m.block_count = Some(30);
+        m.head_count = Some(9);
+        m.head_count_kv = Some(3);
+        let mut settings = crate::engine::Settings::default();
+        settings.system.ctx_size = Some(1024);
+        settings.system.batch_size = Some(128);
+        settings.system.threads = Some(4);
+        settings.system.gpu_layers = Some(0);
+        assert!(compact_android_text(&info, &settings, 1, false));
+        let mut plan = ModelMemoryPlan::estimate(&info, 256, 1024, 1, false, None);
+        plan.apply_android_text_budget(info.file_bytes);
+        assert_eq!(plan.total_mb, 367);
+        assert!(plan.clone().check_budget(366).is_err());
+        assert!(plan.check_budget(367).is_ok());
+        assert!(!compact_android_text(&info, &settings, 2, false));
+        assert!(!compact_android_text(&info, &settings, 1, true));
+        settings.system.ctx_size = Some(1025);
+        assert!(!compact_android_text(&info, &settings, 1, false));
+        settings.system.ctx_size = Some(1024);
+        info.metadata.file_type = None;
+        assert!(!compact_android_text(&info, &settings, 1, false));
     }
 
     #[test]
