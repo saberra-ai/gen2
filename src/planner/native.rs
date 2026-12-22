@@ -13,7 +13,14 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum NativePhase {
+    /// Process-wide llama_backend_init call, recorded only by its initializer.
+    BackendInit,
+    /// Building the model bundle, including ModelLoad and any ProjectorLoad.
     WeightLoad,
+    /// Loading the primary GGUF via llama.cpp.
+    ModelLoad,
+    /// Loading a multimodal projector via MTMD.
+    ProjectorLoad,
     Tokenization,
     GrammarSetup,
     /// Creating a session context, including any paired draft context.
@@ -25,6 +32,8 @@ pub enum NativePhase {
     Restore,
     /// Verify the native position before consuming prepared next-token scores.
     LogitsCheck,
+    /// Evaluating a multimodal prefix with MTMD, including media encoding.
+    MediaPrefill,
     Prefill,
     PrefillWait,
     PrefillCleanup,
@@ -44,7 +53,10 @@ impl NativePhase {
     /// Stable label shared by EXPLAIN ANALYZE and the backend debug events.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::BackendInit => "backend_init",
             Self::WeightLoad => "weight_load",
+            Self::ModelLoad => "model_load",
+            Self::ProjectorLoad => "projector_load",
             Self::Tokenization => "tokenization",
             Self::GrammarSetup => "grammar_setup",
             Self::ContextCreate => "context_create",
@@ -52,6 +64,7 @@ impl NativePhase {
             Self::ContextReuse => "context_reuse",
             Self::Restore => "restore",
             Self::LogitsCheck => "logits_check",
+            Self::MediaPrefill => "media_prefill",
             Self::Prefill => "prefill",
             Self::PrefillWait => "prefill_wait",
             Self::PrefillCleanup => "prefill_cleanup",

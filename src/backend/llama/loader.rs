@@ -3,6 +3,7 @@ use super::embedder::LlamaEmbedder;
 use super::llama_config::ModelConfig;
 use crate::bundle::ModelMeta;
 use crate::engine::{Capabilities, EmbedLoadRequest, ExecError, GpuOffload, LoadRequest};
+use crate::planning::NativePhase;
 use anyhow::{Context, anyhow};
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::model::{LlamaModel, params::LlamaModelParams};
@@ -76,9 +77,11 @@ pub(crate) fn build_bundle(
         }
     }
 
-    let model = LlamaModel::load_from_file(backend, &req.model_path, &model_params)
-        .with_context(|| format!("failed to load model: {}", req.model_path.display()))
-        .map_err(ExecError::Other)?;
+    let model = super::timed(NativePhase::ModelLoad, || {
+        LlamaModel::load_from_file(backend, &req.model_path, &model_params)
+    })
+    .with_context(|| format!("failed to load model: {}", req.model_path.display()))
+    .map_err(ExecError::Other)?;
     let context_kv_bytes_per_token = native_context_kv_cost(model.n_layer(), |layer| {
         model.attention_kv_layer_geometry(layer)
     })?;
@@ -182,8 +185,10 @@ pub(crate) fn build_bundle(
             let path = p
                 .to_str()
                 .ok_or_else(|| anyhow!("non-UTF8 path: {}", p.display()))?;
-            match MtmdContext::init_from_file(path, &model, &params)
-                .with_context(|| format!("failed to init mtmd from {}", p.display()))
+            match super::timed(NativePhase::ProjectorLoad, || {
+                MtmdContext::init_from_file(path, &model, &params)
+            })
+            .with_context(|| format!("failed to init mtmd from {}", p.display()))
             {
                 Ok(ctx) => {
                     if ctx.support_vision() {
@@ -244,7 +249,8 @@ pub(crate) fn gpu_offload(
 ) -> GpuOffload {
     let total = model.n_layer().saturating_add(1);
     let requested = u32::try_from(n_gpu_layers).unwrap_or(total);
-    let gpu = if backend.supports_gpu_offload() {
+    // CPU-only loads have no GPU placement to report. Skip device discovery.
+    let gpu = if requested > 0 && backend.supports_gpu_offload() {
         llama_cpp_2::list_llama_ggml_backend_devices()
             .into_iter()
             .find(|d| {
@@ -262,7 +268,6 @@ pub(crate) fn gpu_offload(
     } else {
         0
     };
-    let gpu = gpu.filter(|_| layers > 0);
     GpuOffload {
         layers,
         total,

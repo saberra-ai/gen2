@@ -12,6 +12,11 @@ For strict JSON and tool proposals, [stream a checked result](docs/embedded-runt
 For offline text in other languages, see the [C and C++ ABI](bindings/gen2-ffi/README.md),
 [Node.js binding](bindings/gen2-node/README.md), [Python binding](bindings/gen2-python/README.md) and [mobile examples](examples/embedded-mobile/README.md).
 
+[Build offline packages](tools/package/README.md#build-offline-packages-for-the-host),
+[index an installed catalog](docs/embedded-runtime.md#index-an-approved-local-catalog),
+or [run a benchmark](benches/README.md) with `./gen2 bench --suite cold --model /path/to/model.gguf`.
+See [implementation priorities and checks](docs/plans/gen2-impact.md).
+
 For local image generation, `Runtime::load_image_model` returns a typed
 `gen2::image::ImageModel` with progress, cancellation and shared runtime memory
 admission. Enable `backend-stable-diffusion` and supply the Metal bridge and

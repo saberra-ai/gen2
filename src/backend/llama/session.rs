@@ -749,9 +749,8 @@ impl DecodeState {
                 .mtmd_ctx
                 .as_ref()
                 .ok_or(ExecError::FeatureUnsupported("media input"))?;
-            let end = prompt
-                .prefix
-                .eval_chunks(
+            let end = super::timed(NativePhase::MediaPrefill, || {
+                prompt.prefix.eval_chunks(
                     mtmd,
                     ctx,
                     self.cur_pos,
@@ -759,7 +758,8 @@ impl DecodeState {
                     batch_size as i32,
                     microphone.is_none(),
                 )
-                .map_err(|err| ExecError::Other(err.into()))?;
+            })
+            .map_err(|err| ExecError::Other(err.into()))?;
             if microphone.is_some() {
                 ctx.start_mtmd_audio_input(mtmd)
                     .map_err(microphone::native_error)?;

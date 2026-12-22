@@ -90,8 +90,8 @@ pub(crate) use timing::{Slot, YieldReason};
 mod selection;
 pub use crate::api::runtime::host::{HostSignals, HostState, Pressure, Thermal};
 pub use crate::api::runtime::planning::{
-    CalibrationScope, CalibrationTrial, Candidate, Degradation, DegradationPolicy, IdleRelease,
-    LoadAttempt, LoadPlan, LoadReport, LoadStatus, Request, TrialOutcome, TrialSkip,
+    CalibrationScope, CalibrationTrial, Candidate, CatalogIndex, Degradation, DegradationPolicy,
+    IdleRelease, LoadAttempt, LoadPlan, LoadReport, LoadStatus, Request, TrialOutcome, TrialSkip,
 };
 pub use report::{
     EmergencyAction, ExecutionAnalysis, ExecutionReceipt, ExecutionReport, LoadCommit, LoadId,

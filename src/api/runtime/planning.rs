@@ -1,5 +1,7 @@
 mod calibration;
 mod eviction;
+mod index;
+pub use index::CatalogIndex;
 #[cfg(feature = "backend-llamacpp")]
 mod quality;
 mod recovery;
@@ -101,6 +103,7 @@ pub struct Candidate {
     path: PathBuf,
     shared_path: bool,
     approved: Option<Artifact>,
+    indexed: Option<index::Verification>,
     header: Arc<OnceLock<crate::api::fit::ModelInfo>>,
     digest: Option<[u8; 32]>,
     draft: Option<DraftArtifact>,
@@ -118,6 +121,7 @@ impl Candidate {
             path: path.as_ref().to_owned(),
             shared_path: false,
             approved: Artifact::read(path.as_ref()),
+            indexed: None,
             header: Arc::default(),
             digest: None,
             draft: None,
@@ -428,6 +432,7 @@ impl Binding {
 #[derive(Clone)]
 struct Selection {
     direct_source: Option<ModelSourceKind>,
+    indexed: Option<index::Verification>,
     context_reduced: bool,
     #[cfg(feature = "backend-llamacpp")]
     verified_target: Option<[u8; 32]>,
@@ -543,7 +548,9 @@ fn collect_catalog(candidates: impl IntoIterator<Item = Candidate>) -> Arc<Vec<C
         .into_iter()
         .take(257)
         .map(|mut candidate| {
-            if let Some(file) = &candidate.approved {
+            if candidate.indexed.is_none()
+                && let Some(file) = &candidate.approved
+            {
                 let header = headers
                     .entry(file.clone())
                     .or_insert_with(|| candidate.header.clone());
@@ -745,6 +752,11 @@ impl Runtime {
             return Err(Error::InvalidRequest(
                 "plan belongs to another runtime".into(),
             ));
+        }
+        if let Some(indexed) = &plan.selected.indexed {
+            plan.policy.check()?;
+            plan.selected.binding.check_artifacts()?;
+            indexed.check(&plan.selected.binding.model)?;
         }
         let _lock = self
             .inner
@@ -1128,7 +1140,15 @@ impl Request {
             let evidence = req.task.and_then(|task| candidate.scores.get(&task));
             let mut a = Alternative {
                 id: candidate.id.clone(),
-                verified_sha256: candidate.digest.map(hex::encode),
+                verified_sha256: candidate
+                    .digest
+                    .filter(|_| {
+                        !candidate
+                            .indexed
+                            .as_ref()
+                            .is_some_and(index::Verification::pending)
+                    })
+                    .map(hex::encode),
                 quality: None,
                 costs: candidate.estimates_for(req.task, None).cold,
                 validation: Duration::ZERO,
@@ -1257,8 +1277,8 @@ impl Request {
         {
             selections.clear();
         } else {
-            for candidate in &explanation.candidates {
-                if !candidate.reasons.is_empty() || candidate.verified_sha256.is_none() {
+            for (candidate, entry) in explanation.candidates.iter().zip(catalog) {
+                if !candidate.reasons.is_empty() || entry.digest.is_none() {
                     selections.remove(&candidate.id);
                 }
             }
@@ -1304,10 +1324,12 @@ impl Request {
         {
             return Err(Reason::UnsupportedBackend);
         }
-        #[cfg(unix)]
-        let cache = &c.header;
-        #[cfg(not(unix))]
-        let cache = OnceLock::new();
+        let fresh = OnceLock::new();
+        let cache = if cfg!(unix) || c.indexed.is_some() {
+            &*c.header
+        } else {
+            &fresh
+        };
         let info = if let Some(header) = cache.get() {
             header
         } else {
@@ -1492,6 +1514,7 @@ impl Request {
         a.admission = Some(snapshot.into());
         Ok(Selection {
             direct_source: self.direct.as_ref().map(|d| d.source.clone()),
+            indexed: c.indexed.clone(),
             context_reduced,
             #[cfg(feature = "backend-llamacpp")]
             verified_target: c.digest,

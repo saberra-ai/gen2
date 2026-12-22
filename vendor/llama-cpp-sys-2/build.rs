@@ -899,6 +899,12 @@ fn main() {
         if build_shared_libs { "ON" } else { "OFF" },
     );
 
+    if matches!(target_os, TargetOs::Apple(AppleVariant::MacOS)) {
+        println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+        if let Some(target) = env::var_os("MACOSX_DEPLOYMENT_TARGET") {
+            config.define("CMAKE_OSX_DEPLOYMENT_TARGET", target);
+        }
+    }
     if precompile_metal && !matches!(target_os, TargetOs::Apple(AppleVariant::MacOS)) {
         panic!("GEN2_PRECOMPILE_METAL requires a macOS target");
     }

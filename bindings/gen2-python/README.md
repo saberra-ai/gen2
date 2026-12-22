@@ -1,8 +1,32 @@
 # Gen2 for Python
 
 Run an offline text conversation with Python 3.10 or newer and a matching
-Gen2 ABI v1 library. The Python module uses the standard library. The wheel
-contains neither weights nor native code.
+Gen2 ABI v1 library. Supply your own trusted model weights.
+
+## Install a bundled wheel offline
+
+Use a wheel built for your OS, CPU and native dependencies. In a Python
+environment, run the following with the wheel from your build.
+
+```sh
+python3 -m pip install --no-index --no-deps ./gen2_python-0.1.0-py3-none-*.whl
+export PIO_TEST_MODEL=/absolute/path/to/chat.gguf
+```
+
+`Gen2()` uses the bundled library without a compiler or configuration.
+To override it, pass a trusted path to `Gen2(path)` or set `GEN2_LIBRARY`.
+The argument takes priority. An invalid override fails.
+
+To build the wheel from the repository root, use Python 3.11 or newer on
+macOS or Linux. The builder loads and bundles the supplied library unchanged.
+The wheel targets the build host's architecture and OS. Check the library's
+deployment target and system dependencies before sharing it.
+
+```sh
+python3 tools/package/bindings.py --target python --library /absolute/path/to/libgen2_ffi.dylib --out target/dist
+```
+
+## Install from source
 
 From a Gen2 checkout with the llama.cpp submodule initialized, build the
 native library and install the Python package into your environment.
@@ -14,8 +38,9 @@ export GEN2_LIBRARY="$PWD/bindings/gen2-ffi/target/debug/libgen2_ffi.dylib"
 export PIO_TEST_MODEL=/absolute/path/to/chat.gguf
 ```
 
-Use an explicit path to your own trusted library. The macOS example uses
-a dylib. On Linux the shared library name is `libgen2_ffi.so`.
+The source package requires a separate library. On Linux use `libgen2_ffi.so`.
+
+## Run a conversation
 
 ```python
 import asyncio
@@ -23,7 +48,7 @@ import os
 from contextlib import aclosing
 from gen2 import Gen2, Gen2Error
 
-ai = Gen2(os.environ["GEN2_LIBRARY"])
+ai = Gen2()
 
 async def reply(chat):
     async with aclosing(chat.stream("Name a city in Brazil.", 64)) as stream:
@@ -342,6 +367,17 @@ for a specific code when present. `details` contains the native dictionary
 or `None` when unavailable. Unknown categories map to `other`.
 
 ## Verify
+
+To test both bundled packages, run the following from the repository root
+with the Python and Node build tools installed. The test builds twice,
+compares the archives and installs them offline. Set `PIO_TEST_MODEL` to
+Qwen3 0.6B Q4_K_M to check a reply in each language.
+
+```sh
+python3 tools/package/test_bindings.py --library /absolute/path/to/libgen2_ffi.dylib
+```
+
+### Test the source package
 
 Run `python3 -B -m unittest discover -s bindings/gen2-python/tests -v` after
 installation. Set `GEN2_LIBRARY` to the built library. Without weights,

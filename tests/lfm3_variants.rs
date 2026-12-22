@@ -44,6 +44,7 @@ fn probe(work: Work) -> gen2::Result<()> {
             .text("Describe what you see and hear."),
         Work::Speech => Input::new().text("The quick brown fox jumps over the lazy dog."),
     };
+    let trace = std::env::var("GEN2_LFM3_TRACE").as_deref() == Ok("1");
     let start = Instant::now();
     let mut settings = gen2::advanced::generation::Settings::default();
     settings.system.ctx_size = Some(4096);
@@ -51,7 +52,11 @@ fn probe(work: Work) -> gen2::Result<()> {
     let meta = matches!(work, Work::Cpu | Work::Text)
         && std::env::var("PIO_DISABLE_META_PROMPT").as_deref() != Ok("1");
     settings.prompt.include_meta = Some(meta);
-    let rt = Runtime::builder().settings(settings).build()?;
+    let rt = Runtime::builder()
+        .settings(settings)
+        .execution_history(if trace { 3 } else { 0 })
+        .build()?;
+    let runtime_ready_us = trace.then(|| start.elapsed().as_micros());
     let model = match work {
         Work::Cpu | Work::Text => rt.load(root.join("LFM3-1.7B-Q4_K_M.gguf"))?,
         Work::Vision => rt.load_with_projector(
@@ -75,6 +80,7 @@ fn probe(work: Work) -> gen2::Result<()> {
     };
     let load_us = start.elapsed().as_micros();
     let mut turns = Vec::new();
+    let mut requests = Vec::new();
     for cold in [true, false] {
         let clock = if cold { start } else { Instant::now() };
         let request = model
@@ -117,6 +123,9 @@ fn probe(work: Work) -> gen2::Result<()> {
         }
         let reply = stream.finish()?;
         let finish = clock.elapsed().as_micros();
+        if trace {
+            requests.push(reply.execution_report().unwrap().request_id);
+        }
         let usage = reply.usage();
         turns.push(serde_json::json!({
             "first_us": first, "finish_us": finish, "finish": reply.finish_reason().to_string(),
@@ -151,10 +160,41 @@ fn probe(work: Work) -> gen2::Result<()> {
         assert!(cancel_us.is_some(), "no output to cancel");
     }
     let info = model.info();
-    let data = serde_json::json!({
+    let mut data = serde_json::json!({
         "meta":meta, "pid": std::process::id(), "model": info.name, "load_us": load_us, "context": info.context_window,
         "cancel_us":cancel_us, "offload": info.offload, "turns": turns,
     });
+    // Read settled observations after both deliveries and the controller round trip.
+    // The load is shared. Keep each attempt once, outside the two turn clocks.
+    if trace {
+        data["runtime_ready_us"] = serde_json::json!(runtime_ready_us);
+        for (index, id) in requests.into_iter().enumerate() {
+            let analysis = rt.explain_analyze(id).unwrap();
+            if index == 0 {
+                data["load_commits"] = analysis
+                    .load
+                    .unwrap()
+                    .commits
+                    .iter()
+                    .map(|commit| {
+                        serde_json::json!({
+                            "attempt": commit.attempt, "elapsed_us": commit.elapsed_us,
+                            "native": commit.native,
+                        })
+                    })
+                    .collect();
+            }
+            data["turns"][index]["trace"] = serde_json::json!({
+                "queue_delay_us": analysis.report.queue_delay_us,
+                "backend_first_token_us": analysis.report.backend_first_token_us,
+                "first_visible_us": analysis.report.first_visible_us,
+                "elapsed_us": analysis.report.elapsed_us,
+                "controller": analysis.controller,
+                "decode": analysis.decode,
+                "native": analysis.native,
+            });
+        }
+    }
     eprintln!("LFM3_TIMING {data}");
     assert!(
         turns.iter().all(|turn| turn["first_us"].is_number()),

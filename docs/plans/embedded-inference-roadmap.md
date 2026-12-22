@@ -4,6 +4,8 @@
 
 [Implementation status, measurements and open qualification work](embedded-runtime-status.md)
 
+[Impact, difficulty and verification after the 1.0 API](gen2-impact.md)
+
 **Gen2 is a general-purpose runtime for embedding local AI in software.** A developer should be able to add an offline feature to an existing application without learning how to manage models, GPU offload, memory, or inference queues.
 
 The goal behind "SQLite for local AI" is a familiar integration experience. Add a library, describe the work and the application's limits, and get a result in process. The application owns its data and decides what the result means. Gen2 owns the inference lifecycle and can explain each decision.

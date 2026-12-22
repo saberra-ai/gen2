@@ -49,6 +49,8 @@ GEN2_CANCEL_AFTER_TEXT=1 cargo run --locked --example embedded_runtime -- "$GEN2
 
 ## Reduce time to first text and completion
 
+Run the [cold suite](../benches/README.md) to measure process launch. Use the [LFM3 startup trace](startup-tracing.md) to separate native operations.
+
 Measure from submission to the first visible text and to the finished reply. A prepared prompt can make the first interval a few milliseconds while the rest of the reply still takes hundreds. Keep separate measurements for background preparation, cache misses and cancellations.
 
 | What the app knows | What to try |
@@ -109,6 +111,53 @@ The first preview freezes the request's observations. Reusing that request for `
 Only the built-in llama.cpp text route is eligible for automatic selection. Host plugins and remote endpoints remain explicit. `require` constrains the selected backend. The turn must still supply the schema, tool choice, and output budget. Enable the `validation` feature for `validated_json`, `validated_request` and `validated_tools`. Treat streaming deltas as provisional. Only the application authorizes and executes actions.
 
 For GGUF, `model.capabilities().tools` means the template mentions tools. A turn with `ToolChoice::Auto` checks `RequestCapabilities::TOOL_DECLARATIONS` when tools are offered. The model can reply with text. Request `RequestCapabilities::NATIVE_TOOLS` when the application needs a tool round trip. The planner and loaded-model check also look for `tool_calls` in the template. This excludes declaration-only templates such as the tested LFM2.5 1.2B file. It can exclude custom templates with different field names. A template match alone cannot guarantee the model will emit a parseable call. Verify your task with the chosen model and validate each proposal.
+
+### Index an approved local catalog
+
+Use `CatalogIndex` when startup time includes hashing several large files. During
+installation, verify the files once and save the returned index digest with the
+application's trusted manifest. At startup, reopen that index with the saved
+digest and pass the resulting candidates to the same planner.
+
+```rust
+use gen2::{Runtime, planning::CatalogIndex};
+use std::path::Path;
+
+fn install(dir: &Path, models: &[(&Path, [u8; 32])]) -> gen2::Result<[u8; 32]> {
+    CatalogIndex::install(dir, models.iter().copied())
+}
+
+fn open(dir: &Path, pin: [u8; 32], approved: &[(&str, &Path, [u8; 32])])
+    -> gen2::Result<Runtime>
+{
+    let index = CatalogIndex::open(dir, pin)?;
+    let candidates = approved.iter()
+        .map(|&(id, path, sha)| index.candidate(id, path, sha))
+        .collect::<gen2::Result<Vec<_>>>()?;
+    Runtime::builder().catalog(candidates).build()
+}
+```
+
+Each file supplies a SHA-256 from the host's allowlist. Gen2 stores only
+digests, lengths and GGUF metadata. You can change model IDs, task scores
+and placement policy independently. The versioned index accepts 1 to 256
+inputs and at most 4 MiB. Duplicate digests share a header. Installation
+writes a temporary file and atomically replaces the digest-named index.
+Keep the previous pin until your manifest update succeeds.
+
+A preview checks the index digest and model file metadata. A same-size
+replacement can still appear eligible. The frozen preview leaves
+`verified_sha256` empty until a new observation sees a verified candidate.
+Before taking the admission lock, evicting a model or asking the backend to
+load weights, Gen2 hashes the selected file. Clones of a candidate share a
+successful check on Unix while its file identity stays valid. Other platforms
+repeat the check at admission. Keep files immutable during use.
+
+On a missing, changed or incompatible index, reinstall from the trusted
+manifest or use `Candidate::verified_local` to check every file eagerly.
+Never substitute an unverified local entry after a verification failure.
+The [C, Python and Node example](../bindings/gen2-ffi/README.md#index-an-installed-catalog)
+builds an indexed JSON catalog and checks it with a local model.
 
 ### Choose a model for a completion target
 

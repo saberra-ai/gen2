@@ -4,6 +4,7 @@ const { addAbortListener } = require('node:events')
 const { isAbsolute, join } = require('node:path')
 const { Worker } = require('node:worker_threads')
 
+const bundledLibrary = join(__dirname, process.platform === 'darwin' ? 'libgen2_ffi.dylib' : 'libgen2_ffi.so')
 const maxPending = 32
 
 const failureKinds = new Set([
@@ -38,7 +39,7 @@ function restoreError({ code, name, message, details }) {
 }
 
 async function open(source, {
-  library = process.env.GEN2_LIBRARY, budgetMb = 4096, context = 2048,
+  library = process.env.GEN2_LIBRARY ?? bundledLibrary, budgetMb = 4096, context = 2048,
 } = {}) {
   if (typeof library !== 'string' || !isAbsolute(library) || !library.isWellFormed()) {
     throw new TypeError('Pass an absolute library path or set GEN2_LIBRARY')

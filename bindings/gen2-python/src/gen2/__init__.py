@@ -4,6 +4,7 @@ import asyncio
 import ctypes as c
 import json
 import os
+import sys
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -82,9 +83,16 @@ def _encode(text):
 
 
 class Gen2:
-    """Load an explicit local gen2-ffi library. Each open owns one native runtime."""
+    """Load gen2-ffi from an argument, GEN2_LIBRARY or the installed package."""
 
-    def __init__(self, library):
+    def __init__(self, library=None):
+        if library is None:
+            library = os.environ.get("GEN2_LIBRARY")
+        if library is None:
+            name = "libgen2_ffi.dylib" if sys.platform == "darwin" else "libgen2_ffi.so"
+            library = Path(__file__).with_name(name)
+            if not library.is_file():
+                raise FileNotFoundError("Pass a library path to Gen2 or set GEN2_LIBRARY")
         native = c.CDLL(str(Path(library).resolve(strict=True)))
         native.gen2_abi_version.argtypes = []
         native.gen2_abi_version.restype = c.c_uint32

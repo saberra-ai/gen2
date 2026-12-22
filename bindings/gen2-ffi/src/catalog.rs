@@ -10,6 +10,8 @@ pub(super) struct Catalog {
     version: Option<u32>,
     models: Vec<Entry>,
     #[serde(default, deserialize_with = "present")]
+    index: Option<Index>,
+    #[serde(default, deserialize_with = "present")]
     workload_id: Option<String>,
     min_quality: Option<u8>,
     gpu_layers: Option<u32>,
@@ -23,6 +25,19 @@ pub(super) struct Catalog {
     first_visible_target_ms: Option<u64>,
     #[serde(default, deserialize_with = "present")]
     completion_target_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Index {
+    Local { directory: String, sha256: String },
+}
+
+fn digest(value: &str) -> Result<[u8; 32]> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(value, &mut bytes)
+        .map_err(|_| invalid("expected a 64-digit SHA-256 digest"))?;
+    Ok(bytes)
 }
 
 #[derive(Deserialize)]
@@ -244,18 +259,33 @@ impl Catalog {
                 }
             });
         }
+        let index = if let Some(Index::Local { directory, sha256 }) = self.index {
+            if directory.is_empty()
+                || directory.contains('\0')
+                || self.models.iter().any(|m| m.sha256.is_none())
+            {
+                return Err(invalid(
+                    "an index needs a directory and approved digests for every model",
+                ));
+            }
+            Some(gen2::planning::CatalogIndex::open(
+                directory,
+                digest(&sha256)?,
+            )?)
+        } else {
+            None
+        };
         let mut models = Vec::with_capacity(self.models.len());
         for entry in self.models {
             if entry.path.is_empty() || entry.path.contains('\0') {
                 return Err(invalid("invalid model path"));
             }
-            let model = if let Some(digest) = entry.sha256 {
-                let mut bytes = [0; 32];
-                hex::decode_to_slice(digest, &mut bytes)
-                    .map_err(|_| invalid("expected a 64-digit SHA-256 digest"))?;
-                Candidate::verified_local(entry.id, entry.path, bytes)?
-            } else {
-                Candidate::local(entry.id, entry.path)
+            let model = match (&index, entry.sha256) {
+                (Some(index), Some(pin)) => index.candidate(entry.id, entry.path, digest(&pin)?)?,
+                (None, Some(pin)) => {
+                    Candidate::verified_local(entry.id, entry.path, digest(&pin)?)?
+                }
+                (_, None) => Candidate::local(entry.id, entry.path),
             };
             let model = match (entry.quality, entry.quality_by_context) {
                 (Some(_), Some(_)) => return Err(invalid("conflicting quality fields")),

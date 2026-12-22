@@ -30,7 +30,11 @@ static BACKEND: OnceCell<Arc<LlamaBackend>> = OnceCell::new();
 pub(crate) fn get_backend() -> Result<Arc<LlamaBackend>, ExecError> {
     BACKEND
         .get_or_try_init(|| {
-            let inner = LlamaBackend::init().map_err(|e| ExecError::Other(e.into()))?;
+            let inner = super::timed(
+                crate::planning::NativePhase::BackendInit,
+                LlamaBackend::init,
+            )
+            .map_err(|e| ExecError::Other(e.into()))?;
             Ok(Arc::new(inner))
         })
         .map(Arc::clone)

@@ -35,10 +35,11 @@ def paired_schedule(rounds):
             yield index, i, task
 
 
-def collect(runners, trials):
+def collect(runners, trials, *, trace=False):
     builds = [digest(binary) for binary, _ in runners]
     env = os.environ.copy()
     env.pop("PIO_DISABLE_META_PROMPT", None)
+    env["GEN2_LFM3_TRACE"] = "1" if trace else "0"
     errors = 0
     for index, i, task in trials:
         binary, output = runners[index]
@@ -52,18 +53,51 @@ def collect(runners, trials):
             row.update(json.loads(timing[1]))
         if rss:
             row["peak_rss_bytes"] = int(rss[1])
-        if result.returncode or not timing or not rss:
+        missing_trace = trace and "load_commits" not in row
+        if result.returncode or not timing or not rss or missing_trace:
             errors += 1
             row["error"] = f"exit {result.returncode}, timing={bool(timing)}, rss={bool(rss)}"
+            if missing_trace:
+                row["error"] += ", missing startup trace"
             print(result.stdout, result.stderr, file=sys.stderr)
         print(json.dumps(row), file=output, flush=True)
     return errors
 
 
+def trace_summary(trials):
+    # One observation per launch and phase. Only the load can have retries.
+    groups = {"load": {}, "cold": {}, "warm": {}}
+    for row in trials:
+        commits = row["load_commits"]
+        cold, warm = row["turns"]
+        if (not commits or not 0 <= row["runtime_ready_us"] <= row["load_us"]
+                or sum(c["elapsed_us"] for c in commits) > row["load_us"] - row["runtime_ready_us"]):
+            raise ValueError("missing load or invalid runtime clock")
+        if (not 0 <= cold["trace"]["elapsed_us"] <= cold["finish_us"] - row["load_us"]
+                or not 0 <= warm["trace"]["elapsed_us"] <= warm["finish_us"]):
+            raise ValueError("invalid turn clock")
+
+        for kind, records in (("load", commits), ("cold", [cold["trace"]]), ("warm", [warm["trace"]])):
+            totals = {}
+            for record in records:
+                for phase, timing in record["native"].items():
+                    us = timing["total_us"]
+                    if not 0 <= timing["max_us"] <= us or timing["calls"] < 1:
+                        raise ValueError("invalid native timing")
+                    # A turn can include cleanup after delivery. A load is synchronous.
+                    if kind == "load" and us > record["elapsed_us"]:
+                        raise ValueError("native phase exceeds load commit")
+                    totals[phase] = totals.get(phase, 0) + us
+            for phase, us in totals.items():
+                groups[kind].setdefault(phase, []).append(us)
+    return {kind: {key: dict(observed=len(values), **stats(values))
+                   for key, values in phases.items()} for kind, phases in groups.items()}
+
+
 def replay(rows, rounds):
     if rounds < 1:
         raise ValueError("positive number of rounds required")
-    pids, builds = set(), set()
+    pids, builds, traced = set(), set(), set()
     groups = {task: [] for task in WORK}
     for row, (i, task) in zip(rows, schedule(rounds), strict=True):
         builds.add(row["binary"])
@@ -72,6 +106,9 @@ def replay(rows, rounds):
         if "error" in row:
             continue
         cold, warm = row["turns"]
+        traced.update(("runtime_ready_us" in row, "load_commits" in row, "trace" in cold, "trace" in warm))
+        if len(traced) > 1:
+            raise ValueError("mixed or incomplete startup tracing")
         text = task in ("cpu", "text")
         gpu = row["offload"]
         if (row["model"] != MODELS[task] or row["pid"] in pids or row["context"] != 4096 or row["meta"] != text
@@ -96,9 +133,12 @@ def replay(rows, rounds):
             launches=rounds, errors=rounds-len(trials),
             load_us=stats([r["load_us"] for r in trials]),
             cold_first_us=stats([r["turns"][0]["first_us"] for r in trials]),
+            cold_finish_us=stats([r["turns"][0]["finish_us"] for r in trials]),
             warm_first_us=stats([t["first_us"] for t in warm]),
             warm_finish_us=stats([t["finish_us"] for t in warm]),
             peak_rss_mib=stats([r["peak_rss_bytes"]/2**20 for r in trials]))
+        if traced == {True}:
+            result[task]["native_us"] = trace_summary(trials)
         if task in ("text", "cpu"):
             capped = [t for t in warm if t["output_tokens"] == 64 and t["finish"] == "length"
                       and not t["reasoning_bytes"]]
@@ -117,12 +157,15 @@ if __name__ == "__main__":
                       help="alternate two builds and save before.jsonl and after.jsonl")
     mode.add_argument("--replay", type=Path, help="archived JSONL")
     parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--trace", action="store_true", help="retain startup and turn timings with --binary")
     args = parser.parse_args()
+    if args.trace and not args.binary:
+        parser.error("--trace requires --binary")
     if args.rounds < 1:
         parser.error("rounds must be positive")
     if args.binary:
         trials = ((0, i, task) for i, task in schedule(args.rounds))
-        raise SystemExit(int(bool(collect([(args.binary, sys.stdout)], trials))))
+        raise SystemExit(int(bool(collect([(args.binary, sys.stdout)], trials, trace=args.trace))))
     if args.compare:
         old, new, directory = args.compare
         directory.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,4 @@
-//! Image models owned by [`Runtime`](crate::Runtime).
+//! Image models owned by [`Runtime`].
 //!
 //! Enable `backend-stable-diffusion` and build the host-supplied Metal bridge
 //! with `bash tools/build-image-backend.sh`. No model or native library is

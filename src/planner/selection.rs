@@ -107,6 +107,7 @@ pub struct Requirements {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Alternative {
     pub id: String,
+    /// Absent for unpinned files and indexed entries awaiting verification.
     pub verified_sha256: Option<String>,
     pub quality: Option<u8>,
     pub costs: Option<Costs>,

@@ -5,6 +5,30 @@ Open a local model, inspect its plan and stream a conversation. Each call to
 verification, planning, model loading, polling and shutdown run on the worker.
 The [C ABI v1](../gen2-ffi/README.md) supplies the planner and the reports.
 
+## Install a prebuilt package offline
+
+Use Node 22 or newer with a package built for your OS, CPU and native
+dependencies. In your app, run the following with the archive from your build.
+
+```sh
+npm install --offline --ignore-scripts --no-audit --no-fund ./gen2-node-0.1.0-darwin-arm64.tgz
+export PIO_TEST_MODEL=/absolute/path/to/chat.gguf
+```
+
+The archive includes the compiled Node-API bridge and Gen2 library.
+Supply your own model weights. To override the library, pass an absolute
+path as `library` to `open` or set `GEN2_LIBRARY`. The argument takes priority.
+An invalid override fails.
+
+To build the archive from the repository root on macOS or Linux, use
+Python 3.11 or newer, Node 22 or newer with headers, npm and a C compiler.
+The builder loads and bundles your trusted library unchanged. Check its
+deployment target and system dependencies before sharing the archive.
+
+```sh
+python3 tools/package/bindings.py --target node --library /absolute/path/to/libgen2_ffi.dylib --out target/dist
+```
+
 ## Install from a checkout
 
 Use Node 22 or newer with its headers, a C compiler and Rust. Initialize the
@@ -247,6 +271,17 @@ after submission. A library with only message preparation rejects
 `prepareOpening()` with `Gen2Error`.
 
 ## Verify an installed package
+
+To test both bundled packages, run the following from the repository root
+with the Python and Node build tools installed. The test builds twice,
+compares the archives and installs them offline. Set `PIO_TEST_MODEL` to
+Qwen3 0.6B Q4_K_M to check a reply in each language.
+
+```sh
+python3 tools/package/test_bindings.py --library /absolute/path/to/libgen2_ffi.dylib
+```
+
+### Test the source package
 
 From the repository root, set `GEN2_LIBRARY` and run
 `sh bindings/gen2-node/tests/run.sh`. This packs, installs offline into a

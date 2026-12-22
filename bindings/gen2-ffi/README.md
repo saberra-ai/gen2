@@ -257,6 +257,34 @@ the action, status and explanation with its own `selected` field. An
 authorized recovery can differ from the primary preview. The binding
 never retries a generation or downloads a missing model.
 
+### Index an installed catalog
+
+To defer full-file checks until selection, add a trusted `sha256` to every
+model and use absolute paths. From the repository root, run the installer
+once per catalog change. Keep the resulting JSON in trusted storage.
+
+```sh
+cargo run --locked --release --example index_catalog -- approved.json ./indexes > installed.json
+```
+
+The output preserves host policy and adds a top-level `index` object with
+`directory` and `sha256`. Pass that JSON to `gen2_v1_open_catalog`, or pass
+the parsed object to the Python or Node open method. Older libraries reject
+the unknown field. Leave it out to verify all model files at open.
+
+A preview may select a model before its bytes have been checked. Gen2
+verifies the selected file before loading it. See the [index lifecycle](../../docs/embedded-runtime.md#index-an-approved-local-catalog)
+for limits and recovery. With `GEN2_LIBRARY` set to a matching release library,
+check both modes against your installed files.
+
+```sh
+python3 -B tools/package/test_catalog.py installed.json --rounds 5
+```
+
+The probe alternates eager and indexed handles, checks selection and
+verification state, measures open plus EXPLAIN, then runs a separate
+indexed load and short generation. The operating system may cache weights.
+
 ### Scope approvals to an application workload
 
 Supply a non-nil UUID in `workload_id` to select a versioned task. Models need a verified `sha256` and a matching entry in `workloads`. Each entry takes a workload ID, 1 to 16 `quality_by_context` scores and optional `cold_costs` in the format below. A model can list 1 to 32 distinct approvals. Duplicate UUIDs, including alternate spellings, are invalid. The following example uses a placeholder digest. Replace it and the illustrative score with your artifact's actual values.

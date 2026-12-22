@@ -59,19 +59,32 @@ impl ModelInfo {
             ))
         })?;
 
-        Ok(Self {
+        let references_tool_calls = gguf
+            .chat_template
+            .as_deref()
+            .is_some_and(crate::backend::common::chat_template::references_tool_calls);
+        Ok(Self::from_metadata(
+            file_bytes,
+            metadata,
+            references_tool_calls,
+        ))
+    }
+
+    pub(crate) fn from_metadata(
+        file_bytes: u64,
+        metadata: ModelMetadata,
+        references_tool_calls: bool,
+    ) -> Self {
+        Self {
             file_bytes,
             architecture: metadata.architecture.clone(),
             quantization: metadata.quantization.clone(),
             parameters: metadata.parameter_count,
             train_context: metadata.context_length.map(|c| c as u32),
             supports_tools: metadata.supports_tools.unwrap_or(false),
-            references_tool_calls: gguf
-                .chat_template
-                .as_deref()
-                .is_some_and(crate::backend::common::chat_template::references_tool_calls),
+            references_tool_calls,
             metadata,
-        })
+        }
     }
 
     pub(crate) fn references_tools_and_calls(&self) -> bool {

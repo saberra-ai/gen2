@@ -46,6 +46,7 @@ type CatalogModel = {
 export interface Catalog {
   version?: 1
   models: readonly CatalogModel[]
+  index?: { directory: string, sha256: string }
   workload_id?: string
   min_quality?: number
   expected_output_tokens?: number

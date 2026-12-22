@@ -329,6 +329,48 @@ jobs:
 
   # Whether this could be published at all.
   #
+  embedded-packages:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
+      - name: Build a relocatable library and verify offline consumers
+        shell: bash
+        run: |
+          native=()
+          suffix=so
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            suffix=dylib
+            export MACOSX_DEPLOYMENT_TARGET=14.0
+            export GEN2_LLAMA_EXPORT="$RUNNER_TEMP/native"
+            native=(--native "$GEN2_LLAMA_EXPORT")
+          fi
+          cargo build --locked --release --manifest-path bindings/gen2-ffi/Cargo.toml
+          library="$PWD/bindings/gen2-ffi/target/release/libgen2_ffi.$suffix"
+          python -B tools/package/test_bindings.py --library "$library"
+          python -B tools/package/bindings.py --library "$library" --target all "${native[@]}" --out target/distribution
+          cd target/distribution
+          shasum -a 256 -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gen2-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          path: target/distribution/
+          if-no-files-found: error
+
   publishable:
     runs-on: ubuntu-latest
     steps:

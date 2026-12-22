@@ -40,7 +40,7 @@ impl ControllerResidency {
 
     pub(crate) fn pin(&self) -> crate::Result<()> {
         self.active_turns
-            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
                 n.checked_add(1).filter(|v| *v < u64::MAX)
             })
             .map(|_| ())

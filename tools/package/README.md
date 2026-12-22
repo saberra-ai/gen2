@@ -1,5 +1,50 @@
 # Check the package a host consumes
 
+## Build offline packages for the host
+
+Use a source checkout with the pinned llama.cpp submodule, Rust, Python 3.12,
+Node 22 with headers, npm, CMake, libclang and a C++ compiler. The build host
+needs these tools. Applications installing a wheel or npm tarball need only a
+compatible system, the corresponding language runtime and local weights.
+
+On Apple silicon, run from the repository root. Choose an empty directory for
+the native export. Each build produces a C SDK, a platform wheel, a platform
+npm tarball and a checked set of static libraries for Rust builds.
+
+```sh
+export MACOSX_DEPLOYMENT_TARGET=14.0
+export GEN2_LLAMA_EXPORT="$(mktemp -d)/native"
+cargo build --locked --release --manifest-path bindings/gen2-ffi/Cargo.toml
+lib="$PWD/bindings/gen2-ffi/target/release/libgen2_ffi.dylib"
+python3 -B tools/package/test_bindings.py --library "$lib"
+python3 -B tools/package/bindings.py --library "$lib" --target all \
+    --native "$GEN2_LLAMA_EXPORT" --out target/distribution
+(cd target/distribution && shasum -a 256 -c SHA256SUMS)
+unset GEN2_LLAMA_EXPORT
+```
+
+On Linux use `libgen2_ffi.so`, omit both exports and omit `--native`.
+Linux wheels target compatible local systems. Check libc and shared library
+dependencies before deployment. Use a whole major macOS deployment target
+for wheels, such as 14.0. CI checks both platforms with no model. To include
+generation locally, set `PIO_TEST_MODEL` to Qwen3 0.6B Q4_K_M before running
+the test. The test installs offline with an empty npm cache and a missing C
+compiler, moves the SDK after linking and runs both C and C++ consumers.
+
+- Verify `SHA256SUMS` against a trusted copy before installation. The packages
+  are local build products. They have no distributor signature or weights.
+- Extract the SDK. Add its `include` and `lib` directories to the compiler and
+  linker search paths, link `-lgen2_ffi` and set the runtime search path to the
+  shipped library directory. See the [C ABI](../../bindings/gen2-ffi/README.md).
+- Install the [Python wheel](../../bindings/gen2-python/README.md) or
+  [Node tarball](../../bindings/gen2-node/README.md) directly from disk.
+- Extract the `gen2-llama-*.tar.gz` archive and set `GEN2_LLAMA_PREBUILT` to the
+  absolute directory containing `manifest.json` before building the Rust app.
+  Use the same compiler, target, native revision, features and deployment target.
+  The build checks these inputs and the hashes in the manifest.
+
+## Verify Rust registry archives
+
 Use a clean checkout with its initialized llama.cpp submodule. Gen2
 depends on two exact-version forks. Cargo removes paths during packaging.
 The package names keep Cargo from substituting stock wrappers that lack
