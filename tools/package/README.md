@@ -57,7 +57,10 @@ members out. No package is uploaded.
 ```bash
 crates=(-p gen2-llama-cpp-sys-2 -p gen2-llama-cpp-2 -p gen2)
 cargo package --list --locked "${crates[@]}"
-cargo publish --dry-run --locked "${crates[@]}"
+# A unique staging path prevents Cargo from reusing a previous dry run
+# of the same unpublished version. Keep the ordinary output in target/package.
+stage=$(mktemp -d)
+CARGO_TARGET_DIR="$stage" cargo publish --dry-run --locked "${crates[@]}"
 cargo package --locked --offline --no-verify "${crates[@]}"
 python3 -B tools/package/registry.py
 ```

@@ -42,8 +42,25 @@ class MediaTurns(unittest.TestCase):
                     child.start_media(pcm=[0.] * 319, mode="transcribe")
                 with self.assertRaises(Gen2Error):
                     child.start_media(pcm=[float("nan")] * 320, mode="transcribe")
-                text = self.collect(child, pcm=samples, mode="transcribe", tokens=32)
-                self.assertTrue(any(e.get("text") for e in text))
+                # Admit both streams before consuming either. Native execution
+                # may interleave, serialize, or run concurrently on this device.
+                with model.new_session() as writer:
+                    writer.start_media("List the numbers one through fifty.", tokens=64)
+                    child.start_media(pcm=samples, mode="transcribe", tokens=32)
+                    active = {child, writer}
+                    received = set()
+                    end = time.monotonic() + 180
+                    while active and time.monotonic() < end:
+                        for session in list(active):
+                            event = session.poll()
+                            if event and "finish" in event:
+                                self.assertIn(event["finish"], ("stop", "length"))
+                                active.remove(session)
+                            elif event and event.get("text"):
+                                received.add(session)
+                        time.sleep(.001)
+                    self.assertFalse(active, "concurrent turn timed out")
+                    self.assertEqual(received, {writer, child})
             with model.new_session() as child:
                 image = self.collect(child, prompt="Name this color.", image=root / "red.png",
                                      tokens=32)

@@ -13,6 +13,7 @@ cargo run --locked --example embedded_runtime -- /path/model.gguf ./private-data
 | Task | Source | Additional features or inputs |
 | --- | --- | --- |
 | First request | [hello](hello.rs), [minimal](minimal.rs), [basic](basic.rs) | Network for hello, local file for the others |
+| Compare loaded backends | [compare_resident](compare_resident.rs) | Two local equivalents, enable `backend-mlx` for MLX |
 | Chat and streaming | [chat_app](chat_app.rs), [async_chat](async_chat.rs) | `tokio` for async |
 | Offline app | [embedded_runtime](embedded_runtime.rs), [index_catalog](index_catalog.rs), [fit](fit.rs) | Installed weights and private data directory |
 | Reliability | [embedded_soak](embedded_soak.rs), [reload helper](embedded_soak/reload.rs) | See the soak runner for its settings |

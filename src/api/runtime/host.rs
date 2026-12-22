@@ -151,6 +151,7 @@ impl Deferrals {
 struct Observation {
     sample: HostSignals,
     hold: Option<(Pressure, Instant)>,
+    device_hot_at: Option<Instant>,
 }
 
 impl Observation {
@@ -163,13 +164,25 @@ impl Observation {
             .hold
             .filter(|(_, until)| *until > now)
             .map(|(level, _)| level);
+        // A monitored device needs a quiet interval before restarting
+        // background work, then a second interval before prewarming.
+        let thermal_floor = self.device_hot_at.and_then(|hot| {
+            let elapsed = now.saturating_duration_since(hot);
+            if elapsed < RECOVERY_DELAY {
+                Some(Thermal::Serious)
+            } else if elapsed < RECOVERY_DELAY * 2 {
+                Some(Thermal::Fair)
+            } else {
+                None
+            }
+        });
         HostState {
             pressure: s.pressure.max(held),
-            thermal: s.thermal,
+            thermal: s.thermal.max(thermal_floor),
             power_saving: s.power_saving,
             foreground: s.foreground,
             paused: s.paused,
-            cooling_down: held > s.pressure,
+            cooling_down: held > s.pressure || thermal_floor > s.thermal,
         }
     }
 }
@@ -285,7 +298,11 @@ impl Signals {
         {
             hold = Some((level, now + RECOVERY_DELAY));
         }
-        *latest = Some(Observation { sample, hold });
+        *latest = Some(Observation {
+            sample,
+            hold,
+            device_hot_at: None,
+        });
         true
     }
 
@@ -332,10 +349,14 @@ impl Runtime {
         let now = Instant::now();
         let accepted = self.inner.scheduler.signals.update(sample, now);
         if accepted
-            && !(Observation { sample, hold: None })
-                .state(now)
-                .schedule()
-                .prewarm_allowed
+            && !(Observation {
+                sample,
+                hold: None,
+                device_hot_at: None,
+            })
+            .state(now)
+            .schedule()
+            .prewarm_allowed
         {
             self.inner.kv_cache.interrupt_prewarm();
         }

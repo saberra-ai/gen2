@@ -36,7 +36,7 @@ gen2 models discover "$HOME/models"
 gen2 models install approved.json /absolute/path/to/weights.gguf
 gen2 models list
 gen2 models verify
-gen2 plan --output plan.json --what-if 1024
+gen2 plan --output plan.json --what-if 1024 --what-if-context 512
 gen2 replay plan.json
 gen2 run "Give me a short greeting."
 ```
@@ -61,7 +61,9 @@ readers exit. Keep the store private, on a single filesystem.
 Use `--catalog installed.json` for the [indexed catalog](embedded-runtime.md#index-an-approved-local-catalog)
 or host-provided quality scores and workload constraints. `replay` renders
 the recorded decision offline. `--what-if` asks a fresh runtime to recompute
-under a second budget, so available RAM can differ between snapshots.
+under a second budget. Use `--what-if-context` independently or together
+with the budget. Available RAM can differ between snapshots. A missing
+or incompatible library causes `doctor` to exit unsuccessfully.
 
 ## Run the runtime on a worker
 
@@ -142,3 +144,73 @@ inputs and a pinned Qwen or Llama control. Set repository variable
 `GEN2_WEEKLY_SOAK=enabled` for the sustained test. The runner needs more than
 72 uninterrupted hours. Without a runner, the same [benchmark commands](../benches/README.md)
 work locally. A two-cycle smoke run proves no long-duration guarantee.
+
+## Qualify a dependency change
+
+The [upgrade workflow](../.github/workflows/dependency-qualification.yml) refreshes
+compatible Cargo dependencies in a disposable checkout. It checks the pinned
+native revision, both runtime profiles and existing ABI clients, and saves
+the candidate lockfile diff for review. It cannot change main. Treat a
+native revision change as a separate review and repeat the device matrix
+before adopting the upgrade. For an unpublished version, follow the
+[isolated registry rehearsal](../tools/package/README.md#verify-rust-registry-archives).
+
+## Compare two resident backends
+
+For equivalent, approved local models in the same runtime, call
+`runtime.select_resident(&[(&a, costs_a), (&b, costs_b)], required, length, power)`.
+Use the selected handle for the next request. Inspect `alternatives` when no
+model qualifies. A capability mismatch and a model needing restoration have
+different outcomes. Inspection never starts a download, restores weights or
+issues a synthetic prompt. Residency may change after the call. Check the
+actual execution result.
+
+Supply the expected number of output tokens and matching warm costs.
+The planner adds the time to first visible text to the time for the remaining
+tokens. With `Power::Saving` or a low-power signal, known whole-turn energy
+costs take priority. Without any eligible energy measurements the planner
+uses latency. Check `ranked_by_energy` before attributing a choice to energy.
+The caller decides which models are interchangeable and supplies the energy
+measurements.
+
+Use [compare_resident](../examples/compare_resident.rs) to collect warm
+latencies for a synthetic, eight-token task. Both models must fit together.
+For two Qwen3 variants on Apple silicon, run the following.
+
+```sh
+cargo run --locked --release --features backend-mlx --example compare_resident -- \
+  /path/to/Qwen3-0.6B-Q4_K_M.gguf /path/to/qwen3-0.6b-4bit
+```
+
+The example alternates the order, discards the first pair and uses the
+median complete turn from the remaining five samples for each model.
+It refuses early stops. One M4 Pro run under concurrent build load measured
+57 ms total for the GGUF variant and 117 ms for MLX. First visible text
+arrived at 33 ms and 23 ms respectively on those median turns. The planner
+selected the GGUF handle for eight tokens. The formats, tokenizers and
+templates can differ. Repeat on an idle device for deployment decisions.
+
+After a serious or critical reading the device monitor keeps the effective
+thermal policy at least serious for five seconds from the last such sample,
+then at least fair for another five. Foreground work can continue during
+recovery. This lets background generation resume before cache preparation.
+`DeviceStatus::read()` reports raw sensors. `host_state()` shows the effective
+policy and whether a recovery delay is active.
+
+## Compare host builds
+
+Use the [standalone consumer](../tools/package/README.md) with fresh target
+directories. Match deployment target, Cargo jobs and native archive settings.
+The following Apple silicon runs used the stripped debug consumer with the
+Qwen3 0.6B text model and cached dependencies. Each executable returned text.
+
+| Configuration | Build seconds | Executable bytes |
+| --- | ---: | ---: |
+| Default features with native archive, four Cargo jobs | 74.9 | 61,883,440 |
+| Local inference with native archive, four Cargo jobs | 67.6 | 40,553,920 |
+| Local inference from source, six Cargo jobs | 64.0 | 40,577,440 |
+| Local inference with native archive, six Cargo jobs | 28.8 | 40,554,400 |
+
+Concurrent work varied between runs. These observations establish the
+packaging paths and size difference on one host. Time a series of clean
+builds with a fixed job count before setting a regression threshold.

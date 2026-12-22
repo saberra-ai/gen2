@@ -2,7 +2,7 @@
 
 This tracks the 188 qualifying items in the 207-item matrix based on `1a15f11a`. The original IDs, impact, difficulty and priority are preserved. The 19 items rated 9 or 10 are outside this pass. Existing runtime behavior counts toward coverage.
 
-**111 working** · **60 partial** · **7 open** · **9 external** · **1 held**
+**118 working** · **58 partial** · **2 open** · **9 external** · **1 held**
 
 Working means the described path is available within the stated scope. Partial rows identify remaining implementation or measurement. Open rows need a new capability. External rows need another target or production environment. Publication is on hold. These are feature states, not release certifications.
 
@@ -63,7 +63,7 @@ Working means the described path is available within the stated scope. Partial r
 | 31 | Continuous device-specific calibration | 10 | 8 | P1 | Partial | DeviceProfile persists verified observations. Host must opt into recording. |
 | 32 | Persistent hardware performance profiles | 10 | 5 | P0 | Working | Checksummed bounded device profiles with writer exclusion. |
 | 33 | Automatic expected response length prediction | 9 | 6 | P1 | Working | Verified samples feed a response length estimate by workload. |
-| 34 | Automatic backend selection | 10 | 8 | P1 | Open | GGUF admission is llama.cpp specific. Cross-engine routing needs verified alternatives. |
+| 34 | Automatic backend selection | 10 | 8 | P1 | Partial | Runtime selects among eligible resident backends. Cold cross-engine selection pending. |
 | 35 | Automatic quantization selection | 9 | 6 | P1 | Working | Choose among approved quantized variants under resource and quality constraints. |
 | 36 | Cold versus resident execution cost comparison | 10 | 5 | P0 | Working | Separate cold and resident costs inform ranking. |
 | 37 | Model switching cost prediction | 9 | 5 | P1 | Partial | Cold estimates cover setup. Pairwise transition measurements pending. |
@@ -73,7 +73,7 @@ Working means the described path is available within the stated scope. Partial r
 | 42 | Automatic performance regression detection | 9 | 5 | P1 | Working | Compare matched device reports and fail on a configured regression. |
 | 43 | Calibration invalidation on driver and model changes | 9 | 4 | P0 | Working | Profile includes host driver tag and calibration uses artifact identity. |
 | 44 | Planner decision replay and simulation | 8 | 5 | P1 | Partial | Replay renders saved decisions. Live simulation uses fresh state. |
-| 45 | Counterfactual execution explanations | 8 | 6 | P2 | Partial | What-if budgets work. Other independent constraints need simulation. |
+| 45 | Counterfactual execution explanations | 8 | 6 | P2 | Working | Compare memory and context independently or together and replay the selection change. |
 | 47 | Hardware-specific optimization recommendations | 8 | 4 | P2 | Partial | Fit and settings estimates need device-specific validation. |
 
 ## 4. Speculative decoding and generation acceleration
@@ -162,10 +162,10 @@ Working means the described path is available within the stated scope. Partial r
 | 104 | Energy-aware execution profiles | 9 | 6 | P1 | Partial | Saving policy uses supplied energy costs. Broader profiles pending. |
 | 105 | Automatic background work suspension | 9 | 4 | P1 | Working | Severe signals suppress opportunistic work until recovery. |
 | 106 | Energy per generated token measurement | 8 | 6 | P1 | Partial | Can consume measured energy. Automatic energy collection pending. |
-| 107 | Dynamic thread and batch scaling under thermal pressure | 9 | 6 | P1 | Partial | Thermal pressure adjusts prefill and background work. No hot thread retuning. |
+| 107 | Dynamic thread and batch scaling under thermal pressure | 9 | 6 | P1 | Working | Responsive CPU prefill caps threads and batches on serious heat and restores thread settings. |
 | 108 | Mobile thermal and power management | 10 | 7 | P2 | Partial | iOS signal path present. Android and device validation pending. |
-| 109 | Sustained inference thermal optimization | 9 | 8 | P2 | Open | Sustained closed-loop thermal optimization requires long-run measurements. |
-| 110 | Energy-aware backend switching | 8 | 8 | P2 | Open | Needs interchangeable eligible backends and power measurements. |
+| 109 | Sustained inference thermal optimization | 9 | 8 | P2 | Partial | Staged thermal recovery delays background work and prewarming. Sustained hardware trials pending. |
+| 110 | Energy-aware backend switching | 8 | 8 | P2 | Working | Resident selection ranks supplied whole-turn energy costs in saving mode. |
 
 ## 9. Model management and portability
 
@@ -193,8 +193,8 @@ Working means the described path is available within the stated scope. Partial r
 
 | ID | Improvement | Impact | Difficulty | Priority | State | Evidence or remaining work |
 | ---: | --- | ---: | ---: | --- | --- | --- |
-| 124 | Unified backend planning interface | 10 | 8 | P1 | Partial | BackendPlugin exists. Planning still assumes GGUF for managed loads. |
-| 126 | MLX versus llama.cpp automatic comparison | 9 | 7 | P2 | Open | Need matched MLX and llama.cpp measurements and an integrated selector. |
+| 124 | Unified backend planning interface | 10 | 8 | P1 | Partial | Common resident planning interface. Cold admission still assumes GGUF for managed loads. |
+| 126 | MLX versus llama.cpp automatic comparison | 9 | 7 | P2 | Working | Matched Qwen3 benchmark selects between loaded MLX and llama.cpp handles. |
 | 127 | Linux CPU qualification | 10 | 5 | P0 | External | Run native Linux CPU suite. |
 | 128 | CUDA qualification and optimization | 10 | 7 | P1 | External | Run on a CUDA host and tune against measured baselines. |
 | 129 | Windows x64 qualification | 10 | 6 | P1 | External | Run on native Windows x64. |
@@ -224,7 +224,7 @@ Working means the described path is available within the stated scope. Partial r
 | 149 | Standalone execution plan inspector | 9 | 5 | P1 | Working | gen2 plan and replay inspect decisions without generation. |
 | 150 | Cross-version ABI compatibility automation | 10 | 4 | P0 | Working | Historical C and C++ consumers link against the current ABI. |
 | 151 | Deterministic execution regression suite | 10 | 6 | P1 | Working | Deterministic fixtures and greedy comparisons cover supported paths. |
-| 153 | Automated dependency upgrade qualification | 9 | 5 | P0 | Partial | Locked CI checks need an upgrade-specific dependency and device policy. |
+| 153 | Automated dependency upgrade qualification | 9 | 5 | P0 | Working | Scheduled compatible dependency refresh tests both profiles and historical ABI clients in isolation. |
 
 ## 12. Developer experience and distribution
 
@@ -245,8 +245,8 @@ Working means the described path is available within the stated scope. Partial r
 | 164 | Comprehensive examples repository | 9 | 4 | P1 | Working | Example index links runnable Rust and native applications. |
 | 165 | Dedicated documentation website | 9 | 4 | P1 | Working | Offline, searchable static site and ZIP builder. No deployment. |
 | 166 | Public API stability and compatibility policy | 10 | 3 | P0 | Working | Published-in-tree compatibility policy and migration guidance. |
-| 167 | Binary size reduction | 8 | 7 | P1 | Partial | Feature trimming available. Track stripped size against a matched build. |
-| 168 | Compile-time reduction | 9 | 6 | P1 | Partial | Native archive avoids rebuilding llama.cpp. Measure clean build times. |
+| 167 | Binary size reduction | 8 | 7 | P1 | Working | Stripped local-only debug host measured 40.55 MB versus 61.88 MB with default features. |
+| 168 | Compile-time reduction | 9 | 6 | P1 | Working | Prebuilt archive skips native compilation. See the [host measurements](../operations.md#compare-host-builds). |
 | 169 | Minimal inference-only feature profile | 9 | 5 | P0 | Working | inference-only supports an explicit minimal dependency set. |
 | 170 | Fully offline installation bundles | 9 | 5 | P1 | Working | SDK and offline bundles support local installation. |
 
@@ -283,7 +283,7 @@ Working means the described path is available within the stated scope. Partial r
 | 188 | Incremental audio processing | 9 | 7 | P1 | Working | Audio pipeline supports incremental processing. Python accepts a recorded turn. |
 | 189 | Audio and vision projector caching | 8 | 5 | P1 | Working | Loaded model and projector shared by child sessions. |
 | 190 | Image preprocessing optimization | 8 | 5 | P1 | Partial | Image preparation paths exist. Need measured preprocessing improvements. |
-| 191 | Simultaneous speech recognition and generation | 10 | 8 | P2 | Open | Recorded voice demo runs stages sequentially. Simultaneous generation pending. |
+| 191 | Simultaneous speech recognition and generation | 10 | 8 | P2 | Partial | Independent speech recognition and text turns in flight. Native overlap remains device-dependent. |
 | 194 | Embedding and reranking resource optimization | 9 | 6 | P1 | Partial | Utility batching and accounting exist. Benchmark mixed reranking workloads. |
 | 195 | Shared multimodal execution scheduling | 9 | 8 | P2 | Partial | Utility scheduling shares permits. End-to-end arbitration across modalities pending. |
 

@@ -391,7 +391,7 @@ jobs:
           crates=(-p gen2-llama-cpp-sys-2 -p gen2-llama-cpp-2 -p gen2)
           python3 -B -m unittest discover -s tools/package -p test_registry.py
           cargo package --list --locked "${crates[@]}"
-          cargo publish --dry-run --locked "${crates[@]}"
+          CARGO_TARGET_DIR="$(mktemp -d)" cargo publish --dry-run --locked "${crates[@]}"
           cargo package --locked --offline --no-verify "${crates[@]}"
           python3 -B tools/package/registry.py
 

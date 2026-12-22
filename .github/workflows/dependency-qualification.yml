@@ -1,0 +1,49 @@
+name: Dependency upgrade qualification
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '30 4 * * 3'
+
+permissions:
+  contents: read
+
+jobs:
+  compatible-updates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: 3
+      CMAKE_BUILD_PARALLEL_LEVEL: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
+      - name: Resolve compatible upgrades in the disposable checkout
+        run: |
+          cargo update
+          cargo update --manifest-path bindings/gen2-ffi/Cargo.toml
+          git diff -- Cargo.lock bindings/gen2-ffi/Cargo.lock > "$RUNNER_TEMP/dependencies.patch"
+          test "$(git -C vendor/llama-cpp-sys-2/llama.cpp rev-parse HEAD)" = "$(cat vendor/llama-cpp-sys-2/native-revision)"
+      - name: Check both the minimal and the standard runtime
+        run: |
+          cargo check --locked --no-default-features --features inference-only --lib
+          cargo test --locked --lib --features validation,llama-prompt-lookup,llama-dflash2,tokio,resource-audit
+          cargo test --locked --test api_contract --test selection --test session_store --test execution_planner
+      - name: Exercise old consumers against the upgraded library
+        run: |
+          cargo build --locked --release --manifest-path bindings/gen2-ffi/Cargo.toml
+          export GEN2_LIBRARY="$PWD/bindings/gen2-ffi/target/release/libgen2_ffi.so"
+          python -B tools/qualification/abi.py "$GEN2_LIBRARY"
+          ./gen2 doctor
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dependency-review
+          path: ${{ runner.temp }}/dependencies.patch

@@ -64,6 +64,19 @@ impl DeviceStatus {
     }
 }
 
+fn record_device(latest: &mut Option<Observation>, sample: HostSignals, now: Instant) {
+    let previous = latest.and_then(|s| s.device_hot_at);
+    if Signals::record(latest, sample, now)
+        && let Some(observation) = latest
+    {
+        observation.device_hot_at = if sample.thermal >= Some(Thermal::Serious) {
+            Some(sample.observed_at)
+        } else {
+            previous
+        };
+    }
+}
+
 /// Keeps automatic device monitoring active. Drop on a worker to stop and join the monitor.
 #[must_use]
 pub struct DeviceMonitor {
@@ -98,7 +111,7 @@ impl Runtime {
             if inputs.device.is_some() {
                 return Err(crate::Error::Busy);
             }
-            inputs.device = Some(Observation { sample, hold: None });
+            record_device(&mut inputs.device, sample, Instant::now());
         }
         let weak = Arc::downgrade(&self.inner);
         let (stop, rx) = mpsc::channel();
@@ -123,7 +136,7 @@ impl Runtime {
                         let signals = &rt.inner.scheduler.signals;
                         {
                             let mut inputs = signals.0.lock().unwrap_or_else(|p| p.into_inner());
-                            Signals::record(&mut inputs.device, sample, Instant::now());
+                            record_device(&mut inputs.device, sample, Instant::now());
                         }
                         let host = rt.host_state();
                         if !host.schedule().prewarm_allowed {
@@ -155,6 +168,30 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sustained_heat_restarts_background_before_prewarming() {
+        let start = Instant::now();
+        let mut latest = None;
+        for (seconds, level) in [
+            (0, Thermal::Serious),
+            (4, Thermal::Critical),
+            (6, Thermal::Nominal),
+            (8, Thermal::Nominal),
+        ] {
+            let now = start + Duration::from_secs(seconds);
+            let mut sample = HostSignals::at(now);
+            sample.thermal = Some(level);
+            record_device(&mut latest, sample, now);
+        }
+        let state = |secs| latest.unwrap().state(start + Duration::from_secs(secs));
+        assert!(state(8).cooling_down);
+        assert!(!state(8).allows_background());
+        assert!(state(9).allows_background());
+        assert!(!state(9).schedule().prewarm_allowed);
+        assert!(state(14).schedule().prewarm_allowed);
+        assert!(!state(14).cooling_down);
+    }
 
     #[test]
     fn battery_saver_is_optional_and_cannot_cancel_low_power_mode() {

@@ -53,6 +53,7 @@
 use std::collections::HashMap;
 mod admission;
 mod loading;
+pub(crate) mod resident;
 use loading::{Admission, LoadKey};
 pub(crate) mod host;
 pub(crate) mod planning;

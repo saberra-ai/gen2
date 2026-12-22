@@ -102,6 +102,7 @@ pub use crate::api::runtime::planning::{
     IdleRelease, LoadAttempt, LoadPlan, LoadReport, LoadStatus, ModelPrewarm, Request,
     TrialOutcome, TrialSkip,
 };
+pub use crate::api::runtime::resident::{ResidentEstimate, ResidentPlan};
 pub use report::{
     EmergencyAction, ExecutionAnalysis, ExecutionReceipt, ExecutionReport, LoadCommit, LoadId,
     LoadTrace, Outcome, RequestId, TurnPlan,

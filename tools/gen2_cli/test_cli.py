@@ -86,6 +86,24 @@ class Install(unittest.TestCase):
             with self.assertRaises(ValueError):
                 models.approved({**valid, **fields})
 
+    def test_doctor_reports_unavailable_library_to_automation(self):
+        cli = Path(__file__).resolve().parents[2] / "gen2"
+        env = dict(os.environ, GEN2_LIBRARY=str(self.home / "absent"))
+        result = subprocess.run([cli, "doctor"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("recovery", json.loads(result.stdout))
+
+    def test_replay_with_budget_and_context(self):
+        plan = self.home / "saved.json"
+        plan.write_text(json.dumps(dict(
+            version=1, plan=dict(selected=None, candidates=[]),
+            alternative_input=dict(budget_mb=2048, context=1024),
+            alternative=dict(selected="small", candidates=[]))))
+        cli = Path(__file__).resolve().parents[2] / "gen2"
+        result = subprocess.check_output([cli, "replay", plan], text=True)
+        self.assertIn("2048 MiB and 1024 context tokens", result)
+        self.assertIn("changed from none to small", result)
+
     def test_replay_without_library_or_weights(self):
         plan = self.home / "plan.json"
         plan.write_text(json.dumps(dict(version=1, plan=dict(selected=None, candidates=[]))))

@@ -191,7 +191,7 @@ impl Rank<'_> {
 }
 
 impl Costs {
-    pub(super) fn completion(self, tokens: u32, validation: Duration) -> Option<Duration> {
+    pub(crate) fn completion(self, tokens: u32, validation: Duration) -> Option<Duration> {
         self.first_visible
             .checked_add(self.per_token.checked_mul(tokens.saturating_sub(1))?)?
             .checked_add(validation)

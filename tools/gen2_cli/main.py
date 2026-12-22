@@ -146,14 +146,17 @@ def turn(chat, prompt, tokens, emit=False):
 def inspect(args):
     ai = Gen2(library())
     config = source(args)
-    def preview(budget):
-        with ai.open(config, budget_mb=budget, context=args.context) as chat:
+    def preview(budget, context):
+        with ai.open(config, budget_mb=budget, context=context) as chat:
             return chat.explain()
     if args.command == "plan":
-        plan = preview(args.budget)
-        result = dict(version=1, budget_mb=args.budget, plan=plan)
-        if args.what_if:
-            result["alternative"] = preview(args.what_if)
+        plan = preview(args.budget, args.context)
+        result = dict(version=1, budget_mb=args.budget, context=args.context, plan=plan)
+        if args.what_if is not None or args.what_if_context is not None:
+            budget = args.budget if args.what_if is None else args.what_if
+            context = args.context if args.what_if_context is None else args.what_if_context
+            result["alternative_input"] = dict(budget_mb=budget, context=context)
+            result["alternative"] = preview(budget, context)
         if args.output:
             models.write(args.output, result)
         return result if args.json else render(result)
@@ -192,7 +195,15 @@ def render(result):
         raise ValueError("Expected version 1 diagnostic export")
     text = describe(result["plan"])
     if "alternative" in result:
-        text += "\nAlternative budget\n" + describe(result["alternative"])
+        other = result["alternative"]
+        label = "Alternative budget"
+        if "alternative_input" in result:
+            params = result["alternative_input"]
+            label = f"Alternative with {params['budget_mb']} MiB and {params['context']} context tokens"
+        text += f"\n{label}\n" + describe(other)
+        before, after = result["plan"]["selected"], other["selected"]
+        if before != after:
+            text += f"\nSelection changed from {before or 'none'} to {after or 'none'}"
     return text
 
 
@@ -229,6 +240,7 @@ def main():
         p.add_argument("--context", type=int, default=2048)
         if name == "plan":
             p.add_argument("--what-if", type=int, help="compare another memory budget in MiB")
+            p.add_argument("--what-if-context", type=int, help="compare another context size in tokens")
             p.add_argument("--json", action="store_true")
             p.add_argument("--output", type=Path)
         else:
@@ -242,6 +254,8 @@ def main():
         value = args.handler(args)
         if value is not None:
             print(value if isinstance(value, str) else json.dumps(value, indent=2, allow_nan=False))
+            if args.command == "doctor" and "error" in value:
+                parser.exit(1)
     except Gen2Error as exc:
         parser.exit(1, recovery(exc) + "\n")
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
