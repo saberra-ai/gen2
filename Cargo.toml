@@ -45,6 +45,9 @@ llama-cpp-sys-2 = { version = "=0.1.156-gen2.2", package = "gen2-llama-cpp-sys-2
 # The crate's own `metal` / `cuda` features forward to it (see below), so one
 # flag accelerates every backend that can use it.
 mistralrs = { version = "0.8.1", optional = true, default-features = false }
+# mistralrs-core passes a tokenizers 0.21 object to this adapter. 1.10+
+# takes a different type and no longer enables 0.21's regex engine.
+mistral-tokenizers = { package = "toktrie_hf_tokenizers", version = "=1.9.1", optional = true }
 
 # HTTP client for the external-api backend (OpenAI / Anthropic wire formats).
 reqwest = { version = "0.13", features = ["json", "blocking", "query", "form", "stream"], optional = true }
@@ -276,7 +279,7 @@ backend-external-api = ["dep:reqwest"]
 # configured from here — the backend consumes the existing `LoadRequest`,
 # `Settings`, `SessionSpec` and `GenSpec` and produces existing `TokenEvent`s,
 # so nothing about it reaches the public API.
-backend-mistralrs = ["dep:mistralrs"]
+backend-mistralrs = ["dep:mistralrs", "dep:mistral-tokenizers"]
 # LiteRT-LM: Google's on-device runtime, reached through its C ABI and loaded
 # at run time. Nothing is vendored, linked or downloaded by a build — the
 # feature compiles anywhere, and the library is found when a model is loaded.

@@ -23,14 +23,35 @@ void main() {
 DART
 python3 - <<'PY'
 from pathlib import Path
+import os
 import re
 
 path = Path("android/app/build.gradle.kts")
 source = re.sub(r"minSdk\s*=\s*flutter.minSdkVersion", "minSdk = 28", path.read_text())
+if ndk := os.environ.get("ANDROID_NDK"):
+    properties = (Path(ndk) / "source.properties").read_text()
+    version = re.search(r"^Pkg\.Revision\s*=\s*([0-9.]+)\s*$", properties, re.M)[1]
+    source = source.replace("ndkVersion = flutter.ndkVersion", f'ndkVersion = "{version}"')
 path.write_text(source)
 PY
 flutter build apk --debug --target-platform android-arm64
 apk=build/app/outputs/flutter-apk/app-debug.apk
-for lib in libgen2_ffi.so libc++_shared.so; do
-    unzip -l "$apk" "lib/arm64-v8a/$lib"
-done
+python3 - "$apk" "$package" <<'PYTHON'
+import hashlib
+from pathlib import Path
+import sys
+import zipfile
+
+native = Path(sys.argv[2]) / "android/src/main/jniLibs/arm64-v8a"
+with zipfile.ZipFile(sys.argv[1]) as apk:
+    if "classes.dex" not in apk.namelist() or not any(
+            name.startswith("assets/flutter_assets/") for name in apk.namelist()):
+        raise SystemExit("Missing app code or Flutter assets")
+    for name in ("libflutter.so", "libgen2_ffi.so", "libc++_shared.so"):
+        data = apk.read("lib/arm64-v8a/" + name)
+        if data[:5] != b"\x7fELF\x02" or int.from_bytes(data[18:20], "little") != 183:
+            raise SystemExit(f"Expected a 64-bit AArch64 library for {name}")
+        if name != "libflutter.so" and data != (native / name).read_bytes():
+            raise SystemExit(f"APK contains a different {name} than the staged plug-in")
+        print(name, len(data), hashlib.sha256(data).hexdigest())
+PYTHON

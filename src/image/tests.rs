@@ -128,7 +128,12 @@ fn multimodal_permit_arbitrates_images_text_and_cancelled_waiters() {
     let cancel = queued.generate("queued").size(32, 32);
     let flag = cancel.canceller();
     let pending = cancel.stream().unwrap();
-    let worker = std::thread::spawn(move || text.generate("text").text());
+    let worker = std::thread::spawn(move || {
+        let result = text.generate("text").text();
+        // The terminal event may arrive before the controller drops its permit.
+        text.info();
+        result
+    });
     let end = Instant::now() + Duration::from_secs(5);
     while rt.gpu_permit_stats().unwrap().waiters != 2 && Instant::now() < end {
         std::thread::yield_now();

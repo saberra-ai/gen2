@@ -2,8 +2,8 @@
 
 This is the follow-up to the [engineering matrix](engineering-matrix.md)
 at `8b1a7be2`. It includes the Android admission change at `4477b898`.
-Of the original 58 partial and two open rows, 51 now have a working
-path within the scope shown in the matrix. Nine still have gaps. The
+Of the original 58 partial and two open rows, 54 now have a working
+path within the scope shown in the matrix. Six still have gaps. The
 physical Android run also supplied the evidence for external row 135.
 The [draft and scheduling report](native-draft-and-scheduling.md)
 covers decoding, cancellation, fairness, fault injection and leak checks.
@@ -65,6 +65,19 @@ library creation was 28.8 ms and the largest per-launch sum of traced
 pipeline creation times was 2.3 ms. The 14 s outlier came from a separate
 run without that trace.
 
+A follow-up used 30 pairs of fresh processes with 29 GPU layers,
+reversing the order after every pair. All 30 archive runs logged
+pipeline hits. None of the controls did.
+
+| Metal archive | Cold median ms | Cold p95 ms | Cold max ms | Resident p95 ms | Pipeline creation p95 ms |
+|---|---:|---:|---:|---:|---:|
+| None | 279.28 | 342.34 | 354.09 | 63.23 | 2.46 |
+| Prepared | 277.09 | 315.42 | 320.06 | 58.92 | 1.29 |
+
+Pipeline creation alone cannot account for the cold p95 difference.
+The earlier long stall did not recur. Keep cold spikes visible when
+deciding whether to use a particular configuration.
+
 Use [the tuner](../../tools/qualification/tune.py) with Python 3.11+
 and a compatible model. Supply layer counts for the model under test.
 
@@ -73,6 +86,12 @@ export GEN2_LIBRARY="$PWD/bindings/gen2-ffi/target/release/libgen2_ffi.dylib"
 export PYTHONPATH="$PWD/bindings/gen2-python/src"
 python3 -B tools/qualification/tune.py "$PIO_TEST_MODEL" --layers 14 29 --rounds 7 --output placement.json
 ```
+
+Add `--archive DIR` to include a [prepared Metal archive](../metal-startup.md)
+at the highest requested layer count. The tuner excludes that arm if
+any launch lacks a recorded pipeline hit. With `--max-cold-ms N` a
+single cold miss excludes the configuration. If all fail, the tuner
+saves the observations, omits the recommended catalog and exits nonzero.
 
 The output contains local paths. Keep it private. Review the recorded
 device, binary digest, workload and memory budget before using the
@@ -168,7 +187,22 @@ used injected signals.
 
 macOS arm64 wheel, npm and SDK archives passed repeat builds, relocation,
 offline installs and process restarts. The Python and Node checks include
-a local inference turn. Device application testing still needs Flutter,
-Unity and Unreal installations. Independent timed first integrations,
-Intel and Linux package qualification and the long-duration tests are
-separate gates. Nothing here authorizes registry publication.
+a local inference turn. Both [Linux jobs at 8ea20b2f](https://github.com/saberra-ai/gen2/actions/runs/51022495791)
+passed on arm64 and x86-64. Intel Mac validation remains outstanding.
+The controller now publishes residency before it sends the load or
+restore reply so a planner on another thread immediately sees the result.
+Regression tests also wait for the controller to release its slot before
+reading final scheduling and permit counters.
+
+Two independent Astra 6.3 agents used the shipped instructions, local
+packages and an existing model to build fresh offline applications.
+Python took 22 seconds and Node took 36 seconds. Each agent revised
+the prompt once. Neither accessed implementation code or used a
+library override. These runs exercise the instructions. The ten-minute
+target still needs first-time human developers.
+
+Standalone Dart ran inference. Flutter 3.50.4 built a debug APK against
+Android API 36. Inspection verified the app assets, DEX, Flutter runtime,
+Gen2 library and C++ runtime. The Flutter APK still needs device execution.
+The Unity Editor, Unity player and Unreal plugin builds need their
+respective engines. Registry publication remains on hold.

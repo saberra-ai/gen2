@@ -64,7 +64,8 @@ def probe(args):
 def summary(samples):
     def percentile(column):
         return sorted(row[column] for row in samples)[math.ceil(.95 * len(samples)) - 1]
-    return dict(p95_cold_us=percentile("cold_us"), p95_warm_us=percentile("warm_us"),
+    return dict(max_cold_us=max(s["cold_us"] for s in samples),
+                p95_cold_us=percentile("cold_us"), p95_warm_us=percentile("warm_us"),
                 p95_reply_us=percentile("reply_us"),
                 median_cold_us=statistics.median(s["cold_us"] for s in samples))
 
@@ -86,12 +87,16 @@ def tune(args):
         if kib:
             env = {"GEN2_HEADER_READAHEAD_KIB": str(kib), "GEN2_PREFETCH_LAYERS": str(prefetch)}
         records.append(dict(layers=layers, environment=env, samples=[]))
+    if args.archive:
+        records.append(dict(layers=max(args.layers), samples=[],
+                            environment={"GEN2_METAL_CACHE_DIR": str(args.archive.resolve(strict=True))}))
     for index in range(args.rounds):
         for record in records[::(-1 if index % 2 else 1)]:
             if "failed" in record:
                 continue
             env = dict(os.environ, GEN2_METAL_TRACE="1")
-            for key in ("GEN2_HEADER_READAHEAD_KIB", "GEN2_PREFETCH_LAYERS"):
+            for key in ("GEN2_HEADER_READAHEAD_KIB", "GEN2_PREFETCH_LAYERS",
+                        "GEN2_METAL_CACHE_DIR", "GEN2_METAL_PREPARE"):
                 env.pop(key, None)
             env.update(record["environment"])
             try:
@@ -100,6 +105,10 @@ def tune(args):
                                       "--budget-mb", str(args.budget_mb)], capture_output=True,
                                      text=True, check=True, timeout=300, env=env)
                 sample = json.loads(run.stdout)
+                sample["pipeline_hits"] = run.stderr.count("GEN2_METAL pipeline hit ")
+                if "GEN2_METAL_CACHE_DIR" in record["environment"] and not sample["pipeline_hits"]:
+                    record["failed"] = "no verified Metal archive hit"
+                    continue
                 for phase in ("library", "pipeline"):
                     sample[phase + "_us"] = sum(map(int, re.findall(
                         rf"GEN2_METAL {phase} .*? (\d+) us", run.stderr)))
@@ -110,20 +119,26 @@ def tune(args):
     if model_hash != digest(args.model) or binary_hash != digest(library):
         raise RuntimeError("input changed during trial")
     complete = [r for r in records if len(r["samples"]) == args.rounds]
-    if not complete:
-        raise RuntimeError("no eligible configuration")
     for row in complete:
         row.update(summary(row["samples"]))
         print(row["layers"], row["environment"], row["p95_cold_us"], row["p95_warm_us"],
               row["p95_reply_us"], flush=True)
-    winner = min(complete, key=lambda r: (r["p95_cold_us"], r["p95_reply_us"], r["p95_warm_us"]))
-    layers = winner["layers"]
-    config = catalog(args.model, layers if layers >= 0 else None)
-    config["models"][0]["sha256"] = model_hash
-    report = dict(version=1, device=device, library_sha256=binary_hash, tokens=args.tokens,
-                  budget_mb=args.budget_mb, catalog=config, environment=winner["environment"],
-                  candidates=records)
-    args.output.write_text(json.dumps(report, indent=2) + "\n")
+    eligible = [r for r in complete if args.max_cold_ms is None or
+                r["max_cold_us"] <= args.max_cold_ms * 1000]
+    report = dict(version=1, device=device, library_sha256=binary_hash,
+                  model_sha256=model_hash, tokens=args.tokens, budget_mb=args.budget_mb,
+                  max_cold_ms=args.max_cold_ms, candidates=records)
+    if eligible:
+        winner = min(eligible, key=lambda r: (r["p95_cold_us"], r["p95_reply_us"], r["p95_warm_us"]))
+        layers = winner["layers"]
+        config = catalog(args.model, layers if layers >= 0 else None)
+        config["models"][0]["sha256"] = model_hash
+        report.update(catalog=config, environment=winner["environment"])
+    with args.output.open("x") as file:
+        json.dump(report, file, indent=2)
+        file.write("\n")
+    if not eligible:
+        raise SystemExit("no eligible configuration, retained observations only")
     print("selected", layers, winner["environment"])
 
 
@@ -136,10 +151,14 @@ if __name__ == "__main__":
     parser.add_argument("--tokens", type=int, default=16)
     parser.add_argument("--budget-mb", type=int, default=4096)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--archive", type=Path, help="test a prepared Metal archive on the largest layer count")
+    parser.add_argument("--max-cold-ms", type=int, help="exclude a variant after any cold deadline miss")
     args = parser.parse_args()
     args.model = args.model.resolve(strict=True)
     if args.probe is not None:
         print(json.dumps(probe(args)))
+    elif args.max_cold_ms is not None and args.max_cold_ms <= 0:
+        parser.error("cold deadline must be positive")
     elif (args.rounds < 3 or not args.output or args.output.exists() or min(args.layers) < 1
           or args.tokens < 2 or args.budget_mb < 1):
         parser.error("use a new output path, positive settings, >=3 rounds and >=2 tokens")

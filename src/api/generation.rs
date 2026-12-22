@@ -628,6 +628,9 @@ mod tests {
         let report = response.execution_report().unwrap();
         assert_eq!(report.plan.priority, Priority::Background);
         assert_eq!(runtime.schedule_plan(report.request_id), Some(plan));
+        // The terminal event precedes slot release. Wait for the next
+        // controller command before reading the post-release counters.
+        model.info();
         let stats = runtime.prefill_stats(report.request_id).unwrap();
         assert_eq!(stats.steps, 2);
         assert_eq!(stats.first_text_requests, 1);

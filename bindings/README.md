@@ -110,7 +110,9 @@ Pass the memory level from gen2.h and resample after a lifecycle change.
 For Flutter, add the staged `gen2` directory as a path dependency. Open
 `DynamicLibrary.open('libgen2_ffi.so')` in a background isolate. The
 Flutter check builds a temporary debug APK with the plug-in and verifies
-both shared libraries. Run a separate app test for device behavior.
+both shared libraries. Set `ANDROID_NDK` to an installed NDK directory
+to use that revision in the generated app. Otherwise Flutter uses its
+template's NDK version. Run a separate app test for device behavior.
 
 ## Game engines
 

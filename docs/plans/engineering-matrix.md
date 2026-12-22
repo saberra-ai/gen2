@@ -2,7 +2,7 @@
 
 This tracks the 188 qualifying items in the 207-item matrix based on `1a15f11a`. The original IDs, impact, difficulty and priority are preserved. The 19 items rated 9 or 10 are outside this pass. Existing runtime behavior counts toward coverage.
 
-**170 working** · **9 partial** · **0 open** · **8 external** · **1 held**
+**173 working** · **6 partial** · **0 open** · **8 external** · **1 held**
 
 Working means the described path is available within the stated scope. Partial rows identify remaining implementation or measurement. Open rows need a new capability. External rows need another target or production environment. Publication is on hold. Each status describes feature coverage. Release qualification has separate gates.
 
@@ -21,7 +21,7 @@ See [device and integration evidence](matrix-verification.md) and [native decodi
 
 | ID | Improvement | Impact | Difficulty | Priority | State | Evidence or remaining work |
 | ---: | --- | ---: | ---: | --- | --- | --- |
-| 1 | Diagnose and eliminate Metal cold-start spikes | 10 | 8 | P0 | Partial | Measured fresh-process Metal starts and isolated first-use costs in the planner. A 14 s first turn remains unexplained. |
+| 1 | Diagnose and eliminate Metal cold-start spikes | 10 | 8 | P0 | Partial | Traced 60 alternating launches. Prepared Metal archives hit on all 30 attempts. A separate 14 s first turn remains unexplained. |
 | 2 | End-to-end startup tracing | 10 | 4 | P0 | Working | Startup spans separate process, load, native setup and delivery. |
 | 3 | Persistent verified model catalog | 10 | 5 | P0 | Working | CatalogIndex rechecks the winning artifact before loading. |
 | 4 | Persistent GGUF metadata cache | 9 | 3 | P0 | Working | Index persists GGUF header data with the artifact identity. |
@@ -237,7 +237,7 @@ See [device and integration evidence](matrix-verification.md) and [native decodi
 | 154 | Publish Gen2 to crates.io | 10 | 4 | P0 | Held | Prepare the three Rust packages. Public release requires a separate decision. |
 | 155 | Precompiled native binary distribution | 10 | 6 | P0 | Working | Apple silicon SDK, native archive, wheel and Node package. |
 | 156 | Single-command installation | 10 | 5 | P0 | Working | Checkout installer builds or takes an extracted local SDK. |
-| 157 | Ten-minute integration experience | 10 | 4 | P0 | Partial | Clean installs and restarts passed. Independent first-time developer timing still needed. |
+| 157 | Ten-minute integration experience | 10 | 4 | P0 | Partial | Two independent agent trials finished within one minute. Timed first integrations by human developers remain outstanding. |
 | 158 | Simplified default model loading | 9 | 3 | P0 | Working | Load one local path or an approved candidate catalog. |
 | 159 | Human-readable execution plan explanations | 9 | 4 | P1 | Working | CLI renders candidate fit, selection and refusals. |
 | 160 | Interactive runtime diagnostic CLI | 9 | 5 | P1 | Working | Interactive shell exposes plans, loads, responses and metrics. |
@@ -258,14 +258,14 @@ See [device and integration evidence](matrix-verification.md) and [native decodi
 
 | ID | Improvement | Impact | Difficulty | Priority | State | Evidence or remaining work |
 | ---: | --- | ---: | ---: | --- | --- | --- |
-| 171 | Production Python wheels | 10 | 5 | P0 | Partial | macOS arm64 wheel installed and restarted offline. Intel and Linux jobs await execution. |
-| 172 | Production Node native packages | 10 | 5 | P0 | Partial | macOS arm64 npm package installed and restarted offline. Intel and Linux jobs await execution. |
+| 171 | Production Python wheels | 10 | 5 | P0 | Working | Installed and ran the wheel offline on macOS arm64 and Linux arm64 and x86-64. Intel Mac qualification pending. |
+| 172 | Production Node native packages | 10 | 5 | P0 | Working | Installed and ran the npm package offline on macOS arm64 and Linux arm64 and x86-64. Intel Mac qualification pending. |
 | 173 | Idiomatic C++ wrapper | 9 | 4 | P1 | Working | C++17 RAII wrapper and CMake consumer. |
 | 174 | Native Swift package | 10 | 6 | P1 | Working | Swift package and executable consumer. |
 | 175 | Native Kotlin/Android package | 10 | 7 | P1 | Working | Physical arm64 device ran a compact CPU AAR through DEX and JNA. The plan charged 350 MiB. |
 | 176 | .NET and C# bindings | 9 | 5 | P1 | Working | .NET Standard library and .NET 8 consumer. |
 | 177 | Go bindings | 8 | 5 | P2 | Working | Go module with cgo consumer. |
-| 178 | Dart and Flutter bindings | 8 | 6 | P2 | Partial | Dart consumer and Android plugin AAR passed. Flutter SDK and device application still needed. |
+| 178 | Dart and Flutter bindings | 8 | 6 | P2 | Working | Standalone Dart inference and a debug Flutter Android APK build passed. Device execution of the APK remains unverified. |
 | 179 | Godot extension | 8 | 5 | P2 | Working | Godot .NET node with asynchronous signals and runnable sample. |
 | 180 | Unity integration | 9 | 6 | P2 | Partial | Packaged C# ran inference. Unity Editor and player checks need an installed engine. |
 | 181 | Unreal Engine integration | 8 | 7 | P2 | Partial | Packaged C++ ran inference. Unreal BuildPlugin still needs an installed engine. |

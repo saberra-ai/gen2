@@ -1504,12 +1504,6 @@ fn run_loop_with_engine(
                 {
                     break;
                 }
-                if changing_model {
-                    state
-                        .model
-                        .ready
-                        .store(state.engine.is_model_loaded(), Release);
-                }
             }
             Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}

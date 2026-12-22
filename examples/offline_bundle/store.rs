@@ -138,6 +138,9 @@ fn copy(source: &Path, dest: &Path, expected: &Pin) -> Result<()> {
         source.display()
     );
     fs::copy(source, dest)?;
+    #[cfg(windows)]
+    File::options().write(true).open(dest)?.sync_all()?;
+    #[cfg(not(windows))]
     File::open(dest)?.sync_all()?;
     verify(dest, expected)
 }
@@ -145,6 +148,8 @@ fn copy(source: &Path, dest: &Path, expected: &Pin) -> Result<()> {
 fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 

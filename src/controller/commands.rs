@@ -453,6 +453,36 @@ fn reload_with_admission(state: &mut ControllerState) -> Result<(), LoadAttemptE
 mod memory_admission_tests {
     use super::*;
 
+    #[test]
+    fn readiness_is_final_when_the_command_replies_before_the_next_controller_tick() {
+        let script = crate::test_support::Script::new();
+        let mut state =
+            ControllerState::with_engine((script.into_engine_factory())(), Default::default());
+        let (resp, rx) = std::sync::mpsc::channel();
+        let _ = dispatch_cmd(
+            ControllerCmd::LoadModel {
+                model_path: "/scripted/model.gguf".into(),
+                settings: Default::default(),
+                api_key: None,
+                api_model: None,
+                api_format: None,
+                mmproj_path: None,
+                resp,
+            },
+            &mut state,
+        );
+        rx.try_recv().unwrap().unwrap();
+        assert!(state.model.ready.load(Ordering::Acquire));
+        let (resp, rx) = std::sync::mpsc::channel();
+        let _ = dispatch_cmd(ControllerCmd::UnloadModel { resp }, &mut state);
+        rx.try_recv().unwrap();
+        assert!(!state.model.ready.load(Ordering::Acquire));
+        let (resp, rx) = std::sync::mpsc::channel();
+        let _ = dispatch_cmd(ControllerCmd::ReloadPlannedModel { resp }, &mut state);
+        rx.try_recv().unwrap().unwrap();
+        assert!(state.model.ready.load(Ordering::Acquire));
+    }
+
     #[cfg(feature = "backend-llamacpp")]
     #[test]
     fn idle_unload_and_turn_pins_exclude_each_other_before_chat_dispatch() {
@@ -574,6 +604,16 @@ mod memory_admission_tests {
     }
 }
 
+// Receiving a load reply permits immediate planning on another thread.
+// Publish the actual engine state before waking that reader, even on a
+// refused replacement that leaves the previous model intact.
+fn publish_readiness(state: &ControllerState) {
+    state
+        .model
+        .ready
+        .store(state.engine.is_model_loaded(), Ordering::Release);
+}
+
 fn finish_model_load(state: &mut ControllerState, loaded_file_bytes: Option<u64>) {
     for (_, chat) in state.chats.drain() {
         terminate_runtime_owned(
@@ -621,6 +661,7 @@ fn load_planned_model(
     if result.is_ok() {
         finish_model_load(state, bytes);
     }
+    publish_readiness(state);
     let _ = resp.send(result);
     ControlFlow::Continue
 }
@@ -748,6 +789,7 @@ fn handle_model_command(state: &mut ControllerState, cmd: ControllerCmd) -> Cont
             // failing load is the right instinct, and `Ok(())` alone cannot
             // say whether the caller got the projector and the offload it
             // asked for.
+            publish_readiness(state);
             let _ = resp.send(r.map(|()| succeeded_as.unwrap_or_default()));
             ControlFlow::Continue
         }
@@ -981,17 +1023,20 @@ fn handle_status_command(state: &mut ControllerState, cmd: ControllerCmd) -> Con
                 state.idle_unloaded_llm = Some((rt.name, rt.estimated_resident_mb));
             }
             state.loaded_model_file_bytes = None;
+            publish_readiness(state);
             let _ = resp.send(());
             ControlFlow::Continue
         }
         ControllerCmd::ReloadModel { resp } => {
             let result = reload_with_admission(state).map_err(LoadAttemptError::legacy_message);
+            publish_readiness(state);
             let _ = resp.send(result);
             ControlFlow::Continue
         }
         ControllerCmd::ReloadPlannedModel { resp } => {
             let result =
                 reload_with_admission(state).map_err(|err| err.into_planned(ToString::to_string));
+            publish_readiness(state);
             let _ = resp.send(result);
             ControlFlow::Continue
         }
