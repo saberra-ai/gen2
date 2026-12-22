@@ -1,13 +1,13 @@
 # Gen2
 
-**Embed local AI in your application.** Gen2 takes the same approach to local
-inference that SQLite takes to data storage. Link a library, open a local file
-and work inside your own process. You can generate text, stream a conversation
-or extract structured data offline.
+**Gen2 runs language models inside your application.** Load a local GGUF file
+to generate text, stream replies or extract structured data offline. You
+don't need a server or an API key.
 
-Give Gen2 one model or a catalog of approved models and a memory budget.
-The **execution planner** checks what fits, selects a compatible model and
-explains the choice before you load the weights.
+Start with a model path. Gen2 checks available memory, chooses a context
+size and schedules requests. If you ship several models, you can set a
+memory budget and ask the execution planner which model it would load
+and why.
 
 [Quickstart](#quickstart) · [Execution planner](#execution-planner) · [Streaming](#streaming) · [Bindings](bindings/README.md) · [Benchmarks](#benchmarks) · [Handbook](docs/site/index.md)
 
