@@ -123,6 +123,12 @@ impl ImageLoadOptions {
         }
     }
 
+    /// Estimate the peak before loading a driver. Only component metadata is read.
+    pub fn memory_plan(&self, bundle: &ImageBundle) -> Result<ImageMemoryPlan, ImageError> {
+        let (_, files) = bundle.clone().verify()?;
+        self.plan(&files)
+    }
+
     pub(crate) fn plan(&self, files: &[FileIdentity]) -> NativeResult<ImageMemoryPlan> {
         if !(1024..=1024 * 1024).contains(&self.max_pixels)
             || !(1..=4096).contains(&self.max_prompt_bytes)

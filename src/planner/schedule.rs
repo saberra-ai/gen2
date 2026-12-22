@@ -19,6 +19,9 @@ pub enum GpuPermitScope {
     Generation,
     /// Also schedule managed GPU embedding batches and reranking documents.
     GenerationAndRetrieval,
+    /// Also serialize complete diffusion calls with generation and retrieval.
+    /// A running image job yields only at native completion or cancellation.
+    Multimodal,
 }
 
 /// A last-value update for exactly one invocation. Clones address the same
@@ -26,13 +29,32 @@ pub enum GpuPermitScope {
 #[derive(Clone, Debug)]
 pub struct PriorityHandle {
     background: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
 }
 
 impl PriorityHandle {
     pub(crate) fn new(priority: Priority) -> Self {
         Self {
             background: Arc::new(AtomicBool::new(priority == Priority::Background)),
+            paused: Arc::default(),
         }
+    }
+
+    /// Suspend this turn at its next scheduling boundary. This preserves
+    /// the session, sampling state and priority. Already queued output may
+    /// still arrive. Cancellation and queue deadlines remain active.
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::Release);
+    }
+
+    /// Allow this invocation to proceed under normal scheduling policy.
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::Release);
+    }
+
+    /// Whether the caller requested a pause, independent of host pressure.
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
     }
 
     /// Replace the requested priority without waiting for the backend.
@@ -155,6 +177,8 @@ impl LookupWidth {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub enum ContextPolicy {
+    /// Allow a smaller native allocation for this bounded, independent prompt.
+    DemandSized,
     /// The runtime did not opt in.
     Disabled,
     /// The controller may reuse or retain a context if its live checks pass.

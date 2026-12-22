@@ -38,13 +38,19 @@ private fun input(s: String): String {
     return s
 }
 
+enum class MediaMode(val code: Int) { ANSWER(0), TRANSCRIBE(1), SPEAK(2) }
+
 class Session private constructor(handle: Long) : AutoCloseable {
     private val id = AtomicLong(handle)
     companion object {
-        fun open(model: String, budgetMB: Long, context: Int, catalog: Boolean = false): Session {
+        fun open(model: String, budgetMB: Long, context: Int, catalog: Boolean = false,
+                 projector: String? = null): Session {
             check(api.gen2_abi_version() == 1 && api.gen2_v1_schema_version() == 1)
             require(budgetMB > 0 && context > 0)
-            val result = if (catalog) api.gen2_v1_open_catalog(input(model), budgetMB, context)
+            require(!catalog || projector == null)
+            val result = if (projector != null)
+                             api.gen2_v1_open_projector(input(model), input(projector), budgetMB, context)
+                         else if (catalog) api.gen2_v1_open_catalog(input(model), budgetMB, context)
                          else api.gen2_v1_open(input(model), budgetMB, context)
             return Session(result.checked())
         }
@@ -89,6 +95,13 @@ class Session private constructor(handle: Long) : AutoCloseable {
         val result = if (greedy) api.gen2_v1_start_greedy(id.get(), input(prompt), tokens, lookupUs)
                      else api.gen2_v1_start(id.get(), input(prompt), tokens)
         return result.checked() != 0L
+    }
+
+    fun startMedia(tokens: Int, mode: MediaMode = MediaMode.ANSWER, prompt: String? = null,
+                   image: String? = null, pcm: FloatArray? = null) {
+        require(tokens > 0)
+        api.gen2_v1_start_media(id.get(), prompt?.let(::input), image?.let(::input),
+            pcm, pcm?.size?.toLong() ?: 0, mode.code, tokens).checked()
     }
 
     fun invocation() = api.gen2_v1_invocation(id.get()).checked()

@@ -137,19 +137,37 @@ impl Settings {
                 t
             )));
         }
-        if let Some(draft) = &self.system.dflash2 {
-            if draft.model_path.as_os_str().is_empty() || !(1..=64).contains(&draft.max_tokens) {
+        if let Some(draft) = &self.system.draft {
+            if self.system.dflash2.is_some() {
                 return Err(ExecError::SettingsError(
-                    "DFlash2 needs a draft path and 1..=64 draft tokens".into(),
+                    "choose only one draft mode".into(),
                 ));
             }
-            if self
-                .system
-                .batch_size
-                .is_some_and(|batch| batch as usize <= draft.max_tokens)
+            if let DraftConfig::Standard { model_path, .. } = draft
+                && model_path.as_os_str().is_empty()
+            {
+                return Err(ExecError::SettingsError("empty draft path".into()));
+            }
+        }
+        if let Some(draft) = &self.system.dflash2
+            && draft.model_path.as_os_str().is_empty()
+        {
+            return Err(ExecError::SettingsError("empty DFlash2 draft path".into()));
+        }
+        if let Some(width) = self.system.draft_width() {
+            if !(1..=64).contains(&width)
+                || self
+                    .system
+                    .batch_size
+                    .is_some_and(|batch| batch as usize <= width)
+                || self
+                    .system
+                    .ctx_size
+                    .is_some_and(|ctx| ctx as usize <= width)
             {
                 return Err(ExecError::SettingsError(
-                    "DFlash2 batch_size must fit the anchor plus draft tokens".into(),
+                    "draft width must be 1..=64 and leave room for the anchor in batch and context"
+                        .into(),
                 ));
             }
             #[cfg(not(feature = "llama-dflash2"))]
@@ -260,7 +278,8 @@ impl Settings {
         if self.system.flash_attn.is_none() {
             self.system.flash_attn = defaults.system.flash_attn;
         }
-        if self.system.dflash2.is_none() {
+        if !self.system.has_draft() {
+            self.system.draft = defaults.system.draft.clone();
             self.system.dflash2 = defaults.system.dflash2.clone();
         }
         if self.system.kv_cache_type.is_none() {
@@ -427,12 +446,60 @@ pub struct SystemSettings {
     /// Experimental llama.cpp DFlash2 draft; requires `llama-dflash2`.
     #[serde(default)]
     pub dflash2: Option<DFlash2Config>,
+    /// Native greedy text drafting. Requires the `llama-dflash2` feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<DraftConfig>,
     /// llama.cpp KV storage (`f16` or `q8_0`); None keeps native defaults.
     #[serde(default)]
     pub kv_cache_type: Option<String>,
 }
 
+/// Select one source of proposals for target verification.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DraftConfig {
+    /// A separate causal language model with the same vocabulary.
+    Standard {
+        model_path: PathBuf,
+        max_tokens: usize,
+    },
+    /// An embedded Qwen3.5 NextN head in the target GGUF.
+    Mtp { max_tokens: usize },
+}
+
 impl SystemSettings {
+    pub(crate) fn speculation(&self) -> crate::planning::Speculation {
+        use crate::planning::Speculation;
+        match self.draft {
+            Some(DraftConfig::Standard { .. }) => Speculation::Standard,
+            Some(DraftConfig::Mtp { .. }) => Speculation::Mtp,
+            None if self.dflash2.is_some() => Speculation::DFlash2,
+            None => Speculation::Off,
+        }
+    }
+
+    pub(crate) fn draft_width(&self) -> Option<usize> {
+        match &self.draft {
+            Some(DraftConfig::Standard { max_tokens, .. } | DraftConfig::Mtp { max_tokens }) => {
+                Some(*max_tokens)
+            }
+            None => self.dflash2.as_ref().map(|d| d.max_tokens),
+        }
+    }
+
+    pub(crate) fn has_draft(&self) -> bool {
+        self.draft_width().is_some()
+    }
+
+    pub(crate) fn draft_path(&self) -> Option<&std::path::Path> {
+        match &self.draft {
+            Some(DraftConfig::Standard { model_path, .. }) => Some(model_path),
+            Some(DraftConfig::Mtp { .. }) => None,
+            None => self.dflash2.as_ref().map(|d| d.model_path.as_path()),
+        }
+    }
+
     pub(crate) fn q8_without_flash(&self) -> bool {
         self.flash_attn == Some(false) && self.kv_cache_type.as_deref() == Some("q8_0")
     }

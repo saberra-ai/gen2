@@ -1,0 +1,42 @@
+name: Qualify native binding packages
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-inference:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
+      - name: Fetch the test fixture and verify its digest
+        run: |
+          curl --retry 3 -fL https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf -o "$RUNNER_TEMP/model.gguf"
+          echo "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a  $RUNNER_TEMP/model.gguf" | shasum -a 256 -c -
+      - name: Build and test isolated installs with a process restart
+        shell: bash
+        run: |
+          suffix=so
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            suffix=dylib
+            export MACOSX_DEPLOYMENT_TARGET=14.0
+          fi
+          cargo build --locked --release --manifest-path bindings/gen2-ffi/Cargo.toml
+          lib="$PWD/bindings/gen2-ffi/target/release/libgen2_ffi.$suffix"
+          PIO_TEST_MODEL="$RUNNER_TEMP/model.gguf" python -B tools/package/test_bindings.py --library "$lib" --out target/verified

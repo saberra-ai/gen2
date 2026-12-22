@@ -316,6 +316,8 @@ pub enum ControllerCmd {
     GetGrammarPreparation {
         resp: Sender<crate::Result<crate::backend::llama::engine::GrammarPreparation>>,
     },
+    #[cfg(feature = "llama-dflash2")]
+    ReleaseIdleDraft { resp: Sender<bool> },
     GetRequestCapabilities {
         resp: Sender<Option<crate::model::RequestCapabilities>>,
     },
@@ -1236,7 +1238,13 @@ impl ChatRuntime {
         plan: &crate::planning::SchedulePlan,
     ) -> Option<crate::planning::YieldReason> {
         use crate::planning::YieldReason;
-        let reason = if self.waiting_for_consumer() {
+        let reason = if self
+            .slot
+            .as_ref()
+            .is_some_and(crate::planning::Slot::paused)
+        {
+            YieldReason::Host
+        } else if self.waiting_for_consumer() {
             YieldReason::Consumer
         } else if !matches!(self.workload, WorkloadKind::PrimaryChat)
             && (!plan.background_allowed

@@ -304,7 +304,19 @@ class Conversation:
         count = 0 if pcm is None else len(pcm)
         if pcm is not None and not 320 <= count <= 192 * 16000:
             raise ValueError("Expected 20 ms to 192 s of mono 16 kHz PCM")
-        buf = None if pcm is None else (c.c_float * count)(*pcm)
+        buf = None
+        if pcm is not None:
+            # A single snapshot keeps caller mutations out of the native call.
+            try:
+                view = memoryview(pcm)
+            except TypeError:
+                view = None
+            floats = c.c_float * count
+            if (view is not None and view.ndim == 1 and view.c_contiguous
+                    and view.itemsize == 4 and view.format in ("f", "=f", "@f")):
+                buf = floats.from_buffer_copy(view)
+            else:
+                buf = floats(*pcm)
         result = self._native.gen2_v1_start_media(
             self._handle, None if prompt is None else _encode(prompt),
             None if image is None else _encode(os.path.abspath(image)), buf, count,

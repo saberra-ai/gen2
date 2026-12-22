@@ -59,11 +59,10 @@ pub fn llama_settings(
         .threads
         .get_or_insert(if fully_offloaded { cores.min(4) } else { cores });
     system.threads_batch.get_or_insert(cores);
+    let draft = system
+        .draft_width()
+        .map_or(0, |width| width.saturating_add(1));
     system.batch_size.get_or_insert_with(|| {
-        let draft = system
-            .dflash2
-            .as_ref()
-            .map_or(0, |d| d.max_tokens.saturating_add(1));
         defaults
             .batch_size
             .unwrap_or(512)

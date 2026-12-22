@@ -69,6 +69,14 @@ int llama_rs_fit_params(
 
 void llama_rs_memory_breakdown_print(const struct llama_context * ctx);
 
+bool llama_rs_has_qwen35_mtp(const struct llama_model * model);
+
+bool llama_rs_simple_models_compatible(
+    const struct llama_model * target, const struct llama_model * draft);
+
+struct llama_rs_mtp_speculative * llama_rs_simple_speculative_init(
+    struct llama_context * ctx_tgt, struct llama_context * ctx_dft, int32_t n_max);
+
 struct llama_rs_mtp_speculative * llama_rs_mtp_speculative_init(
     struct llama_context * ctx_tgt,
     struct llama_context * ctx_dft,

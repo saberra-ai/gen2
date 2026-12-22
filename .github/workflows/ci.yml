@@ -408,6 +408,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
       - run: "cargo test --no-default-features --lib advanced::"
+      - run: cargo test --locked --no-default-features --test backend_contract
 
   # Windows, default features: a consumer on MSVC gets llama.cpp built by
   # cmake and bound by bindgen. Green since c820cbf (1108 tests), so it gates.

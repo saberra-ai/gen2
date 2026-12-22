@@ -139,3 +139,71 @@ func (s *Session) Next() (Event, error) {
 		}
 	}
 }
+
+type Signals struct {
+	Memory, Thermal                 uint32
+	PowerSaving, Background, Paused bool
+}
+
+func (s *Session) Update(sample Signals) error {
+	flag := func(on bool) C.uint32_t {
+		if on {
+			return 1
+		}
+		return 0
+	}
+	return check(C.gen2_v1_signals(s.id(), C.gen2_host_signals{
+		memory: C.uint32_t(sample.Memory), thermal: C.uint32_t(sample.Thermal),
+		power_saving: flag(sample.PowerSaving), foreground: flag(!sample.Background), paused: flag(sample.Paused),
+	}))
+}
+
+func (s *Session) PrepareMessage(prompt string) error {
+	if strings.IndexByte(prompt, 0) >= 0 {
+		return Status(C.GEN2_INVALID)
+	}
+	text := C.CString(prompt)
+	defer C.free(unsafe.Pointer(text))
+	return check(C.gen2_v1_prepare_message(s.id(), text))
+}
+func (s *Session) PrepareOpening() error        { return check(C.gen2_v1_prepare_opening(s.id())) }
+func (s *Session) Preparation() (string, error) { return s.read(C.gen2_v1_preparation) }
+func (s *Session) Withdraw() error              { return check(C.gen2_v1_withdraw(s.id())) }
+
+func OpenProjector(model, projector string, budgetMB uint64, context uint32) (*Session, error) {
+	if C.gen2_abi_version() != 1 || C.gen2_v1_schema_version() != 1 || strings.IndexByte(model, 0) >= 0 || strings.IndexByte(projector, 0) >= 0 {
+		return nil, Status(C.GEN2_INVALID)
+	}
+	path, proj := C.CString(model), C.CString(projector)
+	defer C.free(unsafe.Pointer(path))
+	defer C.free(unsafe.Pointer(proj))
+	return session(C.gen2_v1_open_projector(path, proj, C.uint64_t(budgetMB), C.uint32_t(context)))
+}
+
+type MediaMode uint32
+
+const (
+	Answer     MediaMode = C.GEN2_MEDIA_ANSWER
+	Transcribe MediaMode = C.GEN2_MEDIA_TRANSCRIBE
+	Speak      MediaMode = C.GEN2_MEDIA_SPEAK
+)
+
+func (s *Session) StartMedia(tokens uint32, mode MediaMode, prompt, image string, pcm []float32) error {
+	if strings.IndexByte(prompt, 0) >= 0 || strings.IndexByte(image, 0) >= 0 {
+		return Status(C.GEN2_INVALID)
+	}
+	var text, path *C.char
+	if mode != Transcribe || prompt != "" {
+		text = C.CString(prompt)
+		defer C.free(unsafe.Pointer(text))
+	}
+	if image != "" {
+		path = C.CString(image)
+		defer C.free(unsafe.Pointer(path))
+	}
+	var data *C.float
+	if len(pcm) > 0 {
+		data = (*C.float)(unsafe.Pointer(&pcm[0]))
+	}
+	return check(C.gen2_v1_start_media(s.id(), text, path, data, C.size_t(len(pcm)), C.uint32_t(mode), C.uint32_t(tokens)))
+}

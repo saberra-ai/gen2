@@ -502,14 +502,18 @@ impl Engine {
             return fake.load_model(req);
         }
         let kind = detect_backend(&req, plugins)?;
-        self.ensure_backend(kind, plugins);
+        self.ensure_backend(kind, plugins)?;
         self.as_backend()
             .ok_or_else(|| ExecError::Other(anyhow::anyhow!("no backend for model format")))?
             .load_model(req)
     }
 
     /// Switch the engine to the requested backend kind if needed.
-    fn ensure_backend(&mut self, kind: BackendKind, plugins: &[Arc<BackendPlugin>]) {
+    fn ensure_backend(
+        &mut self,
+        kind: BackendKind,
+        plugins: &[Arc<BackendPlugin>],
+    ) -> Result<(), ExecError> {
         let needs_switch = match (&self, kind) {
             // A scripted backend answers for every path. Switching away from
             // it on the first `LoadModel` would quietly replace the fake with
@@ -536,10 +540,29 @@ impl Engine {
             _ => true,
         };
         if !needs_switch {
-            return;
+            return Ok(());
         }
         *self = match kind {
-            BackendKind::Plugin(i) => Self::Plugin((plugins[i].make)()),
+            BackendKind::Plugin(i) => {
+                let plugin = &plugins[i];
+                let backend = (plugin.make)();
+                if backend.backend_name() != plugin.name {
+                    return Err(ExecError::SettingsError(format!(
+                        "plugin {:?} constructed backend {:?}",
+                        plugin.name,
+                        backend.backend_name()
+                    )));
+                }
+                let version = backend.backend_contract_version();
+                let supported = crate::advanced::plugin::BACKEND_CONTRACT_VERSION;
+                if version != supported {
+                    return Err(ExecError::SettingsError(format!(
+                        "plugin {:?} requires backend contract v{version}, host supports v{supported}",
+                        plugin.name
+                    )));
+                }
+                Self::Plugin(backend)
+            }
             #[cfg(feature = "backend-llamacpp")]
             BackendKind::LlamaCpp => Self::LlamaCpp(super::llama::Engine::new()),
             #[cfg(feature = "backend-mlx")]
@@ -556,6 +579,7 @@ impl Engine {
             #[allow(unreachable_patterns)]
             _ => Self::Uninit,
         };
+        Ok(())
     }
 
     pub fn reload_model(&self) -> Result<(), ExecError> {
@@ -662,7 +686,7 @@ impl Engine {
         spec: SessionSpec,
         cancel: &AtomicBool,
         cooperative: bool,
-        _max_tokens: Option<usize>,
+        _budget: crate::kv::ContextBudget,
         #[cfg(feature = "backend-llamacpp")] restore: Option<crate::kv::Restore<'_>>,
         #[cfg(feature = "backend-llamacpp")] spare: Option<super::llama::SpareContext>,
     ) -> Result<Arc<Session>, ExecError> {
@@ -688,19 +712,19 @@ impl Engine {
                     && spec.tools.is_none()
                     && spec.attachments.is_empty()
             });
+            let budget = match _budget {
+                crate::kv::ContextBudget::Demand(output) if restore.is_some() => {
+                    crate::kv::ContextBudget::Fixed(Some(output))
+                }
+                budget => budget,
+            };
             let (snapshot, prompt) = match restore.filter(|_| cooperative) {
                 Some(crate::kv::Restore::Exact(bytes, key)) => (Some((bytes, key)), None),
                 Some(crate::kv::Restore::Prompt(cache)) => (None, Some(cache)),
                 None => (None, None),
             };
-            let session = engine.start_with_context(
-                spec,
-                cancel,
-                cooperative,
-                snapshot,
-                spare,
-                _max_tokens,
-            )?;
+            let session =
+                engine.start_with_context(spec, cancel, cooperative, snapshot, spare, budget)?;
             if let Some(cache) = prompt {
                 session.prepare_shared_prompt(cache, None);
             }
@@ -1236,12 +1260,9 @@ mod tests {
     /// `claims` runs before any rule that reads the filesystem.
     #[test]
     fn a_plugin_takes_the_path_it_claims() {
-        let plugins = [scripted_plugin("scripted", claims_fake)];
+        let plugins = [scripted_plugin("fake", claims_fake)];
         let path = std::path::Path::new("/nowhere/model.fake");
-        assert_eq!(
-            Engine::detect_backend_for_path_with(path, &plugins),
-            "scripted"
-        );
+        assert_eq!(Engine::detect_backend_for_path_with(path, &plugins), "fake");
 
         let mut engine = Engine::new();
         let req = LoadRequest {
@@ -1277,7 +1298,7 @@ mod tests {
     /// same as any path nothing can route.
     #[test]
     fn the_same_plugin_is_kept_across_loads_and_a_declined_path_is_not_handed_to_it() {
-        let plugins = [scripted_plugin("scripted", claims_fake)];
+        let plugins = [scripted_plugin("fake", claims_fake)];
         let mut engine = Engine::new();
         for name in ["a.fake", "b.fake"] {
             let req = LoadRequest {
@@ -1319,7 +1340,7 @@ mod tests {
         )))]
         {
             let err = outcome.expect_err("nothing compiled can route the path");
-            assert!(err.to_string().contains("scripted"), "{err}");
+            assert!(err.to_string().contains(plugins[0].name), "{err}");
             assert!(
                 matches!(engine, Engine::Plugin(_)),
                 "a load nothing could route leaves the engine as it was, got {engine:?}"

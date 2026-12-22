@@ -1,6 +1,8 @@
 mod background;
 pub use background::ModelPrewarm;
 mod calibration;
+mod descriptor;
+pub use descriptor::ModelDescriptor;
 mod eviction;
 mod index;
 pub use index::CatalogIndex;
@@ -36,8 +38,8 @@ struct Releases {
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Artifact {
-    path: PathBuf,
+pub(crate) struct Artifact {
+    pub(crate) path: PathBuf,
     size: u64,
     modified: SystemTime,
     #[cfg(unix)]
@@ -45,7 +47,7 @@ struct Artifact {
 }
 
 impl Artifact {
-    fn read(path: &Path) -> Option<Self> {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
         let path = path.canonicalize().ok()?;
         let m = path.metadata().ok()?;
         if !m.is_file() {
@@ -74,7 +76,7 @@ impl Artifact {
         Ok(())
     }
 
-    fn current(&self) -> bool {
+    pub(crate) fn current(&self) -> bool {
         Self::read(&self.path).as_ref() == Some(self)
     }
 }
@@ -337,6 +339,7 @@ pub(super) struct Binding {
     projector: Option<Artifact>,
     draft: Option<Artifact>,
     draft_width: Option<usize>,
+    speculation: Speculation,
     required: Caps,
     context: u32,
     gpu: Option<u32>,
@@ -350,7 +353,7 @@ impl Binding {
     }
 
     pub(super) fn can_reuse_text_context(&self) -> bool {
-        self.projector.is_none() && self.draft.is_none()
+        self.projector.is_none() && self.speculation == Speculation::Off
     }
 
     pub(super) fn check_artifacts(&self) -> Result<()> {
@@ -370,6 +373,7 @@ impl Binding {
             && self.projector == other.projector
             && self.draft == other.draft
             && self.draft_width == other.draft_width
+            && self.speculation == other.speculation
             && self.context == other.context
             && self.gpu == other.gpu
             && self.kv == other.kv
@@ -774,7 +778,7 @@ impl Runtime {
             indexed.check(&plan.selected.binding.model)?;
         }
         let key = &plan.selected.binding;
-        let guard = self.start_load(super::LoadKey::Planned(Box::new(key.clone())), || {
+        let mut guard = self.start_load(super::LoadKey::Planned(Box::new(key.clone())), || {
             plan.policy.check()
         })?;
         plan.policy.check()?;
@@ -811,6 +815,7 @@ impl Runtime {
             && plan.action.is_some_and(Degradation::reclaims_memory)
         {
             self.reclaim_memory(
+                &mut guard,
                 plan,
                 existing.as_ref().map(|(id, _)| *id),
                 checked,
@@ -1425,20 +1430,25 @@ impl Request {
         // must name its own draft, even when the target happens to match.
         if !self.pinned || req.speculation == Some(Speculation::Off) {
             system.dflash2 = None;
+            system.draft = None;
         }
         if let Some(pair) = &c.draft {
             if req.speculation == Some(Speculation::Off) {
                 return Err(Reason::IncompatibleDraft);
             }
             let draft = pair.file.as_ref().ok_or(Reason::MissingArtifact)?;
+            system.draft = None;
             system.dflash2 = Some(crate::engine::DFlash2Config {
                 model_path: draft.path.clone(),
                 max_tokens: pair.width,
             });
         }
-        let draft = if let Some(d) = system.dflash2.as_mut() {
-            a.speculation = Speculation::DFlash2;
-            a.draft_width = Some(d.max_tokens);
+        a.speculation = system.speculation();
+        a.draft_width = system.draft_width();
+        if req.speculation.is_some_and(|mode| mode != a.speculation) {
+            return Err(Reason::IncompatibleDraft);
+        }
+        let draft = if system.has_draft() {
             if required.intersects(
                 Caps::EXACT_CONTEXT
                     | Caps::GRAMMAR
@@ -1450,17 +1460,27 @@ impl Request {
             if !cfg!(feature = "llama-dflash2") {
                 return Err(Reason::IncompatibleDraft);
             }
-            let file = Artifact::read(&d.model_path).ok_or(Reason::MissingArtifact)?;
-            if let Some(pair) = &c.draft
-                && pair.file.as_ref() != Some(&file)
-            {
-                return Err(Reason::StaleEvidence);
+            if let Some(path) = system.draft_path() {
+                let file = Artifact::read(path).ok_or(Reason::MissingArtifact)?;
+                if let Some(pair) = &c.draft
+                    && pair.file.as_ref() != Some(&file)
+                {
+                    return Err(Reason::StaleEvidence);
+                }
+                if let Some(d) = system.dflash2.as_mut() {
+                    d.model_path = file.path.clone();
+                }
+                if let Some(crate::engine::DraftConfig::Standard { model_path, .. }) =
+                    system.draft.as_mut()
+                {
+                    *model_path = file.path.clone();
+                }
+                Some(file)
+            } else {
+                None
             }
-            d.model_path = file.path.clone();
-            Some(file)
         } else {
-            if required.contains(Caps::SPECULATION) || req.speculation == Some(Speculation::DFlash2)
-            {
+            if required.contains(Caps::SPECULATION) {
                 return Err(Reason::IncompatibleDraft);
             }
             None
@@ -1491,6 +1511,7 @@ impl Request {
                         && b.projector.as_ref() == projector
                         && b.draft == draft
                         && b.draft_width == a.draft_width
+                        && b.speculation == a.speculation
                         && b.gpu == a.gpu_layers
                         && b.kv == a.kv_type
                 })
@@ -1525,6 +1546,7 @@ impl Request {
             projector: projector.cloned(),
             draft,
             draft_width: a.draft_width,
+            speculation: a.speculation,
             required,
             context: memory.context_tokens,
             gpu: a.gpu_layers,

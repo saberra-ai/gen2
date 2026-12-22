@@ -108,6 +108,49 @@ pub struct SessionStore {
     namespace: String,
     limits: SessionStoreLimits,
     hot: Mutex<VecDeque<HotSession>>,
+    transitions: Mutex<Transitions>,
+}
+
+// Bound memory independently of both the number and size of session files.
+// Only successful checkouts teach the predictor. Prefetches never do.
+#[derive(Default)]
+struct Transitions {
+    epoch: Option<Uuid>,
+    current: Option<String>,
+    recent: VecDeque<(String, String)>,
+}
+
+impl Transitions {
+    fn observe(&mut self, epoch: Uuid, key: &str) {
+        if self.epoch != Some(epoch) {
+            *self = Self {
+                epoch: Some(epoch),
+                ..Self::default()
+            };
+        }
+        if key.len() > 256 {
+            self.current = None;
+            return;
+        }
+        if self.current.as_deref() == Some(key) {
+            return;
+        }
+        if let Some(previous) = self.current.replace(key.to_owned()) {
+            self.recent.push_front((previous, key.to_owned()));
+            self.recent.truncate(128);
+        }
+    }
+
+    fn predict(&self, epoch: Uuid) -> Option<String> {
+        if self.epoch != Some(epoch) {
+            return None;
+        }
+        let current = self.current.as_ref()?;
+        let mut next = self.recent.iter().filter(|(from, _)| from == current);
+        let (_, candidate) = next.next()?;
+        let (_, previous) = next.next()?;
+        (candidate == previous).then(|| candidate.clone())
+    }
 }
 
 struct HotSession {
@@ -155,6 +198,7 @@ impl SessionStore {
             namespace: namespace.to_owned(),
             limits,
             hot: Mutex::default(),
+            transitions: Mutex::default(),
         };
         let _lock = store.lock()?;
         if store.dir.join("scope").try_exists()? {
@@ -243,6 +287,9 @@ impl SessionStore {
                 },
             );
         }
+        if self.limits.max_hot_sessions > 0 {
+            self.transitions.lock().observe(epoch, key);
+        }
         Ok(NamedSession {
             store: self,
             priority,
@@ -284,6 +331,19 @@ impl SessionStore {
         Ok(Some((sum, snapshot.session)))
     }
 
+    /// Prepare the most likely next saved conversation on a worker. Requires
+    /// two matching recent transitions from the latest successful checkout.
+    /// The returned key identifies the history admitted to the hot tier.
+    /// Learning is local to this open store and never persisted.
+    pub fn prewarm_next(&self, priority: i32) -> Result<Option<String>> {
+        let _lock = self.lock()?;
+        let epoch = self.epoch()?;
+        let Some(key) = self.transitions.lock().predict(epoch) else {
+            return Ok(None);
+        };
+        Ok(self.prewarm_in_epoch(&key, priority, epoch)?.then_some(key))
+    }
+
     /// Replay an existing history ahead of checkout. Returns false for a
     /// missing key, a disabled cache or a lower priority than all retained
     /// histories. Does not check out a session or allocate a model context.
@@ -293,6 +353,10 @@ impl SessionStore {
         }
         let _lock = self.lock()?;
         let epoch = self.epoch()?;
+        self.prewarm_in_epoch(key, priority, epoch)
+    }
+
+    fn prewarm_in_epoch(&self, key: &str, priority: i32, epoch: Uuid) -> Result<bool> {
         let Some((sum, session)) = self.read(key, epoch)? else {
             return Ok(false);
         };
@@ -351,6 +415,7 @@ impl SessionStore {
         self.epoch()?;
         self.new_epoch()?;
         self.hot.lock().clear();
+        *self.transitions.lock() = Transitions::default();
         for entry in fs::read_dir(&self.dir)? {
             let path = entry?.path();
             if path
@@ -479,8 +544,75 @@ fn publish(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
         .tempfile_in(dir)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
+    #[cfg(test)]
+    crash_test::interrupt(path, "staged");
     temp.persist(path).map_err(|e| e.error)?;
+    #[cfg(test)]
+    crash_test::interrupt(path, "renamed");
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod crash_test {
+    use super::*;
+
+    fn open(root: &Path) -> SessionStore {
+        SessionStore::open(root, "fault", SessionStoreLimits::default()).unwrap()
+    }
+
+    pub(super) fn interrupt(path: &Path, point: &str) {
+        if path.extension().is_some_and(|ext| ext == "session")
+            && std::env::var("GEN2_TEST_EXIT_AT").as_deref() == Ok(point)
+            && std::env::var_os("GEN2_TEST_CRASH_ROOT").is_some_and(|root| path.starts_with(root))
+        {
+            std::process::exit(77);
+        }
+    }
+
+    #[test]
+    fn writer() {
+        let Some(root) = std::env::var_os("GEN2_TEST_CRASH_ROOT") else {
+            return;
+        };
+        let store = open(Path::new(&root));
+        let mut chat = store.session("ticket").unwrap();
+        chat.session_mut().push_user("second");
+        chat.save().unwrap();
+        panic!("publication hook was not exercised");
+    }
+
+    #[test]
+    fn interruption_recovers_complete_snapshot_and_releases_lock() {
+        for (boundary, expected) in [("staged", 1), ("renamed", 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            {
+                let store = open(dir.path());
+                let mut chat = store.session("ticket").unwrap();
+                chat.session_mut().push_user("first");
+                chat.save().unwrap();
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "api::session_store::crash_test::writer"])
+                .env("GEN2_TEST_CRASH_ROOT", dir.path())
+                .env("GEN2_TEST_EXIT_AT", boundary)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(77));
+            let store = open(dir.path());
+            let mut chat = store.session("ticket").unwrap();
+            assert_eq!(chat.session().messages().len(), expected);
+            assert_eq!(chat.session().messages()[0].text(), "first");
+            assert!(
+                fs::read_dir(&store.dir).unwrap().all(|p| p
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_none_or(|s| s != "pending"))
+            );
+            chat.session_mut().push_user("after restart");
+            chat.save().unwrap();
+        }
+    }
 }

@@ -16,6 +16,38 @@ use std::path::Path;
 use std::sync::Arc;
 use tracing::warn;
 
+pub(super) fn weight_params(requested: Option<u32>) -> Result<LlamaModelParams, ExecError> {
+    // Load primary model.
+    //
+    // `use_mlock` pins the model's pages resident so the OS can't evict the
+    // weights under memory pressure. On iOS this is what keeps the weights the
+    // increased-memory-limit entitlement bought from being paged out (which
+    // would otherwise cause thrash or a jetsam kill mid-generation); it is set
+    // unconditionally here and was already the desktop default, so desktop
+    // behavior is unchanged.
+    let mut model_params = LlamaModelParams::default().with_use_mlock(true);
+    // iOS simulator: GGML's Metal backend crashes there, so pin to CPU (0 GPU
+    // layers) regardless of the configured/profile value. Real devices keep
+    // their offload setting. See hardware::is_ios_simulator.
+    let gpu_layers = if crate::hardware::is_ios_simulator() {
+        Some(0)
+    } else {
+        requested
+    };
+    if let Some(gpu_layers) = gpu_layers {
+        model_params = model_params.with_n_gpu_layers(gpu_layers);
+        // Zero layer offload alone still creates a Metal context for auxiliary operations.
+        if gpu_layers == 0 && cfg!(target_vendor = "apple") {
+            model_params = model_params
+                .with_devices(&[])
+                .context("restricting the model to CPU devices")
+                .map_err(ExecError::Other)?;
+        }
+    }
+
+    Ok(model_params)
+}
+
 /// Build a [`ModelBundle`] by loading the GGUF model into memory.
 ///
 /// # Errors
@@ -32,11 +64,13 @@ pub(crate) fn build_bundle(
 ) -> Result<ModelBundle, ExecError> {
     // Validate model file before passing to llama-cpp (prevents C FFI hang on empty/corrupt files)
     crate::engine::validate_model_file(&req.model_path)?;
-    if let Some(draft) = &settings.system.dflash2 {
-        crate::engine::validate_model_file(&draft.model_path)?;
+    if settings.system.has_draft() {
+        if let Some(path) = settings.system.draft_path() {
+            crate::engine::validate_model_file(path)?;
+        }
         if req.mmproj_path.is_some() {
             return Err(ExecError::FeatureUnsupported(
-                "DFlash2 multimodal generation",
+                "drafted multimodal generation",
             ));
         }
     }
@@ -49,34 +83,13 @@ pub(crate) fn build_bundle(
     #[cfg(target_os = "ios")]
     super::ios_memory::preflight_ios(&req.model_path)?;
 
-    // Load primary model.
-    //
-    // `use_mlock` pins the model's pages resident so the OS can't evict the
-    // weights under memory pressure. On iOS this is what keeps the weights the
-    // increased-memory-limit entitlement bought from being paged out (which
-    // would otherwise cause thrash or a jetsam kill mid-generation); it is set
-    // unconditionally here and was already the desktop default, so desktop
-    // behavior is unchanged.
-    let mut model_params = LlamaModelParams::default().with_use_mlock(true);
-    // iOS simulator: GGML's Metal backend crashes there, so pin to CPU (0 GPU
-    // layers) regardless of the configured/profile value. Real devices keep
-    // their offload setting. See hardware::is_ios_simulator.
-    let gpu_layers = if crate::hardware::is_ios_simulator() {
-        Some(0)
-    } else {
-        req.model_params.gpu_layers
-    };
-    if let Some(gpu_layers) = gpu_layers {
-        model_params = model_params.with_n_gpu_layers(gpu_layers);
-        // Zero layer offload alone still creates a Metal context for auxiliary operations.
-        if gpu_layers == 0 && cfg!(target_vendor = "apple") {
-            model_params = model_params
-                .with_devices(&[])
-                .context("restricting the model to CPU devices")
-                .map_err(ExecError::Other)?;
-        }
+    let mut model_params = weight_params(req.model_params.gpu_layers)?;
+    if matches!(
+        settings.system.draft,
+        Some(crate::engine::DraftConfig::Mtp { .. })
+    ) {
+        model_params = model_params.with_load_mtp(true);
     }
-
     let model = super::timed(NativePhase::ModelLoad, || {
         LlamaModel::load_from_file(backend, &req.model_path, &model_params)
     })
@@ -87,25 +100,28 @@ pub(crate) fn build_bundle(
     })?;
     let offload = gpu_offload(backend, &model, model_params.n_gpu_layers());
     #[cfg(feature = "llama-dflash2")]
-    let draft = settings
-        .system
-        .dflash2
-        .as_ref()
-        .map(|config| super::dflash2::DraftModel::load(backend, &model, config, &model_params))
-        .transpose()?;
+    let draft = super::dflash2::DraftModel::load(
+        backend,
+        &model,
+        &settings.system,
+        &model_params,
+        req.model_params.gpu_layers,
+    )?;
 
+    let bos = model
+        .token_to_piece_bytes(model.token_bos(), 32, true, None)
+        .unwrap_or_default();
+    let eos = model
+        .token_to_piece_bytes(model.token_eos(), 32, true, None)
+        .unwrap_or_default();
     // Fast model UUID from GGUF metadata + file size (microseconds, not seconds)
     let model_uuid = {
         let mut h = Sha256::new();
         h.update(model.n_ctx_train().to_le_bytes());
         h.update(model.n_layer().to_le_bytes());
         h.update(model.n_vocab().to_le_bytes());
-        if let Ok(bos) = model.token_to_piece_bytes(model.token_bos(), 32, true, None) {
-            h.update(&bos);
-        }
-        if let Ok(eos) = model.token_to_piece_bytes(model.token_eos(), 32, true, None) {
-            h.update(&eos);
-        }
+        h.update(&bos);
+        h.update(&eos);
         // Include file size to differentiate quants of the same architecture
         if let Ok(md) = fs::metadata(&req.model_path) {
             h.update(md.len().to_le_bytes());
@@ -115,12 +131,6 @@ pub(crate) fn build_bundle(
 
     // Pre-compute tokenizer digest (SHA-256 of BOS || EOS || n_vocab)
     let tokenizer_digest = {
-        let bos = model
-            .token_to_piece_bytes(model.token_bos(), 32, true, None)
-            .unwrap_or_default();
-        let eos = model
-            .token_to_piece_bytes(model.token_eos(), 32, true, None)
-            .unwrap_or_default();
         let n_vocab = model.n_vocab().to_le_bytes();
         let mut h = Sha256::new();
         h.update(&bos);
@@ -221,6 +231,7 @@ pub(crate) fn build_bundle(
     }
 
     Ok(ModelBundle {
+        tokens: Default::default(),
         chat_template: Default::default(),
         text_end: Default::default(),
         #[cfg(feature = "resource-audit")]

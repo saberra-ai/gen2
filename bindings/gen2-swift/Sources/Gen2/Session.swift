@@ -19,12 +19,19 @@ private func input(_ string: String) throws -> String {
     return string
 }
 
+public enum MediaMode: UInt32 { case answer, transcribe, speak }
+
 public final class Session {
     private var handle: UInt64
 
-    public convenience init(model: String, budgetMB: UInt64, context: UInt32, catalog: Bool = false) throws {
+    public convenience init(model: String, budgetMB: UInt64, context: UInt32, catalog: Bool = false, projector: String? = nil) throws {
         guard gen2_abi_version() == 1, gen2_v1_schema_version() == 1 else {
             throw Gen2Error(code: Int32(GEN2_INVALID))
+        }
+        if let projector {
+            guard !catalog else { throw Gen2Error(code: Int32(GEN2_INVALID)) }
+            try self.init(handle: checked(gen2_v1_open_projector(input(model), input(projector), budgetMB, context)))
+            return
         }
         let open = catalog ? gen2_v1_open_catalog : gen2_v1_open
         try self.init(handle: checked(open(input(model), budgetMB, context)))
@@ -81,6 +88,23 @@ public final class Session {
             return try checked(gen2_v1_start_greedy(handle, text, tokens, lookupUS)) != 0
         }
         return try checked(gen2_v1_start(handle, text, tokens)) != 0
+    }
+
+    public func update(memory: UInt32 = 0, thermal: UInt32 = 0, powerSaving: Bool = false,
+                       foreground: Bool = true, paused: Bool = false) throws {
+        let signals = gen2_host_signals(memory: memory, thermal: thermal, power_saving: powerSaving ? 1 : 0,
+                                        foreground: foreground ? 1 : 0, paused: paused ? 1 : 0)
+        _ = try checked(gen2_v1_signals(handle, signals))
+    }
+
+    public func startMedia(tokens: UInt32, mode: MediaMode = .answer, prompt: String? = nil,
+                           image: String? = nil, pcm: [Float] = []) throws {
+        let text = try prompt.map(input)
+        let path = try image.map(input)
+        try pcm.withUnsafeBufferPointer { samples in
+            _ = try checked(gen2_v1_start_media(handle, text, path, samples.isEmpty ? nil : samples.baseAddress,
+                                               samples.count, mode.rawValue, tokens))
+        }
     }
 
     public func invocation() throws -> UInt64 { try checked(gen2_v1_invocation(handle)) }

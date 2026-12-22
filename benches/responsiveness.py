@@ -42,7 +42,7 @@ def cancellation(rows, trials):
     remaining = iter(rows)
     require(len(rows) == 2 * (trials + 1), "expected both phases including warmups")
     policy = rows[0].get("policy")
-    require(policy in (None, "Responsive", "FirstText") and all(r.get("policy") == policy for r in rows),
+    require(policy in (None, "Responsive", "FirstText", "Interruptible") and all(r.get("policy") == policy for r in rows),
             "mixed cancellation policies")
     calls = iter(cancel_calls(rows))
     for phase in ("prefill", "decode"):
@@ -55,9 +55,13 @@ def cancellation(rows, trials):
             require(positive(row["steps"]), "no prefill step")
             if policy is not None:
                 stats = row.get("prefill", {})
-                require(stats.get("steps") == row["steps"] and stats.get("limited_requests") == 0
+                require(stats.get("steps") == row["steps"] and stats.get("limited_requests") == (row["steps"] if policy == "Interruptible" else 0)
                         and stats.get("first_text_requests") == (row["steps"] if policy == "FirstText" else 0),
                         "missing live cancellation policy")
+                if policy == "Interruptible":
+                    require(0 < stats["adaptive_steps"] == stats["limited_steps"] <= row["steps"]
+                            and 0 < stats["max_adaptive_tokens"] == stats["max_limited_tokens"] <= 4,
+                            "unbounded interruptible cancellation")
                 if policy == "FirstText":
                     cpu = row["offload"] == f"Some({CPU_OFFLOAD})"
                     if cpu:
@@ -88,6 +92,7 @@ def cancellation(rows, trials):
                 terminals.append(row["terminal_us"])
                 releases.append(row["release_us"])
         result[phase] = dict(release_p95_us=p95(releases), terminal_p95_us=p95(terminals),
+                             release_max_us=max(releases), terminal_max_us=max(terminals),
                              native_peaks_us=peaks)
         if submissions:
             result[phase]["cancel_call_p95_us"] = p95(submissions)
@@ -1456,6 +1461,24 @@ def compare_periodic(before, after):
                 before=base["advance"], after=current["advance"])
 
 
+def emergency(rows):
+    """Five fresh launches per model, each interrupted during prefill and decode."""
+    expected = set(product(("qwen", "llama"), range(1, 6), ("prefill", "decode")))
+    require(len(rows) == len(expected), "incomplete emergency runs")
+    binary = rows[0]["binary_sha256"]
+    require(re.fullmatch(r"[0-9a-f]{64}", binary), "invalid emergency binary")
+    for row in rows:
+        key = (row["model"], row["launch"], row["phase"])
+        require(key in expected and type(row["launch"]) is int, "duplicate or invalid emergency case")
+        expected.remove(key)
+        require(row["binary_sha256"] == binary and positive(row["cooperative_steps"]),
+                "emergency case mixed builds or reached no work")
+        events = row["text_events"]
+        require(type(events) is int and (events == 0 if row["phase"] == "prefill" else events > 0),
+                "wrong emergency phase")
+    return dict(launches_per_model=5, interruptions=len(rows), binary_sha256=binary)
+
+
 def summarize(path):
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     require(rows, "empty file")
@@ -1477,6 +1500,8 @@ def summarize(path):
             cancellations = sum("cancel" in row and row["cancel"] > 0 for row in rows)
             summary.update(held_out_pairs=34, planned_cancellations=cancellations)
         return summary
+    if path.name == "emergency.jsonl":
+        return dict(file=path.name, metrics=emergency(rows))
     if path.name == "host-pressure.jsonl":
         return dict(file=path.name, metrics=pressure(rows))
     if "interrupted" in rows[0] and "expired" in rows[0]:

@@ -139,6 +139,8 @@ class Audit:
         self.window = 0
         self.floor = None
         self.growth = {}
+        self.heap_deltas = deque(maxlen=5)
+        self.repeat_growth = None
 
     def accept(self, row):
         fields = ("cycle", "elapsed_ms", "cancelled", "recovered", "refused", "reloaded",
@@ -196,6 +198,15 @@ class Audit:
         if "heap" in row:
             metrics += tuple(f"heap_{key}" for key in HEAP_METRICS)
             host.extend(row["heap"][key] for key in HEAP_METRICS)
+            # The historical token leak added seven live blocks and 112 bytes
+            # every cycle even when RSS stayed flat. Detect any fixed positive
+            # pair of increments across six idle samples, excluding warmup.
+            if "heap" in self.last and self.repeat_growth is None:
+                delta = tuple(row["heap"][key] - self.last["heap"][key] for key in HEAP_METRICS)
+                self.heap_deltas.append(delta)
+                if (len(self.heap_deltas) == self.heap_deltas.maxlen and min(delta) > 0
+                        and all(d == delta for d in self.heap_deltas)):
+                    self.repeat_growth = (cycle - len(self.heap_deltas), cycle, *delta)
         hour = row["elapsed_ms"] // HOUR_MS
         if hour != self.window:
             self.windows.append(self.floor)
@@ -224,6 +235,10 @@ class Audit:
                 for metric, (start, values) in self.growth.items()
             )
             raise ValueError(f"investigate four increasing hourly idle minima ({evidence})")
+        if self.repeat_growth:
+            start, end, blocks, size = self.repeat_growth
+            raise ValueError(f"repeated live heap growth in cycles {start}-{end}: "
+                             f"+{blocks} blocks and +{size} bytes per cycle")
         if self.last["elapsed_ms"] < required_hours * HOUR_MS:
             raise ValueError(f"less than {required_hours} hours of continuous activity")
         peak = max(self.max_rss, teardown["peak_rss_kib"])

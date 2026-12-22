@@ -91,6 +91,7 @@ impl Runtime {
 
     pub(super) fn reclaim_memory(
         &self,
+        guard: &mut super::super::Admission<'_>,
         plan: &LoadPlan,
         keep: Option<ModelId>,
         checked: &mut LoadPreview,
@@ -107,11 +108,13 @@ impl Runtime {
         };
         if let Some(expected) = variant.snapshot_release {
             if project_snapshots(checked, expected).is_some() {
-                released.snapshots = self.inner.kv_cache.suspend_if(|actual| {
-                    expected == actual
-                        && plan.policy.check().is_ok()
-                        && self.host_state().pressure < Some(Pressure::Severe)
-                });
+                released.snapshots = guard.outside(None, || {
+                    Ok(self.inner.kv_cache.suspend_if(|actual| {
+                        expected == actual
+                            && plan.policy.check().is_ok()
+                            && self.host_state().pressure < Some(Pressure::Severe)
+                    }))
+                })?;
                 self.refresh_admission(checked)?;
                 plan.policy.check()?;
             }
@@ -133,12 +136,7 @@ impl Runtime {
             if !allowed.contains(&release) || self.inner.governor().pressure() >= Pressure::Severe {
                 break;
             }
-            match &victim {
-                EvictionCandidate::Text(_, loaded) => {
-                    Self::unload_if(loaded, || loaded.last_used() == release.last_used)?
-                }
-                EvictionCandidate::Image(..) => victim.unload()?,
-            }
+            guard.unload(&victim, || victim.order().0 == release.last_used)?;
             self.inner.evictions.fetch_add(1, Ordering::SeqCst);
             released.models.push(release);
             self.refresh_admission(checked)?;

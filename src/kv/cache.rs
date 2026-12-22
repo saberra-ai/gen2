@@ -40,6 +40,8 @@ pub struct SnapshotRelease {
 #[derive(Clone, Default)]
 pub(crate) struct Cache {
     state: Arc<Mutex<State>>,
+    // Admission must not wait for a native checkpoint copy or a disk read.
+    reserved_mb: Arc<std::sync::atomic::AtomicU64>,
     model: Arc<Mutex<Option<Key>>>,
     interrupts: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(feature = "backend-llamacpp")]
@@ -289,13 +291,11 @@ impl PromptCache {
             return;
         }
         let start = Instant::now();
-        let mut buf = Vec::new();
-        if buf.try_reserve_exact(size).is_err() {
+        let Ok(mut buf) = codec::SnapshotBuffer::new(size) else {
             state.miss(KvMiss::Budget);
             return;
-        }
-        buf.resize(size, 0);
-        let written = write(&mut buf);
+        };
+        let written = write(buf.writable());
         let elapsed = start.elapsed();
         state.stats.copy_time += elapsed;
         // One save and a comparable restore must beat the observed prefill.
@@ -305,9 +305,7 @@ impl PromptCache {
         state.stats.memory_bytes += size as u64;
         state.stats.bytes_saved = state.stats.bytes_saved.saturating_add(size as u64);
         state.stats.saves += 1;
-        state
-            .entries
-            .push_back((key, Instant::now(), Bytes::from(buf)));
+        state.entries.push_back((key, Instant::now(), buf.freeze()));
     }
 }
 
@@ -364,14 +362,16 @@ impl Cache {
                 "KV cache requires a namespace, positive limits and nonzero retention".into(),
             ));
         }
-        Ok(Self {
+        let cache = Self {
             state: Arc::new(Mutex::new(State {
                 policy,
                 signals,
                 ..Default::default()
             })),
             ..Default::default()
-        })
+        };
+        cache.publish_charge(&cache.state.lock());
+        Ok(cache)
     }
 
     pub(crate) fn environment(&self) -> bool {
@@ -384,11 +384,15 @@ impl Cache {
     }
 
     pub(crate) fn reserved_mb(&self) -> u64 {
-        let state = self.state.lock();
-        state
-            .active()
-            .map_or(state.staging, |p| p.memory)
-            .div_ceil(1024 * 1024)
+        self.reserved_mb.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn publish_charge(&self, state: &State) {
+        let bytes = state.active().map_or(state.staging, |p| p.memory);
+        self.reserved_mb.store(
+            bytes.div_ceil(1024 * 1024),
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     pub(crate) fn stats(&self) -> KvCacheStats {
@@ -420,7 +424,7 @@ impl Cache {
     }
 
     pub(crate) fn reclaimable(&self) -> Option<SnapshotRelease> {
-        self.state.lock().reclaimable()
+        self.state.try_lock()?.reclaimable()
     }
 
     pub(crate) fn suspend_if(
@@ -431,6 +435,7 @@ impl Cache {
         let release = state.reclaimable().filter(|r| allowed(*r))?;
         self.reset_memory(&mut state);
         state.policy.as_mut().unwrap().mode = CacheMode::Suspended;
+        self.publish_charge(&state);
         Some(release)
     }
 
@@ -439,7 +444,7 @@ impl Cache {
     }
 
     pub(crate) fn resume_charge_mb(&self) -> Option<u64> {
-        let state = self.state.lock();
+        let state = self.state.try_lock()?;
         let p = state.policy.as_ref()?;
         (state.suspended() && state.reading.is_none()).then(|| p.memory.div_ceil(1024 * 1024))
     }
@@ -450,6 +455,7 @@ impl Cache {
             return false;
         }
         state.policy.as_mut().unwrap().mode = CacheMode::Enabled;
+        self.publish_charge(&state);
         true
     }
 
@@ -460,6 +466,7 @@ impl Cache {
             .policy
             .get_or_insert_with(KvCachePolicy::disabled)
             .mode = CacheMode::Disabled;
+        self.publish_charge(&state);
     }
 
     pub(crate) fn clear(&self) -> std::io::Result<()> {
@@ -1132,6 +1139,69 @@ mod tests {
         cache.clear().unwrap();
         prompt.capture(key, 16, slow, |_| panic!("cleared"));
         assert_eq!(cache.stats().memory_bytes, 0);
+    }
+
+    #[cfg(feature = "backend-llamacpp")]
+    #[test]
+    fn native_checkpoint_copy_does_not_block_ledger_reads() {
+        let policy = KvCachePolicy::memory("copy", 7 << 20).with_shared_prompts();
+        let cache = Cache::new(Some(policy)).unwrap();
+        let prompt = cache.prompts([1; 32]).unwrap();
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let cache = &cache;
+            scope.spawn(move || {
+                prompt.capture([2; 32], 8, Duration::from_secs(60), |bytes| {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    bytes.len()
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            scope.spawn(move || send.send(cache.reserved_mb()).unwrap());
+            let during = recv.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            assert_eq!(during.unwrap(), 7);
+        });
+        cache.disable();
+        assert_eq!(cache.reserved_mb(), 0);
+    }
+
+    #[cfg(all(target_os = "macos", feature = "backend-llamacpp"))]
+    #[test]
+    #[ignore = "run alone to isolate process allocator counters"]
+    fn prompt_snapshot_churn_releases_pages_without_large_heap_buffers() {
+        use crate::advanced::runtime::MemoryUsage;
+        const MIB: usize = 1 << 20;
+        let cache = Cache::new(Some(
+            KvCachePolicy::memory("churn", (32 * MIB) as u64).with_shared_prompts(),
+        ))
+        .unwrap();
+        let prompt = cache.prompts([1; 32]).unwrap();
+        let heap = || MemoryUsage::read().heap_used_bytes.unwrap();
+        let before = heap();
+        for n in [21, 25, 17, 32, 19] {
+            let size = n * MIB;
+            let key = [n as u8; 32];
+            prompt.capture(key, size, Duration::from_secs(60), |bytes| {
+                bytes.fill(n as u8);
+                bytes.len()
+            });
+            assert_eq!(cache.stats().memory_bytes, size as u64);
+            let heap_delta = heap().saturating_sub(before);
+            assert!(
+                heap_delta < MIB as u64,
+                "heap grew {heap_delta} bytes for a {size}-byte snapshot"
+            );
+            assert!(prompt.restore(key, |bytes| bytes.len() == size
+                && bytes.iter().all(|&b| b == n as u8)));
+        }
+        assert_eq!(cache.stats().evictions, 4);
+        cache.suspend();
+        assert_eq!(cache.stats().memory_bytes, 0);
+        assert_eq!(cache.reserved_mb(), 0);
     }
 
     #[cfg(all(unix, feature = "backend-llamacpp"))]

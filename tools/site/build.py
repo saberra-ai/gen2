@@ -46,6 +46,8 @@ PAGES = {
     },
 }
 for title, source in [("Operations", "docs/operations.md"),
+                      ("Device evidence", "docs/plans/matrix-verification.md"),
+                      ("Native decoding", "docs/plans/native-draft-and-scheduling.md"),
                       ("Engineering matrix", "docs/plans/engineering-matrix.md")]:
     if (ROOT / source).is_file():
         PAGES["Reference"][title] = source

@@ -872,7 +872,7 @@ fn prepare_context(
         return Err(Error::ModelNotLoaded);
     }
     if !state.engine.supports_cooperative_prefill()
-        || engine.settings().system.dflash2.is_some()
+        || engine.settings().system.has_draft()
         || state
             .cache_model
             .and_then(|model| state.cache.prompts(model))
@@ -938,6 +938,12 @@ fn handle_status_command(state: &mut ControllerState, cmd: ControllerCmd) -> Con
         #[cfg(feature = "backend-llamacpp")]
         ControllerCmd::GetGrammarPreparation { resp } => {
             let _ = resp.send(state.engine.grammar_preparation());
+            ControlFlow::Continue
+        }
+        #[cfg(feature = "llama-dflash2")]
+        ControllerCmd::ReleaseIdleDraft { resp } => {
+            let released = matches!(&state.engine, crate::backend::Engine::LlamaCpp(engine) if engine.release_idle_draft());
+            let _ = resp.send(released);
             ControlFlow::Continue
         }
         ControllerCmd::GetRequestCapabilities { resp } => {
@@ -1384,7 +1390,10 @@ fn handle_chat_command(
                     },
                     &cancel,
                     cooperative,
-                    pull_spec.max_tokens,
+                    slot.as_ref().map_or(
+                        crate::kv::ContextBudget::Fixed(pull_spec.max_tokens),
+                        |slot| slot.context_budget(pull_spec.max_tokens),
+                    ),
                     #[cfg(feature = "backend-llamacpp")]
                     restore,
                     #[cfg(feature = "backend-llamacpp")]
@@ -1866,6 +1875,8 @@ pub(super) fn dispatch_immediate(
         }
         #[cfg(feature = "backend-llamacpp")]
         ControllerCmd::GetGrammarPreparation { .. } => handle_status_command(state, cmd),
+        #[cfg(feature = "llama-dflash2")]
+        ControllerCmd::ReleaseIdleDraft { .. } => handle_status_command(state, cmd),
         ControllerCmd::IsModelLoaded { .. }
         | ControllerCmd::GetRequestCapabilities { .. }
         | ControllerCmd::GetCapabilities { .. }

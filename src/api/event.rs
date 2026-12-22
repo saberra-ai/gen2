@@ -334,6 +334,7 @@ impl StreamCore {
 
         // A cancelled turn that produced nothing has nothing to record.
         let worth_recording = !cancelled
+            || self.assembler.streamed_speech
             || !message.text().is_empty()
             || message.reasoning().is_some()
             || !message.tool_calls().is_empty()
@@ -424,6 +425,16 @@ impl StreamCore {
 impl<'a> EventStream<'a> {
     pub(crate) fn new(core: StreamCore, session: SessionSlot<'a>) -> Self {
         Self { core, session }
+    }
+
+    /// Send future audio chunks only as [`Event::SpeechDelta`]. This avoids
+    /// accumulating a second copy of their PCM in the final [`Response`].
+    /// Consume the stream through its terminal event before calling
+    /// [`finish`](Self::finish) to receive all audio. Text and usage are unchanged.
+    #[must_use]
+    pub fn without_collected_speech(mut self) -> Self {
+        self.core.assembler.collect_speech = false;
+        self
     }
 
     /// A handle that stops this turn from another thread.
@@ -610,6 +621,8 @@ enum Channel {
 pub(crate) struct Assembler {
     splitter: ReplyStateMachine,
     parts: Vec<OutputPart>,
+    collect_speech: bool,
+    streamed_speech: bool,
     /// The channel the open run is in, if a run is open.
     open: Option<Channel>,
     /// Trailing whitespace of the open reasoning run, held back until real
@@ -631,6 +644,8 @@ impl Assembler {
         Self {
             splitter: ReplyStateMachine::new(all_markers()),
             parts: Vec::new(),
+            collect_speech: true,
+            streamed_speech: false,
             open: None,
             held: String::new(),
             scaffolded: false,
@@ -657,6 +672,11 @@ impl Assembler {
                     self.emit(emission, &mut out);
                 }
                 self.close_run();
+                if !self.collect_speech {
+                    self.streamed_speech = true;
+                    out.push(Event::SpeechDelta(chunk));
+                    return out;
+                }
                 match self.parts.last_mut() {
                     Some(OutputPart::Speech(previous))
                         if previous.sample_rate == chunk.sample_rate =>
@@ -867,6 +887,32 @@ mod tests {
     use super::*;
     use crate::generation::ToolCall as StreamToolCall;
     use crate::types::ExecutionStats;
+
+    #[test]
+    fn audio_can_transfer_ownership_without_retaining_pcm_in_the_response() {
+        for collect in [false, true] {
+            let mut a = Assembler::new(CallIds::new(MessageId::for_test(7)), None);
+            a.collect_speech = collect;
+            let chunk = crate::generation::SpeechChunk {
+                sample_rate: 24000,
+                samples: vec![0.5; 2048],
+            };
+            let original = chunk.samples.as_ptr();
+            let output = a.push(TokenEvent::Speech(chunk));
+            assert!(
+                matches!(&output[..],[Event::SpeechDelta(audio)] if audio.samples.as_ptr()==original)
+            );
+            assert_eq!(a.streamed_speech, !collect);
+            assert_eq!(
+                a.take()
+                    .0
+                    .content
+                    .iter()
+                    .any(|part| matches!(part, OutputPart::Speech(_))),
+                collect
+            );
+        }
+    }
 
     #[test]
     fn queued_cancellation_without_a_stop_command_does_not_need_a_gpu_permit() {

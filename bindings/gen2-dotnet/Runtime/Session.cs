@@ -24,15 +24,19 @@ namespace Gen2 {
         internal Gen2Exception(int code) : base($"Gen2 status {code}") { Code = code; }
     }
 
+    public enum MediaMode : uint { Answer, Transcribe, Speak }
+
     public sealed class Session : IDisposable {
         private long handle;
         private ulong Id => (ulong)Interlocked.Read(ref handle);
 
-        public Session(string model, ulong budgetMB, uint context, bool catalog = false) {
+        public Session(string model, ulong budgetMB, uint context, bool catalog = false, string projector = null) {
             if (Native.gen2_abi_version() != 1 || Native.gen2_v1_schema_version() != 1)
                 throw new NotSupportedException("Gen2 requires ABI and schema v1");
             Input(model);
-            handle = (long)(catalog ? Native.gen2_v1_open_catalog(model, budgetMB, context)
+            if (catalog && projector != null) throw new ArgumentException("Cannot combine catalog and projector");
+            handle = (long)(projector != null ? Native.gen2_v1_open_projector(model, Input(projector), budgetMB, context)
+                                   : catalog ? Native.gen2_v1_open_catalog(model, budgetMB, context)
                                    : Native.gen2_v1_open(model, budgetMB, context)).Check();
         }
         private Session(ulong id) { handle = (long)id; }
@@ -76,6 +80,11 @@ namespace Gen2 {
         public bool Start(string prompt, uint tokens) => Native.gen2_v1_start(Id, Input(prompt), tokens).Check() != 0;
         public bool StartGreedy(string prompt, uint tokens, uint lookupUs = 0) =>
             Native.gen2_v1_start_greedy(Id, Input(prompt), tokens, lookupUs).Check() != 0;
+        public void StartMedia(uint tokens, MediaMode mode = MediaMode.Answer, string prompt = null,
+                               string image = null, float[] pcm = null) {
+            Native.gen2_v1_start_media(Id, prompt == null ? null : Input(prompt), image == null ? null : Input(image),
+                                       pcm, (UIntPtr)(pcm?.Length ?? 0), (uint)mode, tokens).Check();
+        }
         public ulong Invocation() => Native.gen2_v1_invocation(Id).Check();
         public void Cancel(ulong token) => Native.gen2_v1_cancel_invocation(Id, token).Check();
         public (string Json, bool Done) Next() => Read(Native.gen2_v1_poll, true);

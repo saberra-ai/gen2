@@ -30,6 +30,9 @@ static BACKEND: OnceCell<Arc<LlamaBackend>> = OnceCell::new();
 pub(crate) fn get_backend() -> Result<Arc<LlamaBackend>, ExecError> {
     BACKEND
         .get_or_try_init(|| {
+            // Install once, just before the first native call. A host without
+            // a console must never receive llama.cpp's default stderr logger.
+            send_logs_to_tracing(LogOptions::default().with_logs_enabled(true));
             let inner = super::timed(
                 crate::planning::NativePhase::BackendInit,
                 LlamaBackend::init,
@@ -38,6 +41,33 @@ pub(crate) fn get_backend() -> Result<Arc<LlamaBackend>, ExecError> {
             Ok(Arc::new(inner))
         })
         .map(Arc::clone)
+}
+
+fn backend_for_load(path: &std::path::Path) -> Result<Arc<LlamaBackend>, ExecError> {
+    // The advisory read overlaps first native initialization. The kernel
+    // can decline the hint. Never pay for it on restores or CPU-only hosts
+    // unless explicitly requested by a measured device configuration.
+    #[cfg(target_os = "macos")]
+    if BACKEND.get().is_none()
+        && let Some(bytes) = std::env::var("GEN2_HEADER_READAHEAD_KIB")
+            .ok()
+            .and_then(|n| n.parse::<i32>().ok())
+            .filter(|n| (1..=8192).contains(n))
+        && let Ok(file) = std::fs::File::open(path)
+        && file.metadata().is_ok_and(|md| md.is_file())
+    {
+        use std::os::fd::AsRawFd;
+        let hint = libc::radvisory {
+            ra_offset: 0,
+            ra_count: bytes * 1024,
+        };
+        // SAFETY: file and the input record live through fcntl. The kernel
+        // copies the byte range before starting any asynchronous I/O.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &hint) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+    get_backend()
 }
 
 /// A controller reply must never keep an evicted model alive.
@@ -89,9 +119,6 @@ impl std::fmt::Debug for Engine {
 impl Engine {
     /// Construct an engine. Bundle/session internals arrive in later milestones.
     pub fn new() -> Self {
-        // Route llama/ggml native logs away from stdout/stderr to avoid Windows GUI stderr assertions
-        // Tauri on Windows often runs without a console; using tracing avoids touching closed stdio.
-        send_logs_to_tracing(LogOptions::default().with_logs_enabled(true));
         Self {
             bundle: ArcSwapOption::from(None),
             grammar_tracker: Arc::new(
@@ -111,10 +138,7 @@ impl Engine {
     // 1) dynamically load models / optional mmproj — stubbed.
     pub fn load_model(&self, req: LoadRequest) -> Result<(), ExecError> {
         let _g = self.load_guard.lock();
-        // tracing::info!("engine.load_model.start", path=%req.model_path.display());
-        // self.hooks.emit(HookEvent::EngineLoadStart { path: req.model_path.display().to_string() });
-        let backend = get_backend()?;
-
+        let backend = backend_for_load(&req.model_path)?;
         let bundle = super::timed(crate::planning::NativePhase::WeightLoad, || {
             super::loader::build_bundle(
                 &backend,
@@ -163,9 +187,12 @@ impl Engine {
     pub fn upload_settings(&self, settings: Settings) -> Result<(), ExecError> {
         settings.validate()?;
         let _guard = self.load_guard.lock();
-        if self.is_model_loaded() && settings.system.dflash2 != self.settings().system.dflash2 {
+        if self.is_model_loaded()
+            && (settings.system.dflash2 != self.settings().system.dflash2
+                || settings.system.draft != self.settings().system.draft)
+        {
             return Err(ExecError::SettingsError(
-                "DFlash2 configuration is fixed at model load; unload before changing it".into(),
+                "Draft configuration is fixed at model load; unload before changing it".into(),
             ));
         }
         self.settings.store(Arc::new(settings));
@@ -194,7 +221,14 @@ impl Engine {
         cooperative: bool,
         snapshot: Option<(&[u8], [u8; 32])>,
     ) -> Result<Arc<Session>, ExecError> {
-        self.start_with_context(spec, cancel, cooperative, snapshot, None, None)
+        self.start_with_context(
+            spec,
+            cancel,
+            cooperative,
+            snapshot,
+            None,
+            crate::kv::ContextBudget::Fixed(None),
+        )
     }
 
     pub(crate) fn start_with_context(
@@ -204,7 +238,7 @@ impl Engine {
         cooperative: bool,
         snapshot: Option<(&[u8], [u8; 32])>,
         spare: Option<super::SpareContext>,
-        max_tokens: Option<usize>,
+        budget: crate::kv::ContextBudget,
     ) -> Result<Arc<Session>, ExecError> {
         let bundle = self.bundle.load_full().ok_or(ExecError::ModelNotLoaded)?;
         let backend = get_backend()?;
@@ -216,9 +250,11 @@ impl Engine {
             (*base_settings).clone()
         };
         settings.validate()?;
-        if settings.system.dflash2 != base_settings.system.dflash2 {
+        if settings.system.dflash2 != base_settings.system.dflash2
+            || settings.system.draft != base_settings.system.draft
+        {
             return Err(ExecError::SettingsError(
-                "DFlash2 cannot be overridden per session".into(),
+                "Drafting cannot be overridden per session".into(),
             ));
         }
         if let Some(media) = unsupported_media(&spec.messages, || bundle.capabilities) {
@@ -241,7 +277,7 @@ impl Engine {
             spec.tools.clone(),
             spec.thinking,
             spec.strict_request,
-            max_tokens.or(settings.stopping.max_tokens),
+            budget,
             snapshot,
             spare,
             cancel,
@@ -317,6 +353,15 @@ impl Engine {
             .ok_or(ExecError::EmbedderNotLoaded)?;
         let slices: Vec<&str> = inputs.iter().map(|s| s.as_str()).collect();
         embedder.embed(&slices, false).map_err(ExecError::Other)
+    }
+
+    #[cfg(feature = "llama-dflash2")]
+    pub(crate) fn release_idle_draft(&self) -> bool {
+        self.bundle
+            .load()
+            .as_ref()
+            .and_then(|b| b.draft.as_ref())
+            .is_some_and(super::dflash2::DraftModel::release_idle)
     }
 
     pub fn unload_model(&self) {
@@ -671,6 +716,45 @@ mod tests {
 
     #[test]
     #[ignore = "requires a local GGUF in PIO_TEST_MODEL"]
+    fn bounded_one_shot_allocates_native_kv_in_tiers() {
+        use crate::kv::ContextBudget::{Demand, Fixed};
+        let engine = Engine::new();
+        let mut settings = Settings::default();
+        settings.system.ctx_size = Some(4096);
+        settings.system.gpu_layers = Some(0);
+        engine.upload_settings(settings).unwrap();
+        engine
+            .load_model(LoadRequest {
+                model_path: test_model_path().expect("PIO_TEST_MODEL"),
+                ..Default::default()
+            })
+            .unwrap();
+        for (budget, expected) in [
+            (Fixed(Some(8)), 4096),
+            (Demand(8), 512),
+            (Demand(512), 1024),
+            (Demand(1024), 2048),
+            (Demand(4096), 4096),
+        ] {
+            let session = engine
+                .start_with_context(
+                    SessionSpec {
+                        messages: vec![Message::user("Two plus two?")],
+                        ..Default::default()
+                    },
+                    &AtomicBool::new(false),
+                    false,
+                    None,
+                    None,
+                    budget,
+                )
+                .unwrap();
+            assert_eq!(session.allocated_context(), expected);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a local GGUF in PIO_TEST_MODEL"]
     fn turn_reserve_follows_each_cold_and_warm_cap() {
         let engine = Engine::new();
         let mut settings = Settings::default();
@@ -695,7 +779,7 @@ mod tests {
                     },
                     &cancel,
                     false,
-                    cap,
+                    crate::kv::ContextBudget::Fixed(cap),
                     None,
                     None,
                 )

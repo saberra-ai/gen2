@@ -45,7 +45,7 @@ pub enum MtpSpeculativeError {
     DraftOverflow,
 }
 
-/// RAII owner for a same-model MTP speculative context.
+/// RAII owner for a pair of speculative decoding contexts.
 ///
 /// This wrapper currently binds llama.cpp's speculative state to sequence 0.
 /// Batches passed to [`Self::process`] must therefore contain only sequence 0.
@@ -58,6 +58,35 @@ pub struct MtpSpeculative<'model> {
 }
 
 impl<'model> MtpSpeculative<'model> {
+    /// Create the standard two-model drafter.
+    ///
+    /// # Errors
+    ///
+    /// Rejects incompatible vocabularies, invalid widths and native failures.
+    pub fn new_standard(
+        target_context: LlamaContext<'model>,
+        draft_context: LlamaContext<'model>,
+        n_max: usize,
+    ) -> Result<Self, MtpSpeculativeError> {
+        if !(1..=64).contains(&n_max) {
+            return Err(MtpSpeculativeError::InvalidParams);
+        }
+        // SAFETY: the owned contexts outlive the native helper.
+        let raw = unsafe {
+            llama_cpp_sys_2::llama_rs_simple_speculative_init(
+                target_context.context.as_ptr(),
+                draft_context.context.as_ptr(),
+                i32::try_from(n_max).map_err(|_| MtpSpeculativeError::InvalidParams)?,
+            )
+        };
+        Ok(Self {
+            raw: NonNull::new(raw).ok_or(MtpSpeculativeError::InitFailed)?,
+            target_context,
+            draft_context,
+            n_max,
+        })
+    }
+
     /// Create the `DFlash2` variant of the same sequence-0 helper. The draft
     /// context must have been constructed with `ctx_other` referencing target.
     ///
@@ -187,12 +216,27 @@ impl<'model> MtpSpeculative<'model> {
         id_last: LlamaToken,
         prompt_tokens: &[LlamaToken],
     ) -> Result<Vec<LlamaToken>, MtpSpeculativeError> {
-        if n_past < 0 {
+        self.draft_limited(n_past, id_last, prompt_tokens, self.n_max)
+    }
+
+    /// Bound proposals for the current verification block.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a zero limit or invalid position and propagates native failures.
+    pub fn draft_limited(
+        &mut self,
+        n_past: i32,
+        id_last: LlamaToken,
+        prompt_tokens: &[LlamaToken],
+        limit: usize,
+    ) -> Result<Vec<LlamaToken>, MtpSpeculativeError> {
+        if n_past < 0 || limit == 0 {
             return Err(MtpSpeculativeError::InvalidParams);
         }
 
         let prompt = tokens_to_raw(prompt_tokens);
-        let mut raw_out = vec![0; self.n_max];
+        let mut raw_out = vec![0; self.n_max.min(limit)];
         let mut out_len = 0_usize;
         let status = unsafe {
             llama_cpp_sys_2::llama_rs_mtp_speculative_draft(

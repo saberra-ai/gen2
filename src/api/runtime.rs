@@ -54,6 +54,7 @@ use std::collections::HashMap;
 mod admission;
 mod loading;
 pub(crate) mod resident;
+pub(crate) mod route;
 use loading::{Admission, LoadKey};
 pub(crate) mod host;
 pub(crate) mod planning;
@@ -110,6 +111,7 @@ pub(crate) struct RuntimeInner {
     /// Serializes budget checks and publication. Loads run with a reservation.
     admission: Mutex<()>,
     pending: Mutex<Vec<Arc<loading::Pending>>>,
+    dynamic_kv: bool,
     cost_based_eviction: bool,
     /// Models evicted to make room, over the runtime's life.
     evictions: AtomicU64,
@@ -121,6 +123,7 @@ pub(crate) struct RuntimeInner {
     diarization_reserved_mb: AtomicU64,
     diarization_models: Mutex<Vec<crate::diarization::Monitor>>,
     working_memory_reserved_mb: AtomicU64,
+    utility_reserved_mb: AtomicU64,
     #[cfg(feature = "resource-audit")]
     _owner: crate::advanced::ownership::Owner,
 }
@@ -130,6 +133,7 @@ pub(crate) struct RuntimeInner {
 /// Cancellation acknowledgement alone does not release the reservation.
 #[must_use = "Hold the reservation through actual worker and buffer teardown"]
 pub struct WorkingMemoryReservation {
+    resource: Resource,
     inner: Arc<RuntimeInner>,
     mb: u64,
     #[cfg(feature = "resource-audit")]
@@ -142,7 +146,9 @@ impl WorkingMemoryReservation {
         let runtime = Runtime {
             inner: self.inner.clone(),
         };
-        runtime.charge_working_memory(extra_mb, target_mb)?;
+        runtime.charge(self.resource, extra_mb, || Error::ResourceLimit {
+            requested_mb: target_mb,
+        })?;
         self.mb += extra_mb;
         Ok(())
     }
@@ -151,6 +157,7 @@ impl WorkingMemoryReservation {
         assert!(mb > 0 && mb < self.mb);
         self.mb -= mb;
         Self {
+            resource: self.resource,
             inner: self.inner.clone(),
             mb,
             #[cfg(feature = "resource-audit")]
@@ -161,45 +168,30 @@ impl WorkingMemoryReservation {
 
 impl Drop for WorkingMemoryReservation {
     fn drop(&mut self) {
-        self.inner
-            .working_memory_reserved_mb
+        self.resource
+            .counter(&self.inner)
             .fetch_sub(self.mb, Ordering::SeqCst);
     }
 }
 
-struct DiarizationReservation {
-    inner: Arc<RuntimeInner>,
-    mb: u64,
-}
-impl Drop for DiarizationReservation {
-    fn drop(&mut self) {
-        self.inner
-            .diarization_reserved_mb
-            .fetch_sub(self.mb, Ordering::SeqCst);
-    }
+#[derive(Clone, Copy)]
+enum Resource {
+    Decision,
+    Speech,
+    Diarization,
+    Utility,
+    Working,
 }
 
-struct DecisionReservation {
-    inner: Arc<RuntimeInner>,
-    mb: u64,
-}
-
-struct SpeechReservation {
-    inner: Arc<RuntimeInner>,
-    mb: u64,
-}
-impl Drop for SpeechReservation {
-    fn drop(&mut self) {
-        self.inner
-            .speech_reserved_mb
-            .fetch_sub(self.mb, Ordering::SeqCst);
-    }
-}
-impl Drop for DecisionReservation {
-    fn drop(&mut self) {
-        self.inner
-            .decision_reserved_mb
-            .fetch_sub(self.mb, Ordering::SeqCst);
+impl Resource {
+    fn counter(self, inner: &RuntimeInner) -> &AtomicU64 {
+        match self {
+            Self::Decision => &inner.decision_reserved_mb,
+            Self::Speech => &inner.speech_reserved_mb,
+            Self::Diarization => &inner.diarization_reserved_mb,
+            Self::Utility => &inner.utility_reserved_mb,
+            Self::Working => &inner.working_memory_reserved_mb,
+        }
     }
 }
 
@@ -211,7 +203,7 @@ enum RestoreReason {
 /// One model the runtime has loaded.
 pub(crate) struct Loaded {
     pub(crate) session_cache: Option<crate::kv::Cache>,
-    pub(crate) draft_configured: bool,
+    pub(crate) draft_mode: crate::planning::Speculation,
     binding: Option<planning::Binding>,
     #[cfg(feature = "backend-llamacpp")]
     pub(super) calibration_variant: std::sync::OnceLock<crate::planning::CalibrationVariant>,
@@ -275,7 +267,7 @@ impl Loaded {
             #[cfg(feature = "resource-audit")]
             _owner: crate::advanced::ownership::Owner::new("model_handles"),
             session_cache: None,
-            draft_configured: false,
+            draft_mode: crate::planning::Speculation::Off,
             binding: None,
             #[cfg(feature = "backend-llamacpp")]
             calibration_variant: std::sync::OnceLock::new(),
@@ -360,27 +352,12 @@ impl Runtime {
         options.validate()?;
         let bundle = DiarizationBundle::open(path)?;
         let mb = options.reservation_mb;
-        let reservation = {
-            let _admission = self
-                .inner
-                .admission
-                .lock()
-                .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-            self.make_room(mb, None);
-            if !self.can_admit(mb) {
-                return Err(DiarizationError::ResourceLimit(format!(
-                    "cannot reserve {mb} MiB alongside resident models"
-                ))
-                .into());
-            }
-            self.inner
-                .diarization_reserved_mb
-                .fetch_add(mb, Ordering::SeqCst);
-            DiarizationReservation {
-                inner: Arc::clone(&self.inner),
-                mb,
-            }
-        };
+        let reservation = self.reserve(Resource::Diarization, mb, || {
+            DiarizationError::ResourceLimit(format!(
+                "cannot reserve {mb} MiB alongside resident models"
+            ))
+            .into()
+        })?;
         let model = crate::diarization::spawn(
             bundle,
             options,
@@ -411,22 +388,9 @@ impl Runtime {
         &self,
         mb: u64,
         refusal: impl FnOnce() -> String,
-    ) -> Result<SpeechReservation> {
-        let _admission = self
-            .inner
-            .admission
-            .lock()
-            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        self.make_room(mb, None);
-        if !self.can_admit(mb) {
-            return Err(crate::speech::SpeechError::ResourceLimit(refusal()).into());
-        }
-        self.inner
-            .speech_reserved_mb
-            .fetch_add(mb, Ordering::SeqCst);
-        Ok(SpeechReservation {
-            inner: Arc::clone(&self.inner),
-            mb,
+    ) -> Result<WorkingMemoryReservation> {
+        self.reserve(Resource::Speech, mb, || {
+            crate::speech::SpeechError::ResourceLimit(refusal()).into()
         })
     }
 
@@ -510,33 +474,48 @@ impl Runtime {
                 "working memory must be positive MiB".into(),
             ));
         }
-        self.charge_working_memory(peak_mb, peak_mb)?;
-        Ok(WorkingMemoryReservation {
-            #[cfg(feature = "resource-audit")]
-            _owner: crate::advanced::ownership::Owner::new("reservations"),
-            inner: self.inner.clone(),
-            mb: peak_mb,
+        self.reserve(Resource::Working, peak_mb, || Error::ResourceLimit {
+            requested_mb: peak_mb,
         })
     }
 
-    fn charge_working_memory(&self, extra_mb: u64, requested_mb: u64) -> Result<()> {
-        let _admission = self
-            .inner
-            .admission
-            .lock()
-            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-        if extra_mb == 0 {
-            return self
-                .can_admit(0)
-                .then_some(())
-                .ok_or(Error::ResourceLimit { requested_mb });
+    pub(super) fn reserve_utility(&self, mb: u64) -> Result<WorkingMemoryReservation> {
+        self.reserve(Resource::Utility, mb, || Error::ResourceLimit {
+            requested_mb: mb,
+        })
+    }
+
+    fn reserve(
+        &self,
+        resource: Resource,
+        mb: u64,
+        denied: impl FnOnce() -> Error,
+    ) -> Result<WorkingMemoryReservation> {
+        self.charge(resource, mb, denied)?;
+        Ok(WorkingMemoryReservation {
+            #[cfg(feature = "resource-audit")]
+            _owner: crate::advanced::ownership::Owner::new("reservations"),
+            resource,
+            inner: self.inner.clone(),
+            mb,
+        })
+    }
+
+    fn charge(
+        &self,
+        resource: Resource,
+        extra_mb: u64,
+        denied: impl FnOnce() -> Error,
+    ) -> Result<()> {
+        let mut admission = self.start_load(LoadKey::Independent, || Ok(()))?;
+        if extra_mb > 0 {
+            self.make_room(&mut admission, extra_mb, None)?;
         }
-        self.make_room(extra_mb, None);
         if !self.can_admit(extra_mb) {
-            return Err(Error::ResourceLimit { requested_mb });
+            return Err(denied());
         }
-        self.inner
-            .working_memory_reserved_mb
+        resource
+            .counter(&self.inner)
             .fetch_add(extra_mb, Ordering::SeqCst);
         Ok(())
     }
@@ -545,6 +524,7 @@ impl Runtime {
         self.inner
             .working_memory_reserved_mb
             .load(Ordering::SeqCst)
+            .saturating_add(self.inner.utility_reserved_mb.load(Ordering::SeqCst))
             .saturating_add(self.inner.kv_cache.reserved_mb())
     }
 
@@ -635,8 +615,8 @@ impl Runtime {
     }
 
     fn reserve_image(&self, mb: u64) -> Result<loading::Reservation<'_>> {
-        let admission = self.start_load(LoadKey::NewImage, || Ok(()))?;
-        self.make_room(mb, None);
+        let mut admission = self.start_load(LoadKey::Independent, || Ok(()))?;
+        self.make_room(&mut admission, mb, None)?;
         self.require_image_admission(mb)?;
         Ok(admission.reserve(mb))
     }
@@ -680,7 +660,9 @@ impl Runtime {
     /// request must be cancelled and finished first; its memory stays charged.
     pub fn evict_image_model(&self, model: &crate::image::ImageModel) -> Result<()> {
         self.own_image(model)?;
-        let _admission = self.start_load(LoadKey::Restore(model.id), || Ok(()))?;
+        let _marker = self
+            .start_load(LoadKey::Restore(model.id), || Ok(()))?
+            .reserve(0);
         model.entry.unload()?;
         Ok(())
     }
@@ -690,13 +672,20 @@ impl Runtime {
         self.prepare_image(model, RestoreReason::Preload)
     }
 
+    pub(crate) fn image_permit(
+        &self,
+        cancel: &crate::image::ImageCanceller,
+    ) -> std::result::Result<Option<impl Drop + use<>>, crate::image::ImageError> {
+        self.inner.scheduler.image_permit(cancel)
+    }
+
     pub(crate) fn begin_image_job(&self, model: &crate::image::ImageModel) -> Result<()> {
         self.prepare_image(model, RestoreReason::OnDemand)
     }
 
     fn prepare_image(&self, model: &crate::image::ImageModel, reason: RestoreReason) -> Result<()> {
         self.own_image(model)?;
-        let admission = self.start_load(LoadKey::Restore(model.id), || Ok(()))?;
+        let mut admission = self.start_load(LoadKey::Restore(model.id), || Ok(()))?;
         let start = matches!(reason, RestoreReason::OnDemand);
         if start && model.is_busy() {
             return Err(crate::image::ImageError::Busy.into());
@@ -709,7 +698,7 @@ impl Runtime {
         };
         if model.is_resident() {
             if start {
-                self.make_room(0, Some(model.id));
+                self.make_room(&mut admission, 0, Some(model.id))?;
                 self.require_image_admission(0)?;
             }
             ready();
@@ -719,7 +708,7 @@ impl Runtime {
             return Err(Error::Busy);
         }
         let mb = model.entry.plan.total_mb;
-        self.make_room(mb, Some(model.id));
+        self.make_room(&mut admission, mb, Some(model.id))?;
         self.require_image_admission(mb)?;
         let reservation = admission.reserve(mb);
         let started = Instant::now();
@@ -829,27 +818,12 @@ impl Runtime {
         )
         .entered();
         let mb = bundle.manifest().envelope.reservation_mb;
-        let reservation = {
-            let _admission = self
-                .inner
-                .admission
-                .lock()
-                .map_err(|_| Error::Load("admission lock poisoned".into()))?;
-            self.make_room(mb, None);
-            if !self.can_admit(mb) {
-                return Err(crate::decision::DecisionError::ResourceLimit(format!(
-                    "cannot reserve {mb} MB alongside resident models"
-                ))
-                .into());
-            }
-            self.inner
-                .decision_reserved_mb
-                .fetch_add(mb, Ordering::SeqCst);
-            DecisionReservation {
-                inner: Arc::clone(&self.inner),
-                mb,
-            }
-        };
+        let reservation = self.reserve(Resource::Decision, mb, || {
+            crate::decision::DecisionError::ResourceLimit(format!(
+                "cannot reserve {mb} MiB alongside resident models"
+            ))
+            .into()
+        })?;
         let model = crate::decision::spawn_worker(
             bundle,
             options,
@@ -1033,6 +1007,10 @@ impl Runtime {
             .copied()
     }
 
+    pub(super) fn dynamic_kv(&self) -> bool {
+        self.inner.dynamic_kv
+    }
+
     pub(super) fn reuse_one_shot_contexts(&self, model: &Model) -> bool {
         self.inner
             .scheduler
@@ -1155,7 +1133,7 @@ impl Runtime {
 
     fn admit_local(
         &self,
-        admission: Admission<'_>,
+        mut admission: Admission<'_>,
         path: &Path,
         mmproj: Option<PathBuf>,
         source: ModelSourceKind,
@@ -1180,7 +1158,11 @@ impl Runtime {
                 u64::MAX,
             )
             .map_err(Error::Load)?;
-            self.make_room(ideal.as_ref().map_or(weight_mb, |p| p.total_mb), None);
+            self.make_room(
+                &mut admission,
+                ideal.as_ref().map_or(weight_mb, |p| p.total_mb),
+                None,
+            )?;
         }
         let governor = self.inner.governor();
         let ledger = self.admission_ledger()?;
@@ -1210,7 +1192,11 @@ impl Runtime {
         if let Some(plan) = &memory_plan {
             settings.system.ctx_size = Some(plan.context_tokens);
         }
-        let draft_configured = settings.system.dflash2.is_some() && memory_plan.is_some();
+        let draft_mode = if memory_plan.is_some() {
+            settings.system.speculation()
+        } else {
+            crate::planning::Speculation::Off
+        };
         let session_cache = self.inner.kv_cache.for_model();
         self.require_admission(estimated_mb)?;
         let reservation = admission.reserve(estimated_mb);
@@ -1253,7 +1239,7 @@ impl Runtime {
         loaded.load_preview = memory_plan.as_ref().map(|plan| {
             crate::planning::LoadSnapshot::capture(plan.clone(), &ledger, &governor).into()
         });
-        loaded.draft_configured = draft_configured;
+        loaded.draft_mode = draft_mode;
         loaded.binding = binding.cloned();
         #[cfg(feature = "backend-llamacpp")]
         if let Some(plan) = plan {
@@ -1401,7 +1387,9 @@ impl Runtime {
     /// their sessions on that next turn, at the cost of one prefill each.
     pub fn evict(&self, model: &Model) -> Result<()> {
         let loaded = self.own(model)?;
-        let _admission = self.start_load(loaded.load_key(model.id()), || Ok(()))?;
+        let _marker = self
+            .start_load(loaded.load_key(model.id()), || Ok(()))?
+            .reserve(0);
         Self::unload(loaded)
     }
 
@@ -1488,7 +1476,7 @@ impl Runtime {
 
     fn restore_locked(
         &self,
-        admission: Admission<'_>,
+        mut admission: Admission<'_>,
         id: ModelId,
         loaded: &Arc<Loaded>,
         reason: RestoreReason,
@@ -1504,7 +1492,8 @@ impl Runtime {
             Ok(())
         };
         if loaded.is_resident()
-            && (loaded.engine.controller().model_ready() || loaded.engine.is_model_loaded())
+            && (loaded.engine.controller().model_ready()
+                || admission.outside(None, || Ok(loaded.engine.is_model_loaded()))?)
         {
             let _pin = loaded.pin()?;
             drop(admission);
@@ -1518,7 +1507,7 @@ impl Runtime {
             key.check_artifacts()?;
         }
         if loaded.binding.is_none() || allow_eviction {
-            self.make_room(loaded.estimated_mb, Some(id));
+            self.make_room(&mut admission, loaded.estimated_mb, Some(id))?;
         }
         self.require_admission(loaded.estimated_mb)?;
         let reservation = admission.reserve(loaded.estimated_mb);
@@ -1559,37 +1548,45 @@ impl Runtime {
     /// Evict idle resident models, other than `keep`, until
     /// `extra_mb` more fits the budget or nothing evictable is left.
     ///
-    /// Called with the admission lock held. Best effort: when nothing can
-    /// be evicted, the caller must refuse admission before loading or restoring.
-    fn make_room(&self, extra_mb: u64, keep: Option<ModelId>) {
-        if self.host_state().pressure >= Some(crate::memory::MemoryPressureLevel::Severe) {
-            return;
-        }
-        if self.can_admit(extra_mb) {
-            return;
-        }
-        let Ok(ledger) = self.admission_ledger() else {
-            return;
-        };
-        let Some(mut candidates) = self.eviction_candidates(keep) else {
-            return;
-        };
-        let Some(total) = ledger.total_mb else { return };
-        let minimum = candidates
-            .iter()
-            .try_fold(total, |total, victim| total.checked_sub(victim.charge()))
-            .and_then(|total| total.checked_add(extra_mb));
-        if minimum.is_none_or(|total| total > self.inner.governor().budgets().inference_resident_mb)
-        {
-            return;
-        }
-        self.order_victims(&mut candidates);
-        for victim in candidates {
-            if self.can_admit(extra_mb) || victim.unload().is_err() {
+    /// Native teardown allows unrelated admissions. Rebuild the victim list
+    /// after each release, since other charges and recency may have changed.
+    fn make_room(
+        &self,
+        admission: &mut Admission<'_>,
+        extra_mb: u64,
+        keep: Option<ModelId>,
+    ) -> Result<()> {
+        loop {
+            let governor = self.inner.governor();
+            let ledger = self.admission_ledger()?;
+            let checks = Self::check_admission(&ledger, extra_mb, &governor);
+            if !checks.pressure_allows || checks.allows() {
                 break;
             }
-            self.inner.evictions.fetch_add(1, Ordering::SeqCst);
+            let Some(mut candidates) = self.eviction_candidates(keep) else {
+                break;
+            };
+            let Some(total) = ledger.total_mb else { break };
+            let minimum = candidates
+                .iter()
+                .try_fold(total, |total, victim| total.checked_sub(victim.charge()))
+                .and_then(|total| total.checked_add(extra_mb));
+            if minimum.is_none_or(|total| total > governor.budgets().inference_resident_mb) {
+                break;
+            }
+            self.order_victims(&mut candidates);
+            let Some(victim) = candidates.first() else {
+                break;
+            };
+            match admission.unload(victim, || true) {
+                Ok(()) => {
+                    self.inner.evictions.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(Error::Busy) => break,
+                Err(error) => return Err(error),
+            }
         }
+        Ok(())
     }
 
     /// Whether `extra_mb` more resident memory fits: the runtime's ledger
@@ -1648,10 +1645,17 @@ impl Runtime {
                 })
                 .map(|(id, entry)| EvictionCandidate::Image(*id, Arc::clone(entry))),
         );
+        let pending = self.inner.pending.lock().ok()?;
+        if !pending.is_empty() {
+            candidates.retain(|victim| {
+                let key = victim.key();
+                !pending.iter().any(|load| load.matches(&key))
+            });
+        }
         Some(candidates)
     }
 
-    /// Unload one model's weights. Called with the admission lock held.
+    /// Unload one model's weights while its key is reserved.
     fn unload(loaded: &Arc<Loaded>) -> Result<()> {
         Self::unload_if(loaded, || true)
     }
@@ -1713,7 +1717,7 @@ impl Runtime {
             None,
             1,
         );
-        entry.draft_configured = true;
+        entry.draft_mode = crate::planning::Speculation::DFlash2;
         self.register(entry)
     }
 
@@ -1726,9 +1730,9 @@ impl Runtime {
     ) -> Model {
         // Through the same admission as `load`, so eviction on load is
         // testable without weights.
-        let _admission = self.inner.admission.lock();
+        let mut admission = self.start_load(LoadKey::Independent, || Ok(())).unwrap();
         let engine = {
-            self.make_room(estimated_mb, None);
+            self.make_room(&mut admission, estimated_mb, None).unwrap();
             self.require_admission(estimated_mb)
                 .expect("scripted model fits its test budget");
             Engine::scripted_with_scheduling(
@@ -1783,10 +1787,10 @@ impl EvictionCandidate {
             Self::Image(id, entry) => (entry.last_used(), *id),
         }
     }
-    fn unload(&self) -> Result<()> {
+    fn key(&self) -> LoadKey {
         match self {
-            Self::Text(_, entry) => Runtime::unload(entry),
-            Self::Image(_, entry) => entry.unload().map_err(Into::into),
+            Self::Text(id, entry) => entry.load_key(*id),
+            Self::Image(id, _) => LoadKey::Restore(*id),
         }
     }
 }
@@ -1890,6 +1894,7 @@ pub struct RuntimeBuilder {
     kv_cache: Option<crate::kv::KvCachePolicy>,
     catalog: Arc<Vec<planning::Candidate>>,
     history_capacity: usize,
+    dynamic_kv: bool,
     cost_based_eviction: bool,
     config: ControllerConfig,
     settings: Option<Settings>,
@@ -1928,6 +1933,14 @@ impl RuntimeBuilder {
     /// Every prompt is tokenized and prefilled again.
     pub fn reuse_one_shot_contexts(mut self, enabled: bool) -> Self {
         self.scheduler.reuse_one_shot_contexts = Some(enabled);
+        self
+    }
+
+    /// Size cold llama.cpp text contexts to the rendered prompt and explicit
+    /// output cap. Only independent requests qualify. The full configured
+    /// ceiling remains charged. Takes precedence over cleared context reuse.
+    pub fn dynamic_kv(mut self, enabled: bool) -> Self {
+        self.dynamic_kv = enabled;
         self
     }
 
@@ -2023,6 +2036,7 @@ impl RuntimeBuilder {
     /// Build it. Starts nothing: backends start when a model is loaded.
     pub fn build(self) -> Result<Runtime> {
         planning::validate_catalog(&self.catalog)?;
+        crate::advanced::plugin::validate_plugins(&self.config.plugins)?;
         let kv_cache =
             crate::kv::Cache::for_runtime(self.kv_cache, self.scheduler.signals.clone())?;
         let reserved = kv_cache.reserved_mb();
@@ -2042,6 +2056,7 @@ impl RuntimeBuilder {
                 next_load: AtomicU64::new(1),
                 admission: Mutex::new(()),
                 pending: Mutex::default(),
+                dynamic_kv: self.dynamic_kv,
                 cost_based_eviction: self.cost_based_eviction,
                 evictions: AtomicU64::new(0),
                 decision_reserved_mb: AtomicU64::new(0),
@@ -2051,6 +2066,7 @@ impl RuntimeBuilder {
                 diarization_reserved_mb: AtomicU64::new(0),
                 diarization_models: Mutex::new(Vec::new()),
                 working_memory_reserved_mb: AtomicU64::new(0),
+                utility_reserved_mb: AtomicU64::new(0),
             }),
         };
         if reserved > 0 && !runtime.can_admit(0) {
@@ -2544,7 +2560,7 @@ mod tests {
             rt.inner.scheduler.clone(),
         );
         let mut entry = Loaded::new(engine, None, ModelSourceKind::LocalFile, None, 1);
-        entry.draft_configured = true;
+        entry.draft_mode = crate::planning::Speculation::DFlash2;
         let model = rt.register(entry);
         let held = first.generate("hold").stream().unwrap();
         assert!(gate.wait_until_reached());
@@ -3236,14 +3252,9 @@ mod tests {
             .unwrap();
         let chat = runtime.scripted_in(Script::new(), 800);
         Runtime::unload(chat.loaded()).unwrap();
-        runtime
-            .inner
-            .decision_reserved_mb
-            .store(600, Ordering::SeqCst);
-        let reservation = DecisionReservation {
-            inner: runtime.inner.clone(),
-            mb: 600,
-        };
+        let reservation = runtime
+            .reserve(Resource::Decision, 600, || Error::Busy)
+            .unwrap();
         assert!(matches!(
             runtime.restore(&chat),
             Err(Error::Decision(
@@ -3281,7 +3292,7 @@ mod tests {
         struct Finalize {
             entered: mpsc::Sender<()>,
             release: mpsc::Receiver<()>,
-            _reservation: SpeechReservation,
+            _reservation: WorkingMemoryReservation,
         }
         impl Drop for Finalize {
             fn drop(&mut self) {
@@ -3342,22 +3353,12 @@ mod tests {
             .unwrap();
         let chat = runtime.scripted_in(Script::new(), 800);
         Runtime::unload(chat.loaded()).unwrap();
-        runtime
-            .inner
-            .speech_reserved_mb
-            .store(400, Ordering::SeqCst);
-        runtime
-            .inner
-            .decision_reserved_mb
-            .store(200, Ordering::SeqCst);
-        let speech = SpeechReservation {
-            inner: runtime.inner.clone(),
-            mb: 400,
-        };
-        let decision = DecisionReservation {
-            inner: runtime.inner.clone(),
-            mb: 200,
-        };
+        let speech = runtime
+            .reserve(Resource::Speech, 400, || Error::Busy)
+            .unwrap();
+        let decision = runtime
+            .reserve(Resource::Decision, 200, || Error::Busy)
+            .unwrap();
         assert!(!runtime.can_admit(500));
         assert_eq!(runtime.stats().estimated_resident_mb, 600);
         assert_eq!(runtime.stats().speech_reserved_mb, 400);
@@ -3519,5 +3520,30 @@ mod tests {
         drop(runtime);
         assert!(inner.upgrade().is_none());
         drop(cache);
+    }
+}
+
+/// One process and runtime observation across text, image, utility, and audio
+/// work. Native counters are sampled separately from the admission ledger.
+#[derive(Debug, serde::Serialize)]
+#[non_exhaustive]
+pub struct RuntimeMetrics {
+    pub version: u32,
+    pub admission: AdmissionLedger,
+    pub memory: crate::memory::runtime_memory::MemoryUsage,
+    pub host: host::HostState,
+    pub device: crate::planning::DeviceStatus,
+}
+
+impl Runtime {
+    /// Capture without constructing or warming any backend.
+    pub fn metrics(&self) -> Result<RuntimeMetrics> {
+        Ok(RuntimeMetrics {
+            version: 1,
+            admission: self.admission_ledger()?,
+            memory: crate::memory::runtime_memory::MemoryUsage::read(),
+            host: self.host_state(),
+            device: crate::planning::DeviceStatus::read(),
+        })
     }
 }

@@ -38,6 +38,15 @@
 //! # Ok::<(), gen2::Error>(())
 //! ```
 //!
+//! # Contract v1
+//!
+//! Keep the three fields in the example above. Use a distinct name for each
+//! plugin. Return that exact name from [`Backend::backend_name`]. The host
+//! rejects incompatible [`Backend::backend_contract_version`] values before
+//! it calls [`Backend::load_model`]. Existing implementations default to v1.
+//! See [`BACKEND_CONTRACT_VERSION`] for the compatibility boundary. The
+//! downstream consumer test runs with `cargo test --test backend_contract`.
+//!
 //! # Why a factory
 //!
 //! [`Backend`] is deliberately not `Send`: backends hold native state that
@@ -69,7 +78,48 @@
 use std::fmt;
 use std::path::Path;
 
-// ── The contract ────────────────────────────────────────────────────────────
+/// Current Rust source contract for local backend plugins.
+///
+/// Version 1 preserves the three-field [`BackendPlugin`] literal. New optional
+/// operations have defaults. A change to the required backend, session or
+/// puller methods requires a new contract version and a migration path.
+/// Build plugins with the host crate. This version does not define a dynamic
+/// library ABI or a serialization format.
+pub const BACKEND_CONTRACT_VERSION: u32 = 1;
+
+pub(crate) fn validate_plugins(plugins: &[std::sync::Arc<BackendPlugin>]) -> crate::Result<()> {
+    for (index, plugin) in plugins.iter().enumerate() {
+        if plugin.name.trim().is_empty()
+            || plugin.name.trim() != plugin.name
+            || matches!(
+                plugin.name,
+                "llamacpp"
+                    | "mlx"
+                    | "mistralrs"
+                    | "onnx"
+                    | "litertlm"
+                    | "external-api"
+                    | "unknown"
+                    | "none"
+            )
+        {
+            return Err(crate::Error::InvalidRequest(format!(
+                "invalid backend plugin name {:?}",
+                plugin.name
+            )));
+        }
+        if plugins[..index]
+            .iter()
+            .any(|other| other.name == plugin.name)
+        {
+            return Err(crate::Error::InvalidRequest(format!(
+                "duplicate backend plugin {:?}",
+                plugin.name
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// A session's identity, as the controller refers to it.
 pub use crate::backend::SessionId;
@@ -140,7 +190,8 @@ pub use crate::session_rt::media_util::messages_have_images;
 pub struct BackendPlugin {
     /// What [`Backend::backend_name`] on the built backend returns. The
     /// controller uses it to tell one plugin's instance from another's, so
-    /// two registered plugins must not share it.
+    /// two registered plugins must not share it. Empty names, surrounding
+    /// whitespace, built-in backend names, `unknown` and `none` are reserved.
     pub name: &'static str,
     /// Whether this backend takes the model at this path. Runs before
     /// anything reads the filesystem, so it may be as cheap as an extension

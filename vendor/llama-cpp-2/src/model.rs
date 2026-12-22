@@ -146,6 +146,27 @@ unsafe impl Send for LlamaModel {}
 unsafe impl Sync for LlamaModel {}
 
 impl LlamaModel {
+    #[cfg(feature = "common")]
+    /// Whether a Qwen3.5 trunk and its native prediction head are loaded.
+    #[must_use]
+    pub fn has_qwen35_mtp(&self) -> bool {
+        // SAFETY: the model is borrowed for the duration of this read.
+        unsafe { llama_cpp_sys_2::llama_rs_has_qwen35_mtp(self.model.as_ptr()) }
+    }
+
+    #[cfg(feature = "common")]
+    /// Check vocabulary compatibility for standard two-model drafting.
+    #[must_use]
+    pub fn is_draft_compatible_with(&self, target: &Self) -> bool {
+        // SAFETY: both models are live for this read-only call.
+        unsafe {
+            llama_cpp_sys_2::llama_rs_simple_models_compatible(
+                target.model.as_ptr(),
+                self.model.as_ptr(),
+            )
+        }
+    }
+
     pub(crate) fn vocab_ptr(&self) -> *const llama_cpp_sys_2::llama_vocab {
         unsafe { llama_cpp_sys_2::llama_model_get_vocab(self.model.as_ptr()) }
     }

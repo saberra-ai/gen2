@@ -214,3 +214,60 @@ Qwen3 0.6B text model and cached dependencies. Each executable returned text.
 Concurrent work varied between runs. These observations establish the
 packaging paths and size difference on one host. Time a series of clean
 builds with a fixed job count before setting a regression threshold.
+
+## Choose between local engines before loading
+
+Use one `Runtime::local_router()` per workload. Register a `LocalVariant`
+for each approved, interchangeable local path with a distinct opaque ID,
+the actual backend name, available capabilities, memory requirement,
+estimated startup duration and warm first-text and decode costs. Keep
+the files and all contents of bundle directories immutable. For catalogs
+that require a pinned digest, quality floors or a specific context, use
+the verified `Runtime::auto()` flow. Router registration alone cannot
+establish those guarantees.
+
+Call `explain(required, expected_tokens, power)` on the router. Its
+`RouteSnapshot` has no paths or prompt text. Change the available memory,
+power-saving flag or token estimate on a copy and call `ranked()` to
+simulate a different device state. Keep IDs free of personal information.
+Only live requests can load a model. The router's text-only
+`generate(prompt, expected_tokens, max_tokens, power)` checks the current
+catalog and admission again. It may try another approved path after a
+recoverable load error. Once generation begins it never replays the input.
+
+The router tracks setup time by source and destination and learns
+first-text and per-token costs separately for cold and resident requests
+under each power policy. Supply an estimate for the expected length,
+and a separate hard maximum. The first reply includes observed setup,
+wall time and optional energy. Energy samples cover the whole process
+during generation, including other threads. Only compare like workloads.
+A router forgets observations when dropped. Use DeviceProfile for durable
+calibration of verified configurations. The
+[real routing tests](../tests/cold_router.rs) illustrate both engines.
+
+Use `Candidate::descriptor()` for catalog fields and
+`Model::descriptor()` for observed native placement. A pending digest
+still needs verification. Sample `Runtime::metrics()` from a worker to
+see the host signals, admission ledger and optional device counters.
+RSS, physical footprint and device usage can overlap. Never sum them.
+
+## Control retention and background work
+
+A turn's priority handle can pause or resume an individual invocation.
+Pausing takes effect at a scheduling boundary. Buffered events may
+still arrive. Cancellation and start deadlines continue to apply.
+`SessionStore::prewarm_next(priority)` predicts the next history from
+repeated transitions in the current store epoch. It uses the bounded
+hot tier and does not allocate a native context.
+
+For repeated GGUF text prompts set `GEN2_TOKEN_CACHE_BYTES` before
+loading the model. The default is zero. Each model retains at most
+32 token rows and 1 MiB of token storage. Token IDs can recover user
+text. Keep caching off for workloads that prohibit retention.
+Call `stream.without_collected_speech()` before iterating if the consumer
+plays each audio event immediately. The returned response omits subsequent
+PCM. The C stream already selects this mode. The ordinary Rust stream
+keeps the complete response.
+
+See [measurements and reproduction](plans/matrix-verification.md) for
+device-specific placement, resource and media checks.

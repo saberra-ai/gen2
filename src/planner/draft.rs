@@ -58,7 +58,7 @@ impl DraftPlan {
     pub(crate) fn ordinary_baseline(&self) -> Option<Duration> {
         // Whole-reply profiles don't isolate a token cost. Keep comparison
         // trials and decisions driven by other objectives at their fixed width.
-        (self.choice == Speculation::DFlash2
+        (self.choice != Speculation::Off
             && self.reason == DraftReason::Completion
             && self.review.is_none_or(|review| review.reply_cap.is_none())
             && !self.costs.ordinary.per_token.is_zero())

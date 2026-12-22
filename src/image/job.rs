@@ -122,6 +122,7 @@ impl ImageGeneration {
             .spawn(move || {
                 let started = Instant::now();
                 let result = (|| -> NativeResult<GeneratedImage> {
+                    let _permit = self.model.runtime.image_permit(&self.cancel)?;
                     if self.cancel.is_cancelled() {
                         return Err(ImageError::Cancelled);
                     }

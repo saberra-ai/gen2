@@ -8,7 +8,11 @@ use std::collections::{BTreeMap, HashSet};
 pub(super) fn profile(runtime: &Runtime, variant: CalibrationVariant) -> Result<[u8; 32]> {
     let settings = &runtime.inner.settings;
     calibration::fingerprint((
-        "gen2.workload.quality.v1",
+        if runtime.dynamic_kv() {
+            "gen2.workload.quality.v1.dynamic_kv"
+        } else {
+            "gen2.workload.quality.v1"
+        },
         variant.digest,
         &settings.sampling,
         &settings.stopping,

@@ -56,6 +56,14 @@ pub fn check_dimensions(path: &str, w: u32, h: u32) -> Result<(), ExecError> {
 ///
 /// Never panics: every failure maps to a graceful [`ExecError`].
 pub fn validate_image_path(url_or_path: &str) -> Result<String, ExecError> {
+    let (path, _) = image_path(url_or_path)?;
+    let probe = image::ImageReader::open(&path)
+        .map_err(|e| ExecError::Io(format!("open image {path}: {e}")))?;
+    validate_header(&path, probe)?;
+    Ok(path)
+}
+
+fn image_path(url_or_path: &str) -> Result<(String, u64), ExecError> {
     let resolved;
     let path = if url_or_path.starts_with("file://") {
         resolved = url::Url::parse(url_or_path)
@@ -76,17 +84,42 @@ pub fn validate_image_path(url_or_path: &str) -> Result<String, ExecError> {
         )));
     }
 
-    // Header-only dimension probe — rejects over-cap declared dims up front.
-    let mut probe = image::ImageReader::open(path)
-        .map_err(|e| ExecError::Io(format!("open image {path}: {e}")))?
+    Ok((path.to_owned(), meta.len()))
+}
+
+/// Use one immutable snapshot for the dimension check and native decoder.
+/// Keep the streaming header probe for images above the scratch limit.
+#[cfg(any(feature = "backend-llamacpp", test))]
+pub(crate) fn image_input(source: &str) -> Result<(String, Option<Vec<u8>>), ExecError> {
+    use std::io::{Cursor, Read};
+    const LIMIT: u64 = 8 << 20;
+    let (path, size) = image_path(source)?;
+    if size > LIMIT {
+        return validate_image_path(&path).map(|p| (p, None));
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    std::fs::File::open(&path)
+        .and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes))
+        .map_err(|e| ExecError::Io(format!("read image {path}: {e}")))?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(ExecError::Io("image size changed while reading".into()));
+    }
+    validate_header(&path, image::ImageReader::new(Cursor::new(&bytes)))?;
+    Ok((path, Some(bytes)))
+}
+
+fn validate_header<R: std::io::BufRead + std::io::Seek>(
+    path: &str,
+    reader: image::ImageReader<R>,
+) -> Result<(), ExecError> {
+    let mut probe = reader
         .with_guessed_format()
         .map_err(|e| ExecError::Io(format!("guess image format {path}: {e}")))?;
     probe.limits(decode_limits());
     let (w, h) = probe
         .into_dimensions()
         .map_err(|e| ExecError::Other(anyhow::anyhow!("read image dimensions {path}: {e}")))?;
-    check_dimensions(path, w, h)?;
-    Ok(path.to_string())
+    check_dimensions(path, w, h)
 }
 
 /// Replace media with the backend marker in its original message and chunk position.
@@ -286,6 +319,8 @@ mod tests {
         // Windows file:///C:/... must not become the invalid /C:/... path.
         let p = temp_file("image % # café.png", &valid_png(8, 8));
         let url = crate::types::message::to_file_url(p.to_str().unwrap());
+        let (_, snapshot) = image_input(&url).unwrap();
+        assert_eq!(snapshot.unwrap(), std::fs::read(&p).unwrap());
         let r = validate_image_path(&url);
         let resolved = r.expect("in-cap image must validate");
         assert_eq!(std::path::Path::new(&resolved), p);

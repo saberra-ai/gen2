@@ -369,3 +369,23 @@ fn priority_preparation_preserves_saved_history_and_limits_hot_slots() {
         "low"
     );
 }
+
+#[test]
+fn predictive_prewarm_requires_consistent_transitions_and_current_epoch() {
+    let root = tempfile::tempdir().unwrap();
+    let open = || SessionStore::open(root.path(), "alice", SessionStoreLimits::default()).unwrap();
+    let store = open();
+    for key in ["a", "b", "a"] {
+        let mut entry = store.session(key).unwrap();
+        entry.session_mut().push_user(key);
+        entry.save().unwrap();
+    }
+    assert_eq!(store.prewarm_next(0).unwrap(), None);
+    drop(store.session("b").unwrap());
+    drop(store.session("a").unwrap());
+    store.trim_hot(0);
+    assert_eq!(store.prewarm_next(1).unwrap().as_deref(), Some("b"));
+    assert_eq!(store.hot_len(), 1);
+    open().clear().unwrap();
+    assert_eq!(store.prewarm_next(0).unwrap(), None);
+}

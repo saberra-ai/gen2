@@ -19,6 +19,14 @@ pub struct UtilityMemoryPlan {
     pub peak_mb: u64,
 }
 
+impl UtilityMemoryPlan {
+    /// Additional MiB for the first call on an already loaded idle worker.
+    /// Overlapping calls on its clones add only their request_mb.
+    pub fn additional_mb(&self) -> u64 {
+        self.scratch_mb.saturating_add(self.request_mb)
+    }
+}
+
 pub(crate) struct UtilityMemory {
     runtime: Runtime,
     resident_mb: u64,
@@ -122,13 +130,13 @@ impl UtilityMemory {
             .map_err(|_| crate::Error::Load("utility admission lock poisoned".into()))?;
         if let Some(scratch) = current.upgrade() {
             return Ok(UtilityWork {
-                request: self.runtime.reserve_working_memory(request_mb)?,
+                request: self.runtime.reserve_utility(request_mb)?,
                 _scratch: scratch,
             });
         }
         let mut request = self
             .runtime
-            .reserve_working_memory(self.scratch_mb.saturating_add(request_mb))?;
+            .reserve_utility(self.scratch_mb.saturating_add(request_mb))?;
         let scratch = Arc::new(request.split_off(self.scratch_mb));
         *current = Arc::downgrade(&scratch);
         Ok(UtilityWork {
@@ -238,7 +246,7 @@ mod tests {
             utility: Arc::new(Utility {
                 memory: budget(&rt, Some(engine.embedding_width())),
                 engine,
-                _reservation: rt.reserve_working_memory(64).unwrap(),
+                _reservation: rt.reserve_utility(64).unwrap(),
             }),
         };
         let ledger = || rt.admission_ledger().unwrap().total_mb.unwrap();

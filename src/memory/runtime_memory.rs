@@ -8,6 +8,64 @@
 use super::{MemoryGovernor, MemoryPolicyInput, MemorySnapshot};
 use crate::hardware::HardwareProfile;
 
+/// Live process counters in bytes. Samples can overlap on unified memory.
+/// Never sum the device, footprint, heap or resident counters.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+#[non_exhaustive]
+pub struct MemoryUsage {
+    pub resident_bytes: Option<u64>,
+    /// Apple physical footprint, including memory charged to the process.
+    pub footprint_bytes: Option<u64>,
+    /// Metal allocations on the default Apple GPU.
+    pub device_bytes: Option<u64>,
+    /// Apple malloc zone statistics. Allocated minus used includes reusable
+    /// slack and allocator metadata, so it is an upper bound on fragmentation.
+    pub heap_used_bytes: Option<u64>,
+    pub heap_allocated_bytes: Option<u64>,
+}
+
+impl MemoryUsage {
+    /// Sample without constructing a runtime or an inference backend.
+    pub fn read() -> Self {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            unsafe extern "C" {
+                fn gen2_read_memory(
+                    rss: *mut u64,
+                    footprint: *mut u64,
+                    device: *mut u64,
+                    heap_used: *mut u64,
+                    heap_allocated: *mut u64,
+                );
+            }
+            let [mut rss, mut footprint, mut device, mut used, mut allocated] = [u64::MAX; 5];
+            // SAFETY: the helper only writes the five distinct caller-owned counters.
+            unsafe {
+                gen2_read_memory(
+                    &mut rss,
+                    &mut footprint,
+                    &mut device,
+                    &mut used,
+                    &mut allocated,
+                )
+            };
+            let sample = |value| (value != u64::MAX).then_some(value);
+            Self {
+                resident_bytes: sample(rss),
+                footprint_bytes: sample(footprint),
+                device_bytes: sample(device),
+                heap_used_bytes: sample(used),
+                heap_allocated_bytes: sample(allocated),
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        Self {
+            resident_bytes: current_process_bytes(),
+            ..Self::default()
+        }
+    }
+}
+
 pub fn current_memory_policy_input() -> MemoryPolicyInput {
     let hw = HardwareProfile::detect();
     let total_memory_mb = bytes_to_mb(hw.total_ram_bytes);
@@ -88,9 +146,11 @@ fn meminfo_available_mb(meminfo: &str) -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 fn detect_available_memory_mb() -> u64 {
-    // macOS free-memory accounting is not exposed by the existing hardware
-    // helpers; use total RAM as an upper bound until a finer probe is added.
-    bytes_to_mb(HardwareProfile::detect().total_ram_bytes)
+    unsafe extern "C" {
+        fn gen2_available_memory() -> u64;
+    }
+    // SAFETY: the linked probe takes no pointers. The caller caps at physical RAM.
+    bytes_to_mb(unsafe { gen2_available_memory() })
 }
 
 #[cfg(target_os = "windows")]

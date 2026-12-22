@@ -11,6 +11,14 @@ pub(crate) use codec::{capture_blob, parse_blob, read_from_path, write_to_path};
 pub use types::{KvHeader, KvLoadReport};
 pub use types::{KvLoadSpec, KvMeta, KvSaveSpec, KvSnapshot};
 
+/// Only the controller may authorize sizing to a single invocation.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "backend-llamacpp"), allow(dead_code))]
+pub(crate) enum ContextBudget {
+    Fixed(Option<usize>),
+    Demand(usize),
+}
+
 mod cache;
 pub(crate) use cache::Cache;
 pub use cache::{

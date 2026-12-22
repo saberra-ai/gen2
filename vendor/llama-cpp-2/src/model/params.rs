@@ -180,6 +180,13 @@ impl Debug for LlamaModelParams {
 }
 
 impl LlamaModelParams {
+    /// Load any native multi-token prediction layers embedded in the model.
+    #[must_use]
+    pub fn with_load_mtp(mut self, enabled: bool) -> Self {
+        self.params.load_mtp = enabled;
+        self
+    }
+
     /// See [`KvOverrides`]
     ///
     /// # Examples

@@ -126,7 +126,7 @@ impl Session {
         if self.as_kv_snapshot().is_none()
             || self.initial_messages_dropped != 0
             || self.enabled_tool_names.is_some()
-            || self.settings.system.dflash2.is_some()
+            || self.settings.system.has_draft()
             || prompt.tools.is_some()
             || self.bundle.mtmd_ctx.is_some()
         {
@@ -240,7 +240,7 @@ impl Session {
         if self.as_kv_snapshot().is_none()
             || self.initial_messages_dropped != 0
             || self.enabled_tool_names.is_some()
-            || self.settings.system.dflash2.is_some()
+            || self.settings.system.has_draft()
             || self.kv_reuse() != KvReuse::Cold
         {
             return Err(PromptStatus::Ineligible);

@@ -41,6 +41,7 @@ pub mod runtime {
     pub use crate::kv::{KvCachePolicy, KvCacheStats, KvMiss, KvReuse};
     #[cfg(feature = "snapshot-compression")]
     pub use crate::kv::{KvCompression, KvCompressionDecision, KvCompressionReport};
+    pub use crate::memory::runtime_memory::MemoryUsage;
     /// Memory governance the residency decisions are made against.
     pub use crate::memory::{
         DesktopMemoryPolicy, DesktopMemoryStatus, MachineMemoryTier, MemoryBudgets, MemoryGovernor,
@@ -79,8 +80,8 @@ pub mod generation {
     pub use crate::backend::common::speculative::DraftContext;
     pub use crate::backend::common::speculative::{SpeculativeMode, SpeculativePredictor};
     pub use crate::engine::{
-        Capabilities, DFlash2Config, Degraded, GpuOffload, LoadOutcome, MmSettings, PromptSettings,
-        SamplingSettings, Settings, StoppingSettings, SystemSettings,
+        Capabilities, DFlash2Config, Degraded, DraftConfig, GpuOffload, LoadOutcome, MmSettings,
+        PromptSettings, SamplingSettings, Settings, StoppingSettings, SystemSettings,
     };
     /// The reply scanner: how a model's raw token text is split into prose,
     /// reasoning and tool calls. The semantic [`Event`](crate::Event) stream

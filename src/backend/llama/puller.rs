@@ -550,14 +550,18 @@ impl TokenPuller {
     }
 
     #[cfg(feature = "llama-dflash2")]
-    fn verify_dflash_block(
+    fn verify_draft_block(
         &mut self,
         anchor: LlamaToken,
         draft: Option<&mut Option<DraftStats>>,
     ) -> Result<(), ExecError> {
         use super::session::DepCtx;
         use std::time::Instant;
-        let limit = self.block.feedback.as_ref().map_or(usize::MAX, |f| f.limit);
+        let limit = self
+            .block
+            .feedback
+            .as_mut()
+            .map_or(usize::MAX, |f| f.next_limit());
         if limit == 0 {
             // Keep the anchor protocol and target feature injection intact.
             // Verified tokens and any correction still drain in order.
@@ -569,7 +573,7 @@ impl TokenPuller {
             .bundle
             .draft
             .as_ref()
-            .ok_or(ExecError::InvalidArg("no DFlash2 model"))?;
+            .ok_or(ExecError::InvalidArg("no draft model"))?;
         let ctx_size = self
             .ctx_cell
             .as_ref()
@@ -585,16 +589,16 @@ impl TokenPuller {
                 .unwrap()
                 .with_dependent_mut(|_, ctx| {
                     match ctx {
-                        DepCtx::DFlash2(spec) => {
+                        DepCtx::Draft(spec) => {
                             ExecError::check_cancelled(&self.cancel)?;
-                            // Include cleanup of the temporary noise block in proposal time.
+                            // Include cleanup of the temporary draft block in proposal time.
                             let timer = draft.map(|stats| (stats, Instant::now()));
                             let proposed = super::timed(NativePhase::Draft, || {
-                                spec.draft(self.cur_pos, anchor, &[])
+                                spec.draft_limited(self.cur_pos, anchor, &[], limit)
                             });
                             ExecError::check_cancelled(&self.cancel)?;
                             let proposed = proposed.map_err(|e| ExecError::Other(e.into()))?;
-                            // Drafting writes a temporary noise block. As in llama-server,
+                            // Drafting writes temporary KV entries. As in llama-server,
                             // remove it before injecting the verified target features.
                             spec.draft_context_mut()
                                 .kv_cache_seq_rm(0, Some(self.cur_pos as u32), None)
@@ -603,11 +607,10 @@ impl TokenPuller {
                                 timer.map(|(stats, t)| (stats, t.elapsed().as_micros() as u64));
                             Ok((proposed, timing))
                         }
-                        _ => Err(ExecError::InvalidArg("no DFlash2 context")),
+                        _ => Err(ExecError::InvalidArg("no draft context")),
                     }
                 })?;
         let drafted = proposed.len();
-        proposed.truncate(limit);
         if let Some(limit) = self.max_tokens {
             proposed.truncate(limit.saturating_sub(self.produced));
         }
@@ -670,7 +673,7 @@ impl TokenPuller {
                 }
                 #[cfg(feature = "llama-dflash2")]
                 if drafted > 0
-                    && let DepCtx::DFlash2(spec) = ctx
+                    && let DepCtx::Draft(spec) = ctx
                 {
                     spec.draft_context_mut()
                         .kv_cache_seq_rm(0, Some(keep as u32), None)
@@ -856,7 +859,7 @@ impl TokenPuller {
         #[cfg(feature = "llama-dflash2")]
         if self.block.enabled {
             if let Some(anchor) = self.block.anchor.take()
-                && let Err(e) = self.verify_dflash_block(anchor, _draft)
+                && let Err(e) = self.verify_draft_block(anchor, _draft)
             {
                 self.block.failed = true;
                 return Err(e);
@@ -871,7 +874,7 @@ impl TokenPuller {
                             .unwrap()
                             .with_dependent(|_, ctx| ctx.n_ctx()) as i32;
                     if self.cur_pos >= ctx_size {
-                        return Err(ExecError::InvalidArg("DFlash2 context exhausted"));
+                        return Err(ExecError::InvalidArg("draft context exhausted"));
                     }
                     self.sample_one()?
                 }
@@ -927,10 +930,10 @@ impl TokenPuller {
     }
 
     #[cfg(feature = "llama-dflash2")]
-    fn settle_dflash(&mut self) -> Result<(), ExecError> {
+    fn settle_draft(&mut self) -> Result<(), ExecError> {
         if self.block.failed {
             return Err(ExecError::InvalidArg(
-                "DFlash2 decode failed; discard context",
+                "draft decode failed; discard context",
             ));
         }
         if !self.block.enabled {
@@ -960,7 +963,7 @@ impl TokenPuller {
                         ));
                     }
                     #[cfg(feature = "llama-dflash2")]
-                    if let super::session::DepCtx::DFlash2(spec) = ctx {
+                    if let super::session::DepCtx::Draft(spec) = ctx {
                         spec.draft_context_mut()
                             .kv_cache_seq_rm(0, Some(keep as u32), None)
                             .map_err(|e| ExecError::Other(e.into()))?;
@@ -978,10 +981,10 @@ impl TokenPuller {
 
 impl TokenPuller {
     #[cfg(feature = "llama-dflash2")]
-    pub(crate) fn enable_dflash2(&mut self, enabled: bool) {
+    pub(crate) fn enable_draft(&mut self, enabled: bool) {
         self.block.enabled = enabled;
         if enabled && let Some(draft) = &self.bundle.draft {
-            self.batch = LlamaBatch::new(draft.config.max_tokens + 1, 1);
+            self.batch = LlamaBatch::new(draft.max_tokens + 1, 1);
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -1058,8 +1061,8 @@ impl Drop for TokenPuller {
             return;
         }
         #[cfg(feature = "llama-dflash2")]
-        if let Err(e) = self.settle_dflash() {
-            tracing::error!(%e, "DFlash2 state could not be restored");
+        if let Err(e) = self.settle_draft() {
+            tracing::error!(%e, "draft state could not be restored");
             self.stopped.store(true, Ordering::Release);
             return;
         }
@@ -1263,7 +1266,7 @@ impl crate::backend::traits::TokenPullerDyn for TokenPuller {
         {
             self.block.feedback = Some(super::dflash2::DraftFeedback::new(
                 per_token,
-                draft.config.max_tokens,
+                draft.max_tokens,
             ));
         }
     }

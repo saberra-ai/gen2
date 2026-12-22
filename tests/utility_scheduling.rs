@@ -95,16 +95,15 @@ fn foreground(model: &Model) -> gen2::Result<Value> {
 #[test]
 #[ignore = "requires Qwen3 0.6B, Qwen3 Embedding, BGE and GEN2_RETRIEVAL_PERMIT"]
 fn foreground_during_retrieval() -> gen2::Result<()> {
-    let shared = env::var("GEN2_RETRIEVAL_PERMIT")
-        .unwrap()
-        .parse::<bool>()
-        .unwrap();
+    let scope = match env::var("GEN2_RETRIEVAL_PERMIT").unwrap().as_str() {
+        "true" => GpuPermitScope::GenerationAndRetrieval,
+        "false" => GpuPermitScope::Off,
+        "multimodal" => GpuPermitScope::Multimodal,
+        _ => panic!("expected true, false or multimodal"),
+    };
+    let shared = scope != GpuPermitScope::Off;
     let rt = Runtime::builder()
-        .gpu_permit_scope(if shared {
-            GpuPermitScope::GenerationAndRetrieval
-        } else {
-            GpuPermitScope::Off
-        })
+        .gpu_permit_scope(scope)
         .max_active_sessions(1)
         .include_meta(false)
         .prefill_policy(PrefillPolicy::FirstText)
@@ -141,7 +140,15 @@ fn foreground_during_retrieval() -> gen2::Result<()> {
     }
     let before = rt.gpu_permit_stats();
     let resident = rt.working_memory_reserved_mb();
-    let expected = embed.memory_plan(&texts).peak_mb + rank.memory_plan(query, &docs).peak_mb;
+    let embedding = embed.memory_plan(&texts);
+    let ranking = rank.memory_plan(query, &docs);
+    let expected = embedding.peak_mb + ranking.peak_mb;
+    let inspection = rt.inspect_resources(&[embedding.additional_mb(), ranking.additional_mb()])?;
+    assert!(inspection.allows());
+    assert_eq!(
+        inspection.projected_ledger_mb,
+        Some(expected + model.memory_plan().unwrap().total_mb)
+    );
     let start = Instant::now();
     let (busy, embedding_us, ranking_us) = std::thread::scope(|scope| -> gen2::Result<_> {
         let a = scope.spawn(|| (embed.embed(&texts), start.elapsed().as_micros()));
@@ -152,6 +159,7 @@ fn foreground_during_retrieval() -> gen2::Result<()> {
             );
             std::thread::sleep(Duration::from_micros(100));
         }
+        assert_eq!(rt.admission_ledger()?.utility_reserved_mb, expected);
         std::thread::sleep(Duration::from_millis(20));
         let mut busy = Vec::new();
         for _ in 0..10 {
@@ -196,7 +204,7 @@ fn foreground_during_retrieval() -> gen2::Result<()> {
         json!({"shared":shared, "before":before, "after":after,
         "idle":idle, "busy":busy, "embedding_us":embedding_us, "ranking_us":ranking_us,
         "device":format!("{:?}", model.info().offload),"native":env!("GEN2_LLAMA_REVISION"),
-        "scope":rt.gpu_permit_scope(),"texts":texts.len(),"documents":docs.len(),
+        "scope":rt.gpu_permit_scope(),"utility_peak_mb":expected,"texts":texts.len(),"documents":docs.len(),
         "debug":cfg!(debug_assertions)})
     );
     Ok(())

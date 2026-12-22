@@ -47,6 +47,8 @@ Pointer<Utf8> _input(String value, Arena arena) {
 
 int _uint32(int n) => RangeError.checkValueInInterval(n, 0, 0xffffffff);
 
+enum MediaMode { answer, transcribe, speak }
+
 class Session {
   final Native _api;
   int _id;
@@ -54,12 +56,24 @@ class Session {
   Session._(this._api, this._id);
 
   factory Session.open(DynamicLibrary library, String model,
-      {required int budgetMB, required int context, bool catalog = false}) {
+      {required int budgetMB,
+      required int context,
+      bool catalog = false,
+      String? projector}) {
     final api = Native(library);
     if (api.gen2_abi_version() != 1 || api.gen2_v1_schema_version() != 1) {
       throw UnsupportedError('Gen2 requires ABI and schema v1');
     }
     if (budgetMB <= 0) throw ArgumentError('Invalid budget');
+    if (projector != null) {
+      if (catalog) throw ArgumentError('Cannot combine catalog and projector');
+      return using((arena) => Session._(
+          api,
+          api
+              .gen2_v1_open_projector(_input(model, arena),
+                  _input(projector, arena), budgetMB, _uint32(context))
+              .check()));
+    }
     final open = catalog ? api.gen2_v1_open_catalog : api.gen2_v1_open;
     return using((arena) => Session._(
         api, open(_input(model, arena), budgetMB, _uint32(context)).check()));
@@ -118,6 +132,47 @@ class Session {
                 _id, text, _uint32(tokens), _uint32(lookupUs))
             : _api.gen2_v1_start(_id, text, _uint32(tokens));
         return r.check() != 0;
+      });
+
+  void update(
+          {int memory = 0,
+          int thermal = 0,
+          bool powerSaving = false,
+          bool foreground = true,
+          bool paused = false}) =>
+      using((arena) {
+        final sample = arena<Signals>().ref
+          ..memory = _uint32(memory)
+          ..thermal = _uint32(thermal)
+          ..powerSaving = powerSaving ? 1 : 0
+          ..foreground = foreground ? 1 : 0
+          ..paused = paused ? 1 : 0;
+        _api.gen2_v1_signals(_id, sample).check();
+      });
+
+  void startMedia(int tokens,
+          {MediaMode mode = MediaMode.answer,
+          String? prompt,
+          String? image,
+          List<double>? pcm}) =>
+      using((arena) {
+        final samples = pcm?.length ?? 0;
+        Pointer<Float> data = nullptr;
+        if (pcm != null) {
+          RangeError.checkValueInInterval(samples, 320, 3072000);
+          data = arena<Float>(samples);
+          data.asTypedList(samples).setAll(0, pcm);
+        }
+        _api
+            .gen2_v1_start_media(
+                _id,
+                prompt == null ? nullptr : _input(prompt, arena),
+                image == null ? nullptr : _input(image, arena),
+                data,
+                samples,
+                mode.index,
+                _uint32(tokens))
+            .check();
       });
 
   int invocation() => _api.gen2_v1_invocation(_id).check();

@@ -34,7 +34,9 @@ fn trials() -> usize {
 fn randomized_cancel() {
     let mut output = File::create_new(env::var_os("GEN2_LATENCY_OUTPUT").unwrap()).unwrap();
     let calls = NativeCalls::install();
-    let policy = if env::var_os("GEN2_CANCEL_FIRST_TEXT").is_some() {
+    let policy = if env::var_os("GEN2_CANCEL_INTERRUPTIBLE").is_some() {
+        PrefillPolicy::Interruptible
+    } else if env::var_os("GEN2_CANCEL_FIRST_TEXT").is_some() {
         PrefillPolicy::FirstText
     } else {
         PrefillPolicy::Responsive
@@ -148,6 +150,11 @@ fn randomized_cancel() {
                     assert_eq!(prefill.max_adaptive_tokens, 64);
                 }
             }
+            if policy == PrefillPolicy::Interruptible {
+                assert!(prefill.adaptive_steps > 0);
+                assert_eq!(prefill.adaptive_steps, prefill.limited_steps);
+                assert!((1..=4).contains(&prefill.max_adaptive_tokens));
+            }
             let sample = json!({
                 "prefill":prefill, "offload":format!("{offload:?}"),
                 "policy":policy, "phase":phase,"trial":trial,"after":after,"offset_us":offset_us,
@@ -172,4 +179,122 @@ fn randomized_cancel() {
             p95(&mut terminals)
         );
     }
+}
+
+#[test]
+#[ignore = "isolated local GGUF contention probe, run with --exact"]
+fn concurrent_fault_recovery() {
+    use gen2::advanced::generation::Settings;
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::thread;
+    let mut settings = Settings::default();
+    settings.system.gpu_layers = Some(0);
+    settings.system.threads = Some(2);
+    settings.system.threads_batch = Some(2);
+    settings.system.ctx_size = Some(512);
+    let rt = Runtime::builder()
+        .settings(settings)
+        .max_active_sessions(3)
+        .execution_history(64)
+        .build()
+        .unwrap();
+    let model = rt.load(env::var_os("PIO_TEST_MODEL").unwrap()).unwrap();
+    let control = || {
+        model
+            .generate("List 10 cities.")
+            .greedy()
+            .max_tokens(8)
+            .run()
+            .unwrap()
+            .text()
+    };
+    let expected = control();
+    assert!(!expected.trim().is_empty());
+    let charge = rt.admission_ledger().unwrap().resident_models_mb;
+    let corrupt = tempfile::tempdir().unwrap();
+    let workers = 3;
+    let gate = Arc::new(Barrier::new(workers));
+    let (send, recv) = mpsc::channel();
+    let handles: Vec<_> = (0..workers)
+        .map(|worker| {
+            let model = model.clone();
+            let rt = rt.clone();
+            let gate = Arc::clone(&gate);
+            let send = send.clone();
+            let file = corrupt.path().join(format!("broken-{worker}.gguf"));
+            thread::spawn(move || {
+                for round in 0..8 {
+                    gate.wait();
+                    let mut chat = Session::new();
+                    let mut stream = model
+                        .turn(&mut chat)
+                        .user("Count from one to one hundred.")
+                        .reasoning(ThinkingMode::Off)
+                        .greedy()
+                        .max_tokens(128)
+                        .stream()
+                        .unwrap();
+                    assert!(
+                        stream.any(|e| matches!(e.unwrap(),Event::TextDelta(t) if !t.is_empty()))
+                    );
+                    let cancel = stream.canceller();
+                    let action = (worker + round) % 3;
+                    match action {
+                        0 => drop(stream),
+                        1 => {
+                            let other = cancel.clone();
+                            let t = thread::spawn(move || other.cancel());
+                            cancel.cancel();
+                            t.join().unwrap();
+                            let reply = stream.finish().unwrap();
+                            assert_eq!(
+                                reply.execution_report().unwrap().outcome,
+                                Outcome::Cancelled
+                            );
+                        }
+                        _ => {
+                            std::fs::write(&file, &b"GGUF\x03\x00\x00\x00"[..round]).unwrap();
+                            assert!(rt.load(&file).is_err());
+                            cancel.cancel();
+                            let reply = stream.finish().unwrap();
+                            assert_eq!(
+                                reply.execution_report().unwrap().outcome,
+                                Outcome::Cancelled
+                            );
+                        }
+                    }
+                    let start = Instant::now();
+                    while cancel
+                        .controller_timing()
+                        .unwrap()
+                        .slot_released_us
+                        .is_none()
+                    {
+                        assert!(start.elapsed() < Duration::from_secs(10));
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    send.send(action).unwrap();
+                }
+            })
+        })
+        .collect();
+    drop(send);
+    let mut counts = [0; 3];
+    for _ in 0..24 {
+        let action = recv
+            .recv_timeout(Duration::from_secs(20))
+            .expect("workers stopped making progress");
+        counts[action] += 1;
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(counts, [8, 8, 8]);
+    assert_eq!(control(), expected);
+    let ledger = rt.admission_ledger().unwrap();
+    assert_eq!(ledger.loading_mb, 0);
+    assert_eq!(ledger.resident_models_mb, charge);
+    eprintln!(
+        "reader drops, racing cancellations, truncated loads = {counts:?}, recovered exact output"
+    );
 }

@@ -1,6 +1,7 @@
 #pragma once
 #include <gen2.h>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -82,6 +83,13 @@ public:
         return session(checked(fn(input(model), budget_mb, context)));
     }
 
+    static session open_projector(const std::string& model, const std::string& projector,
+                                  uint64_t budget_mb, uint32_t context) {
+        if (gen2_abi_version() != 1 || gen2_v1_schema_version() != 1)
+            throw std::runtime_error("Gen2 requires ABI and schema v1");
+        return session(checked(gen2_v1_open_projector(input(model), input(projector), budget_mb, context)));
+    }
+
     session(const session&) = delete;
     session& operator=(const session&) = delete;
     session(session&& other) noexcept : handle_(std::exchange(other.handle_, 0)) {}
@@ -113,6 +121,11 @@ public:
     }
     bool start_greedy(const std::string& prompt, uint32_t tokens, uint32_t lookup_us = 0) {
         return checked(gen2_v1_start_greedy(handle_, input(prompt), tokens, lookup_us)) != 0;
+    }
+    void start_media(uint32_t tokens, uint32_t mode, std::optional<std::string> prompt = {},
+                     std::optional<std::string> image = {}, const std::vector<float>& pcm = {}) {
+        checked(gen2_v1_start_media(handle_, prompt ? input(*prompt) : nullptr,
+            image ? input(*image) : nullptr, pcm.empty() ? nullptr : pcm.data(), pcm.size(), mode, tokens));
     }
     uint64_t invocation() const { return checked(gen2_v1_invocation(handle_)); }
     void cancel(uint64_t token) const { checked(gen2_v1_cancel_invocation(handle_, token)); }

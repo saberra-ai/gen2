@@ -6,11 +6,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, MutexGuard, OnceLock};
 use std::time::Duration;
 
+#[derive(Clone)]
 pub(super) enum LoadKey {
     Planned(Box<Binding>),
     Local(PathBuf, Option<PathBuf>, ModelSourceKind),
     Restore(ModelId),
-    NewImage,
+    Independent,
 }
 
 impl LoadKey {
@@ -26,15 +27,20 @@ impl LoadKey {
 
 pub(super) struct Pending {
     key: LoadKey,
+    victim: Option<LoadKey>,
     pub(super) mb: u64,
     published: OnceLock<ModelId>,
     finished: Condvar,
 }
 
 impl Pending {
+    pub(super) fn matches(&self, key: &LoadKey) -> bool {
+        self.key.matches(key) || self.victim.as_ref().is_some_and(|k| k.matches(key))
+    }
+
     pub(super) fn binding(&self) -> Option<&Binding> {
         match &self.key {
-            LoadKey::Planned(binding) => Some(binding),
+            LoadKey::Planned(binding) if self.mb > 0 => Some(binding),
             _ => None,
         }
     }
@@ -42,7 +48,7 @@ impl Pending {
 
 pub(super) struct Admission<'a> {
     inner: &'a RuntimeInner,
-    _lock: MutexGuard<'a, ()>,
+    lock: Option<MutexGuard<'a, ()>>,
     key: LoadKey,
     pub(super) joined: Option<ModelId>,
 }
@@ -66,10 +72,10 @@ impl Runtime {
                 .pending
                 .lock()
                 .map_err(|_| Error::Load("pending load lock poisoned".into()))?;
-            let Some(load) = pending.iter().find(|p| p.key.matches(&key)).cloned() else {
+            let Some(load) = pending.iter().find(|p| p.matches(&key)).cloned() else {
                 return Ok(Admission {
                     inner: &self.inner,
-                    _lock: lock,
+                    lock: Some(lock),
                     key,
                     joined,
                 });
@@ -92,21 +98,72 @@ impl Runtime {
 impl<'a> Admission<'a> {
     /// Only after checking the ledger under this same admission guard.
     pub(super) fn reserve(self, mb: u64) -> Reservation<'a> {
+        Self::mark(self.inner, self.key, None, mb)
+    }
+
+    /// The key remains exclusive while the controller answers. A victim's
+    /// charge stays resident through teardown. Recheck capacity on return.
+    pub(super) fn outside<T>(
+        &mut self,
+        victim: Option<LoadKey>,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _marker = Self::mark(self.inner, self.key.clone(), victim, 0);
+        drop(self.lock.take());
+        let result = work();
+        self.lock = Some(
+            self.inner
+                .admission
+                .lock()
+                .map_err(|_| Error::Load("admission lock poisoned".into()))?,
+        );
+        result
+    }
+
+    pub(super) fn unload(
+        &mut self,
+        victim: &super::EvictionCandidate,
+        allowed: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        let key = victim.key();
+        if self
+            .inner
+            .pending
+            .lock()
+            .map_err(|_| Error::Load("pending load lock poisoned".into()))?
+            .iter()
+            .any(|load| load.matches(&key))
+        {
+            return Err(Error::Busy);
+        }
+        self.outside(Some(key), || match victim {
+            super::EvictionCandidate::Text(_, loaded) => Runtime::unload_if(loaded, allowed),
+            super::EvictionCandidate::Image(_, image) if allowed() => {
+                image.unload().map_err(Into::into)
+            }
+            _ => Err(Error::Busy),
+        })
+    }
+
+    fn mark(
+        inner: &'a RuntimeInner,
+        key: LoadKey,
+        victim: Option<LoadKey>,
+        mb: u64,
+    ) -> Reservation<'a> {
         let load = Arc::new(Pending {
-            key: self.key,
+            key,
+            victim,
             mb,
             published: OnceLock::new(),
             finished: Condvar::new(),
         });
-        self.inner
+        inner
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(load.clone());
-        Reservation {
-            inner: self.inner,
-            load,
-        }
+        Reservation { inner, load }
     }
 }
 
@@ -179,6 +236,39 @@ mod tests {
             .resident_memory_budget_mb(mb)
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn teardown_keeps_the_charge_but_releases_unrelated_admission() {
+        for explicit in [true, false] {
+            let rt = runtime(512, plugin(Script::new));
+            let gate = crate::test_support::Gate::new();
+            let script = Script::new();
+            let victim = rt.scripted_in(script.clone(), 384);
+            script.block_next_unload(gate.clone());
+            thread::scope(|scope| {
+                let eviction = scope.spawn(|| {
+                    if explicit {
+                        rt.evict(&victim)
+                    } else {
+                        rt.reserve_working_memory(256).map(drop)
+                    }
+                });
+                assert!(gate.wait_until_reached());
+                let (send, recv) = mpsc::channel();
+                let rt = &rt;
+                scope.spawn(move || send.send(rt.reserve_working_memory(128)).unwrap());
+                let reserved = recv.recv_timeout(Duration::from_secs(2));
+                let ledger = rt.admission_ledger().unwrap();
+                gate.open();
+                let _hold = reserved.unwrap().unwrap();
+                assert_eq!(ledger.total_mb, Some(512));
+                assert_eq!(ledger.resident_models_mb, 384);
+                eviction.join().unwrap().unwrap();
+                assert_eq!(script.count("unload_model"), 1);
+                assert_eq!(rt.admission_ledger().unwrap().total_mb, Some(128));
+            });
+        }
     }
 
     #[test]

@@ -11,6 +11,13 @@ def records(name):
 
 
 class ResponsivenessTests(unittest.TestCase):
+    def test_fresh_emergency_runs_have_distinct_coverage_and_correct_phase(self):
+        rows = records("emergency.jsonl")
+        self.assertEqual(responsiveness.emergency(rows)["interruptions"], 20)
+        for first in [rows[1], dict(rows[0], text_events=1), dict(rows[0], binary_sha256="f"*64)]:
+            with self.assertRaises(ValueError):
+                responsiveness.emergency([first, *rows[1:]])
+
     def test_compare_periodic_replies_across_revisions(self):
         for model in ("qwen", "llama"):
             base = records(f"periodic/spacing/repeat/{model}-baseline.jsonl")
@@ -701,6 +708,21 @@ class ResponsivenessTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         responsiveness.cancellation(rows, 30)
                     obj[key] = saved
+
+    def test_interruptible_cancel_requires_bounded_observed_batches(self):
+        rows = records("qwen-cancel-first-text.jsonl")
+        for row in rows:
+            row["policy"] = "Interruptible"
+            stats = row["prefill"]
+            stats.update(limited_requests=row["steps"], first_text_requests=0,
+                         limited_steps=stats["adaptive_steps"], max_adaptive_tokens=4, max_limited_tokens=4)
+        summary = responsiveness.cancellation(rows, 30)
+        for phase, metrics in summary.items():
+            releases = [r["release_us"] for r in rows if r["phase"] == phase and r["trial"]]
+            self.assertEqual(metrics["release_max_us"], max(releases))
+        rows[-1]["prefill"]["max_adaptive_tokens"] = 5
+        with self.assertRaisesRegex(ValueError, "unbounded"):
+            responsiveness.cancellation(rows, 30)
 
     def test_cancel_requires_policy_and_observed_metal_work(self):
         rows = records("qwen-cancel-first-text.jsonl")

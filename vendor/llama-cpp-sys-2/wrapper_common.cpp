@@ -1,5 +1,6 @@
 #include "wrapper_common.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -210,7 +211,8 @@ static void llama_rs_assign_tokens(
     dst.assign(tokens, tokens + count);
 }
 
-extern "C" struct llama_rs_mtp_speculative * llama_rs_mtp_speculative_init(
+static llama_rs_mtp_speculative * init_drafter(
+    common_speculative_type type,
     struct llama_context * ctx_tgt,
     struct llama_context * ctx_dft,
     int32_t n_max,
@@ -223,7 +225,7 @@ extern "C" struct llama_rs_mtp_speculative * llama_rs_mtp_speculative_init(
     try {
         auto wrapper = std::make_unique<llama_rs_mtp_speculative>();
         wrapper->ctx_tgt = ctx_tgt;
-        wrapper->params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        wrapper->params.types = { type };
         wrapper->params.draft.ctx_tgt = ctx_tgt;
         wrapper->params.draft.ctx_dft = ctx_dft;
         wrapper->params.draft.n_max = n_max;
@@ -239,6 +241,42 @@ extern "C" struct llama_rs_mtp_speculative * llama_rs_mtp_speculative_init(
     } catch (...) {
         return nullptr;
     }
+}
+
+extern "C" bool llama_rs_has_qwen35_mtp(const struct llama_model * model) {
+    // A split, trunk-only GGUF can advertise a NextN layer without its tensors.
+    if (!model || model->arch != LLM_ARCH_QWEN35 || model->hparams.n_layer_nextn != 1 ||
+        model->layers.size() != model->hparams.n_layer_all || model->layers.size() < 2 ||
+        !model->layers.front().attn_norm) {
+        return false;
+    }
+    const auto & head = model->layers.back().nextn;
+    return head.eh_proj && head.enorm && head.hnorm;
+}
+
+extern "C" bool llama_rs_simple_models_compatible(
+    const struct llama_model * target, const struct llama_model * draft) {
+    if (!target || !draft) { return false; }
+    try {
+        // Both contexts consume each other's IDs. No vocabulary remapping.
+        return llama_vocab_n_tokens(llama_model_get_vocab(target)) ==
+               llama_vocab_n_tokens(llama_model_get_vocab(draft)) &&
+               common_speculative_are_compatible(target, draft);
+    } catch (...) { return false; }
+}
+
+extern "C" struct llama_rs_mtp_speculative * llama_rs_simple_speculative_init(
+    struct llama_context * ctx_tgt, struct llama_context * ctx_dft, int32_t n_max) {
+    if (!ctx_tgt || !ctx_dft ||
+        !llama_rs_simple_models_compatible(llama_get_model(ctx_tgt), llama_get_model(ctx_dft))) {
+        return nullptr;
+    }
+    return init_drafter(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE, ctx_tgt, ctx_dft, n_max, 0, 0.0f);
+}
+
+extern "C" struct llama_rs_mtp_speculative * llama_rs_mtp_speculative_init(
+    struct llama_context * ctx_tgt, struct llama_context * ctx_dft, int32_t n_max, int32_t n_min, float p_min) {
+    return init_drafter(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, ctx_tgt, ctx_dft, n_max, n_min, p_min);
 }
 
 extern "C" void llama_rs_mtp_speculative_free(struct llama_rs_mtp_speculative * spec) {
@@ -363,7 +401,7 @@ extern "C" llama_rs_status llama_rs_mtp_speculative_draft(
         auto & params = common_speculative_get_draft_params(spec->spec, LLAMA_RS_MTP_SEQ_ID);
         params = {
             true,
-            spec->params.draft.n_max,
+            (int32_t) std::min<size_t>(out_tokens_capacity, spec->params.draft.n_max),
             n_past,
             id_last,
             &spec->prompt,

@@ -35,9 +35,8 @@ let reply = model.generate("Explain an LRU cache.").greedy()
 # Ok::<(), gen2::Error>(())
 ```
 
-The configured draft is loaded with the target. Unload before changing it;
-per-session changes are rejected. Draft and target are owned together and
-each session owns its own target and draft contexts. `ExecutionStats` reports
+The configured draft loads with the target. Unload before changing the
+configuration. Each session owns its target and draft contexts. `ExecutionStats` reports
 `spec_drafted` and `spec_accepted` through `Response.stats.execution()`.
 
 This first integration speculates only for greedy generation without a grammar.
@@ -56,15 +55,58 @@ choose the appropriate target/draft family. This 27B draft is not for Woof 4B.
 Admission estimates include draft weights and its per-session context; estimates
 remain heuristics, not measured memory bounds.
 
+## Standard drafting and native MTP
+
+The same `llama-dflash2` feature enables two other proposal sources.
+For a pinned load, set `settings.system.draft` before building the runtime.
+Leave `settings.system.dflash2` unset. Both modes use the greedy text verifier
+and the same batch, grammar, media, and snapshot restrictions.
+
+```rust,no_run
+use gen2::advanced::generation::{DraftConfig, Settings};
+
+let mut settings = Settings::default();
+settings.system.draft = Some(DraftConfig::Standard {
+    model_path: "Qwen3-0.6B-Q4_K_M.gguf".into(),
+    max_tokens: 3,
+});
+```
+
+Standard drafting needs a separate non-recurrent causal decoder with a
+matching vocabulary. For native MTP, use `DraftConfig::Mtp { max_tokens: 3 }`
+with a Qwen3.5 target that contains its trained NextN head. The runtime
+loads those weights once and reserves a second context for each session.
+
+Call `model.release_idle_draft()?` to release external draft weights while
+keeping the target resident. A live context pins its draft. The call returns
+false for pinned drafts, absent weights, and embedded heads. The reservation
+stays in the admission ledger. The next session checks the file identity
+and reloads the external weights.
+
+Use `draft_trial(Speculation::Standard)` or `draft_trial(Speculation::Mtp)`
+to compare the matching resident mode with `draft_trial(Speculation::Off)`.
+When a completion forecast supplies an ordinary token cost, two consecutive
+slow blocks halve the verification width. At zero, eight ordinary advances
+precede a one-token probe. Two consecutive faster blocks with full acceptance
+double the width up to the configured maximum.
+
+Set `GEN2_STANDARD_TARGET`, `GEN2_STANDARD_DRAFT`, and `GEN2_MTP_TARGET` to
+the three local GGUF paths. The public test compares replies at token caps
+of 1, 2, 7, and 32 with independent target-only loads.
+
+```sh
+cargo test --release --features llama-dflash2 --test native_draft -- --include-ignored --test-threads=1 --nocapture
+```
+
 ## Native dependency
 
 Rust bindings are vendored from `llama-cpp-{2,sys-2}` 0.1.156. Their default
 native snapshot did not support DFlash2. The native submodule is pinned to
-`847f447c310a3784d623a953e6f0bb07f04c0f27`, matching the local server pilot.
+`7b923e60af99239b876f33c192b736623ab573cf`.
 Both ordinary and speculative llama.cpp builds use this native revision.
 The unmodified native helper implements feature extraction, convolution and
 selector drafting. A small binding adapter supplies its DFlash2 initializer
-and adapts changed native batch/JSON/MTMD helper APIs.
+and the standard two-model initializer. It also checks that the Qwen3.5 MTP tensors loaded.
 
 The caller removes the temporary noise block before verification, injects
 target features, accepts the matching greedy prefix and rolls both caches

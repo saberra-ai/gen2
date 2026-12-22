@@ -353,33 +353,36 @@ fn plan_from_header(
     // Draft weights are shared, but every session owns a second context and
     // target-feature buffers. Reserve these before selecting the target plan.
     // This is conservative sizing, not an RSS bound (as with the target plan).
-    let draft_plan = settings
-        .system
-        .dflash2
-        .as_ref()
-        .map(|draft| {
-            let info = crate::api::fit::ModelInfo::read(&draft.model_path)
-                .map_err(|e| format!("cannot plan DFlash2 draft: {e}"))?;
-            let mut plan = ModelMemoryPlan::estimate(
-                &info,
-                estimate_resident_mb_for_path_offloaded(
-                    &draft.model_path,
-                    settings.system.gpu_layers,
-                ),
-                settings.system.ctx_size.unwrap_or(4096),
-                concurrent,
-                false,
-                None, // The draft uses native F16 defaults even for a Q8_0 target.
-            );
-            // Feature extraction and selector buffers also belong to each context.
-            plan.working_mb = plan.working_mb.saturating_mul(concurrent.max(1) as u64);
-            plan.total_mb = plan
-                .weights_mb
-                .saturating_add(plan.context_mb)
-                .saturating_add(plan.working_mb);
-            Ok::<_, String>(plan)
-        })
-        .transpose()?;
+    let draft_plan = if settings.system.has_draft() {
+        let external;
+        let (draft_info, draft_weights) = if let Some(path) = settings.system.draft_path() {
+            external = crate::api::fit::ModelInfo::read(path)
+                .map_err(|e| format!("cannot plan draft: {e}"))?;
+            (
+                &external,
+                estimate_resident_mb_for_path_offloaded(path, settings.system.gpu_layers),
+            )
+        } else {
+            // MTP reuses the loaded weights. Budget a second F16 context conservatively.
+            (info, 0)
+        };
+        let mut plan = ModelMemoryPlan::estimate(
+            draft_info,
+            draft_weights,
+            settings.system.ctx_size.unwrap_or(4096),
+            concurrent,
+            false,
+            None,
+        );
+        plan.working_mb = plan.working_mb.saturating_mul(concurrent.max(1) as u64);
+        plan.total_mb = plan
+            .weights_mb
+            .saturating_add(plan.context_mb)
+            .saturating_add(plan.working_mb);
+        Some(plan)
+    } else {
+        None
+    };
     let lookup_mb = lookup_working_mb(info, concurrent, has_projector || draft_plan.is_some());
     let extra_mb = lookup_mb.saturating_add(draft_plan.as_ref().map_or(0, |p| p.total_mb));
     let compact = cfg!(all(target_os = "android", target_arch = "aarch64"))

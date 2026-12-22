@@ -149,20 +149,21 @@ fn planning_uses_the_index_but_commit_checks_the_winner_before_loading() -> gen2
             .iter()
             .all(|a| a.reasons.is_empty() && a.verified_sha256.is_none())
     );
-    assert_eq!(
-        plan.candidates[1]
-            .admission
-            .as_ref()
-            .unwrap()
-            .snapshot
-            .memory,
-        preview.candidates[0]
+    // A live process budget can change by a page between inspections.
+    // Compare every geometry and charge field after verifying both fit.
+    let charge = |candidate: &gen2::planning::Alternative| {
+        let mut memory = candidate
             .admission
             .as_ref()
             .unwrap()
             .snapshot
             .memory
-    );
+            .clone();
+        assert!(memory.total_mb <= memory.admission_budget_mb);
+        memory.admission_budget_mb = 0;
+        memory
+    };
+    assert_eq!(charge(&plan.candidates[1]), charge(&preview.candidates[0]));
     let error = rt
         .auto()
         .candidates([wrong])
@@ -239,4 +240,22 @@ fn selected_file_is_verified_and_unused_payloads_are_skipped() -> gen2::Result<(
     assert!(later.candidates[1].verified_sha256.is_none());
     assert_eq!(rt.models().len(), 1);
     Ok(())
+}
+
+#[test]
+fn descriptors_distinguish_approval_from_native_placement() {
+    use gen2::planning::Candidate;
+    let dir = tempfile::tempdir().unwrap();
+    let (path, digest) = fixture(dir.path());
+    let candidate = Candidate::verified_local("fixture", &path, digest)
+        .unwrap()
+        .gpu_layers(12);
+    let view = candidate.descriptor().unwrap();
+    assert_eq!(view.file_bytes, Some(4096));
+    assert_eq!(view.expected_sha256, Some(hex::encode(digest)));
+    assert_eq!(view.requested_gpu_layers, Some(12));
+    assert!(view.architecture.is_some());
+    assert!(view.offloaded_layers.is_none() && !view.resident);
+    fs::write(path, b"changed").unwrap();
+    assert!(candidate.descriptor().is_err());
 }

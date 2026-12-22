@@ -7,10 +7,17 @@ use crate::{
 use std::{path::Path, sync::atomic::Ordering};
 
 /// Individual inference charges at the observation, in MiB.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 #[non_exhaustive]
 pub struct AdmissionLedger {
+    /// Combined text and image model estimates.
     pub resident_models_mb: u64,
+    /// Portion of resident_models_mb held by diffusion contexts.
+    pub image_reserved_mb: u64,
+    /// Portion of working_reserved_mb held by embedding and ranking.
+    pub utility_reserved_mb: u64,
+    /// Portion of working_reserved_mb held by scoped KV snapshots.
+    pub kv_reserved_mb: u64,
     /// Native loads and restores which have reserved capacity but have not published.
     pub loading_mb: u64,
     pub speech_reserved_mb: u64,
@@ -22,10 +29,23 @@ pub struct AdmissionLedger {
 }
 
 impl AdmissionLedger {
+    /// Until the OS accounts for reserved buffers, managed commitments are
+    /// a lower bound on projected process size. Never add them to live RSS.
+    pub(crate) fn process_mb(&self, governor: &MemoryGovernor) -> u64 {
+        governor
+            .snapshot()
+            .estimated_process_mb
+            .saturating_add(self.loading_mb)
+            .max(self.total_mb.unwrap_or_default())
+    }
+
     pub(super) fn available_mb(&self, governor: &MemoryGovernor) -> u64 {
         self.total_mb.map_or(0, |total| {
-            crate::residency_policy::available_for_model_mb(governor)
-                .saturating_sub(self.loading_mb)
+            governor
+                .budgets()
+                .process_soft_limit_mb
+                .saturating_sub(self.process_mb(governor))
+                .saturating_sub(1)
                 .min(
                     governor
                         .budgets()
@@ -86,11 +106,6 @@ impl Runtime {
                 "inspection requires a local GGUF file".into(),
             ));
         }
-        let _admission = self
-            .inner
-            .admission
-            .lock()
-            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
         let governor = self.inner.governor();
         let ledger = self.admission_ledger()?;
         let remaining_quota_mb = ledger.total_mb.map_or(0, |total| {
@@ -102,8 +117,7 @@ impl Runtime {
         let remaining_process_mb = governor
             .budgets()
             .process_soft_limit_mb
-            .saturating_sub(governor.snapshot().estimated_process_mb)
-            .saturating_sub(ledger.loading_mb)
+            .saturating_sub(ledger.process_mb(&governor))
             .saturating_sub(1);
         let plan = crate::residency_policy::inspect_gguf_plan(
             path,
@@ -123,6 +137,24 @@ impl Runtime {
             remaining_process_mb,
             checks,
         })
+    }
+
+    /// Check simultaneous additional peaks in MiB, with no eviction or
+    /// reservation. Include each new model's total estimate and the incremental
+    /// cost of calls on loaded handles. Existing reservations are counted once.
+    pub fn inspect_resources(&self, additional_mb: &[u64]) -> Result<AdmissionChecks> {
+        let mut ledger = self.admission_ledger()?;
+        let peak = additional_mb
+            .iter()
+            .try_fold(0u64, |sum, &mb| sum.checked_add(mb));
+        if peak.is_none() {
+            ledger.total_mb = None;
+        }
+        Ok(Self::check_admission(
+            &ledger,
+            peak.unwrap_or(u64::MAX),
+            &self.inner.governor(),
+        ))
     }
 
     /// Current managed charges in MiB. Concurrent releases can change this observation.
@@ -148,19 +180,25 @@ impl Runtime {
             .image_models
             .lock()
             .map_err(|_| Error::Load("image model registry lock poisoned".into()))?;
-        let resident = resident.and_then(|resident| {
-            image_models
-                .values()
-                .filter(|entry| entry.resident.load(Ordering::SeqCst))
-                .try_fold(resident, |sum, entry| sum.checked_add(entry.plan.total_mb))
-        });
+        let images = image_models
+            .values()
+            .filter(|entry| entry.resident.load(Ordering::SeqCst))
+            .try_fold(0u64, |sum, entry| sum.checked_add(entry.plan.total_mb));
+        let resident = resident.and_then(|n| n.checked_add(images?));
+        let utility = self.inner.utility_reserved_mb.load(Ordering::SeqCst);
+        let kv = self.inner.kv_cache.reserved_mb();
         let speech = self.speech_reserved_mb();
         let decision = self.decision_reserved_mb();
         let diarization = self.diarization_reserved_mb();
-        let working = self.working_memory_reserved_mb();
+        let working = self
+            .inner
+            .working_memory_reserved_mb
+            .load(Ordering::SeqCst)
+            .checked_add(utility)
+            .and_then(|n| n.checked_add(kv));
         let total_mb = resident.and_then(|resident| {
             let resident = resident.checked_add(loading_mb?)?;
-            [speech, decision, diarization, working]
+            [speech, decision, diarization, working?]
                 .into_iter()
                 .try_fold(resident, |sum, value| sum.checked_add(value))
         });
@@ -170,7 +208,10 @@ impl Runtime {
             speech_reserved_mb: speech,
             decision_reserved_mb: decision,
             diarization_reserved_mb: diarization,
-            working_reserved_mb: working,
+            working_reserved_mb: working.unwrap_or(u64::MAX),
+            utility_reserved_mb: utility,
+            kv_reserved_mb: kv,
+            image_reserved_mb: images.unwrap_or(u64::MAX),
             total_mb,
         })
     }
@@ -184,10 +225,7 @@ impl Runtime {
             ledger.total_mb,
             extra_mb,
             governor.budgets().inference_resident_mb,
-            governor
-                .snapshot()
-                .estimated_process_mb
-                .saturating_add(ledger.loading_mb),
+            ledger.process_mb(governor),
             governor.budgets().process_soft_limit_mb,
             governor.model_load_conditions(0).pressure_allows,
         )
@@ -346,6 +384,47 @@ mod tests {
                 assert_eq!(starts.load(Ordering::SeqCst), 0);
             }
         }
+    }
+
+    #[test]
+    fn unallocated_buffers_cannot_overrun_a_tighter_process_ceiling() {
+        let (runtime, _) = fixture(4096, 512, 64, MemoryPressureLevel::Normal, None);
+        let _working = runtime.reserve_working_memory(384).unwrap();
+        let preview = runtime.inspect_resources(&[64, 64]).unwrap();
+        assert!(preview.quota_allows && !preview.process_allows);
+        assert_eq!(preview.projected_process_mb, Some(512));
+        assert!(runtime.reserve_utility(128).is_err());
+        assert!(runtime.reserve_utility(127).is_ok());
+    }
+
+    #[test]
+    fn simultaneous_work_checks_match_reservations_and_never_wrap() {
+        use super::super::Resource;
+        let (runtime, _) = fixture(1000, 5000, 100, MemoryPressureLevel::Normal, None);
+        let _speech = runtime
+            .reserve(Resource::Speech, 200, || Error::Busy)
+            .unwrap();
+        let _utility = runtime.reserve_utility(300).unwrap();
+        let ledger = runtime.admission_ledger().unwrap();
+        assert_eq!(ledger.utility_reserved_mb, 300);
+        assert_eq!(ledger.total_mb, Some(500));
+        assert!(runtime.inspect_resources(&[100, 400]).unwrap().allows());
+        assert!(!runtime.inspect_resources(&[101, 400]).unwrap().allows());
+        assert!(
+            runtime
+                .inspect_resources(&[u64::MAX, 1])
+                .unwrap()
+                .overflowed
+        );
+        let _worker = runtime
+            .reserve(Resource::Diarization, 100, || Error::Busy)
+            .unwrap();
+        let _batch = runtime.reserve_utility(400).unwrap();
+        assert!(matches!(
+            runtime.reserve_working_memory(1),
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert_eq!(runtime.admission_ledger().unwrap().total_mb, Some(1000));
     }
 
     #[test]

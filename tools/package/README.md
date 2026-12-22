@@ -30,6 +30,12 @@ for wheels, such as 14.0. CI checks both platforms with no model. To include
 generation locally, set `PIO_TEST_MODEL` to Qwen3 0.6B Q4_K_M before running
 the test. The test installs offline with an empty npm cache and a missing C
 compiler, moves the SDK after linking and runs both C and C++ consumers.
+With the fixture set, Python and Node each answer the order question twice
+across a process restart. Add `--out target/verified` to save exactly the
+tested archives in a new directory. The manual [release check](../../.github/workflows/binding-releases.yml)
+runs this path for x86-64 and arm64 on Linux and macOS. It downloads a
+digest-checked test fixture and leaves the verified packages on the ephemeral
+runner. Independent first integrations need separate timing.
 
 - Verify `SHA256SUMS` against a trusted copy before installation. The packages
   are local build products. They have no distributor signature or weights.

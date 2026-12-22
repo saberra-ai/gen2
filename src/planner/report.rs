@@ -1285,7 +1285,7 @@ mod resident_tests {
     fn resident_profile_requires_two_productive_windows_and_preserves_vetoes() {
         let rt = Runtime::builder().execution_history(2).build().unwrap();
         let script = Script::new();
-        let model = rt.scripted_in(script.clone(), 0);
+        let model = rt.scripted_pair(script.clone());
         let mut profile = DraftCalibration::new(&model, 4).unwrap();
         let pair = |accepted, first| {
             (

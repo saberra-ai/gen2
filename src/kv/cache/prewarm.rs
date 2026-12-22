@@ -288,9 +288,11 @@ struct Staging<'a> {
 
 impl Staging<'_> {
     fn finish(&mut self, state: &mut State) {
-        self.cache = None;
         state.reading = None;
         state.staging = 0;
+        if let Some(cache) = self.cache.take() {
+            cache.publish_charge(state);
+        }
         let stats = &mut state.stats.prewarm;
         stats.read_bytes = stats.read_bytes.saturating_add(self.read_bytes);
     }
@@ -550,10 +552,8 @@ impl Prewarm {
         self.stage(size, started_at)?;
         let mut file = reader(file);
         let len = usize::try_from(size).map_err(|_| Budget)?;
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(len).map_err(|_| Budget)?;
-        buf.resize(len, 0);
-        for chunk in buf.chunks_mut(256 * 1024) {
+        let mut buf = codec::SnapshotBuffer::new(len).map_err(|_| Budget)?;
+        for chunk in buf.writable().chunks_mut(256 * 1024) {
             self.check_interrupt(started_at)?;
             file.read_exact(chunk).map_err(|_| Storage)?;
             charge.read_bytes += chunk.len() as u64;
@@ -563,7 +563,7 @@ impl Prewarm {
             return Err(Invalid);
         }
         self.check_interrupt(started_at)?;
-        let bytes = Bytes::from(buf);
+        let bytes = buf.freeze();
         #[cfg(feature = "snapshot-compression")]
         let bytes = self.unpack(bytes, started_at)?;
         let (header, _) = codec::parse_blob(&bytes).map_err(|_| Invalid)?;

@@ -1,0 +1,174 @@
+# Embedded runtime verification
+
+This is the follow-up to the [engineering matrix](engineering-matrix.md)
+at `8b1a7be2`. It includes the Android admission change at `4477b898`.
+Of the original 58 partial and two open rows, 51 now have a working
+path within the scope shown in the matrix. Nine still have gaps. The
+physical Android run also supplied the evidence for external row 135.
+The [draft and scheduling report](native-draft-and-scheduling.md)
+covers decoding, cancellation, fairness, fault injection and leak checks.
+
+## Decisions and limits
+
+| Decision | Evidence | Limit |
+|---|---|---|
+| Keep cold and resident forecasts separate | A 14.30 s first reply after a 186 ms load caused a needless switch. A regression test now checks that cold samples leave the initial warm estimate intact. | The long tail remains unresolved. |
+| Keep timing calibration local to a router | Qwen3 GGUF and MLX each won a cold choice. A scripted failed load released its reservation, fell back and recorded the next transition. | In-process native crashes still terminate the process. |
+| Do not lower admission merely because the first turn fits a smaller context | Smaller native contexts reduced device allocation in both tested families. | The configured ceiling stays reserved for subsequent turns. |
+| Keep shared multimodal scheduling opt-in | Retrieval and foreground text both progressed. Foreground latency increased. | A scripted image driver exercises the image permit. |
+| Keep token retention opt-in | Repeated tokens were shared and outstanding readers survived eviction. | A token sequence can reconstruct input text. |
+| Transfer streamed PCM to the C consumer | The response no longer duplicates buffers that the C caller has consumed. | The C event still serializes the samples. |
+
+### Router and lifecycle checks
+
+Use [the operations guide](../operations.md#choose-between-local-engines-before-loading)
+and [routing tests](../../tests/cold_router.rs). Each router represents
+one workload. Forecasts use setup plus time to first text plus the
+remaining tokens times the observed decode interval. The router excludes
+incompatible offers before ranking. Energy contributes only when comparable.
+Darwin supplies a process counter. Measurements include concurrent work.
+On the cross-engine rerun, GGUF took 236 ms to load and 511 ms for the
+whole first request. MLX took 330 ms to load and 1,184 ms overall. The
+inputs and response limits differed. These timings verify the two paths.
+
+The public [plugin tests](../../tests/backend_contract.rs) use the Rust
+extension interface with and without built-in backends. They cover
+loading, streaming and rejection before allocating weights. The contract
+addresses Rust source compatibility. Binary callers use the C ABI.
+Store subprocesses exited after staging and after rename. The restarted
+reader saw the expected old or new generation and could save again.
+This simulates process exit and does not simulate power loss.
+
+## Cold placement sweep
+
+On an Apple M4 Pro, macOS 26.3, Qwen3 0.6B Q4_K_M, 2,048 context,
+4,096 MiB budget, 16 greedy tokens. Seven fresh Python processes per
+arm ran in alternating order with a potentially warm filesystem.
+Timing starts before importing the binding. Each process also opened
+a second session on resident weights. With seven launches, nearest-rank
+p95 is the maximum. Other jobs shared the host.
+
+| Requested GPU layers | Cold median ms | Cold p95 ms | Resident p95 ms | Cold completion p95 ms |
+|---|---:|---:|---:|---:|
+| Planner default | 354 | 648 | 71 | 704 |
+| CPU | 787 | 1,308 | 653 | 1,590 |
+| 14 | 454 | 719 | 399 | 1,112 |
+| 29 | 301 | 363 | 77 | 424 |
+| 29 with 2 MiB read-ahead and two prefetch layers | 320 | 369 | 73 | 464 |
+
+The 29-layer catalog passed a separate digest-verified load. The sweep
+timed trusted local opens. A full digest scan on every open adds work.
+Explicit and automatic offload can produce the same native placement.
+The sweep selects among measured requests and gives no causal estimate
+of the gain from pinning. In these launches the longest traced Metal
+library creation was 28.8 ms and the largest per-launch sum of traced
+pipeline creation times was 2.3 ms. The 14 s outlier came from a separate
+run without that trace.
+
+Use [the tuner](../../tools/qualification/tune.py) with Python 3.11+
+and a compatible model. Supply layer counts for the model under test.
+
+```sh
+export GEN2_LIBRARY="$PWD/bindings/gen2-ffi/target/release/libgen2_ffi.dylib"
+export PYTHONPATH="$PWD/bindings/gen2-python/src"
+python3 -B tools/qualification/tune.py "$PIO_TEST_MODEL" --layers 14 29 --rounds 7 --output placement.json
+```
+
+The output contains local paths. Keep it private. Review the recorded
+device, binary digest, workload and memory budget before using the
+catalog with Python's `Gen2().open`. Apply any recommended environment
+variables before launching the host. Rerun after hardware, OS, weights,
+build or workload changes. The tool never changes global defaults.
+
+## Memory and scheduling
+
+[Resource planning](../../tests/resource_planning.rs) sampled each
+configuration five times on Metal with a 4,096-token ceiling. Median
+increases over baseline in current device allocation are in MiB.
+Ranges were identical to the reported precision.
+
+| Model | KV | Fixed | Demand sized |
+|---|---|---:|---:|
+| Qwen3 0.6B | F16 | 858.1 | 462.0 |
+| Qwen3 0.6B | Q8 | 657.9 | 432.1 |
+| Llama 3.2 3B | F16 | 2,443.5 | 2,047.4 |
+| Llama 3.2 3B | Q8 | 2,235.1 | 2,023.3 |
+
+Each of 160 word-copy checks passed. This is a narrow compatibility
+check. General model quality was outside the experiment. Peak process
+and device measurements individually stayed below the full charge.
+Heap slack overlapped. The snapshot churn test only supports a claim
+about the tested large snapshots.
+
+Qwen3 Embedding 0.6B Q8_0 and BGE reranker v2 m3 Q4_K_M peaked at
+2,797 MiB managed in the concurrent utility check. A request one MiB
+over budget failed and teardown released the charge. In five alternating
+mixed runs, each run validated 384 embeddings, 192 scores and indices,
+and ten correct text replies. The shared policy issued 240 retrieval
+grants. Median foreground completion rose from 56.9 to 84.7 ms and
+reranking from 3,290 to 4,421 ms.
+
+The three-minute monitored run completed 642 turns and 20,445 tokens
+at Fair with normal pressure. It released all managed charges.
+It cannot qualify real sustained throttling, recovery or a 72-hour soak.
+
+## LFM3 Omni
+
+The [paired probe](../../tools/qualification/media.py) starts fresh
+processes in alternating order. Each opens LFM3 Omni 2B Q4_K_M with
+its matching projector and uses separate sessions for speech, ASR and
+a 384×384 PNG. Each pair compared full output digests. The final
+macOS arm64 library had SHA-256
+`bc91ebde21649de65b7225790bbdf7064b4d87143562c92d3d0f0b159e2c2952`.
+The baseline used the previous release library staged before rebuilding
+and the Python package from `8b1a7be2`.
+
+| Median across ten final pairs | First event before → after, ms | Complete before → after, ms |
+|---|---:|---:|
+| Speech | 83.54 → 82.97 | 334.51 → 333.14 |
+| ASR | 76.96 → 74.94 | 127.02 → 125.37 |
+| Image | 676.83 → 677.05 | 682.43 → 683.17 |
+
+All digests matched. Results depend heavily on load. In an earlier
+ten-pair pass during builds, first transcript rose from 108 to 124 ms,
+speech completion from 575 to 770 ms, and image first response from
+1,981 to 2,268 ms. Treat the small final end-to-end differences as
+inconclusive. The following measurements isolate specific work.
+
+| Operation | Median before → after | Checks |
+|---|---:|---|
+| Snapshot 26,014 float32 samples from Python | 1,623 → 4.75 µs | 200 iterations per version with byte comparison |
+| Encode first speech event | 91.13 → 5.96 µs | 1,000 alternating trials, 4,096 vs 256 samples |
+| Validate and decode PNG bitmap | 720.08 → 708.79 µs | 200 alternating pairs with identical pixels |
+
+Five concurrent trials began recognition after the first writer delta.
+All eight ASR deltas arrived before the last of 128 writer deltas in
+every trial. This establishes interleaving at the consumer. GPU kernel
+overlap was not measured.
+
+```sh
+python3 -B tools/qualification/media.py "$GEN2_LFM3_FIXTURES" --pcm-cost
+python3 -B tools/qualification/media.py "$GEN2_LFM3_FIXTURES" --overlap 5
+python3 -B tools/qualification/media.py "$GEN2_LFM3_FIXTURES" --rounds 10 \
+  --base-root "$BASE_CHECKOUT" --base-library "$BASE_LIBRARY" --output paired.json
+cargo test --locked --release --lib compare_bitmap_inputs -- --ignored --nocapture
+cargo test --locked --release --manifest-path bindings/gen2-ffi/Cargo.toml \
+  --lib compare_first_audio_encoding -- --ignored --nocapture
+```
+
+## Distribution
+
+[Six native clients](../../bindings/README.md) agreed on Unicode text,
+image input, recognition and synthesis. Speech contained 26,880 samples
+at 24 kHz across 16 chunks. The Android 16 arm64 device accepted a
+350 MiB compact SmolLM2 135M plan with 513 MiB available. It streamed
+eight events. Larger models correctly failed admission. Nominal and
+battery saver off matched the device. The critical and saver-on case
+used injected signals.
+
+macOS arm64 wheel, npm and SDK archives passed repeat builds, relocation,
+offline installs and process restarts. The Python and Node checks include
+a local inference turn. Device application testing still needs Flutter,
+Unity and Unreal installations. Independent timed first integrations,
+Intel and Linux package qualification and the long-duration tests are
+separate gates. Nothing here authorizes registry publication.

@@ -122,7 +122,7 @@ GEN2_SOAK_HEAP=1 GEN2_SOAK_REGIONS=1 GEN2_SOAK_GPU_LAYERS=0 \
     --require-heap --require-gpu-layers 0 cpu.jsonl
 ```
 
-With heap sampling enabled the checker requires the same fields throughout, including the warmed baseline and teardown. It reports the idle range of live bytes and signed changes in live bytes and blocks at teardown. `--require-heap` rejects logs without samples. Rising hourly minima for either live measure fail the run independently of RSS. Reserved capacity alone does not trigger this check. A failure warrants investigation. See the [recorded growth and placement checks](../results/embedded/soak/heap/README.md).
+With heap sampling enabled the checker requires the same fields throughout, including the warmed baseline and teardown. It reports the idle range of live bytes and signed changes in live bytes and blocks at teardown. `--require-heap` rejects logs without samples. Rising hourly minima for either live measure fail the run independently of RSS. Six consecutive idle samples with identical positive increases in both live bytes and block count also fail the run. This detects the historical token leak even in a short run. Reserved capacity alone does not trigger this check. A failure warrants investigation. See the [recorded growth and placement checks](../results/embedded/soak/heap/README.md).
 
 ## Isolate memory after repeated model loads
 

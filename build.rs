@@ -4,7 +4,10 @@ fn main() {
         && matches!(os.as_str(), "macos" | "ios")
     {
         println!("cargo:rerun-if-changed=src/api/runtime/host/device.m");
+        println!("cargo:rerun-if-changed=src/memory/apple.m");
+        println!("cargo:rustc-link-lib=framework=Metal");
         cc::Build::new()
+            .file("src/memory/apple.m")
             .file("src/api/runtime/host/device.m")
             .compile("gen2_device");
         println!("cargo:rustc-link-lib=framework=Foundation");

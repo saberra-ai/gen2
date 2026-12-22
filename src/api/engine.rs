@@ -942,6 +942,7 @@ impl EngineBuilder {
         // run fails with a verdict instead of a load error.
         let mut config = self.config.unwrap_or_default();
         config.plugins.extend(self.plugins);
+        crate::advanced::plugin::validate_plugins(&config.plugins)?;
         let mut settings = self.settings.unwrap_or_default();
 
         // An explicit context is honoured whether or not the preflight below

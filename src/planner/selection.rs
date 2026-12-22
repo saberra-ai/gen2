@@ -58,6 +58,8 @@ pub enum KvType {
 pub enum Speculation {
     Off,
     DFlash2,
+    Standard,
+    Mtp,
 }
 
 /// Measurements for this local configuration, supplied by the host.

@@ -64,7 +64,7 @@ pub enum DepCtx<'a> {
         _owner: crate::advanced::ownership::Owner,
     },
     #[cfg(feature = "llama-dflash2")]
-    DFlash2(llama_cpp_2::speculative::MtpSpeculative<'a>),
+    Draft(llama_cpp_2::speculative::MtpSpeculative<'a>),
 }
 impl<'a> Deref for DepCtx<'a> {
     type Target = LlamaContext<'a>;
@@ -72,7 +72,7 @@ impl<'a> Deref for DepCtx<'a> {
         match self {
             Self::Plain { ctx, .. } => ctx,
             #[cfg(feature = "llama-dflash2")]
-            Self::DFlash2(spec) => spec.target_context(),
+            Self::Draft(spec) => spec.target_context(),
         }
     }
 }
@@ -81,56 +81,23 @@ impl<'a> DerefMut for DepCtx<'a> {
         match self {
             Self::Plain { ctx, .. } => ctx,
             #[cfg(feature = "llama-dflash2")]
-            Self::DFlash2(spec) => spec.target_context_mut(),
+            Self::Draft(spec) => spec.target_context_mut(),
         }
     }
 }
 
 impl<'a> DepCtx<'a> {
     fn create(
-        owner: &'a ModelBundle,
+        owner: &'a ContextModels,
         backend: &LlamaBackend,
         params: LlamaContextParams,
     ) -> Result<Self, ExecError> {
         super::timed(NativePhase::ContextCreate, || {
             #[cfg(feature = "llama-dflash2")]
             if let Some(draft) = &owner.draft {
-                let target = owner
-                    .model
-                    .new_context(
-                        backend,
-                        params
-                            .clone()
-                            .with_n_rs_seq(draft.config.max_tokens as u32)
-                            .with_output_limits(
-                                draft.config.max_tokens as u32 + 1,
-                                draft.config.max_tokens as u32 + 1,
-                            ),
-                    )
-                    .map_err(|e| ExecError::Other(e.into()))?;
-                let draft_ctx = draft
-                    .model
-                    .new_context_with_ctx_other(
-                        backend,
-                        // Match the server: draft KV is F16 independently of target KV.
-                        params
-                            .with_n_rs_seq(0)
-                            .with_type_k(llama_cpp_2::context::params::KvCacheType::F16)
-                            .with_type_v(llama_cpp_2::context::params::KvCacheType::F16)
-                            .with_output_limits(
-                                draft.config.max_tokens as u32 + 1,
-                                draft.config.max_tokens as u32 + 1,
-                            ),
-                        &target,
-                    )
-                    .map_err(|e| ExecError::Other(e.into()))?;
-                return llama_cpp_2::speculative::MtpSpeculative::new_dflash2(
-                    target,
-                    draft_ctx,
-                    draft.config.max_tokens,
-                )
-                .map(Self::DFlash2)
-                .map_err(|e| ExecError::Other(e.into()));
+                return draft
+                    .contexts(backend, &owner.model, owner.external.as_deref(), params)
+                    .map(Self::Draft);
             }
             let shape = ContextShape::from(&params);
             // Native output capacity is fixed before the pull policy is known.
@@ -157,7 +124,7 @@ impl<'a> DepCtx<'a> {
         })
     }
 
-    /// DFlash2 consumes target features after every physical prefill/decode batch.
+    /// The drafter consumes target data after every physical prefill/decode batch.
     pub fn decode(
         &mut self,
         batch: &mut LlamaBatch<'_>,
@@ -197,11 +164,11 @@ impl<'a> DepCtx<'a> {
         ExecError::check_cancelled(cancel)?;
         result.map_err(|e| ExecError::Other(e.into()))?;
         #[cfg(feature = "llama-dflash2")]
-        if let Self::DFlash2(spec) = self {
+        if let Self::Draft(spec) = self {
             let result = super::timed(NativePhase::DraftInjection, || spec.process(batch));
             ExecError::check_cancelled(cancel)?;
             result.map_err(|e| {
-                ExecError::Other(anyhow::Error::new(e).context("DFlash2 feature injection failed"))
+                ExecError::Other(anyhow::Error::new(e).context("Draft context update failed"))
             })?;
         }
         Ok(())
@@ -211,7 +178,7 @@ impl<'a> DepCtx<'a> {
     pub fn clear_kv_cache(&mut self) {
         self.deref_mut().clear_kv_cache();
         #[cfg(feature = "llama-dflash2")]
-        if let Self::DFlash2(spec) = self {
+        if let Self::Draft(spec) = self {
             spec.draft_context_mut().clear_kv_cache();
         }
     }
@@ -274,9 +241,24 @@ fn context_params(settings: &Settings, ctx_size: u32, batch_size: u32) -> LlamaC
     params
 }
 
+// Each context pins both models until the native contexts have been destroyed.
+// The engine can release an unpinned external draft independently of the target.
+pub(crate) struct ContextModels {
+    bundle: Arc<ModelBundle>,
+    #[cfg(feature = "llama-dflash2")]
+    external: Option<Arc<llama_cpp_2::model::LlamaModel>>,
+}
+
+impl Deref for ContextModels {
+    type Target = Arc<ModelBundle>;
+    fn deref(&self) -> &Self::Target {
+        &self.bundle
+    }
+}
+
 self_cell! {
     pub(crate) struct SessionCtxCell {
-        owner: Arc<ModelBundle>,
+        owner: ContextModels,
         #[covariant]
         dependent: DepCtx,
     }
@@ -336,7 +318,7 @@ impl SpareContext {
                 ctx.kv_cache_seq_pos_max(0) == -1
             }),
             #[cfg(feature = "llama-dflash2")]
-            DepCtx::DFlash2(_) => false,
+            DepCtx::Draft(_) => false,
         });
         empty.then_some(Self { cell, warmed: None })
     }
@@ -413,8 +395,17 @@ impl SessionCtxCell {
         let params = context_params(settings, ctx_size, batch_size);
         let cell = match spare.and_then(|cell| cell.acquire(&bundle, &params)) {
             Some(cell) => cell,
-            None => Self::try_new(bundle, |owner| DepCtx::create(owner, backend, params))
-                .map_err(|e| ExecError::Other(e.into()))?,
+            None => {
+                let owner = ContextModels {
+                    #[cfg(feature = "llama-dflash2")]
+                    external: match &bundle.draft {
+                        Some(draft) => draft.acquire(backend)?,
+                        None => None,
+                    },
+                    bundle,
+                };
+                Self::try_new(owner, |owner| DepCtx::create(owner, backend, params))?
+            }
         };
         Ok((cell, batch_size))
     }
@@ -461,7 +452,7 @@ pub(super) type PromptTools = (Vec<crate::types::message::ToolSpec>, String);
 
 struct TextPrompt {
     tools: Option<PromptTools>,
-    prefilled: Mutex<Vec<LlamaToken>>,
+    prefilled: Mutex<Arc<Vec<LlamaToken>>>,
 }
 
 impl TextPrompt {
@@ -491,6 +482,7 @@ impl TextPrompt {
     fn retain_prefix(&self, state: &mut DecodeState, tokens: Vec<LlamaToken>) -> Vec<LlamaToken> {
         let mut previous = self.prefilled.lock();
         if let Some(staged) = state.staged.take() {
+            let previous = Arc::make_mut(&mut previous);
             previous.append(&mut state.generated);
             previous.truncate(staged.retained);
             if let Some(owner) = staged.owner.upgrade()
@@ -524,7 +516,7 @@ impl TextPrompt {
         );
         let kept = state.retain_kv(limit);
         state.generated.clear();
-        *previous = tokens;
+        *previous = Arc::new(tokens);
         previous[kept..].to_vec()
     }
 }
@@ -543,7 +535,7 @@ impl fmt::Debug for Session {
 struct TextPrefill {
     aligned_batches: bool,
     capture: Option<Box<prefix::Capture>>,
-    tokens: Vec<LlamaToken>,
+    tokens: Arc<Vec<LlamaToken>>,
     cursor: usize,
     batch: LlamaBatch<'static>,
     capacity: usize,
@@ -652,7 +644,7 @@ impl DecodeState {
     fn retain_kv(&mut self, limit: usize) -> usize {
         let kept = self.ctx_cell.with_dependent_mut(|_, ctx| {
             #[cfg(feature = "llama-dflash2")]
-            if matches!(ctx, DepCtx::DFlash2(_)) {
+            if matches!(ctx, DepCtx::Draft(_)) {
                 ctx.clear_kv_cache();
                 return 0;
             }
@@ -693,9 +685,10 @@ impl DecodeState {
         &mut self,
         id: SessionId,
         hooks: &HookBus,
-        tokens: Vec<LlamaToken>,
+        tokens: impl Into<Arc<Vec<LlamaToken>>>,
         capacity: u32,
     ) {
+        let tokens = tokens.into();
         if tokens.is_empty() {
             return;
         }
@@ -855,6 +848,16 @@ pub(crate) fn tokenize_chat_prompt(
 }
 
 impl Session {
+    #[cfg(test)]
+    pub(super) fn allocated_context(&self) -> u32 {
+        self.state
+            .lock()
+            .as_ref()
+            .unwrap()
+            .ctx_cell
+            .with_dependent(|_, ctx| ctx.n_ctx())
+    }
+
     fn advance_prefill(
         &self,
         cancel: &AtomicBool,
@@ -1005,7 +1008,7 @@ impl Session {
         // to pass.
         let effective_settings = self.settings.with_gen_spec_overrides(&gen_spec);
         #[cfg(feature = "llama-dflash2")]
-        let use_dflash = gen_spec.output_mode == crate::generation::OutputMode::Text
+        let use_draft = gen_spec.output_mode == crate::generation::OutputMode::Text
             && self.bundle.draft.is_some()
             && effective_settings.sampling.temperature == Some(0.0)
             && gen_spec.grammar.is_none()
@@ -1053,7 +1056,7 @@ impl Session {
             )
             && matches!(gen_spec.max_tokens, Some(4..=4096))
             && effective_settings.sampling.temperature == Some(0.0)
-            && self.settings.system.dflash2.is_none()
+            && !self.settings.system.has_draft()
             && self.initial_messages_dropped == 0
             && self.enabled_tool_names.is_none()
             && self.bundle.supports_prompt_lookup();
@@ -1081,7 +1084,7 @@ impl Session {
             puller.arm_enabled_tools(tools.clone());
         }
         #[cfg(feature = "llama-dflash2")]
-        puller.enable_dflash2(use_dflash);
+        puller.enable_draft(use_draft);
         Ok(puller)
     }
 
@@ -1242,7 +1245,7 @@ impl Session {
         #[cfg(feature = "llama-dflash2")]
         if self.bundle.draft.is_some() {
             return Err(ExecError::FeatureUnsupported(
-                "DFlash2 persistent KV snapshots",
+                "drafted persistent KV snapshots",
             ));
         }
         let guard = self.state.lock();
@@ -1318,7 +1321,7 @@ impl Session {
         #[cfg(feature = "llama-dflash2")]
         if self.bundle.draft.is_some() {
             return Err(ExecError::FeatureUnsupported(
-                "DFlash2 persistent KV snapshots",
+                "drafted persistent KV snapshots",
             ));
         }
         let mut guard = self.state.lock();
@@ -1823,7 +1826,7 @@ impl Session {
         }
         let prompt = TextPrompt {
             tools: tools.clone(),
-            prefilled: Mutex::new(previous),
+            prefilled: Mutex::new(Arc::new(previous)),
         };
         let suffix = prompt.retain_prefix(&mut state, full);
         let retained = state.cur_pos as usize;
@@ -1875,7 +1878,7 @@ impl Session {
         tools: Option<(Vec<crate::types::message::ToolSpec>, String)>,
         thinking: crate::generation::ThinkingMode,
         strict_request: Option<GenSpec>,
-        max_tokens: Option<usize>,
+        budget: crate::kv::ContextBudget,
         snapshot: Option<(&[u8], [u8; 32])>,
         spare: Option<SpareContext>,
         cancel: &AtomicBool,
@@ -1905,7 +1908,7 @@ impl Session {
             }
             #[cfg(feature = "llama-dflash2")]
             if bundle.draft.is_some() {
-                return Err(ExecError::FeatureUnsupported("strict DFlash2 request"));
+                return Err(ExecError::FeatureUnsupported("strict drafted request"));
             }
         }
         let enabled_tool_names: Option<std::collections::HashSet<String>> = tools
@@ -2007,6 +2010,10 @@ impl Session {
         }
 
         let ctx_size = context_size(&bundle, &settings);
+        let max_tokens = match budget {
+            crate::kv::ContextBudget::Fixed(limit) => limit.or(settings.stopping.max_tokens),
+            crate::kv::ContextBudget::Demand(limit) => Some(limit),
+        };
         let reserve = crate::session_rt::prompt::generation_reserve(ctx_size as usize, max_tokens);
         let ctx_limit = (ctx_size as usize).saturating_sub(reserve);
 
@@ -2031,7 +2038,7 @@ impl Session {
         let mut reuse = KvReuse::Cold;
         let eligible = strict_request.is_none()
             && !has_media
-            && settings.system.dflash2.is_none()
+            && !settings.system.has_draft()
             && (tools.is_none() || matches!(cache, Some(KvLoadSpec::Strict(_))));
         if !eligible {
             reuse = KvReuse::Miss(KvMiss::Unsupported);
@@ -2081,7 +2088,7 @@ impl Session {
         if strict_request.is_none() {
             tracing::info!(target:"pio::gen2::llama::prompt", len=prompt.len(), enable_thinking, "rendered chat prompt");
         }
-        let mut tokens_list = tokenize_chat_prompt(&bundle.model, &prompt)?;
+        let mut tokens_list = bundle.prompt_tokens(&prompt)?;
         ExecError::check_cancelled(cancel)?;
         if strict_request.is_none() {
             tracing::info!(target:"pio::gen2::llama::prompt", n_tokens=tokens_list.len(), "tokenized chat prompt");
@@ -2108,7 +2115,7 @@ impl Session {
                 let final_prompt = chat_template
                     .apply(messages.clone(), tools.clone(), Some(enable_thinking))
                     .map_err(ExecError::Other)?;
-                tokens_list = tokenize_chat_prompt(&bundle.model, &final_prompt)?;
+                tokens_list = bundle.prompt_tokens(&final_prompt)?;
             }
         }
         if !has_media && strict_request.is_none() {
@@ -2118,6 +2125,21 @@ impl Session {
         // A template rendering zero tokens would skip prefill and leave the
         // previous native logits row untouched. Never hand it a spare.
         let spare = spare.filter(|_| !tokens_list.is_empty());
+        let ctx_size = match budget {
+            crate::kv::ContextBudget::Demand(output)
+                if eligible && cache.is_none() && snapshot.is_none() && spare.is_none() =>
+            {
+                // Use a bounded set of allocation sizes across changing prompts.
+                // Rounding up preserves every requested token under the ceiling.
+                tokens_list
+                    .len()
+                    .checked_add(output)
+                    .and_then(|n| n.max(512).checked_next_power_of_two())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .map_or(ctx_size, |n| n.min(ctx_size))
+            }
+            _ => ctx_size,
+        };
         let (ctx_cell, batch_size) =
             SessionCtxCell::allocate(bundle.clone(), &backend, &settings, ctx_size, spare)?;
 
@@ -2338,7 +2360,7 @@ impl Session {
         if let Some(prompt) = &self.text_prompt
             && let Some(staged) = state.staged.take()
         {
-            let mut original = prompt.prefilled.lock().clone();
+            let mut original = prompt.prefilled.lock().as_ref().clone();
             original.extend_from_slice(&state.generated);
             let kept = state.retain_kv(staged.retained.min(original.len().saturating_sub(1)));
             if kept > 0 {
@@ -2455,6 +2477,7 @@ impl Session {
             check_rendered_context(remaining.len(), ctx_limit)?;
             *msgs = working;
             drop(msgs);
+            let remaining = Arc::new(remaining);
 
             if let Some(prompt) = &self.text_prompt {
                 *prompt.prefilled.lock() = remaining.clone();

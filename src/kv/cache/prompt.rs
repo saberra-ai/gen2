@@ -555,17 +555,18 @@ impl PromptCache {
         let policy = state.active().unwrap().clone();
         state.make_room(0, &policy);
         let start = Instant::now();
-        let mut buf = Vec::new();
         // Even a parent revoked during this copy occupies memory until release.
         let spare = policy
             .memory
             .saturating_sub(state.stats.memory_bytes)
             .saturating_sub(state.staging);
-        if size as u64 > spare || buf.try_reserve_exact(size).is_err() {
+        if size as u64 > spare {
             return request.finish(Budget);
         }
-        buf.resize(size, 0);
-        let written = write(&mut buf);
+        let Ok(mut buf) = super::codec::SnapshotBuffer::new(size) else {
+            return request.finish(Budget);
+        };
+        let written = write(buf.writable());
         let elapsed = start.elapsed();
         state.stats.copy_time += elapsed;
         let status = request.check(&state);
@@ -603,7 +604,7 @@ impl PromptCache {
             owner: request.cancel(),
             interrupts: self.cache.interrupts.clone(),
             started_at: request.started_at,
-            bytes: Bytes::from(buf),
+            bytes: buf.freeze(),
             source: Source::Prompt {
                 tokens: tokens as u64,
             },

@@ -222,3 +222,34 @@ mod tests {
         drop(rt.monitor_device(false).unwrap());
     }
 }
+
+/// Process energy sampled around a workload. Includes other threads in the
+/// host application. Unsupported systems and unavailable counters return None.
+#[derive(Debug, Clone, Copy)]
+pub struct ProcessEnergy(u64);
+
+impl ProcessEnergy {
+    pub fn sample() -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn gen2_process_energy_nj() -> u64;
+            }
+            // SAFETY: the shim takes no inputs and owns its rusage buffer.
+            let reading = unsafe { gen2_process_energy_nj() };
+            (reading != 0).then_some(Self(reading))
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    pub fn elapsed_microjoules(self) -> Option<u64> {
+        let delta = Self::sample()?.0.checked_sub(self.0)?;
+        (delta > 0).then(|| delta.div_ceil(1000))
+    }
+
+    pub fn microjoules_per_token(self, generated: u32) -> Option<f64> {
+        let count = std::num::NonZeroU32::new(generated)?;
+        Some(self.elapsed_microjoules()? as f64 / f64::from(count.get()))
+    }
+}

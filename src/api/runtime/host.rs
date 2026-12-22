@@ -2,7 +2,7 @@ mod device;
 use super::{Error, Result, Runtime};
 use crate::memory::MemoryGovernor;
 pub use crate::memory::MemoryPressureLevel as Pressure;
-pub use device::{DeviceMonitor, DeviceStatus};
+pub use device::{DeviceMonitor, DeviceStatus, ProcessEnergy};
 use serde::Serialize;
 use std::{
     sync::Mutex,
@@ -431,11 +431,6 @@ impl Runtime {
     /// Suspend scoped snapshots under constrained pressure. Under severe pressure
     /// also unload idle models. Call from a worker. Returns the model count.
     pub fn trim_idle(&self) -> Result<usize> {
-        let _lock = self
-            .inner
-            .admission
-            .lock()
-            .map_err(|_| Error::Load("admission lock poisoned".into()))?;
         let pressure = self.inner.governor().pressure();
         if pressure >= Pressure::Constrained {
             self.inner.kv_cache.suspend();
@@ -443,9 +438,10 @@ impl Runtime {
         if pressure < Pressure::Severe {
             return Ok(0);
         }
+        let mut admission = self.start_load(super::LoadKey::Independent, || Ok(()))?;
         let mut count = 0;
         while let Some(victim) = self.least_recently_used(None) {
-            victim.unload()?;
+            admission.unload(&victim, || true)?;
             self.inner
                 .evictions
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

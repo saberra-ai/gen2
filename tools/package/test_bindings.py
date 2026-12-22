@@ -16,7 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def verify(app, library):
+def verify(app, library, out=None):
     builder = [sys.executable, ROOT / "tools/package/bindings.py", "--out"]
     bad = subprocess.run([*builder, app, "--library", __file__], capture_output=True)
     if bad.returncode != 2 or b"Gen2 ABI v1" not in bad.stderr or list(app.iterdir()):
@@ -24,8 +24,8 @@ def verify(app, library):
 
     builder = [*builder[:-1], "--target", "all", "--out"]
     dist = app / "dist"
-    for out in (dist, app / "repeat"):
-        subprocess.run([*builder, out, "--library", library], check=True)
+    for build_dir in (dist, app / "repeat"):
+        subprocess.run([*builder, build_dir, "--library", library], check=True)
     wheel, = dist.glob("*.whl")
     package, = dist.glob("*.tgz")
     sdk, = dist.glob("gen2-ffi-*.tar.gz")
@@ -64,7 +64,7 @@ def verify(app, library):
         subprocess.run([app / f"consumer-{lang}"], cwd=app, check=True, timeout=60)
 
     env = dict(os.environ, CC=str(app / "absent-compiler"), npm_config_cache=str(app / "cache"))
-    for key in ("GEN2_LIBRARY", "PYTHONPATH", "NODE_PATH"):
+    for key in ("GEN2_LIBRARY", "PYTHONPATH", "NODE_PATH", "DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH"):
         env.pop(key, None)
     if env.get("PIO_TEST_MODEL"):
         env["PIO_TEST_MODEL"] = str(Path(env["PIO_TEST_MODEL"]).resolve(strict=True))
@@ -75,18 +75,24 @@ def verify(app, library):
     python = app / "venv/bin/python"
     run(sys.executable, "-I", "-m", "venv", "venv")
     run(python, "-I", "-m", "pip", "install", "--no-index", "--no-deps", wheel)
-    run(python, "-I", ROOT / "bindings/gen2-python/tests/bundled.py", library)
     (app / "package.json").write_text('{"private":true}\n')
     shutil.copyfile(ROOT / "bindings/gen2-node/tests/bundled.mjs", app / "bundled.mjs")
     run("npm", "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
         "--no-update-notifier", package)
-    run("node", "bundled.mjs", library)
+    for attempt in range(2 if env.get("PIO_TEST_MODEL") else 1):
+        if attempt:
+            print("Checking answers again after process restart", flush=True)
+        run(python, "-I", ROOT / "bindings/gen2-python/tests/bundled.py", library)
+        run("node", "bundled.mjs", library)
+    if out:
+        shutil.copytree(dist, out)
     print("Passed reproducible builds, offline installs, native loading and overrides")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True)
+    parser.add_argument("--out", type=Path, help="Copy verified artifacts to a new directory")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        verify(Path(temp), args.library.resolve(strict=True))
+        verify(Path(temp), args.library.resolve(strict=True), args.out)

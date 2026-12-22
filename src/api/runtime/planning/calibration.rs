@@ -64,7 +64,7 @@ impl super::Selection {
         concurrent: usize,
     ) -> Option<crate::planning::CalibrationVariant> {
         let system = &self.settings.system;
-        if system.dflash2.is_some() {
+        if system.has_draft() {
             return None;
         }
         Some(crate::planning::CalibrationVariant {
@@ -136,6 +136,7 @@ impl Request {
         let mut settings = self.variant_settings(a);
         settings.system.ctx_size = Some(memory.context_tokens);
         settings.system.dflash2 = None;
+        settings.system.draft = None;
         Ok(CalibrationKey {
             environment: fingerprint((
                 if option_env!("GEN2_FIXED_REPACK").is_some() {
@@ -160,7 +161,11 @@ impl Request {
                 cfg!(feature = "llama-dflash2"),
             ))?,
             workload: fingerprint((
-                "gen2.workload.v3",
+                if self.runtime.dynamic_kv() {
+                    "gen2.workload.v3.dynamic_kv"
+                } else {
+                    "gen2.workload.v3"
+                },
                 self.runtime.prefill_policy(),
                 scope.workload,
                 req.task,
@@ -396,7 +401,7 @@ impl Request {
             ));
         }
         let plan = self.plan()?;
-        if plan.selected.binding.draft.is_some() {
+        if plan.selected.binding.draft_width.is_some() {
             return Err(Error::InvalidRequest(
                 "draft calibration is unsupported".into(),
             ));

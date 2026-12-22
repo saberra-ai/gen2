@@ -450,6 +450,19 @@ class Qualification(unittest.TestCase):
             row["heap"]["bytes_allocated"] += 4096 * row.get("cycle", 0)
         self.assertEqual(run(rows, require_heap=True)["status"], "smoke")
 
+    def test_fixed_per_cycle_leak_caught_before_hourly_windows(self):
+        rows = [checkpoint(i) for i in range(9)] + [checkpoint(8, final=True)]
+        for row in rows:
+            cycle = row.get("cycle", 0)
+            n = cycle if cycle <= 6 else 0
+            row["heap"] = dict(blocks_in_use=1000 + 7 * n,
+                               bytes_in_use=32000 + 112 * n, bytes_allocated=65536)
+        with self.assertRaisesRegex(ValueError, "cycles 1-6: .*7 blocks and .*112 bytes"):
+            run(rows, require_heap=True)
+        # A transient staircase with a plateau is not fixed-rate growth.
+        rows[4]["heap"] = rows[3]["heap"].copy()
+        self.assertEqual(run(rows, require_heap=True)["status"], "smoke")
+
     def test_slow_descriptor_leak_cannot_qualify(self):
         cycles = RELEASE_MS // MAX_GAP_MS
         rows = [checkpoint(i) for i in range(cycles + 1)]

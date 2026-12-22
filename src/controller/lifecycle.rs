@@ -235,7 +235,7 @@ pub(super) fn start_ephemeral(
         },
         &cancel,
         cooperative,
-        gen_spec.max_tokens,
+        crate::kv::ContextBudget::Fixed(gen_spec.max_tokens),
         #[cfg(feature = "backend-llamacpp")]
         None,
         #[cfg(feature = "backend-llamacpp")]

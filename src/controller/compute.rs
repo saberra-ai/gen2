@@ -26,6 +26,20 @@ struct Waiter {
 }
 
 impl Device {
+    pub(super) fn acquire_image(
+        self: &Arc<Self>,
+        cancel: &crate::image::ImageCanceller,
+    ) -> Result<Permit, crate::image::ImageError> {
+        let mut client = Client::new(self.clone());
+        while !cancel.is_cancelled() {
+            if let Some(permit) = client.try_acquire(Priority::Background) {
+                return Ok(permit);
+            }
+            thread::park_timeout(client.wait_timeout(Duration::from_millis(10)));
+        }
+        Err(crate::image::ImageError::Cancelled)
+    }
+
     #[cfg(any(feature = "backend-llamacpp", test))]
     pub(crate) fn acquire_utility(self: &Arc<Self>) -> Permit {
         let mut client = Client::new(self.clone());

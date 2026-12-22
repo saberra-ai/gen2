@@ -208,6 +208,18 @@ impl Slot {
             .ok()
     }
 
+    pub(crate) fn context_budget(&self, max_tokens: Option<usize>) -> crate::kv::ContextBudget {
+        if let Some(output) = max_tokens
+            && output > 0
+            && self.clock.schedule.get().is_some_and(|plan| {
+                plan.one_shot && plan.context_policy == Some(super::ContextPolicy::DemandSized)
+            })
+        {
+            return crate::kv::ContextBudget::Demand(output);
+        }
+        crate::kv::ContextBudget::Fixed(max_tokens)
+    }
+
     pub(crate) fn one_shot(&self) -> bool {
         self.clock.schedule.get().is_some_and(|plan| plan.one_shot)
     }
@@ -337,6 +349,13 @@ impl Slot {
             .clock
             .emergency_action
             .set(super::EmergencyAction::CancelledBackground);
+    }
+
+    pub(crate) fn paused(&self) -> bool {
+        self.clock
+            .priority
+            .get()
+            .is_some_and(super::PriorityHandle::is_paused)
     }
 
     pub(crate) fn priority(&self) -> Option<crate::Priority> {

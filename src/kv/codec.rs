@@ -83,6 +83,45 @@ fn frame(meta: KvMeta, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Large transient snapshots should release their pages on eviction without
+/// leaving variable-size holes in the allocator used for smaller requests.
+pub(super) enum SnapshotBuffer {
+    Heap(Vec<u8>),
+    #[cfg(all(unix, feature = "backend-llamacpp"))]
+    Mapped(memmap2::MmapMut),
+}
+
+impl SnapshotBuffer {
+    pub(super) fn new(len: usize) -> std::io::Result<Self> {
+        #[cfg(all(unix, feature = "backend-llamacpp"))]
+        if mapped(len) {
+            return memmap2::MmapMut::map_anon(len).map(Self::Mapped);
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(std::io::Error::other)?;
+        bytes.resize(len, 0);
+        Ok(Self::Heap(bytes))
+    }
+
+    pub(super) fn writable(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(bytes) => bytes,
+            #[cfg(all(unix, feature = "backend-llamacpp"))]
+            Self::Mapped(map) => map,
+        }
+    }
+
+    pub(super) fn freeze(self) -> Bytes {
+        match self {
+            Self::Heap(bytes) => Bytes::from(bytes),
+            #[cfg(all(unix, feature = "backend-llamacpp"))]
+            Self::Mapped(map) => Bytes::from_owner(map),
+        }
+    }
+}
+
 pub(crate) fn capture_peak(size: usize) -> u64 {
     let payload = size as u64;
     let copies = if mapped(size) { 1 } else { 2 };
@@ -175,7 +214,9 @@ pub fn write_to_path(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         .tempfile_in(dir)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|e| e.error)?;
+    // Close the writer before exposing the file to competing replacements.
+    // A live handle on the published destination can deny renames on Windows.
+    temp.into_temp_path().persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -187,12 +228,10 @@ pub fn read_limited(path: &Path, limit: u64) -> anyhow::Result<Bytes> {
         "KV file exceeds budget"
     );
     let len = usize::try_from(meta.len())?;
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(len)?;
-    buf.resize(len, 0);
-    f.read_exact(&mut buf)?;
+    let mut buf = SnapshotBuffer::new(len)?;
+    f.read_exact(buf.writable())?;
     anyhow::ensure!(f.read(&mut [0])? == 0, "KV file changed during read");
-    Ok(Bytes::from(buf))
+    Ok(buf.freeze())
 }
 
 pub fn read_from_path(path: &Path) -> anyhow::Result<Bytes> {
@@ -287,9 +326,9 @@ mod tests {
         };
         let payload = b"abc";
         let blob = build_blob(meta, payload).unwrap();
-        let tmp = NamedTempFile::new().unwrap();
-        write_to_path(tmp.path(), &blob).unwrap();
-        let back = read_from_path(tmp.path()).unwrap();
+        let tmp = NamedTempFile::new().unwrap().into_temp_path();
+        write_to_path(&tmp, &blob).unwrap();
+        let back = read_from_path(&tmp).unwrap();
         assert_eq!(&back[..], &blob[..]);
     }
 

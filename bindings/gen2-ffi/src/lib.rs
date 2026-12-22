@@ -237,6 +237,8 @@ impl EventQueue {
 struct TextEvent<'a> {
     text: &'a str,
 }
+const FIRST_AUDIO_SAMPLES: usize = 256;
+
 #[derive(serde::Serialize)]
 struct AudioEvent<'a> {
     speech: &'a [f32],
@@ -323,7 +325,8 @@ impl Worker {
                 {
                     return Ok(());
                 }
-                let mut stream = turn.stream()?;
+                let mut stream = turn.stream()?.without_collected_speech();
+                let mut first_audio = true;
                 for e in stream.by_ref() {
                     match e? {
                         Event::TextDelta(text) => {
@@ -333,7 +336,17 @@ impl Worker {
                             }
                         }
                         Event::SpeechDelta(chunk) => {
-                            for speech in chunk.samples.chunks(4096) {
+                            // Deliver the first ~10 ms promptly, then amortize event overhead.
+                            let mut rest = chunk.samples.as_slice();
+                            while !rest.is_empty() {
+                                let limit = if first_audio {
+                                    FIRST_AUDIO_SAMPLES
+                                } else {
+                                    4096
+                                };
+                                let (speech, tail) = rest.split_at(rest.len().min(limit));
+                                rest = tail;
+                                first_audio = false;
                                 let part = AudioEvent {
                                     speech,
                                     sample_rate: chunk.sample_rate,
@@ -1002,6 +1015,37 @@ mod tests {
         });
         parked.recv().unwrap();
         result
+    }
+
+    #[test]
+    #[ignore = "timing probe for first speech event"]
+    fn compare_first_audio_encoding() {
+        use std::time::Instant;
+        let samples: Vec<f32> = (0..4096).map(|i| (i as f32 * 0.01).sin()).collect();
+        let mut times = [vec![], vec![]];
+        for round in 0..1010 {
+            for index in [round % 2, 1 - round % 2] {
+                let size = [4096, FIRST_AUDIO_SAMPLES][index];
+                let start = Instant::now();
+                let event = serde_json::to_string(&AudioEvent {
+                    speech: &samples[..size],
+                    sample_rate: 24000,
+                })
+                .unwrap();
+                let elapsed = start.elapsed();
+                std::hint::black_box(event);
+                if round >= 10 {
+                    times[index].push(elapsed);
+                }
+            }
+        }
+        for (size, mut sample) in [4096, FIRST_AUDIO_SAMPLES].into_iter().zip(times) {
+            sample.sort();
+            eprintln!(
+                "{size} samples median {:?}, p95 {:?}",
+                sample[499], sample[949]
+            );
+        }
     }
 
     #[test]

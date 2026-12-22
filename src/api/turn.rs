@@ -225,7 +225,7 @@ impl GenerationOptions {
         let request = request.unwrap_or_else(|| {
             if invocation == Invocation::OneShot(Delivery::Complete)
                 && !lookup
-                && !model.loaded().draft_configured
+                && model.loaded().draft_mode == crate::planning::Speculation::Off
                 && model.loaded().header.is_some()
                 && !model.loaded().cpu_only()
                 && runtime.automatic_prefill()
@@ -240,10 +240,16 @@ impl GenerationOptions {
             && !matches!(request, PrefillRequest::Calibrated(r, _) if r.residency_generation != residency_generation)
             && (matches!(request, PrefillRequest::Fixed(_))
                 || (!requires_restore && self.max_tokens.is_some_and(|n| n > 0)));
-        let candidate = (enabled || lookup)
+        let demand = one_shot
+            && !checked
+            && !lookup
+            && runtime.dynamic_kv()
+            && self.max_tokens.is_some_and(|n| n > 0)
+            && model.loaded().can_reuse_text_context();
+        let candidate = (enabled || lookup || demand)
             && cfg!(feature = "backend-llamacpp")
             && model.loaded().source.is_local()
-            && !model.loaded().draft_configured;
+            && model.loaded().draft_mode == crate::planning::Speculation::Off;
         let spec = ((prefill || candidate) && !(checked && lookup) && text_input()).then(|| {
             let mut spec = model.engine().default_gen_spec();
             self.apply_to(&mut spec);
@@ -266,6 +272,9 @@ impl GenerationOptions {
             };
             plan = plan.for_generation(enabled, candidate && plain, greedy, delivery);
             plan.checked_json = checked;
+            if demand && candidate && plain {
+                plan.context_policy = Some(crate::planning::ContextPolicy::DemandSized);
+            }
             #[cfg(feature = "backend-llamacpp")]
             if plan.context_policy == Some(crate::planning::ContextPolicy::TryReuse) {
                 use crate::planning::GenerationContext;
@@ -714,14 +723,17 @@ impl<'a> Turn<'a> {
     ) -> Option<crate::planning::DraftPlan> {
         use crate::planning::DraftReason;
         let policy = self.draft_policy.as_ref()?;
-        let refusal = if !self.model.loaded().draft_configured {
+        let mode = self.model.loaded().draft_mode;
+        let refusal = if mode == crate::planning::Speculation::Off {
             Some(DraftReason::NoPair)
         } else if matches!(
             spec.speculative,
             Some(crate::backend::common::speculative::SpeculativeMode::Off)
         ) {
             Some(DraftReason::ExplicitOff)
-        } else if microphone
+        } else if matches!(policy, DraftPolicy::Trial(requested)
+            if *requested != crate::planning::Speculation::Off && *requested != mode)
+            || microphone
             || !self.ordinary_text(spec)
             || (requires_restore && !matches!(policy, DraftPolicy::Estimated { review: None, .. }))
             || matches!(policy, DraftPolicy::Estimated { review: Some(r), .. }
@@ -738,7 +750,12 @@ impl<'a> Turn<'a> {
                 crate::planning::DraftPlan::trial(*choice, host, self.options.max_tokens, refusal)
             }
             DraftPolicy::Estimated { costs, review } => {
-                costs.plan(host, spec.max_tokens, refusal, review.as_deref().copied())
+                let mut plan =
+                    costs.plan(host, spec.max_tokens, refusal, review.as_deref().copied());
+                if plan.choice != crate::planning::Speculation::Off {
+                    plan.choice = mode;
+                }
+                plan
             }
         })
     }
@@ -819,7 +836,7 @@ impl<'a> Turn<'a> {
             || schedule.check_calibration(&base).is_err()
             || !crate::planning::RetainedInput::eligible(&plan, &schedule)
             || self.draft_policy.is_some()
-            || self.model.loaded().draft_configured
+            || self.model.loaded().draft_mode != crate::planning::Speculation::Off
             || self.system_override.is_some()
             || !self.ordinary_text(&self.generation_spec())
             || !self
@@ -1238,7 +1255,7 @@ impl<'a> Turn<'a> {
                 .set(policy);
         }
         if let Some(plan) = draft
-            && (clock.is_some() || plan.choice == crate::planning::Speculation::DFlash2)
+            && (clock.is_some() || plan.choice != crate::planning::Speculation::Off)
         {
             let _ = clock
                 .get_or_insert_with(Arc::default)
@@ -2627,6 +2644,48 @@ mod tests {
         );
         assert_eq!(peer.count("start_session"), 1);
         assert_eq!(session.len(), 2);
+    }
+
+    #[test]
+    fn explicit_pause_preserves_a_turn_across_foreground_work() {
+        let first = Gate::new();
+        let later = Gate::new();
+        let model = Runtime::scripted(Script::new().turns([
+            vec![
+                Step::Hold(first.clone()),
+                Step::token("a"),
+                Step::Hold(later.clone()),
+                Step::token("b"),
+                Step::eos(),
+            ],
+            vec![Step::token("other"), Step::eos()],
+        ]));
+        let request = model.generate("chat");
+        let handle = request.priority_handle();
+        let stream = request.stream().unwrap();
+        assert!(first.wait_until_reached());
+        handle.pause();
+        handle.set(crate::Priority::Foreground);
+        first.open();
+        assert_eq!(model.generate("urgent").text().unwrap(), "other");
+        assert!(!later.is_reached());
+        handle.resume();
+        assert!(later.wait_until_reached());
+        later.open();
+        assert_eq!(stream.finish().unwrap().text(), "ab");
+    }
+
+    #[test]
+    fn explicit_pause_does_not_block_queued_cancellation() {
+        let model = Runtime::scripted(Script::new().say(["unused"]));
+        let mut session = Session::new();
+        let request = model.turn(&mut session).user("queued");
+        let handle = request.priority_handle();
+        handle.pause();
+        let stream = request.stream().unwrap();
+        stream.canceller().cancel();
+        let result = stream.finish();
+        assert!(result.is_err() || result.unwrap().text().is_empty());
     }
 
     #[test]

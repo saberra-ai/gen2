@@ -420,7 +420,6 @@ impl Script {
         self
     }
 
-    #[cfg(feature = "backend-llamacpp")]
     pub(crate) fn block_next_unload(&self, gate: Arc<Gate>) {
         self.inner.lock().unwrap().unload_gate = Some(gate);
     }

@@ -94,15 +94,19 @@ pub(crate) use timing::ContextLease;
 pub use timing::{ControllerClock, ControllerTiming, GpuPermitStats, YieldStats};
 pub(crate) use timing::{Slot, YieldReason};
 mod selection;
+pub use crate::api::runtime::RuntimeMetrics;
 pub use crate::api::runtime::host::{
-    DeviceMonitor, DeviceStatus, HostSignals, HostState, Pressure, Thermal,
+    DeviceMonitor, DeviceStatus, HostSignals, HostState, Pressure, ProcessEnergy, Thermal,
 };
 pub use crate::api::runtime::planning::{
     CalibrationScope, CalibrationTrial, Candidate, CatalogIndex, Degradation, DegradationPolicy,
-    IdleRelease, LoadAttempt, LoadPlan, LoadReport, LoadStatus, ModelPrewarm, Request,
-    TrialOutcome, TrialSkip,
+    IdleRelease, LoadAttempt, LoadPlan, LoadReport, LoadStatus, ModelDescriptor, ModelPrewarm,
+    Request, TrialOutcome, TrialSkip,
 };
 pub use crate::api::runtime::resident::{ResidentEstimate, ResidentPlan};
+pub use crate::api::runtime::route::{
+    LocalRouter, LocalVariant, RouteEstimate, RouteSnapshot, RoutedReply,
+};
 pub use report::{
     EmergencyAction, ExecutionAnalysis, ExecutionReceipt, ExecutionReport, LoadCommit, LoadId,
     LoadTrace, Outcome, RequestId, TurnPlan,
@@ -176,7 +180,7 @@ impl AdmissionRefusal {
         };
         Self {
             preview: single.and_then(|candidate| candidate.admission.clone()),
-            missing_draft: single.is_some_and(|a| a.speculation == Speculation::DFlash2)
+            missing_draft: single.is_some_and(|a| a.speculation != Speculation::Off)
                 && reasons.contains(&Reason::MissingArtifact),
             reasons,
         }
@@ -238,7 +242,7 @@ impl fmt::Display for AdmissionRefusal {
         }
         write!(f, "model admission denied: {:?}", self.reasons)?;
         if self.missing_draft {
-            f.write_str(", cannot read the configured DFlash2 draft")?;
+            f.write_str(", cannot read the configured external draft")?;
         }
         if let Some(admission) = &self.preview {
             let m = &admission.snapshot.memory;
@@ -289,10 +293,7 @@ impl LoadSnapshot {
             already_resident: false,
             committed_mb: ledger.total_mb,
             quota_mb: governor.budgets().inference_resident_mb,
-            process_mb: governor
-                .snapshot()
-                .estimated_process_mb
-                .saturating_add(ledger.loading_mb),
+            process_mb: ledger.process_mb(governor),
             process_limit_mb: governor.budgets().process_soft_limit_mb,
             pressure_allows: governor.model_load_conditions(0).pressure_allows,
         }

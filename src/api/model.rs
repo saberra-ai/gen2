@@ -206,6 +206,20 @@ impl Model {
         }
     }
 
+    /// Release external draft weights while keeping the target resident.
+    ///
+    /// Returns false for embedded heads, already released drafts and drafts
+    /// pinned by live contexts. The admission reservation is retained. The
+    /// next context reloads the same draft and rejects changed files.
+    #[cfg(feature = "llama-dflash2")]
+    pub fn release_idle_draft(&self) -> crate::Result<bool> {
+        let (resp, rx) = std::sync::mpsc::channel();
+        self.engine()
+            .controller()
+            .send_checked(crate::controller::ControllerCmd::ReleaseIdleDraft { resp })?;
+        rx.recv().map_err(|_| crate::Error::ControllerGone)
+    }
+
     /// What this model can be asked to do.
     pub fn capabilities(&self) -> ModelCapabilities {
         let engine = self.engine();

@@ -125,6 +125,13 @@ def npm_package(stage, library, notices):
     return (stage / f"{stem}.tgz").rename(stage / f"{stem}-{sys.platform}-{cpu}.tgz")
 
 
+def distribution_notices(native_package):
+    notices = ["THIRD_PARTY_NOTICES", "licenses/laya-Apache-2.0.txt", "assets/bark/LICENSE",
+               "assets/bark/NUMPY-LICENSE", "vendor/LICENSE-MIT.llama-cpp-rs"]
+    notices.extend(str((SYS / "llama.cpp" / name).relative_to(ROOT)) for name in native_package.NOTICES)
+    return notices
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True, help="Trusted gen2-ffi shared library")
@@ -136,15 +143,13 @@ def main():
         parser.error("Build on macOS or Linux")
     if not args.library.is_file():
         parser.error(f"Missing library: {args.library}")
-    notices = ["THIRD_PARTY_NOTICES", "licenses/laya-Apache-2.0.txt", "assets/bark/LICENSE",
-               "assets/bark/NUMPY-LICENSE", "vendor/LICENSE-MIT.llama-cpp-rs"]
     if args.native and args.target != "all":
         parser.error("--native requires --target all")
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(SYS))
     import native_package
 
-    notices.extend(str((SYS / "llama.cpp" / name).relative_to(ROOT)) for name in native_package.NOTICES)
+    notices = distribution_notices(native_package)
 
     # Check exactly the bytes we bundle with the same ABI negotiation used at runtime.
     sys.path.insert(0, str(PYTHON / "src"))

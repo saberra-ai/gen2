@@ -34,6 +34,12 @@ use super::facade::SessionId;
 pub trait Backend: std::fmt::Debug {
     fn backend_name(&self) -> &'static str;
 
+    /// Rust plugin contract implemented by this backend. Existing plugins
+    /// default to v1. The controller checks this before loading weights.
+    fn backend_contract_version(&self) -> u32 {
+        1
+    }
+
     fn load_model(&self, req: LoadRequest) -> Result<(), ExecError>;
     fn reload_model(&self) -> Result<(), ExecError>;
     fn unload_model(&self);

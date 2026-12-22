@@ -292,7 +292,10 @@ impl PromptHint {
             return DeadlineExceeded;
         }
         let model = self.model.loaded();
-        if !model.source.is_local() || !model.is_resident() || model.draft_configured {
+        if !model.source.is_local()
+            || !model.is_resident()
+            || model.draft_mode != crate::planning::Speculation::Off
+        {
             return Ineligible;
         }
         if matches!(input, PromptInput::Opening | PromptInput::Message(_))

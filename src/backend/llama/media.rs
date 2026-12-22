@@ -70,9 +70,7 @@ pub(super) fn tokenize(
         .into_iter()
         .map(|part| match part {
             MessageChunk::ImageUrl { image_url } => {
-                let path = validate_image_path(&image_url.url)?;
-                let bitmap = MtmdBitmap::from_file(ctx, &path, false)
-                    .map_err(|err| ExecError::Other(err.into()))?;
+                let bitmap = prepare_image(ctx, &image_url.url)?;
                 Ok(Attachment::Bitmap(bitmap))
             }
             MessageChunk::AudioPcm { samples } => {
@@ -202,4 +200,71 @@ fn prepare_video(ctx: &MtmdContext, video: &Video) -> Result<MtmdVideoBitmap, Ex
     }
 
     MtmdVideoBitmap::new(ctx, parts).map_err(|err| ExecError::Other(err.into()))
+}
+
+fn prepare_image(ctx: &MtmdContext, source: &str) -> Result<MtmdBitmap, ExecError> {
+    let (path, bytes) = crate::session_rt::media_util::image_input(source)?;
+    match bytes {
+        Some(data) => MtmdBitmap::from_buffer(ctx, &data, false),
+        None => MtmdBitmap::from_file(ctx, &path, false),
+    }
+    .map_err(|err| ExecError::Other(err.into()))
+}
+
+#[test]
+#[ignore = "requires GEN2_LFM3_FIXTURES"]
+fn compare_bitmap_inputs() {
+    use llama_cpp_2::{
+        model::LlamaModel,
+        mtmd::{MtmdContextParams, mtmd_default_marker},
+    };
+    use std::{path::PathBuf, time::Instant};
+    let root = PathBuf::from(std::env::var_os("GEN2_LFM3_FIXTURES").unwrap());
+    let file = "LFM3-Omni-2B-Q4_K_M.gguf";
+    let backend = super::engine::get_backend().unwrap();
+    let model = LlamaModel::load_from_file(
+        &backend,
+        root.join(file),
+        &super::loader::weight_params(Some(0)).unwrap(),
+    )
+    .unwrap();
+    let projector = root.join(format!("mmproj-{file}"));
+    let mtmd = MtmdContext::init_from_file(
+        projector.to_str().unwrap(),
+        &model,
+        &MtmdContextParams {
+            use_gpu: false,
+            print_timings: false,
+            n_threads: 4,
+            media_marker: CString::new(mtmd_default_marker().to_string()).unwrap(),
+            image_min_tokens: -1,
+            image_max_tokens: -1,
+        },
+    )
+    .unwrap();
+    let image = root.join("red.png");
+    let source = image.to_str().unwrap();
+    let reference = MtmdBitmap::from_file(&mtmd, source, false).unwrap();
+    assert!(!reference.data().is_empty());
+    let mut times = [vec![], vec![]];
+    for round in 0..210 {
+        for index in [round % 2, 1 - round % 2] {
+            let start = Instant::now();
+            let bitmap = if index == 0 {
+                let path = validate_image_path(source).unwrap();
+                MtmdBitmap::from_file(&mtmd, &path, false).unwrap()
+            } else {
+                prepare_image(&mtmd, source).unwrap()
+            };
+            let elapsed = start.elapsed();
+            assert_eq!(reference.data(), bitmap.data());
+            if round >= 10 {
+                times[index].push(elapsed);
+            }
+        }
+    }
+    for (name, mut sample) in ["path", "snapshot"].into_iter().zip(times) {
+        sample.sort();
+        eprintln!("{name} median {:?}, p95 {:?}", sample[99], sample[189]);
+    }
 }

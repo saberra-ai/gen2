@@ -110,6 +110,44 @@ fn wait_idle(model: &ImageModel) {
 }
 
 #[test]
+fn multimodal_permit_arbitrates_images_text_and_cancelled_waiters() {
+    let rt = Runtime::builder()
+        .resident_memory_budget_mb(1024)
+        .gpu_permit_scope(crate::planning::GpuPermitScope::Multimodal)
+        .build()
+        .unwrap();
+    let (state, started) = blocking();
+    let active = rt.scripted_image_in(plan(100), factory(&state)).unwrap();
+    let queued_state = Arc::new(State::default());
+    let queued = rt
+        .scripted_image_in(plan(100), factory(&queued_state))
+        .unwrap();
+    let text = rt.scripted_in(Script::new().on_gpu().say(["done"]), 100);
+    let job = active.generate("active").size(32, 32).stream().unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let cancel = queued.generate("queued").size(32, 32);
+    let flag = cancel.canceller();
+    let pending = cancel.stream().unwrap();
+    let worker = std::thread::spawn(move || text.generate("text").text());
+    let end = Instant::now() + Duration::from_secs(5);
+    while rt.gpu_permit_stats().unwrap().waiters != 2 && Instant::now() < end {
+        std::thread::yield_now();
+    }
+    let stats = rt.gpu_permit_stats().unwrap();
+    flag.cancel();
+    wait_idle(&queued);
+    let withdrawn = rt.gpu_permit_stats().unwrap();
+    release(&state);
+    job.finish().unwrap();
+    assert_eq!(worker.join().unwrap().unwrap(), "done");
+    assert_eq!((stats.waiters, stats.grants), (2, 1));
+    assert_eq!((withdrawn.withdrawals, withdrawn.waiters), (1, 1));
+    assert!(pending.finish().is_err());
+    assert!(queued_state.requests.lock().unwrap().is_empty());
+    assert!(!rt.gpu_permit_stats().unwrap().busy);
+}
+
+#[test]
 fn chat_and_image_models_share_lru_admission_and_restore_the_same_handles() {
     let runtime = Runtime::builder()
         .resident_memory_budget_mb(1000)
@@ -379,11 +417,11 @@ fn changed_components_are_rejected_on_reload_and_memory_plan_is_bounded() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("component");
     std::fs::write(&file, b"weights").unwrap();
-    let (_, files) = ImageBundle::qwen_image_2_1_turbo(&file, &file, &file)
-        .verify()
-        .unwrap();
+    let bundle = ImageBundle::qwen_image_2_1_turbo(&file, &file, &file);
+    let (_, files) = bundle.clone().verify().unwrap();
     let options = ImageLoadOptions::new("library");
-    let plan = options.plan(&files).unwrap();
+    let plan = options.memory_plan(&bundle).unwrap();
+    assert_eq!(plan, options.plan(&files).unwrap());
     assert_eq!(plan.total_mb, plan.weights_mb + plan.working_mb);
     std::fs::write(&file, b"changed component").unwrap();
     assert!(matches!(

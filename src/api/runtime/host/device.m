@@ -33,3 +33,20 @@ void gen2_read_power(int *thermal, int *saving, int *battery, int *pressure) {
 #endif
     }
 }
+
+#if TARGET_OS_OSX
+#include <libproc.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+// Darwin accounts energy for the whole process. It is a delta counter,
+// so collect both snapshots on the same side of the process boundary.
+uint64_t gen2_process_energy_nj(void) {
+#if defined(RUSAGE_INFO_V6)
+    struct rusage_info_v6 info = {0};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&info) == 0)
+        return info.ri_energy_nj;
+#endif
+    return 0;
+}
+#endif

@@ -33,12 +33,26 @@ impl Default for Scheduling {
 
 impl Scheduling {
     pub(crate) fn take_utility_worker(&mut self) -> Option<crate::utilities::UtilityWorker> {
-        if self.scope != GpuPermitScope::GenerationAndRetrieval {
+        if !matches!(
+            self.scope,
+            GpuPermitScope::GenerationAndRetrieval | GpuPermitScope::Multimodal
+        ) {
             return None;
         }
         self.gpu
             .take()
             .map(crate::utilities::UtilityWorker::spawn_on)
+    }
+
+    pub(crate) fn image_permit(
+        &self,
+        cancel: &crate::image::ImageCanceller,
+    ) -> Result<Option<super::compute::Permit>, crate::image::ImageError> {
+        self.gpu
+            .as_ref()
+            .filter(|_| self.scope == GpuPermitScope::Multimodal)
+            .map(|device| device.acquire_image(cancel))
+            .transpose()
     }
 
     pub(crate) fn gpu_permit_stats(&self) -> Option<crate::planning::GpuPermitStats> {
@@ -338,12 +352,27 @@ impl Envelope {
     }
 
     pub fn ready(&self, background_allowed: bool) -> bool {
-        background_allowed
-            || !self.background()
-            || matches!(&self.cmd,
-            ControllerCmd::RunTurn { cancel, start_before, .. }
-                if cancel.load(std::sync::atomic::Ordering::Acquire)
-                    || start_before.is_some_and(|deadline| Instant::now() >= deadline))
+        if let ControllerCmd::RunTurn {
+            cancel,
+            start_before,
+            clock,
+            ..
+        } = &self.cmd
+        {
+            if cancel.load(std::sync::atomic::Ordering::Acquire)
+                || start_before.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return true;
+            }
+            if clock
+                .as_ref()
+                .and_then(|c| c.priority.get())
+                .is_some_and(crate::planning::PriorityHandle::is_paused)
+            {
+                return false;
+            }
+        }
+        background_allowed || !self.background()
     }
 
     pub fn foreground_head_start_elapsed(&self) -> bool {

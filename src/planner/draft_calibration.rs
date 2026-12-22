@@ -47,6 +47,7 @@ struct DraftObservation {
 pub struct DraftCalibration {
     history: Weak<History>,
     model_id: u64,
+    mode: Speculation,
     residency_generation: u64,
     power_saving: Option<bool>,
     output_tokens: u32,
@@ -77,6 +78,7 @@ impl DraftCalibration {
         Ok(Self {
             history: Arc::downgrade(history),
             model_id: model.id().0,
+            mode: model.loaded().draft_mode,
             residency_generation: model.loaded().residency_generation(),
             power_saving: model.runtime().host_state().power_saving,
             output_tokens,
@@ -211,7 +213,7 @@ impl DraftCalibration {
             return Err(invalid());
         }
         let left = self.measure(&a, Speculation::Off, energy_microjoules.map(|e| e[0]))?;
-        let right = self.measure(&b, Speculation::DFlash2, energy_microjoules.map(|e| e[1]))?;
+        let right = self.measure(&b, self.mode, energy_microjoules.map(|e| e[1]))?;
         self.forecast.take();
         self.workload = Some(scope);
         self.table.record(self.key(false), left)?;

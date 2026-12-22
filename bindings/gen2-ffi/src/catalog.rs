@@ -322,7 +322,16 @@ impl Catalog {
             }
             models.push(model);
         }
-        let runtime = Runtime::builder()
+        let builder = Runtime::builder();
+        #[cfg(all(target_os = "android", feature = "android-compact"))]
+        let builder = {
+            let mut settings = gen2::advanced::generation::Settings::default();
+            settings.system.batch_size = Some(128);
+            settings.system.threads = Some(4);
+            settings.system.threads_batch = Some(4);
+            builder.settings(settings).max_active_sessions(1)
+        };
+        let runtime = builder
             .catalog(models)
             .execution_history(1)
             .prefill_policy(self.prefill_policy)

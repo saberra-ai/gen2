@@ -108,7 +108,7 @@ impl Runtime {
     /// ```
     pub fn load_embedder(&self, path: impl AsRef<Path>) -> Result<Embedder> {
         let charge = crate::residency_policy::estimate_resident_mb_for_path(path.as_ref());
-        let reservation = self.reserve_working_memory(charge)?;
+        let reservation = self.reserve_utility(charge)?;
         let engine = self.engine_builder().embedder(&path).build()?;
         let memory =
             UtilityMemory::embedding(self, path.as_ref(), charge, engine.embedding_width());
@@ -135,7 +135,7 @@ impl Runtime {
     /// ```
     pub fn load_reranker(&self, path: impl AsRef<Path>) -> Result<Reranker> {
         let charge = crate::residency_policy::estimate_resident_mb_for_path(path.as_ref());
-        let reservation = self.reserve_working_memory(charge)?;
+        let reservation = self.reserve_utility(charge)?;
         let engine = self.engine_builder().reranker(&path).build()?;
         Ok(Reranker {
             utility: Arc::new(Utility {

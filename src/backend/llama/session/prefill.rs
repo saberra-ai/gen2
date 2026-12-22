@@ -62,7 +62,9 @@ impl Batch {
             | Self::Interruptible(_)
             | Self::GraphCheckpoints => {
                 let next = next_limit(count, elapsed, capacity);
-                if metal {
+                // Interruptible already opts into sub-probe batches. Let a slow
+                // Metal step shrink below four tokens, just as it does on CPU.
+                if metal && !matches!(self, Self::Interruptible(_)) {
                     next.max(PROBE_TOKENS.min(capacity))
                 } else {
                     next
@@ -122,6 +124,12 @@ mod tests {
             assert_eq!(adaptive.limit(512, 2), 2);
             let next = adaptive.after_step(4, 1, 512, metal);
             assert_eq!(adaptive.limit(512, next), 4);
+            let slow = adaptive.after_step(4, 48_000, 512, metal);
+            assert_eq!(adaptive.limit(512, slow), 2);
+            let slower = adaptive.after_step(slow, 40_000, 512, metal);
+            assert_eq!(adaptive.limit(512, slower), 1);
+            let recovered = adaptive.after_step(slower, 4_000, 512, metal);
+            assert_eq!(adaptive.limit(512, recovered), 2);
             assert_eq!(batch.resolve(true, metal).limit(512, 42), 42);
         }
     }
