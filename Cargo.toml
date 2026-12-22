@@ -83,6 +83,7 @@ self_cell = "1.3"
 # ── Serialization / encoding ────────────────────────────────────────────────
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+base64 = { version = "0.22", optional = true }
 byteorder = "1.5"
 bytes = "1.12.2"
 lz4_flex = { version = "=0.14.2", optional = true, default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
@@ -192,6 +193,7 @@ name = "validated_stream"
 required-features = ["backend-llamacpp", "validation"]
 
 [dev-dependencies]
+base64 = "0.22"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 serde_json = "1"
 tempfile = "3.27.0"
@@ -265,7 +267,7 @@ agent = []
 # Independent completion and tool validation, with local references only.
 validation = ["dep:jsonschema"]
 
-backend-llamacpp = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2", "dep:memmap2"]
+backend-llamacpp = ["dep:base64", "dep:llama-cpp-2", "dep:llama-cpp-sys-2", "dep:memmap2"]
 # Experimental direct logit scan for unmodified greedy text sampling.
 llama-direct-greedy = ["backend-llamacpp"]
 llama-prompt-lookup = ["backend-llamacpp"]

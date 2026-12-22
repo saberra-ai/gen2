@@ -1,5 +1,5 @@
 use crate::engine::{Capabilities, ExecError};
-use crate::types::message::{Message, MessageBody, MessageChunk, MessageContent};
+use crate::types::message::{Message, MessageBody, MessageChunk, MessageContent, is_data_url};
 
 /// Hard caps on attached-image inputs, shared by every vision backend so the
 /// untrusted decode path can't panic or OOM on adversarial bytes (truncated
@@ -64,6 +64,11 @@ pub fn validate_image_path(url_or_path: &str) -> Result<String, ExecError> {
 }
 
 fn image_path(url_or_path: &str) -> Result<(String, u64), ExecError> {
+    // Path-only callers must never pass a data URL to the filesystem or
+    // include its contents in an error.
+    if is_data_url(url_or_path) {
+        return Err(ExecError::InvalidArg("expected a local image path"));
+    }
     let resolved;
     let path = if url_or_path.starts_with("file://") {
         resolved = url::Url::parse(url_or_path)
@@ -87,21 +92,69 @@ fn image_path(url_or_path: &str) -> Result<(String, u64), ExecError> {
     Ok((path.to_owned(), meta.len()))
 }
 
+#[cfg(any(feature = "backend-llamacpp", test))]
+const SNAPSHOT_LIMIT: u64 = 8 << 20;
+
+/// Decode only the two supported image types. Reject the encoded length
+/// before allocating and never interpolate input bytes into diagnostics.
+#[cfg(any(feature = "backend-llamacpp", test))]
+fn inline_image(source: &str) -> Result<Vec<u8>, ExecError> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::ImageFormat;
+
+    const INVALID: ExecError = ExecError::InvalidArg("invalid inline PNG or JPEG");
+    const TOO_LARGE: ExecError = ExecError::InvalidArg("inline image exceeds 8 MiB");
+    let (format, encoded) = if let Some(data) = source.strip_prefix("data:image/png;base64,") {
+        (ImageFormat::Png, data)
+    } else if let Some(data) = source.strip_prefix("data:image/jpeg;base64,") {
+        (ImageFormat::Jpeg, data)
+    } else {
+        return Err(ExecError::InvalidArg(
+            "expected a base64 PNG or JPEG data URL",
+        ));
+    };
+    if encoded.len() as u64 > SNAPSHOT_LIMIT.div_ceil(3) * 4 {
+        return Err(TOO_LARGE);
+    }
+    let bytes = STANDARD.decode(encoded).map_err(|_| INVALID)?;
+    if bytes.len() as u64 > SNAPSHOT_LIMIT {
+        return Err(TOO_LARGE);
+    }
+    if image::guess_format(&bytes).ok() != Some(format) {
+        return Err(INVALID);
+    }
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 << 20);
+    reader.limits(limits);
+    let (width, height) = reader.into_dimensions().map_err(|_| INVALID)?;
+    if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
+        return Err(ExecError::InvalidArg(
+            "inline image must fit within 4096 by 4096 pixels",
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Use one immutable snapshot for the dimension check and native decoder.
 /// Keep the streaming header probe for images above the scratch limit.
 #[cfg(any(feature = "backend-llamacpp", test))]
 pub(crate) fn image_input(source: &str) -> Result<(String, Option<Vec<u8>>), ExecError> {
     use std::io::{Cursor, Read};
-    const LIMIT: u64 = 8 << 20;
+    if is_data_url(source) {
+        return Ok(("[image]".into(), Some(inline_image(source)?)));
+    }
     let (path, size) = image_path(source)?;
-    if size > LIMIT {
+    if size > SNAPSHOT_LIMIT {
         return validate_image_path(&path).map(|p| (p, None));
     }
     let mut bytes = Vec::with_capacity(size as usize);
     std::fs::File::open(&path)
-        .and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes))
+        .and_then(|f| f.take(SNAPSHOT_LIMIT + 1).read_to_end(&mut bytes))
         .map_err(|e| ExecError::Io(format!("read image {path}: {e}")))?;
-    if bytes.len() as u64 > LIMIT {
+    if bytes.len() as u64 > SNAPSHOT_LIMIT {
         return Err(ExecError::Io("image size changed while reading".into()));
     }
     validate_header(&path, image::ImageReader::new(Cursor::new(&bytes)))?;
@@ -287,6 +340,69 @@ mod tests {
         ));
         std::fs::File::create(&p).unwrap().write_all(bytes).unwrap();
         p
+    }
+
+    #[test]
+    fn inline_images_are_validated_and_returned_verbatim_in_memory() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(16, 8)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        for (format, bytes) in [("png", valid_png(8, 8)), ("jpeg", jpeg.into_inner())] {
+            let url = format!("data:image/{format};base64,{}", STANDARD.encode(&bytes));
+            let (label, snapshot) = image_input(&url).unwrap();
+            assert_eq!(label, "[image]");
+            assert_eq!(snapshot.unwrap(), bytes);
+            assert!(validate_image_path(&url).is_err());
+        }
+    }
+
+    #[test]
+    fn inline_images_reject_malformed_and_oversized_input_without_echoing_it() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        for url in [
+            "data:image/png;base64,private-bytes!".to_owned(),
+            "data:image/png,private-bytes".to_owned(),
+            "DATA:image/png;base64,private-bytes".to_owned(),
+            "data:image/svg+xml;base64,private-bytes".to_owned(),
+            "data:image/png;base64,".to_owned(),
+            format!(
+                "data:image/jpeg;base64,{}",
+                STANDARD.encode(valid_png(4, 4))
+            ),
+            format!(
+                "data:image/png;base64,{}",
+                STANDARD.encode(valid_png(4097, 1))
+            ),
+            format!(
+                "data:image/png;base64,{}",
+                STANDARD.encode(bomb_png(65535, 65535))
+            ),
+        ] {
+            for error in [
+                image_input(&url).unwrap_err(),
+                validate_image_path(&url).unwrap_err(),
+            ] {
+                let diagnostic = format!("{error} {error:?}");
+                assert!(!diagnostic.contains("private-bytes"));
+                assert!(!diagnostic.contains("data:"));
+                assert!(!diagnostic.contains("iVBOR"));
+            }
+        }
+
+        // The largest allowed encoded length can still represent one
+        // excess byte when padding is absent. Enforce both limits.
+        let mut url = String::from("data:image/png;base64,");
+        url.extend(std::iter::repeat_n(
+            'A',
+            SNAPSHOT_LIMIT.div_ceil(3) as usize * 4,
+        ));
+        assert!(image_input(&url).unwrap_err().to_string().contains("8 MiB"));
+        url.push('!');
+        assert!(image_input(&url).unwrap_err().to_string().contains("8 MiB"));
     }
 
     #[test]

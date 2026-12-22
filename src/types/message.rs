@@ -89,10 +89,28 @@ pub struct ToolCall {
     pub function: FunctionDefinition,
 }
 
-#[derive(Clone, Deserialize, Serialize, Debug, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct Url {
     pub url: String,
+}
+
+pub(crate) fn is_data_url(source: &str) -> bool {
+    source
+        .trim_start()
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+}
+
+impl std::fmt::Debug for Url {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let url = if is_data_url(&self.url) {
+            "[image]"
+        } else {
+            &self.url
+        };
+        f.debug_struct("Url").field("url", &url).finish()
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize, Debug, PartialEq)]
@@ -214,8 +232,10 @@ impl Message {
 
     /// Convenience constructor for a multimodal user message: the prompt text
     /// followed by one `ImageUrl` chunk per attached image. `image_urls` are
-    /// already-resolved URLs (`file://…` for local files, or `http(s)://…`);
-    /// the llama VLM session strips the `file://` prefix and loads each bitmap.
+    /// already-resolved URLs. Local llama.cpp accepts file URLs and inline
+    /// base64 PNG/JPEG data URLs up to 8 MiB and 4096 pixels per side.
+    /// Inline images are part of the serialized message, but redacted from
+    /// visible text and debug output.
     /// With no images this is identical to [`Message::user`] (a single-text
     /// message) so callers can pass an empty slice unconditionally.
     pub fn user_with_images(
@@ -322,16 +342,19 @@ impl Message {
 }
 
 /// Normalize an attached image/document reference into a URL the inference
-/// backends can resolve: an already-formed `http(s)://` / `file://` URL passes
-/// through unchanged; a local path becomes a `file://` URL. The gen2 llama VLM
-/// session decodes the file URL and loads the bitmap from disk.
+/// backends can resolve: an already-formed `http(s)://`, `file://` or `data:` URL
+/// passes through unchanged; a local path becomes a `file://` URL.
 ///
 /// The single source of truth for the chat image paths — the desktop chat
 /// (`src-tauri/api/message.rs`), the prompt builder, and the Birds chat all
 /// route attachments through here so they agree on the URL shape the session
 /// expects.
 pub fn to_file_url(uri: &str) -> String {
-    if uri.starts_with("http://") || uri.starts_with("https://") || uri.starts_with("file://") {
+    if is_data_url(uri)
+        || uri.starts_with("http://")
+        || uri.starts_with("https://")
+        || uri.starts_with("file://")
+    {
         uri.to_string()
     } else {
         url::Url::from_file_path(uri)
@@ -387,6 +410,9 @@ impl MessageContent {
                 .iter()
                 .map(|chunk| match chunk {
                     MessageChunk::Text { text } => text.clone(),
+                    MessageChunk::ImageUrl { image_url } if is_data_url(&image_url.url) => {
+                        "[image]".into()
+                    }
                     MessageChunk::ImageUrl { image_url } => format!("![]({})", image_url.url),
                     MessageChunk::AudioPcm { .. } => "[audio]".into(),
                     MessageChunk::Video { .. } => "[video]".into(),
@@ -513,6 +539,28 @@ mod tests {
         );
         assert!(
             matches!(&chunks[2], MessageChunk::ImageUrl { image_url } if image_url.url == "file:///tmp/b.png")
+        );
+    }
+
+    #[test]
+    fn inline_images_are_only_present_in_the_wire_message() {
+        let inline = "data:image/png;base64,cHJpdmF0ZQ==";
+        let message = Message::user_with_images(
+            "look",
+            [
+                to_file_url(inline),
+                to_file_url("https://example.org/photo.jpg"),
+                to_file_url("file:///tmp/photo.png"),
+            ],
+        );
+        assert_eq!(
+            message.text(),
+            "look[image]![](https://example.org/photo.jpg)![](file:///tmp/photo.png)"
+        );
+        assert!(!format!("{message:?}").contains("cHJpdmF0ZQ"));
+        assert_eq!(
+            serde_json::to_value(&message).unwrap()["content"][1]["image_url"]["url"],
+            inline
         );
     }
 
