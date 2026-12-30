@@ -28,6 +28,12 @@ pub enum Event {
     Token(String),
     /// The model asked to call a tool.
     ToolCall(ToolCall),
+    /// Provisional provider tool arguments. Only a completed ToolCall may be used.
+    ToolDelta {
+        id: String,
+        name: String,
+        delta: String,
+    },
     /// A media segment boundary in a multimodal reply.
     MediaBoundary(MediaBoundary),
     /// Generated speech in mono PCM.
@@ -248,7 +254,7 @@ impl TokenStream {
                 Event::Stats(s) => done.stats = Some(s),
                 Event::ContextTruncated { dropped } => done.dropped += dropped,
                 Event::ContextCompacted { compacted, .. } => done.compacted += compacted,
-                Event::MediaBoundary(_) | Event::Speech(_) => {}
+                Event::ToolDelta { .. } | Event::MediaBoundary(_) | Event::Speech(_) => {}
             }
         }
         done.finish = self.finish().unwrap_or_default();
@@ -401,6 +407,7 @@ impl Iterator for TokenStream {
 
         Some(Ok(match event {
             ControllerEvent::Token(t) => Event::Token(t),
+            ControllerEvent::ToolDelta { id, name, delta } => Event::ToolDelta { id, name, delta },
             ControllerEvent::ToolCall(c) => Event::ToolCall(c),
             ControllerEvent::MediaBoundary(b) => Event::MediaBoundary(b),
             ControllerEvent::Speech(chunk) => Event::Speech(chunk),

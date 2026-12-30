@@ -476,6 +476,8 @@ impl ArPuller {
             })
             .unwrap_or_default();
         ExecutionStats {
+            provider_usage: false,
+            provider_length: false,
             request_context: None,
             reasoning_ms: None,
             prompt_tokens: self.prompt_tokens as u32,

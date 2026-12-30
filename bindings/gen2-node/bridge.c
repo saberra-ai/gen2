@@ -12,7 +12,7 @@
     F(start_greedy, GREEDY) F(prepare_message, PREPARE_MESSAGE) F(prepare_opening, PREPARE_OPENING) \
     F(preparation, PREPARE_MESSAGE) F(withdraw, PREPARE_MESSAGE) F(new_session, NEW_SESSION)
 #define V1_EXTENSIONS(F) \
-    F(error_details, ERROR_DETAILS) F(invocation, INVOCATION) F(cancel_invocation, INVOCATION)
+    F(connect, CLOUD) F(start_cloud, CLOUD) F(error_details, ERROR_DETAILS) F(invocation, INVOCATION) F(cancel_invocation, INVOCATION)
 
 typedef struct {
     void *library;
@@ -162,7 +162,7 @@ static napi_value bigint(napi_env env, uint64_t n) {
     return value;
 }
 
-static napi_value open_chat(napi_env env, napi_callback_info info) {
+static napi_value open_impl(napi_env env, napi_callback_info info, bool remote) {
     napi_value args[5];
     bridge *b = arguments(env, info, 5, args, false);
     if (!b) return NULL;
@@ -208,7 +208,12 @@ static napi_value open_chat(napi_env env, napi_callback_info info) {
         release(library);
         return fail(env, GEN2_ERROR, "This Gen2 library lacks sibling sessions");
     }
-    gen2_result result = sibling ? b->new_session(parent)
+    if (remote && (!b->connect || sibling)) {
+        free(source);
+        release(library);
+        return fail(env, GEN2_ERROR, "Expected endpoint JSON and a cloud-enabled Gen2 library");
+    }
+    gen2_result result = remote ? b->connect(source) : sibling ? b->new_session(parent)
         : (catalog ? b->open_catalog : b->open)(source, budget, context);
     free(source);
     if (result.code == GEN2_OK) {
@@ -219,6 +224,14 @@ static napi_value open_chat(napi_env env, napi_callback_info info) {
     napi_value value = failure(env, b, result.code);
     release(library);
     return value;
+}
+
+static napi_value open_chat(napi_env env, napi_callback_info info) {
+    return open_impl(env, info, false);
+}
+
+static napi_value connect_chat(napi_env env, napi_callback_info info) {
+    return open_impl(env, info, true);
 }
 
 static napi_value close_chat(napi_env env, napi_callback_info info) {
@@ -265,13 +278,15 @@ static napi_value invocation(napi_env env, napi_callback_info info) {
     return b ? token(env, b) : NULL;
 }
 
-typedef enum { PREPARE, START, START_GREEDY } submission;
+typedef enum { PREPARE, START, START_CLOUD, START_GREEDY } submission;
 
 static napi_value submit(napi_env env, napi_callback_info info, submission mode) {
     napi_value args[3];
-    size_t count = mode == PREPARE ? 1 : mode == START ? 2 : 3;
+    size_t count = mode == PREPARE ? 1 : mode == START_GREEDY ? 3 : 2;
     bridge *b = arguments(env, info, count, args, true);
     if (!b) return NULL;
+    if (mode == START_CLOUD && !b->start_cloud)
+        return fail(env, GEN2_ERROR, "This library lacks cloud support");
     if (mode == PREPARE && !b->prepare_message)
         return fail(env, GEN2_ERROR, "This Gen2 library lacks message preparation");
     uint64_t tokens = 0, lookup_block_us = 0;
@@ -287,6 +302,7 @@ static napi_value submit(napi_env env, napi_callback_info info, submission mode)
     if (!prompt) return NULL;
     gen2_result result;
     if (mode == PREPARE) result = b->prepare_message(b->handle, prompt);
+    else if (mode == START_CLOUD) result = b->start_cloud(b->handle, prompt, tokens);
     else if (mode == START_GREEDY) result = b->start_greedy(b->handle, prompt, tokens, lookup_block_us);
     else result = b->start(b->handle, prompt, tokens);
     free(prompt);
@@ -296,6 +312,10 @@ static napi_value submit(napi_env env, napi_callback_info info, submission mode)
 
 static napi_value start(napi_env env, napi_callback_info info) {
     return submit(env, info, START);
+}
+
+static napi_value start_cloud(napi_env env, napi_callback_info info) {
+    return submit(env, info, START_CLOUD);
 }
 
 static napi_value start_greedy(napi_env env, napi_callback_info info) {
@@ -427,6 +447,7 @@ NAPI_MODULE_INIT() {
     }
 #define METHOD(key, callback) {.utf8name = key, .method = callback, .data = b}
     napi_property_descriptor methods[] = {
+        METHOD("connect", connect_chat), METHOD("startCloud", start_cloud),
         METHOD("open", open_chat), METHOD("close", close_chat),
         METHOD("explain", explain), METHOD("load", load), METHOD("loadReport", load_report),
         METHOD("signals", signals), METHOD("report", report),

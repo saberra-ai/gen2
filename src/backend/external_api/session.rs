@@ -16,6 +16,7 @@ use crate::types::message::{Message, MessageBody, MessageContent};
 
 /// Wrapper enum for remote API token pullers (OpenAI vs Anthropic format).
 pub enum RemotePuller {
+    Cloud(Box<dyn Iterator<Item = Result<TokenEvent, ExecError>> + Send>),
     OpenAi(TokenPuller),
     Anthropic(AnthropicPuller),
 }
@@ -25,6 +26,7 @@ impl Iterator for RemotePuller {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
+            Self::Cloud(p) => p.next(),
             Self::OpenAi(p) => p.next(),
             Self::Anthropic(p) => p.next(),
         }
@@ -33,19 +35,27 @@ impl Iterator for RemotePuller {
 
 pub type SessionId = u64;
 
-#[derive(Debug)]
 pub struct Session {
     pub id: SessionId,
     server_url: String,
     model_id: String,
     api_key: Option<String>,
-    api_format: String,
+    pub(super) api_format: String,
     client: reqwest::blocking::Client,
-    hooks: Arc<HookBus>,
+    pub(super) hooks: Arc<HookBus>,
     settings: Settings,
-    paused: Arc<AtomicBool>,
-    stopped: Arc<AtomicBool>,
+    pub(super) paused: Arc<AtomicBool>,
+    pub(super) stopped: Arc<AtomicBool>,
     messages: RwLock<Vec<Message>>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("id", &self.id)
+            .field("format", &self.api_format)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {
@@ -99,45 +109,93 @@ impl Session {
             self.model_id.clone()
         };
 
-        let (url, body) = if self.api_format == "anthropic" {
+        let (url, body) = if let Some(turn) = gen_spec.cloud.as_ref() {
+            let (_, base) = self.build_openai_request(&messages, &model, &gen_spec);
+            super::request::build(&self.api_format, &self.server_url, base, &gen_spec, turn)?
+        } else if self.api_format == "anthropic" {
             self.build_anthropic_request(&messages, &model, &gen_spec)
         } else {
             self.build_openai_request(&messages, &model, &gen_spec)
         };
-
-        let mut req = self
-            .client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream");
-
-        if let Some(ref key) = self.api_key {
-            if self.api_format == "anthropic" {
-                req = req
-                    .header("x-api-key", key)
-                    .header("anthropic-version", "2023-06-01");
-            } else {
-                req = req.header("Authorization", format!("Bearer {}", key));
+        let start = std::time::Instant::now();
+        let options = gen_spec.cloud.as_ref().map(|t| &t.options);
+        let mut attempt = 0;
+        let cancelled = || {
+            self.stopped.load(Ordering::Acquire)
+                || gen_spec
+                    .cloud
+                    .as_ref()
+                    .is_some_and(|t| t.cancel.0.load(Ordering::Acquire))
+        };
+        let response = loop {
+            if cancelled() {
+                return Ok(RemotePuller::Cloud(Box::new(std::iter::once(Ok(
+                    TokenEvent::Stopped,
+                )))));
             }
-        }
-
-        let response = req.json(&body).send().map_err(|e| {
-            ExecError::Other(anyhow::anyhow!(
-                "failed to connect to external server: {}",
-                e
-            ))
-        })?;
-
-        if !response.status().is_success() {
+            let mut req = self.client.post(&url).header("Accept", "text/event-stream");
+            if let Some(opt) = options {
+                req = req.timeout(std::time::Duration::from_millis(opt.timeout_ms));
+            }
+            if let Some(key) = &self.api_key {
+                req = match self.api_format.as_str() {
+                    "anthropic" => req
+                        .header("x-api-key", key)
+                        .header("anthropic-version", "2023-06-01"),
+                    "gemini" => req.header("x-goog-api-key", key),
+                    _ => req.bearer_auth(key),
+                };
+            }
+            let response = req.json(&body).send().map_err(|e| {
+                ExecError::Other(anyhow::anyhow!(
+                    "failed to connect to external server: {}",
+                    e
+                ))
+            })?;
             let status = response.status();
-            let body_text = response.text().unwrap_or_default();
+            if status.is_success() {
+                break response;
+            }
+            // Never replay an accepted stream or a transport error with unknown outcome.
+            if matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+                && options.is_some_and(|o| attempt < o.retries)
+            {
+                let delay = match response.headers().get("retry-after") {
+                    Some(header) => header
+                        .to_str()
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .filter(|s| *s <= 30)
+                        .map(std::time::Duration::from_secs),
+                    None => Some(std::time::Duration::from_millis(250 << attempt)),
+                };
+                if let Some(delay) = delay {
+                    drop(response);
+                    let until = std::time::Instant::now() + delay;
+                    while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+                        if cancelled() {
+                            break;
+                        }
+                        std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+                    }
+                    attempt += 1;
+                    continue;
+                }
+            }
+            use std::io::Read;
+            let mut error = String::new();
+            let _ = response.take(8192).read_to_string(&mut error);
             return Err(ExecError::Other(anyhow::anyhow!(
                 "external server returned {}: {}",
                 status,
-                body_text
+                error
+            )));
+        };
+        if let Some(turn) = gen_spec.cloud.take() {
+            return Ok(RemotePuller::Cloud(Box::new(
+                super::cloud_stream::CloudStream::new(response, self, *turn, start),
             )));
         }
-
         if self.api_format == "anthropic" {
             Ok(RemotePuller::Anthropic(AnthropicPuller::new(
                 self.id,

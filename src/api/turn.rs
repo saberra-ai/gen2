@@ -1448,6 +1448,7 @@ impl<'a> Turn<'a> {
 
         let mut chat = engine
             .chat(session)
+            .remote_choice(self.tool_choice)
             .mark_before_staging(mark)
             .gen_spec(spec)
             .thinking(self.options.reasoning);
@@ -1555,11 +1556,35 @@ impl<'a> Turn<'a> {
         Ok(self)
     }
 
+    /// Send an explicit JSON Schema to a hosted model with native schemas enabled.
+    pub fn provider_schema(mut self, schema: serde_json::Value) -> Result<Self> {
+        if !self
+            .model
+            .engine()
+            .cloud
+            .as_ref()
+            .is_some_and(|c| c.native_schema)
+        {
+            return Err(Error::Unsupported("provider schemas are disabled".into()));
+        }
+        if self.schema_prepared || self.grammar.is_some() || !schema.is_object() {
+            return Err(Error::InvalidRequest(
+                "expected a single JSON Schema object".into(),
+            ));
+        }
+        self.schema_prepared = true;
+        self.grammar = Some(GrammarSpec::JsonSchema(schema));
+        Ok(self)
+    }
+
     /// Prepare the schema of `T`, keeping `run`/`stream` and full response metadata.
     /// Always decode/validate the result and inspect its finish reason. Combine
     /// with `full_context` for fail-closed local grammar/context enforcement.
     pub fn json_schema<T: schemars::JsonSchema>(mut self) -> Result<Self> {
-        if self.request_schema || self.raw_grammar {
+        if self.request_schema
+            || self.raw_grammar
+            || (self.schema_prepared && self.model.engine().cloud.is_some())
+        {
             return Err(Error::InvalidRequest(
                 "a prepared request schema or grammar cannot be replaced".into(),
             ));

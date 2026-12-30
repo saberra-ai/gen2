@@ -37,8 +37,9 @@ async function poll(drain, token) {
       continue
     }
     const event = JSON.parse(result.json)
+    const tool = ['tool_start', 'tool_delta', 'tool_call'].some(k => event[k] && typeof event[k] === 'object')
     if (result.done ? !finishes.has(event.finish) || 'text' in event
-      : typeof event.text !== 'string' || 'finish' in event) {
+      : (!tool && typeof event.text !== 'string') || 'finish' in event) {
       throw Object.assign(new Error('Invalid Gen2 stream event'), { code: -3 })
     }
     if (!drain || result.done) return event

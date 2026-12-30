@@ -59,9 +59,10 @@ impl Engine {
             api_key: RwLock::new(None),
             api_format: RwLock::new("openai".into()),
             client: reqwest::blocking::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(300))
                 .build()
-                .unwrap_or_else(|_| reqwest::blocking::Client::new()),
+                .expect("building a provider client with redirects disabled"),
             loaded: AtomicBool::new(false),
             sessions: DashMap::new(),
             settings: ArcSwap::from_pointee(Settings::default()),
@@ -102,8 +103,8 @@ impl Engine {
         let api_key = self.api_key.read().clone();
 
         // Validate connectivity (Anthropic doesn't have /models)
-        if api_format == "anthropic" {
-            tracing::info!("external_api: configured for Anthropic at {}", base_url);
+        if api_format != "openai" {
+            tracing::info!("external_api: configured for {}", api_format);
         } else {
             let models_url = format!("{}/models", base_url);
             let mut check = self.client.get(&models_url);

@@ -1,5 +1,8 @@
 # Gen2 for Python
 
+For hosted models, use `connect` with a native library built with `external-api`.
+See [cloud setup, tool calls and local-first fallback](../../docs/cloud.md).
+
 Run an offline text conversation with Python 3.10 or newer and a matching
 Gen2 ABI v1 library. Supply your own trusted model weights.
 

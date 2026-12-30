@@ -2482,6 +2482,9 @@ pub(super) fn tick_active_chats(
                 Ok(Some(Ok(TokenEvent::MediaBoundary(boundary)))) => {
                     emit(ControllerEvent::MediaBoundary(boundary));
                 }
+                Ok(Some(Ok(TokenEvent::ToolDelta { id, name, delta }))) => {
+                    emit(ControllerEvent::ToolDelta { id, name, delta });
+                }
                 Ok(Some(Ok(TokenEvent::ToolCall(tc)))) => {
                     emit(ControllerEvent::ToolCall(tc));
                     chat.last_used = std::time::Instant::now();

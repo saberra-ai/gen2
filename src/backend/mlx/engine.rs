@@ -767,6 +767,7 @@ mod tests {
                 Some(Ok(TokenEvent::Eos)) | Some(Ok(TokenEvent::Stopped)) => break,
                 Some(Ok(TokenEvent::Paused))
                 | Some(Ok(TokenEvent::Special(_)))
+                | Some(Ok(TokenEvent::ToolDelta { .. }))
                 | Some(Ok(TokenEvent::ToolCall(_)))
                 | Some(Ok(TokenEvent::MediaBoundary(_)))
                 | Some(Ok(TokenEvent::Speech(_))) => continue,

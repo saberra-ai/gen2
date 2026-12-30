@@ -17,6 +17,10 @@ pub enum OutputMode {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct GenSpec {
+    #[doc(hidden)]
+    #[serde(skip)]
+    #[cfg_attr(feature = "specta", specta(skip))]
+    pub cloud: Option<Box<crate::cloud::CloudTurn>>,
     #[serde(default)]
     pub output_mode: OutputMode,
     /// Opt-in exact text context enforcement. Unsupported paths must reject it.

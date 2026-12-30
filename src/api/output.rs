@@ -181,7 +181,7 @@ pub struct Usage {
 impl Usage {
     /// Prompt plus completion.
     pub fn total_tokens(&self) -> u32 {
-        self.prompt_tokens + self.completion_tokens
+        self.prompt_tokens.saturating_add(self.completion_tokens)
     }
 }
 
@@ -215,6 +215,15 @@ impl GenerationStats {
     /// Whether the backend reported any statistics at all.
     pub fn reported(&self) -> bool {
         self.reported
+    }
+
+    /// True for measured provider token counts.
+    pub fn provider_usage(&self) -> bool {
+        self.inner.provider_usage
+    }
+
+    pub(crate) fn provider_length(&self) -> bool {
+        self.inner.provider_length
     }
 
     /// Time from the request to the first generated token.

@@ -1,4 +1,4 @@
-"""Offline Gen2 text conversations over the version 1 C ABI."""
+"""Local and hosted Gen2 text conversations over the version 1 C ABI."""
 
 import asyncio
 import ctypes as c
@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import time
+from contextlib import aclosing
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from weakref import finalize
 _OK, _PENDING, _EVENT, _DONE, _SHORT, _IDLE, _BUSY = range(7)
 _WAIT, _SESSION, _GREEDY, _MESSAGE, _OPENING, _INVOCATION, _DETAILS = (1 << i for i in range(7))
 _MEDIA = 1 << 8
+_CLOUD = 1 << 9
 _CURRENT = object()
 _FINISH = ("stop", "length", "tool_call", "cancelled", "content_filter")
 _FAILURE_KINDS = (
@@ -116,7 +118,7 @@ class Gen2:
             name = "gen2_v1_" + name
             if feature is not None:
                 if features is None:
-                    if feature in (_INVOCATION, _DETAILS, _MEDIA) or not hasattr(native, name):
+                    if feature in (_INVOCATION, _DETAILS, _MEDIA, _CLOUD) or not hasattr(native, name):
                         return
                 elif not features & feature:
                     return
@@ -133,6 +135,8 @@ class Gen2:
             bind(name, handle)
         for name in ("explain", "load_report", "poll", "report", "explain_analyze"):
             bind(name, handle, *output)
+        bind("connect", c.c_char_p, feature=_CLOUD)
+        bind("start_cloud", handle, c.c_char_p, c.c_uint32, feature=_CLOUD)
         bind("start", handle, c.c_char_p, c.c_uint32)
         bind("signals", handle, _Signals)
         bind("wait", handle, c.c_uint32, feature=_WAIT)
@@ -148,6 +152,15 @@ class Gen2:
         bind("open_projector", c.c_char_p, c.c_char_p, c.c_uint64, c.c_uint32, feature=_MEDIA)
         bind("start_media", handle, c.c_char_p, c.c_char_p, c.POINTER(c.c_float), c.c_size_t,
              c.c_uint32, c.c_uint32, feature=_MEDIA)
+
+    def connect(self, *, provider, base_url, model, api_key="", options=None):
+        """Connect explicitly to a hosted model. Returns a loaded conversation."""
+        if not hasattr(self._native, "gen2_v1_connect"):
+            raise NotImplementedError("Gen2 was built without external-api")
+        config = dict(provider=provider, base_url=base_url, model=model,
+                      api_key=api_key, options={} if options is None else options)
+        result = self._native.gen2_v1_connect(_encode(json.dumps(config, allow_nan=False)))
+        return Conversation(self._native, _check(self._native, result, "connect"))
 
     def open_projector(self, model, projector, *, budget_mb=4096, context=4096):
         """Plan one trusted local model and projector together."""
@@ -209,6 +222,9 @@ class Conversation:
             if result.code == _DONE and record.get("finish") in _FINISH and "text" not in record:
                 return record
             if result.code == _EVENT and isinstance(record.get("text"), str) and "finish" not in record:
+                return record
+            if (result.code == _EVENT and len(record) == 1
+                    and any(isinstance(record.get(k), dict) for k in ("tool_start", "tool_delta", "tool_call"))):
                 return record
             if (result.code == _EVENT and "finish" not in record and "text" not in record
                     and isinstance(record.get("speech"), list) and 0 < len(record["speech"]) <= 4096
@@ -278,6 +294,14 @@ class Conversation:
         """Discard the unused preparation. Return False when none exists."""
         self._require_preparation()
         return self._stop("withdraw")
+
+    def start_cloud(self, request, tokens=128):
+        """Submit a cloud request. Poll through the terminal event before using calls."""
+        if not hasattr(self._native, "gen2_v1_start_cloud"):
+            raise NotImplementedError("Gen2 was built without external-api")
+        result = self._native.gen2_v1_start_cloud(
+            self._handle, _encode(json.dumps(request, allow_nan=False)), _positive(tokens, 32))
+        _check(self._native, result, "start_cloud")
 
     def start(self, prompt, tokens=128, *, greedy=False, lookup_block_us=None):
         """Start one turn. Greedy turns can request a soft lookup budget in microseconds."""
@@ -397,9 +421,22 @@ class Conversation:
         finally:
             pending.cancel()
 
+    async def cloud_events(self, request, tokens=128):
+        """Yield JSON records, including the final status and provider usage."""
+        self.start_cloud(request, tokens)
+        async with aclosing(self._events(0)) as events:
+            async for event in events:
+                yield event
+
     async def stream(self, prompt, tokens=128, *, greedy=False, lookup_block_us=None):
         """Yield text deltas. Use contextlib.aclosing when exiting early."""
         early_checks = 3 if self._start(prompt, tokens, greedy, lookup_block_us) == 1 else 0
+        async with aclosing(self._events(early_checks)) as events:
+            async for event in events:
+                if "text" in event:
+                    yield event["text"]
+
+    async def _events(self, early_checks):
         token = self.invocation() if "gen2_v1_invocation" in vars(self._native) else _CURRENT
         native_wait = self._wait is not None
         finished = False
@@ -416,8 +453,9 @@ class Conversation:
                 early_checks = 0
                 if "finish" in event:
                     finished = True
+                    yield event
                     return
-                yield event["text"]
+                yield event
         finally:
             if not finished and self._release.alive and self.cancel(token):
                 # Cleanup must also work when the application occupies every executor thread.

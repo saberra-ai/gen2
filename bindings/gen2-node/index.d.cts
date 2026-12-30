@@ -172,6 +172,7 @@ export interface Conversation {
     powerSaving?: boolean
     paused?: boolean
   }): Promise<void>
+  cloudEvents(request: CloudRequest, options?: { tokens?: number, signal?: AbortSignal }): AsyncGenerator<CloudEvent, void>
   stream(prompt: string, options?: StreamOptions): AsyncGenerator<string, void>
   newSession(): Promise<Conversation>
   invocation(): Promise<bigint | null>
@@ -184,3 +185,38 @@ export function open(source: string | Catalog, options?: {
   budgetMb?: number
   context?: number
 }): Promise<Conversation>
+
+export interface CloudEndpoint {
+  provider: 'openai' | 'responses' | 'anthropic' | 'gemini'
+  base_url: string
+  model: string
+  api_key?: string
+  options?: {
+    effort?: 'low' | 'medium' | 'high'
+    native_schema?: boolean
+    include_usage?: boolean
+    completion_tokens?: boolean
+    retries?: number
+    timeout_ms?: number
+  }
+}
+
+export interface CloudRequest {
+  allow_prompt_on_capacity?: CloudEndpoint
+  prompt?: string
+  system?: string
+  tools?: { name: string, description: string, input_schema: object }[]
+  tool_choice?: string
+  results?: { id: string, result: string }[]
+  schema?: object
+  pricing?: { input: number, output: number }
+}
+
+export type CloudEvent =
+  | { text: string }
+  | { tool_start: { id: string, name: string } }
+  | { tool_delta: { id: string, delta: string } }
+  | { tool_call: { id: string, name: string, arguments: object } }
+  | { finish: string, route?: "local" | "cloud", fallback_reason?: string, usage?: { input_tokens: number, output_tokens: number }, estimated_cost_usd?: number }
+
+export function connect(config: CloudEndpoint, options?: { library?: string }): Promise<Conversation>

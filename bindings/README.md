@@ -1,5 +1,7 @@
 # Run a local Gen2 application
 
+For hosted models and opt-in fallback, see the [Swift, Python and Node guide](../docs/cloud.md).
+
 Build the matching [v1 library](gen2-ffi/README.md) first. All the new bindings
 target this checkout and its full v1 extensions on 64-bit hosts. Keep
 the library on the loader path. Use one consumer per session. Call the

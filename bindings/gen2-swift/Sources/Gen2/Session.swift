@@ -1,4 +1,5 @@
 import CGen2
+import Foundation
 
 public struct Gen2Error: Error {
     public let code: Int32
@@ -35,6 +36,24 @@ public final class Session {
         }
         let open = catalog ? gen2_v1_open_catalog : gen2_v1_open
         try self.init(handle: checked(open(input(model), budgetMB, context)))
+    }
+
+    /// Returns an already connected session. As with local load, call off the UI thread.
+    public convenience init(cloud: CloudEndpoint) throws {
+        guard gen2_abi_version() == 1, gen2_v1_schema_version() == 1,
+              gen2_v1_features() & UInt64(GEN2_FEATURE_CLOUD) != 0 else {
+            throw Gen2Error(code: Int32(GEN2_INVALID))
+        }
+        let config = String(decoding: try JSONEncoder().encode(cloud), as: UTF8.self)
+        try self.init(handle: checked(gen2_v1_connect(config)))
+    }
+
+    /// Consume next() until done before using tool calls.
+    public func startCloud(_ request: CloudRequest, tokens: UInt32 = 128) throws {
+        guard gen2_v1_features() & UInt64(GEN2_FEATURE_CLOUD) != 0 else {
+            throw Gen2Error(code: Int32(GEN2_INVALID))
+        }
+        _ = try checked(gen2_v1_start_cloud(handle, request.json(), tokens))
     }
 
     private init(handle: UInt64) { self.handle = handle }

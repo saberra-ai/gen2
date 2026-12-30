@@ -10,8 +10,9 @@ PIO_TEST_MODEL=/path/to/chat.gguf tests/run.sh
 
 To exercise rejection and handle ownership without a native model, run
 `cargo build --locked --no-default-features --features external-api`
-and then `tests/run.sh` without `PIO_TEST_MODEL`. The ABI only accepts
-local paths and exposes no remote operations.
+and then `tests/run.sh` without `PIO_TEST_MODEL`. Local open functions accept local paths only. Enable `external-api` for
+[explicit hosted connections and one-shot fallback](../../docs/cloud.md).
+The optional `GEN2_FEATURE_CLOUD` extension is available to Swift, Python and Node.
 
 See [gen2.h](include/gen2.h) for status codes and thread rules.
 Check `gen2_abi_version()` before opening a handle. Call

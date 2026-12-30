@@ -38,6 +38,7 @@ use super::spawned::OwnedChat;
 // through a type alias.
 #[allow(unnameable_types)]
 pub struct Engine {
+    pub(super) cloud: Option<crate::cloud::Options>,
     handle: ControllerHandle,
     join: Option<JoinHandle<()>>,
     /// How many of each live session's messages the engine has already been
@@ -804,6 +805,11 @@ impl EngineBuilder {
         self
     }
 
+    pub(super) fn wire_format(mut self, format: &str) -> Self {
+        self.api_format = Some(format.into());
+        self
+    }
+
     /// Serve from an Anthropic-compatible endpoint instead of local weights.
     ///
     /// `base_url` is the API root, e.g. `https://api.anthropic.com/v1`.
@@ -991,6 +997,7 @@ impl EngineBuilder {
             self.kv_cache,
         );
         let engine = Engine {
+            cloud: self.api_format.as_ref().map(|_| Default::default()),
             handle,
             join: Some(join),
             sent_through: Mutex::new(HashMap::new()),
@@ -1096,6 +1103,7 @@ impl Engine {
             Default::default(),
         );
         let engine = Engine {
+            cloud: None,
             handle,
             join: Some(join),
             sent_through: Mutex::new(HashMap::new()),

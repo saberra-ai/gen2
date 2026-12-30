@@ -34,9 +34,14 @@ enum {
     GEN2_FEATURE_GREEDY = 1 << 2, GEN2_FEATURE_PREPARE_MESSAGE = 1 << 3,
     GEN2_FEATURE_PREPARE_OPENING = 1 << 4, GEN2_FEATURE_INVOCATION = 1 << 5,
     GEN2_FEATURE_ERROR_DETAILS = 1 << 6, GEN2_FEATURE_PROMPT_LOOKUP = 1 << 7,
-    GEN2_FEATURE_MEDIA = 1 << 8
+    GEN2_FEATURE_MEDIA = 1 << 8, GEN2_FEATURE_CLOUD = 1 << 9
 };
 uint64_t gen2_v1_features(void);
+/* Optional CLOUD extension. Connect returns a loaded remote handle. Local handles accept only
+ * standalone prompts with explicit allow_prompt_on_capacity. Both arguments are JSON, see
+ * docs/cloud.md. Use poll/wait/cancel/close as for local sessions. */
+gen2_result gen2_v1_connect(const char *config);
+gen2_result gen2_v1_start_cloud(uint64_t handle, const char *request, uint32_t tokens);
 uint32_t gen2_v1_schema_version(void);
 /* Open returns the handle in value. Open, explain, load and close can
  * block. Explain returns planner JSON. Load uses that frozen selection. */

@@ -71,6 +71,7 @@ pub(crate) mod api;
 // the controller, and the backend seam. Documented in the module, not here,
 // so its links resolve in its own scope.
 pub mod advanced;
+pub mod cloud;
 
 /// Typed, non-generative decisions and the Laya inference contract.
 pub mod decision;

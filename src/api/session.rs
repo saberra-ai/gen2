@@ -523,6 +523,7 @@ struct StoredRecord {
 /// and deliberately not persisted, so a restored session is resent whole.
 #[derive(Debug)]
 pub struct Session {
+    pub(crate) cloud_replay: Option<crate::cloud::Replay>,
     id: SessionId,
     pub(crate) lifetime: Option<std::sync::Arc<()>>,
     events: History,
@@ -593,6 +594,7 @@ impl Session {
             active: Vec::new(),
             projection: Default::default(),
             next_id: 0,
+            cloud_replay: None,
             lifetime: None,
             opened: false,
             shed: 0,
@@ -996,6 +998,7 @@ impl Session {
     /// replacement, not a deletion. Marks the conversation unopened, so the
     /// next turn rebuilds the engine's state.
     pub fn clear(&mut self) {
+        self.cloud_replay = None;
         if !self.active.is_empty() {
             self.set_active(Vec::new(), "clear", true);
         }

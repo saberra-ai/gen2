@@ -465,7 +465,7 @@ below 256 MiB of available physical RAM. Mobile ignores these settings.
 | Cargo feature | Use it for | Deployment notes |
 | --- | --- | --- |
 | `backend-llamacpp` (default) | Local GGUF models | Metal on Apple silicon. Optional `cuda` or `vulkan`. |
-| `backend-external-api` | OpenAI or Anthropic wire formats | Disable default features for an endpoint-only build. |
+| `backend-external-api` | OpenAI Chat Completions, Responses, Anthropic Messages and Gemini | Disable default features for an endpoint-only build. |
 | `backend-litertlm` | Local `.litertlm` bundles | Supply the LiteRT-LM shared library and set the context size explicitly. |
 | `backend-onnx` | [ONNX Runtime GenAI text bundles](tools/onnx/README.md) | Supply both native libraries. CPU tested on macOS arm64. |
 | `backend-mistralrs` | GGUF, safetensors and UQFF | Experimental. Sampling with a per-request seed is unsupported. |
@@ -494,6 +494,8 @@ output budget must fit the declared context.
 
 Enable `backend-external-api` and explicitly connect to a provider.
 The provider receives the requests you send through this model.
+See [hosted inference and local-first fallback](docs/cloud.md) for native tools,
+JSON schemas, provider options, usage, and Rust, Swift, Python and Node examples.
 
 ```rust,no_run
 fn main() -> Result<(), Box<dyn std::error::Error>> {

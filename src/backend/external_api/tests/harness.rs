@@ -109,6 +109,7 @@ impl Exchange {
                 Ok(TokenEvent::Paused) => "paused".to_string(),
                 Ok(TokenEvent::Stopped) => "stopped".to_string(),
                 Ok(TokenEvent::Eos) => "eos".to_string(),
+                Ok(TokenEvent::ToolDelta { .. }) => "tool_delta".into(),
                 Err(e) => format!("error:{e}"),
             })
             .collect()

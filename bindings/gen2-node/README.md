@@ -1,4 +1,7 @@
-# Offline text in Node.js
+# Gen2 for Node.js
+
+For hosted models, use `connect` with a native library built with `external-api`.
+See [cloud setup, tool calls and local-first fallback](../../docs/cloud.md).
 
 Open a local model, inspect its plan and stream a conversation. Each call to
 `open` creates a Rust runtime and budget. Each session has a Node worker. File

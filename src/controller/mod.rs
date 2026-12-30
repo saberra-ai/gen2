@@ -525,6 +525,12 @@ pub enum ControllerEvent {
     /// `arguments` field is raw JSON text; downstream consumers validate
     /// against their own tool schema.
     ToolCall(crate::generation::ToolCall),
+    /// Provisional provider tool arguments. Only a completed ToolCall may be used.
+    ToolDelta {
+        id: String,
+        name: String,
+        delta: String,
+    },
     /// End-of-sequence reached (generation complete).
     Eos,
     /// Generation was stopped by user request.
@@ -565,7 +571,11 @@ impl ControllerEvent {
     pub(crate) fn is_data(&self) -> bool {
         matches!(
             self,
-            Self::Token(_) | Self::ToolCall(_) | Self::MediaBoundary(_) | Self::Speech(_)
+            Self::Token(_)
+                | Self::ToolDelta { .. }
+                | Self::ToolCall(_)
+                | Self::MediaBoundary(_)
+                | Self::Speech(_)
         )
     }
 }

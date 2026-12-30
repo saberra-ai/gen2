@@ -1293,6 +1293,16 @@ impl Runtime {
         RemoteModelBuilder::new(self.clone(), RemoteFormat::Anthropic)
     }
 
+    /// OpenAI Responses API, with explicit transcript replay and storage disabled.
+    pub fn responses(&self) -> RemoteModelBuilder {
+        RemoteModelBuilder::new(self.clone(), RemoteFormat::Responses)
+    }
+
+    /// Gemini streamGenerateContent. Use an API root ending in /v1beta.
+    pub fn gemini(&self) -> RemoteModelBuilder {
+        RemoteModelBuilder::new(self.clone(), RemoteFormat::Gemini)
+    }
+
     /// The models this runtime has loaded, oldest first.
     pub fn models(&self) -> Vec<ModelId> {
         let mut ids: Vec<ModelId> = self
@@ -2089,6 +2099,8 @@ impl std::fmt::Debug for RuntimeBuilder {
 /// Which remote wire format a [`RemoteModelBuilder`] speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoteFormat {
+    Responses,
+    Gemini,
     OpenAi,
     Anthropic,
 }
@@ -2099,6 +2111,7 @@ enum RemoteFormat {
 pub struct RemoteModelBuilder {
     runtime: Runtime,
     format: RemoteFormat,
+    options: crate::cloud::Options,
     base_url: Option<String>,
     api_key: Option<String>,
     model: Option<String>,
@@ -2109,6 +2122,7 @@ impl RemoteModelBuilder {
         Self {
             runtime,
             format,
+            options: Default::default(),
             base_url: None,
             api_key: None,
             model: None,
@@ -2135,11 +2149,16 @@ impl RemoteModelBuilder {
         self
     }
 
-    /// Probe the endpoint and register the model.
+    /// Configure provider features and bounded HTTP retries.
+    pub fn options(mut self, options: crate::cloud::Options) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Register the model. Only Chat Completions probes /models.
     ///
-    /// Fails here — not at first generation — when the endpoint cannot be
-    /// reached, so a wrong URL is reported as such.
-    pub fn connect(self) -> Result<Model> {
+    /// Credentials and model availability are checked by the first generation.
+    pub fn connect(mut self) -> Result<Model> {
         let base_url = self.base_url.ok_or_else(|| {
             Error::InvalidRequest("a remote model needs .base_url(..), the API root".into())
         })?;
@@ -2148,6 +2167,46 @@ impl RemoteModelBuilder {
                 "a remote model needs .model(..), the name the endpoint serves it under".into(),
             )
         })?;
+        if model.trim().is_empty()
+            || self.options.retries > 5
+            || !(1..=600_000).contains(&self.options.timeout_ms)
+        {
+            return Err(Error::InvalidRequest(
+                "invalid remote model, retry count or timeout".into(),
+            ));
+        }
+        if self.format == RemoteFormat::Gemini
+            && !model
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        {
+            return Err(Error::InvalidRequest(
+                "expected a Gemini model ID without a path".into(),
+            ));
+        }
+        #[cfg(feature = "backend-external-api")]
+        {
+            let url = reqwest::Url::parse(&base_url)
+                .map_err(|_| Error::InvalidRequest("invalid API root".into()))?;
+            if url.host_str() == Some("api.openai.com") && self.format == RemoteFormat::OpenAi {
+                self.options.native_schema = true;
+                self.options.include_usage = true;
+                self.options.completion_tokens = true;
+            }
+            if !matches!(url.scheme(), "http" | "https")
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || url.password().is_some()
+                || !url.username().is_empty()
+            {
+                return Err(Error::InvalidRequest(
+                    "expected an HTTP(S) API root without credentials or query".into(),
+                ));
+            }
+        }
+        if self.format != RemoteFormat::OpenAi {
+            self.options.native_schema = true;
+        }
         let key = self.api_key.unwrap_or_default();
         let inner = &self.runtime.inner;
         let mut scheduling = inner.scheduler.clone();
@@ -2159,17 +2218,15 @@ impl RemoteModelBuilder {
             .config(inner.config.clone())
             .remote_model(&model);
         let builder = match self.format {
+            RemoteFormat::Responses => builder.openai(base_url, key).wire_format("responses"),
+            RemoteFormat::Gemini => builder.openai(base_url, key).wire_format("gemini"),
             RemoteFormat::OpenAi => builder.openai(base_url, key),
             RemoteFormat::Anthropic => builder.anthropic(base_url, key),
         };
-        let engine = builder.build()?;
-        Ok(self.runtime.register(Loaded::new(
-            engine,
-            Some(model),
-            ModelSourceKind::Remote,
-            None,
-            0,
-        )))
+        let mut engine = builder.build()?;
+        engine.cloud = Some(self.options);
+        let loaded = Loaded::new(engine, Some(model), ModelSourceKind::Remote, None, 0);
+        Ok(self.runtime.register(loaded))
     }
 }
 

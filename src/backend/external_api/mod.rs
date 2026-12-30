@@ -5,7 +5,9 @@
 //! because the gen2 controller run-loop is synchronous.
 
 pub mod anthropic_puller;
+mod cloud_stream;
 mod engine;
+mod request;
 // `pub(crate)` so `compat::backend::external_api::puller` can name the puller
 // the facade's `TokenPuller` wraps (S5.1).
 pub(crate) mod puller;

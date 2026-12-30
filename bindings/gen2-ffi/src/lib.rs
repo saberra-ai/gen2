@@ -1,5 +1,6 @@
 //! See include/gen2.h for the ABI and host lifetime contract.
 mod catalog;
+mod cloud;
 use catalog::{Catalog, Plan};
 use gen2::{
     Event, FailureKind, Model, Runtime, Session,
@@ -170,7 +171,7 @@ impl Buffer {
 }
 
 struct Conversation {
-    plan: Arc<Plan>,
+    plan: Option<Arc<Plan>>,
     latest: Option<ExecutionReceipt>,
     pending_analysis: Option<String>,
     load_report: Option<Arc<str>>,
@@ -181,6 +182,12 @@ struct Conversation {
     active: Option<Worker>,
 }
 enum Decoding {
+    Cloud(Box<cloud::Request>),
+    Fallback {
+        endpoint: Box<cloud::Endpoint>,
+        prompt: String,
+        pricing: Option<gen2::cloud::Pricing>,
+    },
     Speech,
     Transcribe,
     Sample,
@@ -300,13 +307,37 @@ impl Worker {
         let tx = Producer(events.clone());
         let thread = thread::Builder::new()
             .spawn(move || {
+                if let Decoding::Fallback {
+                    endpoint,
+                    prompt,
+                    pricing,
+                } = decoding
+                {
+                    let (selected, stream) = model.local_first_stream(
+                        &prompt,
+                        tokens as usize,
+                        gen2::cloud::Privacy::AllowPromptOnCapacity,
+                        || endpoint.connect(),
+                    )?;
+                    if ready.send((stream.canceller(), None)).is_err() {
+                        return Ok(());
+                    }
+                    return Self::produce(stream, tx, true, pricing, Some(selected));
+                }
                 let mut session = session.lock().map_err(|_| panic_error())?;
                 let turn = model
                     .turn(&mut session)
-                    .input(prompt)
                     .reasoning(ThinkingMode::Off)
                     .max_tokens(tokens as usize);
+                let cloud = matches!(decoding, Decoding::Cloud(_));
+                let turn = if cloud { turn } else { turn.input(prompt) };
+                let mut pricing = None;
                 let mut turn = match decoding {
+                    Decoding::Fallback { .. } => unreachable!(),
+                    Decoding::Cloud(req) => {
+                        pricing = req.pricing;
+                        req.apply(turn)?
+                    }
                     Decoding::Speech => turn
                         .greedy()
                         .system_override("Perform TTS in American English using a female voice.")
@@ -325,62 +356,17 @@ impl Worker {
                 {
                     return Ok(());
                 }
-                let mut stream = turn.stream()?.without_collected_speech();
-                let mut first_audio = true;
-                for e in stream.by_ref() {
-                    match e? {
-                        Event::TextDelta(text) => {
-                            if !tx.send((EVENT, serde_json::to_string(&TextEvent { text: &text })?))
-                            {
-                                return Ok(());
-                            }
-                        }
-                        Event::SpeechDelta(chunk) => {
-                            // Deliver the first ~10 ms promptly, then amortize event overhead.
-                            let mut rest = chunk.samples.as_slice();
-                            while !rest.is_empty() {
-                                let limit = if first_audio {
-                                    FIRST_AUDIO_SAMPLES
-                                } else {
-                                    4096
-                                };
-                                let (speech, tail) = rest.split_at(rest.len().min(limit));
-                                rest = tail;
-                                first_audio = false;
-                                let part = AudioEvent {
-                                    speech,
-                                    sample_rate: chunk.sample_rate,
-                                };
-                                if !tx.send((EVENT, serde_json::to_string(&part)?)) {
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let response = stream.finish()?;
-                if !matches!(
-                    response.finish_reason(),
-                    FinishReason::Stop
-                        | FinishReason::Length
-                        | FinishReason::ToolCall
-                        | FinishReason::Cancelled
-                        | FinishReason::ContentFilter
-                ) {
-                    return Err(Failure::new(
-                        ERROR,
-                        FailureKind::GenerationFailed,
-                        "unsuccessful terminal status",
-                    ));
-                }
-                let done = serde_json::json!({"finish":response.finish_reason().to_string()});
-                tx.send((DONE, done.to_string()));
-                Ok(())
+                Self::produce(
+                    turn.stream()?.without_collected_speech(),
+                    tx,
+                    cloud,
+                    pricing,
+                    None,
+                )
             })
             .map_err(resource)?;
         let Ok((cancel, receipt)) = setup.recv() else {
-            let _ = thread.join();
+            thread.join().map_err(|_| panic_error())??;
             return Err(panic_error());
         };
         Ok((
@@ -394,6 +380,99 @@ impl Worker {
             },
             receipt,
         ))
+    }
+    fn produce(
+        mut stream: gen2::EventStream<'_>,
+        tx: Producer,
+        cloud: bool,
+        pricing: Option<gen2::cloud::Pricing>,
+        route: Option<gen2::cloud::Route>,
+    ) -> Result<()> {
+        let mut first_audio = true;
+        for e in stream.by_ref() {
+            match e? {
+                Event::TextDelta(text) => {
+                    if !tx.send((EVENT, serde_json::to_string(&TextEvent { text: &text })?)) {
+                        return Ok(());
+                    }
+                }
+                Event::ToolCallStart { id, name } if cloud => {
+                    let record = serde_json::json!({"tool_start":{"id":id.as_ref(),"name":name}});
+                    if !tx.send((EVENT, record.to_string())) {
+                        return Ok(());
+                    }
+                }
+                Event::ToolCallArgumentsDelta { id, delta } if cloud => {
+                    let record = serde_json::json!({"tool_delta":{"id":id.as_ref(),"delta":delta}});
+                    if !tx.send((EVENT, record.to_string())) {
+                        return Ok(());
+                    }
+                }
+                Event::ToolCallEnd { call } if cloud => {
+                    let record = serde_json::json!({"tool_call":{
+                        "id":call.id.as_ref(),"name":call.name,"arguments":call.arguments
+                    }});
+                    if !tx.send((EVENT, record.to_string())) {
+                        return Ok(());
+                    }
+                }
+                Event::SpeechDelta(chunk) => {
+                    // Deliver the first ~10 ms promptly, then amortize event overhead.
+                    let mut rest = chunk.samples.as_slice();
+                    while !rest.is_empty() {
+                        let limit = if first_audio {
+                            FIRST_AUDIO_SAMPLES
+                        } else {
+                            4096
+                        };
+                        let (speech, tail) = rest.split_at(rest.len().min(limit));
+                        rest = tail;
+                        first_audio = false;
+                        let part = AudioEvent {
+                            speech,
+                            sample_rate: chunk.sample_rate,
+                        };
+                        if !tx.send((EVENT, serde_json::to_string(&part)?)) {
+                            return Ok(());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let response = stream.finish()?;
+        if !matches!(
+            response.finish_reason(),
+            FinishReason::Stop
+                | FinishReason::Length
+                | FinishReason::ToolCall
+                | FinishReason::Cancelled
+                | FinishReason::ContentFilter
+        ) {
+            return Err(Failure::new(
+                ERROR,
+                FailureKind::GenerationFailed,
+                "unsuccessful terminal status",
+            ));
+        }
+        let mut done = serde_json::json!({"finish":response.finish_reason().to_string()});
+        if let Some(route) = route {
+            match route {
+                gen2::cloud::Route::Local => done["route"] = "local".into(),
+                gen2::cloud::Route::Cloud(cause) => {
+                    done["route"] = "cloud".into();
+                    done["fallback_reason"] = cause.as_str().into();
+                }
+            }
+        }
+        if cloud && response.stats().provider_usage() {
+            done["usage"] = serde_json::json!({"input_tokens":response.usage.prompt_tokens,"output_tokens":response.usage.completion_tokens});
+            if let Some(cost) = pricing.and_then(|p| response.estimated_cost_usd(p)) {
+                done["estimated_cost_usd"] = serde_json::json!(cost);
+            }
+        }
+        tx.send((DONE, done.to_string()));
+        Ok(())
     }
     fn join(self) -> Result<()> {
         self.thread.join().map_err(|_| panic_error())?
@@ -462,6 +541,9 @@ pub extern "C" fn gen2_abi_version() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn gen2_v1_features() -> u64 {
     let mut flags = WAIT | NEW_SESSION | GREEDY | INVOCATION | ERROR_DETAILS;
+    if cfg!(feature = "external-api") {
+        flags |= 1 << 9;
+    }
     if cfg!(feature = "llama") {
         flags |= PREPARE_MESSAGE | PREPARE_OPENING | MEDIA;
     }
@@ -518,12 +600,12 @@ pub unsafe extern "C" fn gen2_v1_open_projector(
             .plan_with_projector(unsafe { text(model) }?, unsafe { text(projector) }?)?
             .context(context);
         register(
-            Arc::new(Plan {
+            Some(Arc::new(Plan {
                 runtime,
                 request,
                 policy: DegradationPolicy::new([]),
                 output_limit: None,
-            }),
+            })),
             None,
             None,
         )
@@ -531,7 +613,11 @@ pub unsafe extern "C" fn gen2_v1_open_projector(
 }
 
 fn open(catalog: Catalog, budget_mb: u64, context: u32) -> Result<Reply> {
-    register(Arc::new(catalog.plan(budget_mb, context)?), None, None)
+    register(
+        Some(Arc::new(catalog.plan(budget_mb, context)?)),
+        None,
+        None,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -546,7 +632,11 @@ pub extern "C" fn gen2_v1_new_session(id: u64) -> Reply {
     })
 }
 
-fn register(plan: Arc<Plan>, model: Option<Model>, load_report: Option<Arc<str>>) -> Result<Reply> {
+fn register(
+    plan: Option<Arc<Plan>>,
+    model: Option<Model>,
+    load_report: Option<Arc<str>>,
+) -> Result<Reply> {
     let slot = Arc::new(Mutex::new(Some(Conversation {
         plan,
         latest: None,
@@ -576,7 +666,10 @@ pub unsafe extern "C" fn gen2_v1_explain(id: u64, out: *mut c_char, cap: usize) 
     boundary(|| {
         access(id, |c| {
             let buf = unsafe { Buffer::new(out, cap) }?;
-            let plan = c.plan.request.explain_detailed()?;
+            let Some(plan) = &c.plan else {
+                return Ok(buf.write(OK, r#"{"version":1,"remote":true}"#));
+            };
+            let plan = plan.request.explain_detailed()?;
             Ok(buf.write(OK, &serde_json::to_string(&plan)?))
         })
     })
@@ -587,7 +680,8 @@ pub extern "C" fn gen2_v1_load(id: u64) -> Reply {
     boundary(|| {
         access(id, |c| {
             if c.model.is_none() {
-                let report = c.plan.request.load_with_policy(&c.plan.policy);
+                let plan = c.plan.as_ref().ok_or_else(|| invalid("missing plan"))?;
+                let report = plan.request.load_with_policy(&plan.policy);
                 c.load_report = Some(serde_json::to_string(&report)?.into());
                 c.model = Some(report.result?);
             }
@@ -649,11 +743,18 @@ pub extern "C" fn gen2_v1_signals(id: u64, sample: HostSample) -> Reply {
             signals.power_saving = Some(sample.power_saving != 0);
             signals.foreground = Some(sample.foreground != 0);
             signals.paused = sample.paused != 0;
-            Ok(status(if c.plan.runtime.update_host_signals(signals) {
-                OK
-            } else {
-                BUSY
-            }))
+            Ok(status(
+                if c.plan
+                    .as_ref()
+                    .ok_or_else(|| crate::invalid("local signals require a local model"))?
+                    .runtime
+                    .update_host_signals(signals)
+                {
+                    OK
+                } else {
+                    BUSY
+                },
+            ))
         })
     })
 }
@@ -873,27 +974,47 @@ fn start(
     decoding: Decoding,
     input: impl FnOnce() -> Result<gen2::Input> + std::panic::UnwindSafe,
 ) -> Reply {
-    boundary(|| {
-        access(id, |c| {
-            if c.active.is_some() {
-                return Ok(status(BUSY));
-            }
-            let Some(model) = &c.model else {
-                return Ok(status(IDLE));
-            };
-            if tokens == 0 || c.plan.output_limit.is_some_and(|limit| tokens > limit) {
-                return Err(invalid("token limit outside the declared output range"));
-            }
-            let (worker, receipt) = Worker::start(model.clone(), c, input()?, tokens, decoding)?;
-            #[cfg(feature = "llama")]
-            let value = u64::from(worker.preparation.is_some());
-            #[cfg(not(feature = "llama"))]
-            let value = 0;
-            c.latest = receipt;
-            c.pending_analysis = None;
-            c.active = Some(worker);
-            Ok(Reply { code: OK, value })
-        })
+    boundary(|| start_inner(id, tokens, decoding, input))
+}
+
+fn start_inner(
+    id: u64,
+    tokens: u32,
+    decoding: Decoding,
+    input: impl FnOnce() -> Result<gen2::Input>,
+) -> Result<Reply> {
+    access(id, |c| {
+        if matches!(
+            (&decoding, c.plan.is_some()),
+            (Decoding::Cloud(_), true) | (Decoding::Fallback { .. }, false)
+        ) {
+            return Err(invalid(
+                "expected a local handle for fallback or a remote handle for cloud requests",
+            ));
+        }
+        if c.active.is_some() {
+            return Ok(status(BUSY));
+        }
+        let Some(model) = &c.model else {
+            return Ok(status(IDLE));
+        };
+        if tokens == 0
+            || c.plan
+                .as_ref()
+                .and_then(|p| p.output_limit)
+                .is_some_and(|limit| tokens > limit)
+        {
+            return Err(invalid("token limit outside the declared output range"));
+        }
+        let (worker, receipt) = Worker::start(model.clone(), c, input()?, tokens, decoding)?;
+        #[cfg(feature = "llama")]
+        let value = u64::from(worker.preparation.is_some());
+        #[cfg(not(feature = "llama"))]
+        let value = 0;
+        c.latest = receipt;
+        c.pending_analysis = None;
+        c.active = Some(worker);
+        Ok(Reply { code: OK, value })
     })
 }
 

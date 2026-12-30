@@ -6,6 +6,12 @@ pub struct ExecutionStats {
     /// Exact cold text request budget, present only when enforced by the backend.
     #[serde(default)]
     pub request_context: Option<RequestContext>,
+    /// Both counters were reported by the provider.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_usage: bool,
+    /// The provider ended generation at its output limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_length: bool,
     pub prompt_tokens: u32,
     pub decode_tokens: u32,
     pub first_token_us: u64,

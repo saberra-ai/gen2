@@ -631,6 +631,7 @@ pub(crate) struct Assembler {
     /// Whether a reasoning scaffold has been seen — the template puts
     /// newlines between it and the answer, which are not the answer.
     scaffolded: bool,
+    streaming: std::collections::HashSet<String>,
     calls: Vec<ToolCall>,
     call_ids: CallIds,
     stats: Option<crate::types::ExecutionStats>,
@@ -649,6 +650,7 @@ impl Assembler {
             open: None,
             held: String::new(),
             scaffolded: false,
+            streaming: Default::default(),
             calls: Vec::new(),
             call_ids,
             stats: None,
@@ -687,19 +689,35 @@ impl Assembler {
                 }
                 out.push(Event::SpeechDelta(chunk));
             }
+            TokenEvent::ToolDelta { id, name, delta } => {
+                if self.streaming.insert(id.clone()) {
+                    out.push(Event::ToolCallStart {
+                        id: ToolCallId(id.clone()),
+                        name,
+                    });
+                }
+                if !delta.is_empty() {
+                    out.push(Event::ToolCallArgumentsDelta {
+                        id: ToolCallId(id),
+                        delta,
+                    });
+                }
+            }
             TokenEvent::ToolCall(call) => {
                 let id = match call.id {
                     Some(id) if !id.is_empty() => ToolCallId(id),
                     _ => self.call_ids.mint(),
                 };
-                out.push(Event::ToolCallStart {
-                    id: id.clone(),
-                    name: call.name.clone(),
-                });
-                out.push(Event::ToolCallArgumentsDelta {
-                    id: id.clone(),
-                    delta: call.arguments.clone(),
-                });
+                if !self.streaming.remove(&id.0) {
+                    out.push(Event::ToolCallStart {
+                        id: id.clone(),
+                        name: call.name.clone(),
+                    });
+                    out.push(Event::ToolCallArgumentsDelta {
+                        id: id.clone(),
+                        delta: call.arguments.clone(),
+                    });
+                }
                 let call = ToolCall {
                     id,
                     name: call.name,
@@ -737,10 +755,12 @@ impl Assembler {
         let reason = match finish {
             Finish::Eos => {
                 // Backends report EOS for both a stop and a token limit.
-                let at_budget = stats.reported()
-                    && self
-                        .max_tokens
-                        .is_some_and(|max| usage.completion_tokens as usize >= max);
+                let at_budget = stats.provider_length()
+                    || !stats.provider_usage()
+                        && stats.reported()
+                        && self
+                            .max_tokens
+                            .is_some_and(|max| usage.completion_tokens as usize >= max);
                 if at_budget {
                     FinishReason::Length
                 } else if !self.calls.is_empty() {

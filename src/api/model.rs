@@ -254,20 +254,22 @@ impl Model {
             speech: caps.contains(crate::engine::Capabilities::SPEECH),
             // Local backends render tool declarations through the chat
             // template; the header says whether the template has a place for
-            // them. The remote backend does not put `tools` on the wire yet.
-            tools: local
-                && self
-                    .loaded
-                    .header
-                    .as_ref()
-                    .map(|h| h.supports_tools)
-                    .unwrap_or(true),
+            // them. Hosted models use native tool declarations.
+            tools: engine.cloud.is_some()
+                || local
+                    && self
+                        .loaded
+                        .header
+                        .as_ref()
+                        .map(|h| h.supports_tools)
+                        .unwrap_or(true),
             reasoning: architecture
                 .as_deref()
                 .is_some_and(is_reasoning_architecture),
             // Report the loaded backend, not unrelated compiled features.
             // llama.cpp and ONNX GenAI enforce schemas during decoding.
-            structured_output: local && structured_output,
+            structured_output: local && structured_output
+                || engine.cloud.as_ref().is_some_and(|o| o.native_schema),
         }
     }
 
@@ -390,7 +392,7 @@ pub enum ModelSourceKind {
         /// The file within the repo that was loaded.
         file: String,
     },
-    /// An OpenAI- or Anthropic-compatible endpoint.
+    /// A hosted inference endpoint.
     Remote,
 }
 

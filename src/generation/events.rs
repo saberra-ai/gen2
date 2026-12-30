@@ -29,6 +29,12 @@ pub enum TokenEvent {
     /// Llama 3 / Gemma 4 / Qwen, Anthropic's XML for Claude). Consumers
     /// deserialize `arguments` themselves into the expected schema.
     ToolCall(ToolCall),
+    /// Provisional provider tool arguments. Only a completed ToolCall may be used.
+    ToolDelta {
+        id: String,
+        name: String,
+        delta: String,
+    },
     Paused,
     Stopped,
     Eos,

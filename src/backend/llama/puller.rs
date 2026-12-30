@@ -329,6 +329,8 @@ impl TokenPuller {
             0.0
         };
         ExecutionStats {
+            provider_usage: false,
+            provider_length: false,
             request_context: self.request_context.clone(),
             reasoning_ms: None,
             prompt_tokens: self.prompt_tokens as u32,

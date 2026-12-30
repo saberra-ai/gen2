@@ -54,7 +54,14 @@ async function open(source, {
   return conversation(library, source, catalog, budgetMb, context)
 }
 
-async function conversation(library, source, catalog, budgetMb, context) {
+async function connect(config, { library = process.env.GEN2_LIBRARY ?? bundledLibrary } = {}) {
+  if (typeof library !== 'string' || !isAbsolute(library) || !library.isWellFormed()) {
+    throw new TypeError('Pass an absolute library path or set GEN2_LIBRARY')
+  }
+  return conversation(library, JSON.stringify(config), false, 1, 1, true)
+}
+
+async function conversation(library, source, catalog, budgetMb, context, remote = false) {
   const worker = new Worker(join(__dirname, 'worker.cjs'))
   const pending = new Map()
   let nextId = 0
@@ -106,7 +113,7 @@ async function conversation(library, source, catalog, budgetMb, context) {
     return closing
   }
 
-  async function* stream(prompt, { tokens = 128, signal, greedy = false, lookupBlockUs } = {}) {
+  async function* events(prompt, { tokens = 128, signal, greedy = false, lookupBlockUs } = {}, cloud = false) {
     if (stopped) throw stopped
     if (active) throw new Gen2Error('Conversation already has an active stream', 6)
     if (typeof prompt !== 'string' || !prompt.isWellFormed()) throw new TypeError('Expected valid text')
@@ -129,17 +136,20 @@ async function conversation(library, source, catalog, budgetMb, context) {
           if (started) call('cancel', token).catch(() => {})
         })
       }
-      token = greedy
+      token = cloud ? await call('startCloud', prompt, tokens) : greedy
         ? await call('startGreedy', prompt, tokens, lookupBlockUs ?? 0)
         : await call('start', prompt, tokens)
       started = true
       if (aborted) await call('cancel', token)
       while (true) {
         const event = await call('poll')
-        if ('finish' in event) return
+        if ('finish' in event) {
+          if (cloud) yield event
+          return
+        }
         let resumed = false
         try {
-          yield event.text
+          yield cloud ? event : event.text
           resumed = true
         } finally {
           if (!resumed && !stopped) await call('drain', token)
@@ -154,7 +164,7 @@ async function conversation(library, source, catalog, budgetMb, context) {
 
   let handle
   try {
-    handle = await call('open', library, source, catalog, budgetMb, context)
+    handle = await call(remote ? 'connect' : 'open', library, source, catalog, budgetMb, context)
   } catch (error) {
     await worker.terminate()
     throw error
@@ -182,9 +192,10 @@ async function conversation(library, source, catalog, budgetMb, context) {
     signals: async ({
       memory = 0, thermal = 0, powerSaving = false, foreground = true, paused = false,
     } = {}) => call('signals', memory, thermal, powerSaving, foreground, paused),
-    stream,
+    stream: (prompt, options) => events(prompt, options),
+    cloudEvents: (request, options) => events(JSON.stringify(request), options, true),
     close,
   }
 }
 
-module.exports = { open, Gen2Error }
+module.exports = { open, connect, Gen2Error }

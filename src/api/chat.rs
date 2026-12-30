@@ -55,6 +55,7 @@ pub struct Chat<'a> {
     /// Offer no tools this turn, whatever the session holds
     /// ([`ToolChoice::None`](super::turn::ToolChoice::None)).
     suppress_tools: bool,
+    remote_choice: crate::ToolChoice,
     /// A system prompt for this turn only (api_spec.md §11.4). `Some(None)`
     /// means "none this turn". The session's own prompt is not touched; the
     /// conversation is reopened around the turn instead.
@@ -98,10 +99,16 @@ impl<'a> Chat<'a> {
             thinking: ThinkingMode::default(),
             tools: None,
             suppress_tools: false,
+            remote_choice: Default::default(),
             system_override: None,
             handler: None,
             tool_depth: DEFAULT_TOOL_DEPTH,
         }
+    }
+
+    pub(crate) fn remote_choice(mut self, choice: crate::ToolChoice) -> Self {
+        self.remote_choice = choice;
+        self
     }
 
     pub(crate) fn mark_before_staging(mut self, mark: usize) -> Self {
@@ -355,6 +362,7 @@ impl<'a> Chat<'a> {
                 // see what it may call on the follow-up too, not just the first.
                 tools: tools.clone(),
                 suppress_tools: false,
+                remote_choice: Default::default(),
                 system_override: None,
                 handler: None,
                 tool_depth: depth_limit,
@@ -504,6 +512,25 @@ impl<'a> Chat<'a> {
             })
         };
         session.offered_fingerprint = offered_fingerprint(tools.as_ref());
+        // All hosted turns, including Agent rounds, replay the full transcript.
+        // Derive the declarations from the effective set after suppression and narrowing.
+        let mut spec = self.spec;
+        if let Some(options) = &engine.cloud {
+            session.opened = false;
+            spec.cloud = Some(Box::new(crate::cloud::CloudTurn {
+                options: options.clone(),
+                choice: self.remote_choice,
+                tools: tools
+                    .as_ref()
+                    .map(|(t, _)| crate::ToolSet::from(t.clone()))
+                    .unwrap_or_default(),
+                replay: crate::cloud::Replay::for_model(
+                    &mut session.cloud_replay,
+                    (engine.id(), engine.model_generation()),
+                ),
+                cancel: crate::cloud::Cancellation(cancel.clone()),
+            }));
+        }
 
         // `opened` is this layer's belief; the prefix digest is the proof
         // (§17.1). The engine may append only to a transcript prefix that is
@@ -552,7 +579,7 @@ impl<'a> Chat<'a> {
             chat_id: session.id().to_string(),
             messages,
             transcript,
-            gen_spec: self.spec,
+            gen_spec: spec,
             thinking: self.thinking,
             tools,
             tx,
